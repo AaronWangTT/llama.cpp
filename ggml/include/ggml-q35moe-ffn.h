@@ -53,3 +53,17 @@ constexpr float ggml_q35moe_sum_min = 6.103515625e-5f;
 constexpr bool ggml_q35moe_ffn1_type(ggml_type type) {
     return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
+
+// Fused prompt kernels that do not write an intermediate F32 tensor (qwen35moe.gluq8: the SwiGLU output) take a node only if the graph
+// code marked it in this op_params word. src/models/qwen35moe.cpp marks it only where q35moe_rocm_dev() passes, i.e. never with an eval
+// callback, which may read any tensor of the node it asked for (llama-imatrix reads the input of every MUL_MAT_ID).
+constexpr int     ggml_q35moe_fuse_slot = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
+constexpr int32_t ggml_q35moe_fuse_tag  = 0x51384655;
+
+static inline void ggml_q35moe_fuse_mark(ggml_tensor * node) {
+    node->op_params[ggml_q35moe_fuse_slot] = ggml_q35moe_fuse_tag;
+}
+
+static inline bool ggml_q35moe_fuse_marked(const ggml_tensor * node) {
+    return node->op_params[ggml_q35moe_fuse_slot] == ggml_q35moe_fuse_tag;
+}

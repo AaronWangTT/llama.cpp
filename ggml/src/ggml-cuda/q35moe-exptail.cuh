@@ -6,6 +6,8 @@
 #error "Compile this private kernel for gfx1103 only"
 #endif
 
+#include "ggml-q35moe-ffn.h"
+
 // qwen35moe.exptail: expert products of qwen35moe (256 experts, 8 used) with K-quant weights.
 // The tile specs are 64 columns wide. A tile takes the narrowest body that holds its valid columns, so the weights of an expert are
 // unpacked once for up to 64 columns and the products and the y loads follow the columns in steps of 16. Same results as mul_mat_q.
@@ -233,8 +235,137 @@ template <> struct q35moe_xraw<GGML_TYPE_Q6_K> {
     }
 };
 
+// qwen35moe.exptail_ld16: the same weight words in shared memory, loaded and stored in 16-byte pieces. A lane takes 4 consecutive words
+// k = 4*(threadIdx.x % 8) + j of one row; the word k of q35moe_xraw goes to 16*(k/8) + k%8 (+ 8 for the high half), here base + j.
+// The rows of a warp: it*16 + threadIdx.y*4 + threadIdx.x/8. The scale words and dm are the ones of q35moe_xraw.
+static bool q35moe_exptail_ld16_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL_LD16);
+}
+
+template <ggml_type type> struct q35moe_xraw16;
+
+static_assert(sizeof(block_q4_K) % 16 == 0 && offsetof(block_q4_K, qs) % 16 == 0, "Q4_K words not on 16 bytes");
+static_assert(sizeof(block_q5_K) % 16 == 0 && offsetof(block_q5_K, qs) % 16 == 0 && offsetof(block_q5_K, qh) % 16 == 0, "Q5_K words not on 16 bytes");
+
+template <> struct q35moe_xraw16<GGML_TYPE_Q4_K> {
+    int4  qs[4];
+    int   sc[4];
+    half2 dm;
+    __device__ __forceinline__ void fetch(const char * __restrict__ x, const int kbx0, const int stride) {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + (it*16 + threadIdx.y*4 + threadIdx.x/8)*stride;
+            qs[it] = ((const int4 *) bxi->qs)[threadIdx.x % 8];
+        }
+        const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + (threadIdx.y*16 + threadIdx.x/2)*stride;
+        const int * scales = (const int *) bxi->scales;
+        const int ksc = threadIdx.x % 2;
+        sc[0] = scales[((ksc + 0)%2) + ((ksc + 0) != 0)];
+        sc[1] = scales[(ksc + 0)/2];
+        sc[2] = scales[((ksc + 2)%2) + ((ksc + 2) != 0)];
+        sc[3] = scales[(ksc + 2)/2];
+        dm = bxi->dm;
+    }
+    __device__ __forceinline__ void store(int * __restrict__ x_tile) const {
+        constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1);
+        int   * x_qs = (int   *)  x_tile;
+        half2 * x_dm = (half2 *) (x_qs + 2*MMQ_TILE_NE_K);
+        const int q = threadIdx.x % 8;
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int i    = it*16 + threadIdx.y*4 + threadIdx.x/8;
+            const int base = i*sram_stride + 16*(q/2) + 4*(q%2);
+            int4 lo;
+            int4 hi;
+            lo.x = (qs[it].x >> 0) & 0x0F0F0F0F;
+            lo.y = (qs[it].y >> 0) & 0x0F0F0F0F;
+            lo.z = (qs[it].z >> 0) & 0x0F0F0F0F;
+            lo.w = (qs[it].w >> 0) & 0x0F0F0F0F;
+            hi.x = (qs[it].x >> 4) & 0x0F0F0F0F;
+            hi.y = (qs[it].y >> 4) & 0x0F0F0F0F;
+            hi.z = (qs[it].z >> 4) & 0x0F0F0F0F;
+            hi.w = (qs[it].w >> 4) & 0x0F0F0F0F;
+            *(int4 *) (x_qs + base + 0) = lo;
+            *(int4 *) (x_qs + base + 8) = hi;
+        }
+        const int i   = threadIdx.y*16 + threadIdx.x/2;
+        const int ksc = threadIdx.x % 2;
+        const int sc32 = ((sc[0] >> (4 * ((ksc + 0) & ((ksc + 0)/2)))) & 0x0F0F0F0F) | ((sc[1] >> (2 * ((ksc + 0) % 2))) & 0x30303030);
+        const int  m32 = ((sc[2] >> (4 * ((ksc + 2) & ((ksc + 2)/2)))) & 0x0F0F0F0F) | ((sc[3] >> (2 * ((ksc + 2) % 2))) & 0x30303030);
+        const uint8_t * sc8 = (const uint8_t *) &sc32;
+        const uint8_t *  m8 = (const uint8_t *)  &m32;
+        const half2 dmx = dm * make_half2(1.0f, -1.0f);
+#pragma unroll
+        for (int l = 0; l < int(sizeof(int)); ++l) {
+            x_dm[i*sram_stride + sizeof(int)*ksc + l] = dmx*make_half2(sc8[l], m8[l]);
+        }
+    }
+};
+
+template <> struct q35moe_xraw16<GGML_TYPE_Q5_K> {
+    int4 ql[4];
+    int4 qh[4];
+    int   sc[4];
+    half2 dm;
+    __device__ __forceinline__ void fetch(const char * __restrict__ x, const int kbx0, const int stride) {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const block_q5_K * bxi = (const block_q5_K *) x + kbx0 + (it*16 + threadIdx.y*4 + threadIdx.x/8)*stride;
+            ql[it] = ((const int4 *) bxi->qs)[threadIdx.x % 8];
+            qh[it] = ((const int4 *) bxi->qh)[threadIdx.x % 2];
+        }
+        const block_q5_K * bxi = (const block_q5_K *) x + kbx0 + (threadIdx.y*16 + threadIdx.x/2)*stride;
+        const int * scales = (const int *) bxi->scales;
+        const int ksc = threadIdx.x % 2;
+        sc[0] = scales[((ksc + 0)%2) + ((ksc + 0) != 0)];
+        sc[1] = scales[(ksc + 0)/2];
+        sc[2] = scales[((ksc + 2)%2) + ((ksc + 2) != 0)];
+        sc[3] = scales[(ksc + 2)/2];
+        dm = bxi->dm;
+    }
+    // the word k = 4*q + j of a row: ql, and the qh word k % 8 = 4*(q % 2) + j shifted by 2*(k/8) = 2*(q/2)
+    static __device__ __forceinline__ void unpack(const int ql, const int qh, const int q, int & v0, int & v1) {
+        const int ql0 = (ql >> 0) & 0x0F0F0F0F;
+        const int ql1 = (ql >> 4) & 0x0F0F0F0F;
+        const int qh0 = ((qh >> (2 * (q / 2) + 0)) << 4) & 0x10101010;
+        const int qh1 = ((qh >> (2 * (q / 2) + 1)) << 4) & 0x10101010;
+        v0 = ql0 | qh0;
+        v1 = ql1 | qh1;
+    }
+    __device__ __forceinline__ void store(int * __restrict__ x_tile) const {
+        constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1);
+        int   * x_qs = (int   *)  x_tile;
+        half2 * x_dm = (half2 *) (x_qs + MMQ_TILE_NE_K*2);
+        const int q = threadIdx.x % 8;
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int i    = it*16 + threadIdx.y*4 + threadIdx.x/8;
+            const int base = i*sram_stride + 16*(q/2) + 4*(q%2);
+            int4 lo;
+            int4 hi;
+            unpack(ql[it].x, qh[it].x, q, lo.x, hi.x);
+            unpack(ql[it].y, qh[it].y, q, lo.y, hi.y);
+            unpack(ql[it].z, qh[it].z, q, lo.z, hi.z);
+            unpack(ql[it].w, qh[it].w, q, lo.w, hi.w);
+            *(int4 *) (x_qs + base + 0) = lo;
+            *(int4 *) (x_qs + base + 8) = hi;
+        }
+        const int i   = threadIdx.y*16 + threadIdx.x/2;
+        const int ksc = threadIdx.x % 2;
+        const int sc32 = ((sc[0] >> (4 * ((ksc + 0) & ((ksc + 0)/2)))) & 0x0F0F0F0F) | ((sc[1] >> (2 * ((ksc + 0) % 2))) & 0x30303030);
+        const int  m32 = ((sc[2] >> (4 * ((ksc + 2) & ((ksc + 2)/2)))) & 0x0F0F0F0F) | ((sc[3] >> (2 * ((ksc + 2) % 2))) & 0x30303030);
+        const uint8_t * sc8 = (const uint8_t *) &sc32;
+        const uint8_t *  m8 = (const uint8_t *)  &m32;
+        const half2 dmx = dm * make_half2(1.0f, -1.0f);
+#pragma unroll
+        for (int l = 0; l < int(sizeof(int)); ++l) {
+            x_dm[i*sram_stride + sizeof(int)*ksc + l] = dmx*make_half2(sc8[l], m8[l]);
+        }
+    }
+};
+
 // Row tiles [row, row + 64*R) of one tile spec; W as in q35moe_exptail_body.
-template <ggml_type type, int W, int R>
+template <ggml_type type, int W, int R, bool L16>
 static __device__ __forceinline__ void q35moe_exptail_pipe_body(const char * __restrict__ x, const int * __restrict__ y, const int * __restrict__ ids,
         float * __restrict__ dst, const int xoff, const int sx, const int sy, const int sd, const int imax, const int useful, const int nbk) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -257,7 +388,7 @@ static __device__ __forceinline__ void q35moe_exptail_pipe_body(const char * __r
 
     const int tid = threadIdx.y*32 + threadIdx.x;
 
-    q35moe_xraw<type> xr;
+    typename std::conditional<L16, q35moe_xraw16<type>, q35moe_xraw<type>>::type xr;
     int y0r[NY];
     int y1r[NY];
     xr.fetch(x, xoff, sx);
@@ -318,7 +449,7 @@ static __device__ __forceinline__ void q35moe_exptail_pipe_body(const char * __r
 }
 
 // Grid: blocks of q35moe_exptail_pipe_rows row tiles times the tile specs, the order of q35moe_exptail.
-template <ggml_type type>
+template <ggml_type type, bool L16>
 __launch_bounds__(128, 1)
 static __global__ void q35moe_exptail_pipe(const char * __restrict__ x, const int * __restrict__ y,
         const int * __restrict__ ids, const ggml_cuda_mm_id_tile_spec * __restrict__ specs, float * __restrict__ dst,
@@ -343,13 +474,13 @@ static __global__ void q35moe_exptail_pipe(const char * __restrict__ x, const in
     q35moe_lds_barrier();
 
     if (useful <= 16) {
-        q35moe_exptail_pipe_body<type, 16, R>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
+        q35moe_exptail_pipe_body<type, 16, R, L16>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
     } else if (useful <= 32) {
-        q35moe_exptail_pipe_body<type, 32, R>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
+        q35moe_exptail_pipe_body<type, 32, R, L16>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
     } else if (useful <= 48) {
-        q35moe_exptail_pipe_body<type, 48, R>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
+        q35moe_exptail_pipe_body<type, 48, R, L16>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
     } else {
-        q35moe_exptail_pipe_body<type, 64, R>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
+        q35moe_exptail_pipe_body<type, 64, R, L16>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
     }
 }
 
@@ -392,12 +523,19 @@ static bool q35moe_exptail_wanted(const ggml_tensor * src0, const ggml_tensor * 
 }
 
 template <ggml_type type>
-static void q35moe_exptail_launch_type(const mmq_args & args, const dim3 grid, const size_t bytes, const bool pipe, cudaStream_t stream) {
+static void q35moe_exptail_launch_type(const mmq_args & args, const dim3 grid, const size_t bytes, const bool pipe, const bool ld16, cudaStream_t stream) {
     const dim3 block(32, 4);
     const int  nbk = args.ncols_x/ggml_cuda_type_traits<type>::qk;
     if (pipe) {
         const dim3 grid_pipe(grid.x/q35moe_exptail_pipe_rows, grid.y);
-        q35moe_exptail_pipe<type><<<grid_pipe, block, bytes, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, args.dst,
+if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+            if (ld16) {
+                q35moe_exptail_pipe<type, true><<<grid_pipe, block, bytes, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, args.dst,
+                    args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, args.nrows_x, nbk);
+                return;
+            }
+        }
+        q35moe_exptail_pipe<type, false><<<grid_pipe, block, bytes, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, args.dst,
             args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, args.nrows_x, nbk);
         return;
     }
@@ -416,11 +554,284 @@ static void q35moe_exptail_launch(const mmq_args & args, const int cc, const ggm
         GGML_LOG_INFO("Q35MOE_EXPTAIL_PIPE_HIT type=%s rows=%lld k=%lld cols=%lld\n", ggml_type_name(args.type_x),
             (long long) args.nrows_x, (long long) args.ncols_x, (long long) args.ncols_y);
     }
+    // qwen35moe.exptail_ld16: Q4_K and Q5_K blocks (144 and 176 bytes) keep qs and qh on 16 bytes if the weights start on 16 bytes
+    const bool ld16 = pipe && q35moe_exptail_ld16_enabled() && (args.type_x == GGML_TYPE_Q4_K || args.type_x == GGML_TYPE_Q5_K) &&
+        (uintptr_t) args.x % 16 == 0;
+    if (ld16 && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_EXPTAIL_LD16)) {
+        GGML_LOG_INFO("Q35MOE_EXPTAIL_LD16_HIT type=%s rows=%lld k=%lld cols=%lld\n", ggml_type_name(args.type_x),
+            (long long) args.nrows_x, (long long) args.ncols_x, (long long) args.ncols_y);
+    }
     switch (args.type_x) {
-        case GGML_TYPE_Q4_K: q35moe_exptail_launch_type<GGML_TYPE_Q4_K>(args, grid, bytes, pipe, stream); break;
-        case GGML_TYPE_Q5_K: q35moe_exptail_launch_type<GGML_TYPE_Q5_K>(args, grid, bytes, pipe, stream); break;
-        case GGML_TYPE_Q6_K: q35moe_exptail_launch_type<GGML_TYPE_Q6_K>(args, grid, bytes, pipe, stream); break;
+        case GGML_TYPE_Q4_K: q35moe_exptail_launch_type<GGML_TYPE_Q4_K>(args, grid, bytes, pipe, ld16, stream); break;
+        case GGML_TYPE_Q5_K: q35moe_exptail_launch_type<GGML_TYPE_Q5_K>(args, grid, bytes, pipe, ld16, stream); break;
+        case GGML_TYPE_Q6_K: q35moe_exptail_launch_type<GGML_TYPE_Q6_K>(args, grid, bytes, pipe, false, stream); break;
         default: GGML_ABORT("fatal error");
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// qwen35moe.mmids: the column lists of the exptail products (ids_src1, ids_dst and tile specs) made with the results of mm_ids_helper.
+// mm_ids_helper walks the tokens of an expert with one warp (4 tokens per step, 256 steps for a ubatch of 1024 tokens). Here a block of
+// 256 threads takes 256 tokens per step: every thread reads the 8 ids of one token, a block scan gives the compact position of the tokens
+// that use the expert, in token order. The count of ids below the expert is a sum of integers. A token lists an expert at most once (top-k).
+static bool q35moe_mmids_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_MMIDS);
+}
+
+// fewest tokens for q35moe_mm_ids: below, mm_ids_helper is faster (median us per call with random ids: 8 tokens 4.4-5.7 against 15-22,
+// 64 tokens 7.7-8.0 against 9.3-10.9, 96 tokens 10.8-11.1 against 9.3; verification ubatches of 2 to 4 slots have 8 to 16 tokens)
+constexpr int q35moe_mmids_min_tokens = 80;
+
+template <int neu>
+__launch_bounds__(256, 1)
+static __global__ void q35moe_mm_ids(const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
+        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int n_tokens, const int nchannels_y, const int tile_width,
+        const int si1, const int sis1, const bool write_inverse) {
+    constexpr int nthreads = 256;
+    constexpr int nwarps   = nthreads/32;
+    const int expert = blockIdx.x;
+    const int lane   = threadIdx.x % 32;
+    const int warp   = threadIdx.x / 32;
+
+    // it and iex_used of every token that uses the expert, packed like mm_ids_helper_store
+    extern __shared__ uint32_t q35moe_mm_ids_store[];
+    __shared__ int warp_count[2][nwarps];
+    __shared__ int warp_prev[nwarps];
+
+    int nex_prev   = 0; // ids below the expert (this thread)
+    int it_compact = 0; // tokens of the expert so far
+    for (int it0 = 0, b = 0; it0 < n_tokens; it0 += nthreads, b ^= 1) {
+        const int it = it0 + int(threadIdx.x);
+        int iex_used = -1;
+        if (it < n_tokens) {
+#pragma unroll
+            for (int iex = 0; iex < neu; ++iex) {
+                const int expert_used = ids[it*si1 + iex];
+                nex_prev += expert_used < expert;
+                iex_used  = expert_used == expert ? iex : iex_used;
+            }
+        }
+        const int use = iex_used != -1;
+        int incl = use;
+#pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const int tmp = __shfl_up_sync(0xFFFFFFFF, incl, offset, 32);
+            if (lane >= offset) {
+                incl += tmp;
+            }
+        }
+        if (lane == 31) {
+            warp_count[b][warp] = incl;
+        }
+        __syncthreads();
+        int before = 0;
+        int total  = 0;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            const int c = warp_count[b][w];
+            before += w < warp ? c : 0;
+            total  += c;
+        }
+        if (use) {
+            q35moe_mm_ids_store[it_compact + before + incl - 1] = (uint32_t(it) & 0x003FFFFF) | (uint32_t(iex_used) << 22);
+        }
+        it_compact += total;
+    }
+    nex_prev = warp_reduce_sum<32>(nex_prev);
+    if (lane == 0) {
+        warp_prev[warp] = nex_prev;
+    }
+    __syncthreads();
+    nex_prev = 0;
+#pragma unroll
+    for (int w = 0; w < nwarps; ++w) {
+        nex_prev += warp_prev[w];
+    }
+
+    for (int itc = threadIdx.x; itc < it_compact; itc += nthreads) {
+        const uint32_t store_it = q35moe_mm_ids_store[itc];
+        const int it       = store_it & 0x003FFFFF;
+        const int iex_used = store_it >> 22;
+        ids_dst[nex_prev + itc] = it*neu + iex_used;
+        if (write_inverse) {
+            ids_src1[it*neu + iex_used] = nex_prev + itc;
+        } else {
+            ids_src1[nex_prev + itc] = it*sis1 + iex_used % nchannels_y;
+        }
+    }
+
+    if (threadIdx.x != 0) {
+        return;
+    }
+
+    // the tile specs of mm_ids_helper
+    int col_low  = nex_prev;
+    int col_high = nex_prev + min(tile_width, it_compact);
+    while (col_high > (col_low + tile_width - 1) / tile_width * tile_width) {
+        tile_spec[(col_low + tile_width - 1) / tile_width] = {expert, col_low, col_high, /*padding =*/ 0};
+        col_low  = col_high;
+        col_high = min(col_high + tile_width, nex_prev + it_compact);
+    }
+    tile_spec[(n_tokens*neu + tile_width - 1) / tile_width + expert] = {expert, col_low, col_high, /*padding =*/ 0};
+}
+
+static void q35moe_mm_ids_launch(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, ggml_cuda_mm_id_tile_spec * tile_spec,
+        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
+        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+    GGML_ASSERT(n_expert_used == 8 && n_tokens < (1 << 22));
+    const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+    const size_t nbytes_shared = n_tokens*sizeof(uint32_t);
+    GGML_ASSERT(nbytes_shared <= smpbo);
+    CUDA_SET_SHARED_MEMORY_LIMIT(q35moe_mm_ids<8>, smpbo);
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_MMIDS)) {
+        GGML_LOG_INFO("Q35MOE_MMIDS_HIT experts=%d tokens=%d width=%d inverse=%d\n", n_experts, n_tokens, tile_width, int(write_inverse));
+    }
+    q35moe_mm_ids<8><<<n_experts, 256, nbytes_shared, stream>>>(ids, ids_src1, ids_dst, tile_spec, n_tokens, nchannels_y, tile_width,
+        si1, sis1, write_inverse);
+}
+
+// qwen35moe.gluq8: quantize_mmq_q8_1 (no scatter, one channel) for the down product of the routed experts, where every value is the
+// SwiGLU value of unary_gated_op_kernel<op_silu>: op_silu(gate) * up of the same element. The GLU output itself is not written.
+static bool q35moe_gluq8_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_GLUQ8);
+}
+
+template <mmq_q8_1_ds_layout ds_layout>
+static __global__ void q35moe_gluq8(const float * __restrict__ gate, const float * __restrict__ up, const int32_t * __restrict__ ids,
+        void * __restrict__ vy, const int64_t ne00, const int64_t s01, const int64_t ne0, const int ne1) {
+
+    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+
+    const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
+
+    if (i0 >= ne0) {
+        return;
+    }
+
+    const int64_t i00 = i0;
+
+    const int64_t i01      = ids[blockIdx.x];
+    const int64_t base_idx = i01*s01;
+
+    const float4 * g4 = (const float4 *) gate;
+    const float4 * u4 = (const float4 *) up;
+    block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
+
+    const int64_t k_block = i0 / QK8_1_MMQ; // column block in the channel
+    const int64_t iqs     = i0 % QK8_1_MMQ; // quant index in block
+
+    // the 4 values of unary_gated_op_kernel, then the expressions of quantize_mmq_q8_1
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < ne00) {
+        const float4 g = g4[(base_idx + i00)/4];
+        const float4 u = u4[(base_idx + i00)/4];
+        xi.x = ggml_cuda_op_silu_single(g.x) * u.x;
+        xi.y = ggml_cuda_op_silu_single(g.y) * u.y;
+        xi.z = ggml_cuda_op_silu_single(g.z) * u.z;
+        xi.w = ggml_cuda_op_silu_single(g.w) * u.w;
+    }
+    float amax = fabsf(xi.x);
+    amax = fmaxf(amax, fabsf(xi.y));
+    amax = fmaxf(amax, fabsf(xi.z));
+    amax = fmaxf(amax, fabsf(xi.w));
+
+#pragma unroll
+    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    }
+
+    const float d_inv = 127.0f / amax;
+    char4 q;
+    q.x = roundf(xi.x*d_inv);
+    q.y = roundf(xi.y*d_inv);
+    q.z = roundf(xi.z*d_inv);
+    q.w = roundf(xi.w*d_inv);
+    const float d = 1.0f / d_inv;
+
+    float sum = 0.0f;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+
+#pragma unroll
+        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
+        }
+
+        sum = d * float(sum_q);
+    }
+
+    const int64_t ib = k_block*ne1 + blockIdx.x;
+
+    char4 * yqs4 = (char4 *) y[ib].qs;
+    yqs4[iqs/4] = q;
+
+    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+        if (iqs % 16 == 0 && iqs < 96) {
+            y[ib].d2s6[2 + iqs/16] = sum;
+            if (iqs % 64 == 0) {
+                y[ib].d2s6[iqs/64] = d;
+            }
+        }
+    } else if (iqs % 32 == 0) {
+        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+            y[ib].ds4[iqs/32] = make_half2(d, sum);
+        } else {
+            y[ib].d4[iqs/32]  = d;
+        }
+    }
+}
+
+// the call of quantize_mmq_q8_1_cuda in the MUL_MAT_ID branch of ggml_cuda_mul_mat_q for one channel, src1 = glu
+static void q35moe_gluq8_launch(const ggml_tensor * glu, const int32_t * ids, void * vy, const ggml_type type_src0,
+        const int64_t ne00, const int64_t s01, const int64_t ne0, const int64_t ne1, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % 4 == 0);
+    GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
+    const float * gate = (const float *) glu->src[0]->data;
+    const float * up   = (const float *) glu->src[1]->data;
+    const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+    const dim3 num_blocks(ne1, block_num_y, 1);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    switch (mmq_get_q8_1_ds_layout(type_src0)) {
+        case MMQ_Q8_1_DS_LAYOUT_D4:
+            q35moe_gluq8<MMQ_Q8_1_DS_LAYOUT_D4><<<num_blocks, block_size, 0, stream>>>(gate, up, ids, vy, ne00, s01, ne0, ne1);
+            break;
+        case MMQ_Q8_1_DS_LAYOUT_DS4:
+            q35moe_gluq8<MMQ_Q8_1_DS_LAYOUT_DS4><<<num_blocks, block_size, 0, stream>>>(gate, up, ids, vy, ne00, s01, ne0, ne1);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
+
+// True if node i of the graph is the marked SwiGLU of the routed experts, its only reader is node i + 1, the down product of the experts,
+// and that product runs on exptail (ggml_cuda_mul_mat_id -> ggml_cuda_mul_mat_q): the down product may then read gate and up directly.
+static bool q35moe_gluq8_site(const ggml_cgraph * cgraph, const int i, const int cc, const int warp_size) {
+    if (!q35moe_gluq8_enabled() || cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * glu  = cgraph->nodes[i];
+    const ggml_tensor * down = cgraph->nodes[i + 1];
+    // the graph code marks the node only without an eval callback (ggml_q35moe_fuse_mark), which could read the SwiGLU output
+    if (glu->op != GGML_OP_GLU || !ggml_q35moe_fuse_marked(glu) || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ((const int32_t *) glu->op_params)[1] != 0 ||
+            down->op != GGML_OP_MUL_MAT_ID || down->src[1] != glu || (down->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            !ggml_node_has_n_uses(cgraph, i, 1)) {
+        return false;
+    }
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (gate == nullptr || up == nullptr || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) || !ggml_is_contiguous(glu) ||
+            !ggml_are_same_shape(gate, glu) || !ggml_are_same_shape(up, glu) || gate->data == nullptr || up->data == nullptr) {
+        return false;
+    }
+    const ggml_tensor * src0 = down->src[0];
+    const ggml_tensor * ids  = down->src[2];
+    if (down->ne[2] <= MMVQ_MAX_BATCH_SIZE || !ggml_cuda_should_use_mmq(src0->type, cc, glu->ne[2], src0->ne[2])) {
+        return false;
+    }
+    const bool      fallback  = ggml_cuda_mmq_needs_fallback(src0->ne[1]);
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(down, 1), cc);
+    return q35moe_exptail_wanted(src0, glu, ids, down, cc, warp_size, fallback, prec_src1, false) &&
+        glu->ne[1] == ids->ne[0] && (uintptr_t) gate->data % 16 == 0 && (uintptr_t) up->data % 16 == 0;
 }

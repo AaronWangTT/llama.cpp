@@ -63,6 +63,27 @@ static void q35moe_log_off(const char * switches, const char * why) {
     LLAMA_LOG_WARN("qwen35moe: no effect of %s: %s\n", switches, why);
 }
 
+// qwen35moe.gluq8: the backend may compute the SwiGLU of the routed experts inside the down product, which then never writes the F32
+// SwiGLU output. Only nodes marked here take that path, and only where q35moe_rocm_dev() passes: an eval callback (it refuses them) may
+// read the output (llama-imatrix reads the input of every MUL_MAT_ID). The nodes of build_moe_ffn() are the graph nodes from n_before on.
+static void q35moe_gluq8_mark(ggml_cgraph * gf, const int n_before, const ggml_tensor * down_exps, const llama_cparams & cparams,
+        const llama_model & model, const llama_adapter_loras * loras, const int il) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_GLUQ8)) {
+        return;
+    }
+    const char * why = nullptr;
+    if (!q35moe_rocm_dev(cparams, model, loras, il, false, &why)) {
+        q35moe_log_off("qwen35moe.gluq8", why);
+        return;
+    }
+    for (int k = n_before; k < ggml_graph_n_nodes(gf); ++k) {
+        ggml_tensor * node = ggml_graph_node(gf, k);
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == down_exps && node->src[1]->op == GGML_OP_GLU) {
+            ggml_q35moe_fuse_mark(node->src[1]);
+        }
+    }
+}
+
 // qwen35moe.gdnpf: a ubatch of more than n_rs_seq + 1 tokens per sequence. The memory takes no rollback after it
 // (llama_memory_recurrent::find_slot() sets rs_max to 0), so the recurrent blocks write slot 0 only, and the delta net node is marked for its prompt kernel
 static bool q35moe_gdnpf(const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
@@ -1174,6 +1195,9 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
     // Check if this is an MoE layer
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    const int n_before_moe = ggml_graph_n_nodes(gf);
+#endif
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1190,6 +1214,9 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
     cb(moe_out, "ffn_moe_out", il);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    q35moe_gluq8_mark(gf, n_before_moe, model.layers[il].ffn_down_exps, cparams, model, loras, il);
+#endif
 
     // Add shared experts if present - following Qwen3Next reference implementation
     if (model.layers[il].ffn_up_shexp != nullptr) {
@@ -1546,6 +1573,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(cur, "mtp_attn_post_norm", il);
 
     // MoE FFN — routed experts plus gated shared expert (mirrors qwen35moe).
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    const int n_before_moe = ggml_graph_n_nodes(gf);
+#endif
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             layer.ffn_gate_inp,
@@ -1562,6 +1592,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
             layer.ffn_gate_exps_s,
             layer.ffn_down_exps_s);
     cb(moe_out, "mtp_ffn_moe_out", il);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    q35moe_gluq8_mark(gf, n_before_moe, layer.ffn_down_exps, cparams, model, loras, il);
+#endif
 
     if (layer.ffn_up_shexp != nullptr) {
         ggml_tensor * ffn_shexp =

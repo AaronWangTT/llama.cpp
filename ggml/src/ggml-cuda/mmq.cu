@@ -211,6 +211,8 @@ static __global__ void inkling_gate_j32_tail16(const char * __restrict__ x, cons
 }
 
 #include "inkling-hotpair.cuh"
+#include "mmvq.cuh"
+#include "unary.cuh"
 #include "q35moe-exptail.cuh"
 #include "q35moe-qshare.cuh"
 
@@ -508,29 +510,49 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mm_id_tile_spec * tile_spec_d = nullptr;
     char *                      src1_q8_1_d = nullptr;
     bool                        make_src1   = true; // column lists and Q8_1 copy of src1
+    bool                        make_lists  = true; // column lists only
 #if defined(GGML_USE_HIP) && defined(GGML_INKLING_TAIL16_GFX1103)
     // qwen35moe.qshare: the column lists and the Q8_1 copy of src1 stay in the context, gate takes the ones of up
     if (q35moe_qshare_experts_wanted(ctx, src1, ids, dst, cc, q35moe_exptail, dedup_bcast)) {
         make_src1 = !q35moe_qshare_take(ctx, src1, ids, mmq_get_q8_1_ds_layout(src0->type), ne10_padded, ne02, J_best,
             nbytes_src1_q8_1, ne_get_rows*sizeof(int32_t), (ne_get_rows + J_best-1)*sizeof(int32_t), ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream);
+        make_lists  = make_src1;
         ids_src1_d  = (int32_t *)                   ctx.qshare.ids_src1.ptr;
         ids_dst_d   = (int32_t *)                   ctx.qshare.ids_dst.ptr;
         tile_spec_d = (ggml_cuda_mm_id_tile_spec *) ctx.qshare.tile_spec.ptr;
         src1_q8_1_d = (char *)                      ctx.qshare.q8.ptr;
     }
+    // qwen35moe.idshare: down takes ids_dst and the tile specs that gate and up made for the same ids and tile width.
+    // Its own mm_ids_helper call would write the same ids_dst and tile specs, and ids_src1 = it*sis1 + iex % ne11 = ids_dst.
+    else if (q35moe_idshare_take(ctx, src1, ids, dst, cc, q35moe_exptail, dedup_bcast, ne02, J_best, ne11, nb12 / nb11,
+            (ne_get_rows + J_best-1)*sizeof(int32_t), ntj*sizeof(ggml_cuda_mm_id_tile_spec))) {
+        make_lists  = false;
+        ids_dst_d   = (int32_t *)                   ctx.qshare.ids_dst.ptr;
+        ids_src1_d  = ids_dst_d;
+        tile_spec_d = (ggml_cuda_mm_id_tile_spec *) ctx.qshare.tile_spec.ptr;
+    }
 #endif
     if (src1_q8_1_d == nullptr) {
-        ids_src1_d  = ids_src1.alloc(ne_get_rows);
-        ids_dst_d   = ids_dst.alloc(ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
-        tile_spec_d = tile_spec.alloc(ntj);
+        if (make_lists) {
+            ids_src1_d  = ids_src1.alloc(ne_get_rows);
+            ids_dst_d   = ids_dst.alloc(ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
+            tile_spec_d = tile_spec.alloc(ntj);
+        }
         src1_q8_1_d = src1_q8_1.alloc(nbytes_src1_q8_1);
     }
 
-    if (make_src1) {
+    if (make_lists) {
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_TAIL16_GFX1103)
+        // qwen35moe.mmids: the same lists from a kernel with 256 threads per expert, for prompt ubatches
+        if (q35moe_exptail && q35moe_mmids_enabled() && n_expert_used == 8 && ne12 >= q35moe_mmids_min_tokens) {
+            q35moe_mm_ids_launch((const int32_t *) ids->data, ids_src1_d, ids_dst_d, tile_spec_d,
+                ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+        } else
+#endif
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1_d, ids_dst_d, tile_spec_d,
             ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
         CUDA_CHECK(cudaGetLastError());
@@ -563,6 +585,13 @@ void ggml_cuda_mul_mat_q(
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1_d, src1_q8_1_d, src0->type, ne10,
                                     /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_TAIL16_GFX1103)
+        } else if (ctx.q35moe_glu != nullptr && ctx.q35moe_glu == src1) {
+            // qwen35moe.gluq8 (ggml_cuda_q35moe_gluq8): the SwiGLU values of src1 from its gate and up
+            GGML_ASSERT(q35moe_exptail && ne12_flat == 1 && ne13_flat == 1);
+            q35moe_gluq8_launch(src1, ids_src1_d, src1_q8_1_d, src0->type, ne10, s11, ne10_padded, ne11_flat, stream);
+            ctx.q35moe_glu = nullptr;
+#endif
         } else {
             quantize_mmq_q8_1_cuda(src1_d, ids_src1_d, src1_q8_1_d, src0->type, ne10, s11, s12, s13,
                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
@@ -642,6 +671,37 @@ void ggml_cuda_mul_mat_q(
 #endif
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
+
+#if defined(GGML_USE_HIP)
+// qwen35moe.gluq8: node i is the SwiGLU of the routed experts and node i + 1 the down product that reads it (q35moe_gluq8_site).
+// The down product runs as ggml_cuda_mul_mat_id would run it, its Q8_1 copy of src1 is made from gate and up of the SwiGLU.
+bool ggml_cuda_q35moe_gluq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+#if defined(GGML_INKLING_TAIL16_GFX1103)
+    const int id = ggml_cuda_get_device();
+    if (ctx.curr_stream_no != 0 || !q35moe_gluq8_site(cgraph, i, ggml_cuda_info().devices[id].cc, ggml_cuda_info().devices[id].warp_size)) {
+        return false;
+    }
+    const ggml_tensor * glu  = cgraph->nodes[i];
+    ggml_tensor *       down = cgraph->nodes[i + 1];
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GLUQ8)) {
+        GGML_LOG_INFO("Q35MOE_GLUQ8_HIT %s -> %s type=%s tokens=%lld\n", glu->name, down->name, ggml_type_name(down->src[0]->type),
+            (long long) down->ne[2]);
+    }
+    // qwen35moe.qshare / idshare: the product is the node that the graph loop computes
+    ctx.qshare.node = down;
+    ctx.q35moe_glu  = glu;
+    ggml_cuda_mul_mat_q(ctx, down->src[0], glu, down->src[2], down);
+    GGML_ASSERT(ctx.q35moe_glu == nullptr && "the down product did not take the SwiGLU values");
+    ctx.qshare.node = nullptr;
+    return true;
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(i);
+    return false;
+#endif
+}
+#endif // defined(GGML_USE_HIP)
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
 #ifdef GGML_CUDA_FORCE_CUBLAS

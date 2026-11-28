@@ -1385,6 +1385,9 @@ struct ggml_cuda_qshare {
     // products that made the kept data / took it: in this graph run, in all runs
     int      n_kept_graph = 0, n_taken_graph = 0;
     uint64_t n_kept       = 0, n_taken       = 0;
+    // down products that took the column lists (qwen35moe.idshare)
+    int      n_lists_taken_graph = 0;
+    uint64_t n_lists_taken       = 0;
 };
 #endif
 
@@ -1409,6 +1412,8 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * inkling_pf_mask = nullptr;
 
     ggml_cuda_qshare qshare;
+    // qwen35moe.gluq8: the SwiGLU node whose values the next MMQ product quantizes from its gate and up (mmq.cu)
+    const ggml_tensor * q35moe_glu = nullptr;
 #endif
 
 #ifdef USE_CUDA_GRAPH

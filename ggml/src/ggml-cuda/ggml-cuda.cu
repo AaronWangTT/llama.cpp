@@ -979,8 +979,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaFree(inkling_pf_aux));
     }
     if (qshare.n_kept > 0) {
-        GGML_LOG_INFO("%s: qwen35moe.qshare: %llu products quantized their input, %llu took the Q8_1 input of the product before\n",
-            __func__, (unsigned long long) qshare.n_kept, (unsigned long long) qshare.n_taken);
+        GGML_LOG_INFO("%s: qwen35moe.qshare: %llu products quantized their input, %llu took the Q8_1 input of the product before, %llu down products took the column lists\n",
+            __func__, (unsigned long long) qshare.n_kept, (unsigned long long) qshare.n_taken, (unsigned long long) qshare.n_lists_taken);
     }
     for (const ggml_cuda_qshare::buffer & b : { qshare.q8, qshare.ids_src1, qshare.ids_dst, qshare.tile_spec }) {
         if (b.ptr != nullptr) {
@@ -4570,6 +4570,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 #ifdef GGML_USE_HIP
+    // qwen35moe.gluq8: the SwiGLU of the routed experts and the down product that reads it
+    if (node->op == GGML_OP_GLU && cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_q35moe_gluq8(*cuda_ctx, cgraph, i)) {
+        return 1;
+    }
     if (node->op == GGML_OP_UNARY && inkling_control_enabled() && inkling_control_site(*cuda_ctx, cgraph, i, true)) {
         return 2; // exactly TANH, MUL, SUB/ADD
     }
@@ -5436,14 +5440,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 static void ggml_cuda_qshare_reset(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const bool captured) {
     ggml_cuda_qshare & qs = ctx.qshare;
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_QSHARE) && qs.n_kept_graph > 0) {
-        GGML_LOG_INFO("%s: qwen35moe.qshare: graph of %d nodes, %d products quantized their input, %d took the Q8_1 input of the product before\n",
-            __func__, cgraph->n_nodes, qs.n_kept_graph, qs.n_taken_graph);
+        GGML_LOG_INFO("%s: qwen35moe.qshare: graph of %d nodes, %d products quantized their input, %d took the Q8_1 input of the product before, %d down products took the column lists\n",
+            __func__, cgraph->n_nodes, qs.n_kept_graph, qs.n_taken_graph, qs.n_lists_taken_graph);
     }
-    qs.node          = nullptr;
-    qs.captured      = captured;
-    qs.valid         = false;
-    qs.n_kept_graph  = 0;
-    qs.n_taken_graph = 0;
+    qs.node                = nullptr;
+    qs.captured            = captured;
+    qs.valid               = false;
+    qs.n_kept_graph        = 0;
+    qs.n_taken_graph       = 0;
+    qs.n_lists_taken_graph = 0;
 }
 
 // qwen35moe.qshare: the nodes first..last were computed. Drops the kept Q8_1 input if one of them may have written into the

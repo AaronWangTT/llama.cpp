@@ -172,3 +172,37 @@ static bool q35moe_qshare_take(ggml_backend_cuda_context & ctx, const ggml_tenso
     qs.n_kept_graph++;
     return false;
 }
+
+// qwen35moe.idshare: the down product of the routed experts (one activation per used expert, no dedup) on exptail takes the column lists
+// that gate and up made for the same ids, tile width and expert count, while they are kept (the graph loop drops them when a node may
+// have written into the ids). mm_ids_helper of down would make the same ids_dst and tile specs; its ids_src1 is it*sis1 + iex % ne11,
+// which is ids_dst = it*n_expert_used + iex when ne11 = sis1 = n_expert_used. The caller then reads ids_dst as ids_src1.
+static bool q35moe_idshare_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst,
+        const int cc, const bool exptail, const bool dedup_bcast, const int64_t n_experts, const int tile_width, const int64_t ne11,
+        const int64_t sis1, const size_t nbytes_ids_dst, const size_t nbytes_tile_spec) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_IDSHARE) || !exptail || dedup_bcast || cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
+        return false;
+    }
+    const ggml_cuda_qshare & qs = ctx.qshare;
+    if (!qs.valid || qs.captured || qs.node != dst || ctx.curr_stream_no != 0 || dst->op != GGML_OP_MUL_MAT_ID ||
+            dst->src[1] != src1 || dst->src[2] != ids || ids->data == nullptr) {
+        return false;
+    }
+    if (ne11 != ids->ne[0] || sis1 != ids->ne[0]) {
+        return false;
+    }
+    const bool same = qs.ids == ids && qs.ids_lo == (const char *) ids->data && qs.ids_ne[0] == ids->ne[0] && qs.ids_ne[1] == ids->ne[1] &&
+        qs.ids_nb1 == ids->nb[1] && qs.n_experts == n_experts && qs.tile_width == tile_width &&
+        qs.ids_dst.size >= nbytes_ids_dst && qs.tile_spec.size >= nbytes_tile_spec;
+    if (!same) {
+        return false;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: qwen35moe.idshare is used: the down product takes the column lists of gate and up\n", __func__);
+    }
+    ctx.qshare.n_lists_taken++;
+    ctx.qshare.n_lists_taken_graph++;
+    return true;
+}
