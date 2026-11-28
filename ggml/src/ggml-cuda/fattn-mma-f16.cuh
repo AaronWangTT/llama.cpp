@@ -2224,6 +2224,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     // qwen35.pfattn: 4 query heads per KV head. qwen35moe.pfattn: 8 query heads per KV head. qwen35.pfload, qwen35moe.pfload: their variant with the faster loads.
     // qwen35.pfqk, qwen35moe.pfqk: their pfload variant with fewer shared memory reads in the QK products.
     // qwen35.pfbar, qwen35moe.pfbar: their pfqk variant whose loop barriers only order shared memory.
+    // qwen35.pfvalu, qwen35moe.pfvalu: their pfbar variant with fewer instructions per K/V tile.
     if constexpr (DKQ == 256 && DV == 256 && ((ncols1 == 16 && ncols2 == 4) || (ncols1 == 8 && ncols2 == 8))) {
         constexpr ggml_kperf pf_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN;
         if (ggml_kperf_on(pf_switch) && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && logit_softcap == 0.0f && !use_sparse &&
@@ -2311,6 +2312,30 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                                         if (ggml_kperf_trace(bar_switch)) {
                                             GGML_LOG_INFO("%s_HIT %s kv=%lld q=%lld s=%lld\n", ncols2 == 4 ? "QWEN35_PFBAR" : "Q35MOE_PFBAR", KQV->name,
                                                 (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
+                                        }
+                                        // qwen35.pfvalu and qwen35moe.pfvalu: the pfbar kernel with fewer instructions per K/V tile, its K/V row offsets must fit into 31 bits
+                                        constexpr ggml_kperf valu_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFVALU : GGML_KPERF_QWEN35MOE_PFVALU;
+                                        if (ggml_kperf_on(valu_switch) && qwen35_pf_offsets_fit(KQV->src[1]) && qwen35_pf_offsets_fit(KQV->src[2])) {
+                                            const fattn_kernel_t valu_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU>;
+                                            static int valu_same_split[GGML_CUDA_MAX_DEVICES] = {0};
+                                            if (valu_same_split[id] == 0) {
+                                                int occupancy_ref  = 0;
+                                                int occupancy_valu = 0;
+                                                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref,  fattn_kernel, nthreads, nbytes_shared_total));
+                                                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_valu, valu_kernel,  nthreads, QWEN35_PF_NBYTES_SHARED));
+                                                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(valu_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
+                                                valu_same_split[id] = occupancy_ref == occupancy_valu ? 1 : -1;
+                                                if (valu_same_split[id] < 0) {
+                                                    GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(valu_switch), occupancy_valu, occupancy_ref);
+                                                }
+                                            }
+                                            if (valu_same_split[id] > 0) {
+                                                run_kernel = valu_kernel;
+                                                if (ggml_kperf_trace(valu_switch)) {
+                                                    GGML_LOG_INFO("%s_HIT %s kv=%lld q=%lld s=%lld\n", ncols2 == 4 ? "QWEN35_PFVALU" : "Q35MOE_PFVALU", KQV->name,
+                                                        (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
+                                                }
+                                            }
                                         }
                                     }
                                 }
