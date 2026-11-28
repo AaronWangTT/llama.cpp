@@ -1388,6 +1388,12 @@ struct ggml_cuda_qshare {
     // down products that took the column lists (qwen35moe.idshare)
     int      n_lists_taken_graph = 0;
     uint64_t n_lists_taken       = 0;
+
+    // qwen35moe.pfq8 (q35moe-pfq8.cuh): the last node of the producer that wrote the kept copy, until the graph loop is past it;
+    // copies that producers made and products that took one
+    const ggml_tensor * producer = nullptr;
+    int      n_made_graph = 0, n_pf_taken_graph = 0;
+    uint64_t n_made       = 0, n_pf_taken       = 0;
 };
 #endif
 

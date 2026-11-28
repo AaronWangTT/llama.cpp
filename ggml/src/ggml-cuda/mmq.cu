@@ -414,6 +414,11 @@ void ggml_cuda_mul_mat_q(
         char * src1_q8_1_d   = nullptr;
         bool   quantize_src1 = true;
 #if defined(GGML_USE_HIP) && defined(GGML_INKLING_TAIL16_GFX1103)
+        // qwen35moe.pfq8: the node that made src1 also wrote its Q8_1 copy
+        if (q35moe_pfq8_take(ctx, src0, src1, dst, cc, fallback, prec_src1, fusion != nullptr, ne10_padded, nbytes_src1_q8_1)) {
+            quantize_src1 = false;
+            src1_q8_1_d   = (char *) ctx.qshare.q8.ptr;
+        } else
         // qwen35moe.qshare: the Q8_1 copy of src1 stays in the context, a product with the same src1 takes it
         if (q35moe_qshare_dense_wanted(ctx, src0, src1, dst, cc, fallback, prec_src1, fusion != nullptr)) {
             quantize_src1 = !q35moe_qshare_take(ctx, src1, nullptr, mmq_get_q8_1_ds_layout(src0->type), ne10_padded, 0, 0,

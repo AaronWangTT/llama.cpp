@@ -206,3 +206,29 @@ static bool q35moe_idshare_take(ggml_backend_cuda_context & ctx, const ggml_tens
     ctx.qshare.n_lists_taken_graph++;
     return true;
 }
+
+// qwen35moe.pfq8 (q35moe-pfq8.cuh): a dense Q8_0 product on the plain MMQ path takes the kept Q8_1 copy if it is the copy of its src1,
+// as a producer node writes it for the product after it. It keeps nothing.
+static bool q35moe_pfq8_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+        const int cc, const bool fallback, const ggml_prec prec_src1, const bool has_fusion, const int64_t ne10_padded, const size_t nbytes_q8) {
+    ggml_cuda_qshare & qs = ctx.qshare;
+    if (!qs.valid || qs.n_made_graph == 0 || qs.captured || qs.src1 != src1 || !ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8) ||
+            cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || qs.node != dst || ctx.curr_stream_no != 0 || has_fusion || fallback || prec_src1 != GGML_PREC_Q8) {
+        return false;
+    }
+    if (dst->op != GGML_OP_MUL_MAT || dst->src[0] != src0 || dst->src[1] != src1 || src0->type != GGML_TYPE_Q8_0 ||
+            mmq_get_q8_1_ds_layout(src0->type) != MMQ_Q8_1_DS_LAYOUT_D4) {
+        return false;
+    }
+    bool same = qs.src1_lo == (const char *) src1->data && qs.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4 && qs.ne10_padded == ne10_padded &&
+        qs.ids == nullptr && qs.q8.size >= nbytes_q8;
+    for (int i = 0; same && i < GGML_MAX_DIMS; ++i) {
+        same = qs.src1_ne[i] == src1->ne[i] && qs.src1_nb[i] == src1->nb[i];
+    }
+    if (!same) {
+        return false;
+    }
+    qs.n_pf_taken++;
+    qs.n_pf_taken_graph++;
+    return true;
+}

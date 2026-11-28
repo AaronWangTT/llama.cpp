@@ -104,6 +104,23 @@ static bool q35moe_gdnpf(const llama_cparams & cparams, const llama_model & mode
     }
     return true;
 }
+
+// A prompt ubatch of n_tokens tokens builds some nodes earlier, so that the backend finds the nodes of a fused kernel next to each other.
+// The order changes no value.
+//   qwen35moe.ffntail: the shared expert before the routed experts (weighted sum, shared expert gate and adds, q35moe-ffntail.cuh)
+//   qwen35moe.pfq8:    the joint projection and the gate z of a delta net block first (gated norm with its Q8_1 copy, q35moe-pfq8.cuh)
+static bool q35moe_prompt_order(const ggml_kperf entry, const char * name, const llama_cparams & cparams, const llama_model & model,
+        const llama_adapter_loras * loras, const int il, const int64_t n_tokens) {
+    if (!ggml_kperf_on(entry) || n_tokens < 64) {
+        return false;
+    }
+    const char * why = nullptr;
+    if (!q35moe_rocm_dev(cparams, model, loras, il, false, &why)) {
+        q35moe_log_off(name, why);
+        return false;
+    }
+    return true;
+}
 #endif
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
@@ -547,6 +564,13 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     auto qkvz = build_qkvz(cur, il);
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    const bool gnorm_q8 = q35moe_prompt_order(GGML_KPERF_QWEN35MOE_PFQ8, "qwen35moe.pfq8", cparams, model, loras, il, cur->ne[1]);
+    if (gnorm_q8) {
+        ggml_build_forward_expand(gf, qkv_mixed);
+        ggml_build_forward_expand(gf, z);
+    }
+#endif
 
     ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
@@ -697,6 +721,12 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
 
     // Apply gated normalization: self.norm(core_attn_out, z)
     ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    if (gnorm_q8) {
+        // qwen35moe.pfq8: the four nodes of the gated norm may run as one kernel that writes this product only
+        ggml_q35moe_fuse_mark(attn_out_norm);
+    }
+#endif
 
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
@@ -1195,9 +1225,28 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
     // Check if this is an MoE layer
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
+    ggml_tensor * ffn_shexp   = nullptr;
+    ggml_tensor * shared_gate = nullptr;
 #ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    const bool shexp_first = model.layers[il].ffn_up_shexp != nullptr &&
+        q35moe_prompt_order(GGML_KPERF_QWEN35MOE_FFNTAIL, "qwen35moe.ffntail", cparams, model, loras, il, cur->ne[1]);
+    if (shexp_first) {
+        ffn_shexp = build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
+        ggml_build_forward_expand(gf, ffn_shexp);
+
+        shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        cb(shared_gate, "shared_expert_gate", il);
+        ggml_build_forward_expand(gf, shared_gate);
+    }
     const int n_before_moe = ggml_graph_n_nodes(gf);
 #endif
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1220,24 +1269,32 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
 
     // Add shared experts if present - following Qwen3Next reference implementation
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+        if (ffn_shexp == nullptr) {
+            ffn_shexp =
+                build_ffn(cur,
+                    model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+                    model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+                    model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+                    NULL,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
 
-        // Apply shared expert gating as in the reference implementation
-        // The shared expert has its own gate that is sigmoided
-        // Note: ffn_gate_inp_shexp is the shared expert gate (outputs 1 value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
-        cb(shared_gate, "shared_expert_gate", il);
+            // Apply shared expert gating as in the reference implementation
+            // The shared expert has its own gate that is sigmoided
+            // Note: ffn_gate_inp_shexp is the shared expert gate (outputs 1 value per token)
+            shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+            cb(shared_gate, "shared_expert_gate", il);
+        }
 
         // Apply sigmoid to the gate
         shared_gate = ggml_sigmoid(ctx0, shared_gate);
         cb(shared_gate, "shared_expert_gate_sigmoid", il);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+        if (shexp_first) {
+            // qwen35moe.ffntail: the sum of the experts, this gate and both adds may run as one kernel that writes the last add only
+            ggml_q35moe_fuse_mark(shared_gate);
+        }
+#endif
 
 
         // Apply the gate to the shared expert output

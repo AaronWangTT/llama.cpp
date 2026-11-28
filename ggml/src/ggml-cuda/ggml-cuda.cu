@@ -89,6 +89,8 @@
 #include "ggml-cuda/q35moe-ffn.cuh"
 #include "ggml-cuda/q35moe-ffnm.cuh"
 #include "ggml-cuda/q35moe-pfmmn.cuh"
+#include "ggml-cuda/q35moe-pfq8.cuh"
+#include "ggml-cuda/q35moe-ffntail.cuh"
 #endif
 #include "ggml.h"
 #include "ggml-kperf.h"
@@ -981,6 +983,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (qshare.n_kept > 0) {
         GGML_LOG_INFO("%s: qwen35moe.qshare: %llu products quantized their input, %llu took the Q8_1 input of the product before, %llu down products took the column lists\n",
             __func__, (unsigned long long) qshare.n_kept, (unsigned long long) qshare.n_taken, (unsigned long long) qshare.n_lists_taken);
+    }
+    if (qshare.n_made > 0) {
+        GGML_LOG_INFO("%s: qwen35moe.pfq8: %llu producers wrote a Q8_1 copy, %llu products took one\n",
+            __func__, (unsigned long long) qshare.n_made, (unsigned long long) qshare.n_pf_taken);
     }
     for (const ggml_cuda_qshare::buffer & b : { qshare.q8, qshare.ids_src1, qshare.ids_dst, qshare.tile_spec }) {
         if (b.ptr != nullptr) {
@@ -4632,6 +4638,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+            // qwen35moe.ffntail: the gate and the adds that follow the weighted sum in the same kernel
+            q35moe_ffntail_args tail;
+            if (q35moe_ffntail_match(*cuda_ctx, cgraph, i, match.node_count, match.experts, match.expert_scale, match.weights, match.dst, tail)) {
+                q35moe_ffntail_launch(*cuda_ctx, tail);
+                return tail.n_nodes - 1;
+            }
+#endif
             const int output_idx = i + match.node_count - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
@@ -5390,6 +5404,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+    // qwen35moe.pfq8: the norms also write the Q8_1 copy that the next product reads
+    if (node->op == GGML_OP_RMS_NORM && q35moe_pfq8_enabled()) {
+        if (const int skip = q35moe_pfq8_gnorm_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+        if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) && q35moe_pfq8_norm_try(*cuda_ctx, cgraph, i)) {
+            return 1;
+        }
+    }
+#endif
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
         ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
@@ -5409,6 +5435,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, /*bias_add_node=*/ nullptr, cgraph->nodes[i + 1]);
         return 1;
     }
+
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+    // qwen35moe.pfq8: the gate of the attention blocks also writes the Q8_1 copy that the output product reads
+    if (q35moe_pfq8_enabled() && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) &&
+            q35moe_pfq8_sgate_try(*cuda_ctx, cgraph, i)) {
+        return 1;
+    }
+#endif
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
@@ -5443,12 +5477,19 @@ static void ggml_cuda_qshare_reset(ggml_backend_cuda_context & ctx, const ggml_c
         GGML_LOG_INFO("%s: qwen35moe.qshare: graph of %d nodes, %d products quantized their input, %d took the Q8_1 input of the product before, %d down products took the column lists\n",
             __func__, cgraph->n_nodes, qs.n_kept_graph, qs.n_taken_graph, qs.n_lists_taken_graph);
     }
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_PFQ8) && qs.n_made_graph > 0) {
+        GGML_LOG_INFO("%s: qwen35moe.pfq8: graph of %d nodes, %d producers wrote a Q8_1 copy, %d products took one\n",
+            __func__, cgraph->n_nodes, qs.n_made_graph, qs.n_pf_taken_graph);
+    }
     qs.node                = nullptr;
     qs.captured            = captured;
     qs.valid               = false;
+    qs.producer            = nullptr;
     qs.n_kept_graph        = 0;
     qs.n_taken_graph       = 0;
     qs.n_lists_taken_graph = 0;
+    qs.n_made_graph        = 0;
+    qs.n_pf_taken_graph    = 0;
 }
 
 // qwen35moe.qshare: the nodes first..last were computed. Drops the kept Q8_1 input if one of them may have written into the
@@ -5458,7 +5499,10 @@ static void ggml_cuda_qshare_reset(ggml_backend_cuda_context & ctx, const ggml_c
 static void ggml_cuda_qshare_written(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int first, const int last) {
     ggml_cuda_qshare & qs = ctx.qshare;
     qs.node = nullptr;
-    if (!qs.valid) {
+    // qwen35moe.pfq8: the nodes of the producer wrote the kept copy and its input together
+    const bool producer = qs.producer != nullptr && cgraph->nodes[last] == qs.producer;
+    qs.producer = nullptr;
+    if (!qs.valid || producer) {
         return;
     }
     const auto touches = [&qs](const ggml_tensor * t) {
