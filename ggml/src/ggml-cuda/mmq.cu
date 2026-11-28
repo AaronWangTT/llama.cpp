@@ -231,12 +231,14 @@ static int inkling_tail_layer(const char * name, const char * prefix, const char
 #include "mmq-dense-pipe.cuh"
 
 #if defined(GGML_USE_HIP)
-// hip.mmq_dense_pipe: the kernel of mmq-dense-pipe.cuh takes a dense Q8_0 product with 128-column tiles on gfx1103
+// hip.mmq_dense_pipe: the kernel of mmq-dense-pipe.cuh takes a dense Q8_0 product with 128-column tiles on gfx1103.
+// K must be a multiple of the K step of mul_mat_q (256 here): with K % 256 == 128 mul_mat_q also adds the (zero) products of 4 blocks
+// past the end of the row, the stages of 128 values do not. Not fallback means rows % 128 == 0, so the row tiles of 64 are whole.
 static bool mmq_dense_pipe_wanted(const ggml_tensor * src0, const ggml_tensor * src1, const int cc, const int J, const bool fallback,
         const ggml_prec prec_src1, const bool fusion) {
     return ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_PIPE) && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && src0->type == GGML_TYPE_Q8_0 &&
         !fallback && !fusion && prec_src1 == GGML_PREC_Q8 && J == mmq_dense_pipe_J && !ggml_cuda_mmq_get_stream_k(src0->type, J, fallback, cc, prec_src1) &&
-        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && src0->ne[0] % 128 == 0 && src0->ne[1] % 64 == 0;
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && src0->ne[0] % ggml_cuda_mmq_get_K_vram(src0->type, J, fallback, cc, prec_src1) == 0;
 }
 
 static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cudaStream_t stream) {
