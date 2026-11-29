@@ -5,8 +5,9 @@
 // topk_moe_cuda, the form that the op replays (without the scheduler the chain runs node by node and rounds differently).
 // Cases with a zero router, a zero shared expert, zero routed experts and a zero input show which part differs.
 // Repetitions with the same input in two tokens and in all tokens give experts that 2 to 4 tokens share (qwen35moe.exponce, qwen35moe.ffnm_list).
+// The first weight set has a Q8_0 shared expert down, so the many-token op takes qwen35moe.ffnm_q32; the other sets have other types and keep 6 launches.
 // The CPU callback must stay close to the stock nodes on CPU.
-//   [GGML_KPERF_OFF=qwen35moe.exponce|qwen35moe.ffnm_topk|qwen35moe.ffnm_list] q35moe-hip-ffn ABS_LIBDIR
+//   [GGML_KPERF_OFF=qwen35moe.exponce|qwen35moe.ffnm_topk|qwen35moe.ffnm_list|qwen35moe.ffnm_q32] q35moe-hip-ffn ABS_LIBDIR
 #include "ggml-backend.h"
 #include "ggml-q35moe-ffn.h"
 
