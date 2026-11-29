@@ -91,6 +91,7 @@
 #include "ggml-cuda/q35moe-pfmmn.cuh"
 #include "ggml-cuda/q35moe-pfq8.cuh"
 #include "ggml-cuda/q35moe-ffntail.cuh"
+#include "ggml-cuda/q35moe-lfuse.cuh"
 #endif
 #include "ggml.h"
 #include "ggml-kperf.h"
@@ -992,6 +993,13 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         if (b.ptr != nullptr) {
             CUDA_CHECK(cudaFree(b.ptr));
         }
+    }
+    if (decq8.n_made > 0) {
+        GGML_LOG_INFO("%s: qwen35moe.decq8: %llu producers wrote a Q8_1 copy, %llu products took one\n",
+            __func__, (unsigned long long) decq8.n_made, (unsigned long long) decq8.n_taken);
+    }
+    if (decq8.ptr != nullptr) {
+        CUDA_CHECK(cudaFree(decq8.ptr));
     }
 #endif
 }
@@ -4575,6 +4583,26 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+    // qwen35moe.sumnorm: the end of the feed-forward op and the norm of the next block
+    if (node->op == GGML_OP_CUSTOM) {
+        if (const int skip = q35moe_lf_sumnorm_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
+    // qwen35moe.attnpost: the rotation back of the attention output, the gate and the product
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (const int skip = q35moe_lf_attnpost_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
+    // qwen35moe.addnorm: the residual add and the norm after it
+    if (node->op == GGML_OP_ADD) {
+        if (const int skip = q35moe_lf_addnorm_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
+#endif
 #ifdef GGML_USE_HIP
     // qwen35moe.gluq8: the SwiGLU of the routed experts and the down product that reads it
     if (node->op == GGML_OP_GLU && cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_q35moe_gluq8(*cuda_ctx, cgraph, i)) {
@@ -5405,6 +5433,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
 #if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+    // qwen35moe.decq8: a block norm of a decode batch also writes the Q8_1 copy that the next vector product reads
+    if (node->op == GGML_OP_RMS_NORM && q35moe_lf_norm_try(*cuda_ctx, cgraph, i)) {
+        return 1;
+    }
     // qwen35moe.pfq8: the norms also write the Q8_1 copy that the next product reads
     if (node->op == GGML_OP_RMS_NORM && q35moe_pfq8_enabled()) {
         if (const int skip = q35moe_pfq8_gnorm_try(*cuda_ctx, cgraph, i)) {
@@ -5437,6 +5469,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
 #if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+    // qwen35moe.decq8: the gate of the attention blocks of a decode batch also writes the Q8_1 copy that the output product reads
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) && q35moe_lf_sgate_try(*cuda_ctx, cgraph, i)) {
+        return 1;
+    }
     // qwen35moe.pfq8: the gate of the attention blocks also writes the Q8_1 copy that the output product reads
     if (q35moe_pfq8_enabled() && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) &&
             q35moe_pfq8_sgate_try(*cuda_ctx, cgraph, i)) {
@@ -5530,6 +5566,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef GGML_USE_HIP
     ggml_cuda_qshare_reset(*cuda_ctx, cgraph, use_cuda_graph);
+#endif
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+    q35moe_lf_reset(*cuda_ctx, cgraph);
 #endif
 
     // flag used to determine whether it is an integrated_gpu
@@ -5691,6 +5730,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef GGML_USE_HIP
                     ggml_cuda_qshare_written(*cuda_ctx, cgraph, i, i + nodes_to_skip);
 #endif
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+                    q35moe_lf_after(*cuda_ctx, cgraph, i, i + nodes_to_skip);
+#endif
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -5717,6 +5759,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+                // qwen35moe.decq8: the gated norm op of a decode batch also writes the Q8_1 copy that the next vector product reads
+                if (!ggml_cuda_fusion_disabled() && q35moe_lf_post1_try(*cuda_ctx, cgraph, i)) {
+                    ggml_cuda_qshare_written(*cuda_ctx, cgraph, i, i);
+                    q35moe_lf_after(*cuda_ctx, cgraph, i, i);
+                    if (!is_concurrent_event_active) {
+                        try_launch_concurrent_event(node);
+                    }
+                    continue;
+                }
+#endif
 #ifdef GGML_USE_HIP
                 // qwen35moe.qshare: only the product that is this node may keep or take a Q8_1 input
                 cuda_ctx->qshare.node = node;
@@ -5728,6 +5781,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_ASSERT(ok);
 #ifdef GGML_USE_HIP
                 ggml_cuda_qshare_written(*cuda_ctx, cgraph, i, i);
+#endif
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+                q35moe_lf_after(*cuda_ctx, cgraph, i, i);
 #endif
 
                 if (!is_concurrent_event_active) {
@@ -5770,6 +5826,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef GGML_USE_HIP
     ggml_cuda_qshare_reset(*cuda_ctx, cgraph, false);
 #endif
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+    q35moe_lf_reset(*cuda_ctx, cgraph);
+#endif
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -5793,6 +5852,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+#if defined(GGML_USE_HIP) && defined(GGML_INKLING_DEPTHMIX_GFX1103)
+    // qwen35moe.decq8: the buffer of the Q8_1 copies, before any capture
+    q35moe_lf_prepare(*cuda_ctx);
+#endif
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

@@ -121,6 +121,27 @@ static bool q35moe_prompt_order(const ggml_kperf entry, const char * name, const
     }
     return true;
 }
+
+// Fewer launches in a decode batch of up to 8 tokens (q35moe-lfuse.cuh). The backend fuses a node with the nodes next to it only if it is
+// marked here, so a fused kernel that does not write an intermediate node never runs where an eval callback could read that node.
+//   qwen35moe.decq8:   the MUL of a block norm, the MUL of the attention gate, the gated norm op: they also write the Q8_1 copy of their output
+//   qwen35moe.addnorm: the ADD of the residual after the attention, with the RMS_NORM and MUL after it
+//   qwen35moe.sumnorm: the feed-forward op of 2 to 4 tokens, with the RMS_NORM and MUL of the next block after it
+//   qwen35moe.attnpost: the MUL of the attention gate, with the Hadamard product, the copy of the gate and its sigmoid before it
+// entry2: a second entry that the mark is for
+static void q35moe_lf_mark(ggml_tensor * node, const ggml_op op, const ggml_kperf entry, const char * name, const llama_cparams & cparams,
+        const llama_model & model, const llama_adapter_loras * loras, const int il, const int64_t n_tokens, const ggml_kperf entry2 = GGML_KPERF_COUNT) {
+    const bool on = ggml_kperf_on(entry) || (entry2 != GGML_KPERF_COUNT && ggml_kperf_on(entry2));
+    if (node == nullptr || node->op != op || !on || n_tokens > 8) {
+        return;
+    }
+    const char * why = nullptr;
+    if (!q35moe_rocm_dev(cparams, model, loras, il, false, &why)) {
+        q35moe_log_off(name, why);
+        return;
+    }
+    ggml_q35moe_fuse_mark(node);
+}
 #endif
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
@@ -301,6 +322,9 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
 
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+        q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens);
+#endif
 
         ggml_build_forward_expand(gf, cur);
 
@@ -321,6 +345,9 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         // Residual connection
         cur = ggml_add(ctx0, cur, inpSA);
         cb(cur, "attn_residual", il);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+        q35moe_lf_mark(cur, GGML_OP_ADD, GGML_KPERF_QWEN35MOE_ADDNORM, "qwen35moe.addnorm", cparams, model, loras, il, n_tokens);
+#endif
 
         // Save the tensor before post-attention norm for residual connection
         ggml_tensor * ffn_residual = cur;
@@ -331,6 +358,11 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
 
         // MOE FFN layer; 1 to 4 tokens on a ROCm device can take the feed-forward and its residual as one op
         cur = build_layer_ffn_one(attn_post_norm, ffn_residual, il);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+        if (cur != nullptr && cur->ne[1] > 1) {
+            q35moe_lf_mark(cur, GGML_OP_CUSTOM, GGML_KPERF_QWEN35MOE_SUMNORM, "qwen35moe.sumnorm", cparams, model, loras, il, n_tokens);
+        }
+#endif
         if (cur == nullptr) {
             cur = build_layer_ffn(attn_post_norm, il);
             cb(cur, "ffn_out", il);
@@ -350,6 +382,9 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
 
     // post-norm hidden state feeds both the LM head and the MTP seed below
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, n_layer - 1, n_tokens);
+#endif
 
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
@@ -526,6 +561,9 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
 
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens, GGML_KPERF_QWEN35MOE_ATTNPOST);
+#endif
 
     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
     cb(cur, "attn_output", il);
@@ -975,6 +1013,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_one(
     }
     if (!attn_out_norm) {
         attn_out_norm = build_norm_gated(output, layer.ssm_norm, z_2d, il);
+    } else {
+        q35moe_lf_mark(attn_out_norm, GGML_OP_CUSTOM, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens);
     }
 
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
@@ -1208,6 +1248,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     }
     if (!attn_out_norm) {
         attn_out_norm = build_norm_gated(output, layer.ssm_norm, z_2d, il);
+    } else {
+        q35moe_lf_mark(attn_out_norm, GGML_OP_CUSTOM, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens);
     }
 
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
@@ -1550,6 +1592,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens);
+#endif
 
     auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
             n_embd_head * 2, n_head,
@@ -1619,11 +1664,17 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(cur, "mtp_attn_pregate", il);
 
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens, GGML_KPERF_QWEN35MOE_ATTNPOST);
+#endif
     cur = build_lora_mm(layer.wo, cur, layer.wo_s);
     cb(cur, "mtp_attn_out", il);
 
     cur = ggml_add(ctx0, cur, inpSA);
     cb(cur, "mtp_attn_residual", il);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    q35moe_lf_mark(cur, GGML_OP_ADD, GGML_KPERF_QWEN35MOE_ADDNORM, "qwen35moe.addnorm", cparams, model, loras, il, n_tokens);
+#endif
 
     ggml_tensor * ffn_residual = cur;
     cur = build_norm(cur, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
@@ -1684,6 +1735,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
             : model.output_norm;
     GGML_ASSERT(head_norm_w && "QWEN35MOE MTP: missing both nextn.shared_head_norm and output_norm");
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens);
+#endif
 
     cb(cur, "h_nextn", -1);
     res->t_h_nextn= cur;

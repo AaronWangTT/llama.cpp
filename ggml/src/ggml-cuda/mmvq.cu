@@ -2,6 +2,9 @@
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#ifdef GGML_USE_HIP
+#include "q35moe-decq8.cuh"
+#endif
 
 #include <cstdint>
 #include <type_traits>
@@ -1559,12 +1562,19 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    const void * src1_q8_1_d = nullptr;
+#ifdef GGML_USE_HIP
+    // qwen35moe.decq8: the node that made src1 wrote its Q8_1 copy
+    src1_q8_1_d = q35moe_decq8_take(ctx, src1, ne10_padded);
+#endif
+    if (src1_q8_1_d == nullptr) {
+        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_row_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        src1_q8_1_d = src1_q8_1.get();
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1590,7 +1600,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
@@ -1605,12 +1615,19 @@ void ggml_cuda_mul_mat_vec_q_shared(
 
     const int64_t ne10        = src1->ne[0];
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    const void * src1_q8_1_d = nullptr;
+#ifdef GGML_USE_HIP
+    // qwen35moe.decq8: the node that made src1 wrote its Q8_1 copy
+    src1_q8_1_d = q35moe_decq8_take(ctx, src1, ne10_padded);
+#endif
+    if (src1_q8_1_d == nullptr) {
+        src1_q8_1.alloc(ne10_padded * sizeof(block_q8_1)/QK8_1);
         const int64_t s11 = src1->nb[1] / sizeof(float);
         const int64_t s12 = src1->nb[2] / sizeof(float);
         const int64_t s13 = src1->nb[3] / sizeof(float);
         quantize_row_q8_1_cuda((const float *) src1->data, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, 1, 1, 1, stream);
+        src1_q8_1_d = src1_q8_1.get();
     }
 
     const ggml_cuda_mm_fusion_args_device fusion_local{};
@@ -1629,7 +1646,7 @@ void ggml_cuda_mul_mat_vec_q_shared(
 
         // the strides of a [ne01, 1] dst and of a one-column src1, as in ggml_cuda_mul_mat_vec_q
         mul_mat_vec_q_switch_type(
-            src0->data, src0->type, src1_q8_1.get(), nullptr, fusion_local, dst, ne10,
+            src0->data, src0->type, src1_q8_1_d, nullptr, fusion_local, dst, ne10,
             ne01, 1, s01, s11, ne01,
             1,    1, 1, s02, s11, ne01,
             1,       1, s03, s11, ne01, 0, stream);
@@ -1728,12 +1745,19 @@ void ggml_cuda_mul_mat_vec_q_stack(
     const int64_t ne11        = src1->ne[1];
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     // the copy of ggml_cuda_mul_mat_vec_q
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    const void * src1_q8_1_d = nullptr;
+#ifdef GGML_USE_HIP
+    // qwen35moe.decq8: the node that made src1 wrote its Q8_1 copy
+    src1_q8_1_d = q35moe_decq8_take(ctx, src1, ne10_padded);
+#endif
+    if (src1_q8_1_d == nullptr) {
+        src1_q8_1.alloc(ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
         const int64_t s11 = src1->nb[1] / sizeof(float);
         const int64_t s12 = src1->nb[2] / sizeof(float);
         const int64_t s13 = src1->nb[3] / sizeof(float);
         quantize_row_q8_1_cuda((const float *) src1->data, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, 1, 1, stream);
+        src1_q8_1_d = src1_q8_1.get();
     }
 
     mmvq_stack_args args;
@@ -1754,10 +1778,10 @@ void ggml_cuda_mul_mat_vec_q_stack(
     const int stride_row_x = w[0]->nb[1] / ggml_type_size(GGML_TYPE_Q8_0);
     const int stride_col_y = ne10_padded / QK8_1;
     switch (ne11) {
-        case 2: mul_mat_vec_q_stack_launch<2>(args, src1_q8_1.get(), ne10, nrows, stride_row_x, stride_col_y, stream); break;
-        case 3: mul_mat_vec_q_stack_launch<3>(args, src1_q8_1.get(), ne10, nrows, stride_row_x, stride_col_y, stream); break;
-        case 4: mul_mat_vec_q_stack_launch<4>(args, src1_q8_1.get(), ne10, nrows, stride_row_x, stride_col_y, stream); break;
-        case 5: mul_mat_vec_q_stack_launch<5>(args, src1_q8_1.get(), ne10, nrows, stride_row_x, stride_col_y, stream); break;
+        case 2: mul_mat_vec_q_stack_launch<2>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
+        case 3: mul_mat_vec_q_stack_launch<3>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
+        case 4: mul_mat_vec_q_stack_launch<4>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
+        case 5: mul_mat_vec_q_stack_launch<5>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
         default: GGML_ABORT("mul_mat_vec_q_stack: 2 to 5 columns");
     }
 }

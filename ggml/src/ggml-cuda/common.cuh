@@ -1395,6 +1395,29 @@ struct ggml_cuda_qshare {
     int      n_made_graph = 0, n_pf_taken_graph = 0;
     uint64_t n_made       = 0, n_pf_taken       = 0;
 };
+
+// qwen35moe.decq8 (q35moe-lfuse.cuh): the Q8_1 copy in the layout of quantize_q8_1 that a decode producer wrote, for the vector products
+// that read the same F32 rows (q35moe-decq8.cuh). The buffer has a fixed size and is made before any capture, so a captured graph keeps
+// a valid address. A copy lives inside one graph run: the graph loop drops it after any node that is not a product that writes its own
+// output only, or whose output overlaps the rows of the copy.
+struct ggml_cuda_decq8 {
+    static constexpr size_t size = 64*1024;
+
+    void * ptr   = nullptr;
+    bool   valid = false;
+
+    // the F32 rows that the copy was made from
+    const char * data  = nullptr;
+    int64_t      ne0   = 0;
+    int64_t      nrows = 0;
+
+    // the last node of the producer, until the graph loop is past it
+    const ggml_tensor * producer = nullptr;
+
+    // copies written and products that took one: in this graph run, in all runs
+    int      n_made_graph = 0, n_taken_graph = 0;
+    uint64_t n_made       = 0, n_taken       = 0;
+};
 #endif
 
 struct ggml_backend_cuda_context {
@@ -1418,6 +1441,7 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * inkling_pf_mask = nullptr;
 
     ggml_cuda_qshare qshare;
+    ggml_cuda_decq8  decq8;
     // qwen35moe.gluq8: the SwiGLU node whose values the next MMQ product quantizes from its gate and up (mmq.cu)
     const ggml_tensor * q35moe_glu = nullptr;
 #endif
