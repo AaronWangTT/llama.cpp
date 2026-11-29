@@ -1890,9 +1890,12 @@ skip:
 
 // causal KQ mask over cell rows, no SWA or ALiBi, and the rows of each slice are the cells of the one sequence of its tokens:
 // every listed cell has the sequence of the token, so the position alone decides (and the 2D position at equal positions), as in set_input_attn_mask_impl()
+// seqpos (host.mask_seqpos): the cells at p1_min or later come from the position index of the sequence, the first row of a slice
+// is "keep" for the listed cells and "drop" for the padding, then those few cells are compared as above (a cell before p1_min is
+// before every query of the slice, also in 2D); returns the number of slices written that way
 template<typename T, bool is_2d>
-static void set_input_attn_mask_rows(const llama_kv_cells & cells, const llama_ubatch & ubatch, const int32_t * rows_all,
-        int64_t n_kv, int64_t n_slices, bool block_uniform, T * data) {
+static int64_t set_input_attn_mask_rows(const llama_kv_cells & cells, const llama_ubatch & ubatch, const int32_t * rows_all,
+        int64_t n_kv, int64_t n_slices, bool block_uniform, bool seqpos, T * data) {
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
 
@@ -1911,6 +1914,8 @@ static void set_input_attn_mask_rows(const llama_kv_cells & cells, const llama_u
 
     std::vector<uint32_t> idxs;
 
+    int64_t n_fast = 0;
+
     for (int64_t s = 0; s < n_slices; ++s) {
         const int32_t * rows = rows_all + s*n_kv;
 
@@ -1921,6 +1926,30 @@ static void set_input_attn_mask_rows(const llama_kv_cells & cells, const llama_u
 
         // the rows of the slice differ only in the columns of the cells at p1_min or later
         idxs.clear();
+
+        // the listed cells of the slice: the cells of its sequence in cell order, then -1
+        int64_t n_valid = 0;
+        bool fast = false;
+
+        if (seqpos) {
+            const auto & sp = cells.seq_pos_get(ubatch.seq_id[get_iq(s*n_tps)][0]);
+
+            n_valid = std::partition_point(rows, rows + n_kv, [](int32_t j) { return j >= 0; }) - rows;
+
+            fast = (int64_t) sp.size() == n_valid;
+            for (auto it = sp.lower_bound({ p1_min, 0 }); fast && it != sp.end(); ++it) {
+                const int32_t j = (int32_t) it->second;
+                const int32_t * r = std::lower_bound(rows, rows + n_valid, j);
+                fast = r != rows + n_valid && *r == j;
+                idxs.push_back(r - rows);
+            }
+
+            if (!fast) {
+                idxs.clear();
+            }
+        }
+
+        n_fast += fast;
 
         for (int64_t ii = 0; ii < n_tps; ++ii) {
             const int64_t i  = s*n_tps + ii;
@@ -1938,7 +1967,15 @@ static void set_input_attn_mask_rows(const llama_kv_cells & cells, const llama_u
 
             T * dst = data + n_kv*i;
 
-            if (ii == 0) {
+            if (ii == 0 && fast) {
+                // every listed cell before p1_min is kept, the columns of the padding are dropped
+                std::fill(dst, dst + n_valid, mask_keep);
+                std::fill(dst + n_valid, dst + n_kv, mask_drop);
+
+                for (const uint32_t c : idxs) {
+                    dst[c] = drop(rows[c], cells.pos_get(rows[c])) ? mask_drop : mask_keep;
+                }
+            } else if (ii == 0) {
                 for (int64_t c = 0; c < n_kv; ++c) {
                     const int32_t j = rows[c];
                     if (j < 0) {
@@ -1962,6 +1999,8 @@ static void set_input_attn_mask_rows(const llama_kv_cells & cells, const llama_u
             }
         }
     }
+
+    return n_fast;
 }
 
 template<typename T, bool causal, bool swa, bool is_2d>
@@ -2075,21 +2114,27 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             }
 
             const bool bu = attn_mask.block_uniform;
+            const bool sp = ggml_kperf_on(GGML_KPERF_HOST_MASK_SEQPOS);
 
+            int64_t n_fast = 0;
             if (dst->type == GGML_TYPE_F16) {
                 auto * data = (ggml_fp16_t *) dst->data;
                 if (ubatch->is_pos_2d()) {
-                    set_input_attn_mask_rows<ggml_fp16_t, true> (v_cells[0], *ubatch, rows, n_kv, n_stream, bu, data);
+                    n_fast = set_input_attn_mask_rows<ggml_fp16_t, true> (v_cells[0], *ubatch, rows, n_kv, n_stream, bu, sp, data);
                 } else {
-                    set_input_attn_mask_rows<ggml_fp16_t, false>(v_cells[0], *ubatch, rows, n_kv, n_stream, bu, data);
+                    n_fast = set_input_attn_mask_rows<ggml_fp16_t, false>(v_cells[0], *ubatch, rows, n_kv, n_stream, bu, sp, data);
                 }
             } else {
                 auto * data = (float *) dst->data;
                 if (ubatch->is_pos_2d()) {
-                    set_input_attn_mask_rows<float, true> (v_cells[0], *ubatch, rows, n_kv, n_stream, bu, data);
+                    n_fast = set_input_attn_mask_rows<float, true> (v_cells[0], *ubatch, rows, n_kv, n_stream, bu, sp, data);
                 } else {
-                    set_input_attn_mask_rows<float, false>(v_cells[0], *ubatch, rows, n_kv, n_stream, bu, data);
+                    n_fast = set_input_attn_mask_rows<float, false>(v_cells[0], *ubatch, rows, n_kv, n_stream, bu, sp, data);
                 }
+            }
+
+            if (n_fast > 0 && ggml_kperf_trace(GGML_KPERF_HOST_MASK_SEQPOS)) {
+                LLAMA_LOG_INFO("HOST_MASK_SEQPOS_HIT n_tokens %u slices %lld of %lld n_kv %lld\n", n_tokens, (long long) n_fast, (long long) n_stream, (long long) n_kv);
             }
 
             return;

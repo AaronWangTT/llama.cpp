@@ -109,7 +109,8 @@ extern "C" {
     X(QWEN35MOE_MTPSTORE,    "qwen35moe.mtpstore",    true,  "",                    "GGML_Q35MOE_MTPSTORE",         "MTP graphs without outputs only store K and V") \
     X(HOST_LAZY_CLONE,       "host.lazy_clone",       true,  "",                    "",                             "server: a draft verification clones the sampler only when it can restore the checkpoint") \
     X(HOST_SEQRM_POS,        "host.seqrm_pos",        true,  "",                    "",                             "KV cache: seq_rm of one sequence finds its cells by position, not by a scan of all cells") \
-    X(HOST_MASK_ROWS,        "host.mask_rows",        true,  "",                    "",                             "KV cache: K/V row lists write full words of 64 cells as runs; the causal KQ mask over the rows of one sequence per slice only compares positions")
+    X(HOST_MASK_ROWS,        "host.mask_rows",        true,  "",                    "",                             "KV cache: K/V row lists write full words of 64 cells as runs; the causal KQ mask over the rows of one sequence per slice only compares positions") \
+    X(HOST_MASK_SEQPOS,      "host.mask_seqpos",      true,  "host.mask_rows",      "",                             "KV cache: that mask is written as two runs per row and the few cells at or after the first query position are found through the position index of the sequence")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, legacy, desc) GGML_KPERF_##id,
