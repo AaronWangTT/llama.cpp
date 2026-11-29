@@ -590,12 +590,18 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
 
 #ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    // qwen35moe.gdn_replay: a replay ubatch takes the few path, any other ubatch first gets the state of its cells into the rows it reads
+    const bool replay_ub = mctx_cur->rs_replay() && mctx_cur->rs_replay_ubatch(ubatch);
+    if (mctx_cur->rs_replay() && !replay_ub) {
+        build_rs_replay_settle(inp, il);
+    }
     if (ggml_tensor * one = build_layer_attn_linear_one(inp, cur, il)) {
         return one;
     }
     if (ggml_tensor * few = build_layer_attn_linear_few(inp, cur, il)) {
         return few;
     }
+    GGML_ASSERT(!replay_ub && "a replay ubatch takes the few path");
 #endif
 
     // Input projections
@@ -1029,6 +1035,33 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_one(
 #endif
 
 #ifdef GGML_INKLING_DEPTHMIX_GFX1103
+void llama_model_qwen35moe::graph::build_rs_replay_settle(
+        llm_graph_input_rs * inp,
+        int                  il) {
+    const auto * mctx_cur = inp->mctx;
+
+    ggml_tensor * ssm_states_all = mctx_cur->get_s_l(il);
+    ggml_tensor * pend           = mctx_cur->get_rp_l(il);
+    GGML_ASSERT(pend != nullptr && inp->rs_rep_main != nullptr);
+
+    // the replay reads the pend rows before the move below writes them
+    ggml_tensor * settle = ggml_q35moe_try_gdnm(ctx0, ssm_states_all, pend, inp->s_copy_main, inp->rs_rep_main, mctx_cur->get_size());
+    GGML_ASSERT(settle != nullptr);
+    cb(settle, "rs_replay_settle", il);
+    ggml_build_forward_expand(gf, settle);
+
+    // [TAG_RECURRENT_ROLLBACK_MOVE] the extra states keep their kept tokens: their pend rows move with them, s_copy() gives their source rows
+    const int64_t n_rs   = mctx_cur->get_n_rs();
+    const int64_t n_seqs = ubatch.n_seqs;
+    if (n_rs > n_seqs) {
+        ggml_tensor * extra_copy = ggml_view_1d(ctx0, inp->s_copy, n_rs - n_seqs, n_seqs*inp->s_copy->nb[0]);
+        ggml_build_forward_expand(gf,
+            ggml_cpy(ctx0,
+                ggml_get_rows(ctx0, pend, extra_copy),
+                ggml_view_2d(ctx0, pend, pend->ne[0], n_rs - n_seqs, pend->nb[1], (mctx_cur->get_head() + n_seqs)*pend->nb[1])));
+    }
+}
+
 // build_layer_attn_linear() for 2 to n_rs_seq + 1 tokens of one sequence in a context with rollback snapshots (a draft verification
 // batch) on a single ROCm device. qwen35moe.prepn, gdnn and postn give one part each to an op of ggml-qwen35-decode.h,
 // a part whose op is off or not usable gets the stock nodes
@@ -1039,12 +1072,24 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     const auto * mctx_cur = inp->mctx;
     const auto & layer    = model.layers[il];
 
-    if (!ggml_q35moe_prepn_enabled() && !ggml_q35moe_gdnn_enabled() && !ggml_q35moe_postn_enabled()) {
+    // qwen35moe.gdn_replay: the memory keeps this ubatch in replay form, so the delta net must be the replay op
+    const bool replay_ub = mctx_cur->rs_replay() && mctx_cur->rs_replay_ubatch(ubatch);
+
+    if (!replay_ub && !ggml_q35moe_prepn_enabled() && !ggml_q35moe_gdnn_enabled() && !ggml_q35moe_postn_enabled()) {
         return nullptr;
     }
     // a reason that holds for the whole context goes to the log once; the shape of the batch does not
     const char * why = nullptr;
-    const auto dev = q35moe_rocm_dev(cparams, model, loras, il, false, &why);
+    auto dev = q35moe_rocm_dev(cparams, model, loras, il, false, &why);
+    // the other fused parts of the block; with a LoRA adapter a replay ubatch takes the stock nodes for them (the replay op reads no weight,
+    // the context checked the conditions of the whole context when it turned the replay form on)
+    bool parts = true;
+    if (replay_ub && why) {
+        q35moe_log_off("qwen35moe.prepn, gdnn, postn", why);
+        why   = nullptr;
+        parts = false;
+        dev   = model.devices.front().dev;
+    }
 
     const int64_t d_inner       = hparams.ssm_d_inner;
     const int64_t head_k_dim    = hparams.ssm_d_state;
@@ -1074,6 +1119,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     // 2 to ggml_q35moe_few_max tokens are checked against the stock graph (fixture, spec-ab.sh)
     if (n_t < 2 || n_t > (int64_t) cparams.n_rs_seq + 1 || n_t > ggml_q35moe_few_max || ubatch.n_seqs != 1 ||
             mctx_cur->get_n_rs() != 1) {
+        GGML_ASSERT(!replay_ub);
         return nullptr;
     }
 
@@ -1106,7 +1152,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
         (!prec_policy || (!prec_policy->prec_src1.count(layer.ssm_beta) && !prec_policy->prec_src1.count(layer.ssm_alpha) &&
                           !prec_policy->prec_acc.count(layer.ssm_beta) && !prec_policy->prec_acc.count(layer.ssm_alpha))) &&
         layer.ssm_beta->ne[1] == num_v_heads && layer.ssm_alpha->ne[1] == num_v_heads;
-    if (ggml_q35moe_ban_enabled() && ba_plain) {
+    if (parts && ggml_q35moe_ban_enabled() && ba_plain) {
         ggml_tensor * w[] = { layer.ssm_beta, layer.ssm_alpha };
         ggml_context_ptr probe{ggml_init({2*ggml_tensor_overhead(), nullptr, true})};
         if (usable(ggml_q35moe_try_mvfn(probe.get(), w, 2, cur))) {
@@ -1140,7 +1186,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     ggml_tensor * v_conv = nullptr;
 
     // conv, SiLU, L2 norm, beta and gate of all tokens in one op, which also writes the rollback windows of the conv state
-    if (ggml_q35moe_prepn_enabled() && conv_channels == qkv_mixed->ne[0]) {
+    if (parts && ggml_q35moe_prepn_enabled() && conv_channels == qkv_mixed->ne[0]) {
         auto make = [&](ggml_context * ctx) {
             return ggml_q35moe_try_prepn(ctx, qkv_mixed, beta, alpha, conv_kernel, layer.ssm_dt, layer.ssm_a,
                     conv_states_all, inp->s_copy_main, cell_of(ctx, conv_states_all),
@@ -1164,7 +1210,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     }
 
     // with the fused delta net the state stays in the cache: no copy of it here
-    const bool gdn_few = ggml_q35moe_gdnn_enabled();
+    const bool gdn_few = replay_ub || ggml_q35moe_gdnn_enabled();
 
     ggml_tensor * state = nullptr;
     if (!q_conv) {
@@ -1214,7 +1260,21 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
 
     // the delta net reads the state row of the sequence and writes the snapshots of the tokens
     ggml_tensor * output = nullptr;
-    if (gdn_few) {
+    if (replay_ub) {
+        // qwen35moe.gdn_replay: replays the kept tokens of the cell, keeps the state before the batch and the inputs of its tokens
+        ggml_tensor * pend = mctx_cur->get_rp_l(il);
+        auto make = [&](ggml_context * ctx) {
+            return ggml_q35moe_try_gdnr(ctx, q_conv, k_conv, v_conv, gate, beta, ssm_states_all, inp->s_copy_main, inp->rs_rep_main, pend,
+                    mctx_cur->get_head(), slot_rows);
+        };
+        ggml_context_ptr probe{ggml_init({3*ggml_tensor_overhead(), nullptr, true})};
+        if (!usable(make(probe.get()))) {
+            GGML_ABORT("qwen35moe.gdn_replay: the replay op does not take the tensors of a verification ubatch");
+        }
+        clear_zero_state(ssm_states_all);
+        output = make(ctx0);
+        cb(output, "attn_output", il);
+    } else if (gdn_few) {
         auto make = [&](ggml_context * ctx) {
             return ggml_q35moe_try_gdnn(ctx, q_conv, k_conv, v_conv, gate, beta, ssm_states_all, inp->s_copy_main, cell_of(ctx, ssm_states_all),
                     slot_rows);
@@ -1240,7 +1300,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
 
     // Apply gated normalization: self.norm(core_attn_out, z)
     ggml_tensor * attn_out_norm = nullptr;
-    if (ggml_q35moe_postn_enabled()) {
+    if (parts && ggml_q35moe_postn_enabled()) {
         ggml_context_ptr probe{ggml_init({2*ggml_tensor_overhead(), nullptr, true})};
         if (usable(ggml_qwen35_try_post1(probe.get(), output, layer.ssm_norm, z_2d, eps_norm))) {
             attn_out_norm = ggml_qwen35_try_post1(ctx0, output, layer.ssm_norm, z_2d, eps_norm);

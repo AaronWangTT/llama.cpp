@@ -7,12 +7,22 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+
+#include "ggml-alloc.h"
+#include "ggml-cpp.h"
+
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+#include "ggml-qwen35-decode.h"
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -540,6 +550,8 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        rs_replay_init();
     }
 
     // init backends
@@ -1490,6 +1502,152 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
     return nullptr;
 }
 
+llama_memory_recurrent * llama_context::rs_mem() const {
+    if (auto * mr = dynamic_cast<llama_memory_recurrent *>(memory.get())) {
+        return mr;
+    }
+    if (auto * mh = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        return mh->get_mem_recr();
+    }
+    if (auto * mh = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+        return mh->get_mem_recr();
+    }
+    return nullptr;
+}
+
+void llama_context::rs_replay_init() {
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    llama_memory_recurrent * mr = rs_mem();
+    if (!mr || std::none_of(mr->rp_l.begin(), mr->rp_l.end(), [](const ggml_tensor * t) { return t != nullptr; })) {
+        return;
+    }
+    // the conditions of q35moe_rocm_dev() in the qwen35moe graph that hold for the whole context; a LoRA adapter does not matter, the replay
+    // ops read no weight
+    const char * why = nullptr;
+    if (cparams.cb_eval) {
+        why = "an eval callback is set";
+    } else if (cparams.optimizer_graph) {
+        why = "the graph is for training";
+    } else if (model.devices.size() != 1 || model.devices.front().is_meta) {
+        why = "the model is not on one plain device";
+    } else if (model.has_tensor_overrides()) {
+        why = "tensor overrides are set (-ot, --cpu-moe)";
+    } else if (model.split_mode() != LLAMA_SPLIT_MODE_NONE && model.split_mode() != LLAMA_SPLIT_MODE_LAYER) {
+        why = "the split mode is not none or layer";
+    } else if (std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(model.devices.front().dev)), "ROCm") != 0) {
+        why = "the device is not a ROCm device";
+    } else if (!backend_from_dev(model.devices.front().dev)) {
+        why = "no backend of the device";
+    }
+    const int64_t n_h   = model.hparams.ssm_dt_rank;
+    const int64_t n_h_k = model.hparams.ssm_n_group;
+    for (int il = 0; !why && il < (int) mr->rp_l.size(); ++il) {
+        ggml_tensor * states = mr->s_l[il];
+        ggml_tensor * pend   = mr->rp_l[il];
+        if (!pend) {
+            continue;
+        }
+        if (model.dev_layer(il) != model.devices.front().dev) {
+            why = "a delta net block is not on the device";
+            break;
+        }
+        // the ops of a verification ubatch and of the replay alone, with the cache tensors of the layer
+        ggml_context_ptr probe{ggml_init({16*ggml_tensor_overhead(), nullptr, true})};
+        ggml_context * pc = probe.get();
+        ggml_tensor * q    = ggml_new_tensor_3d(pc, GGML_TYPE_F32, ggml_qwen35_head_dim, n_h_k, 2);
+        ggml_tensor * k    = ggml_new_tensor_3d(pc, GGML_TYPE_F32, ggml_qwen35_head_dim, n_h_k, 2);
+        ggml_tensor * v    = ggml_new_tensor_3d(pc, GGML_TYPE_F32, ggml_qwen35_head_dim, n_h, 2);
+        ggml_tensor * g    = ggml_new_tensor_1d(pc, GGML_TYPE_F32, n_h*2);
+        ggml_tensor * b    = ggml_new_tensor_1d(pc, GGML_TYPE_F32, n_h*2);
+        ggml_tensor * ids  = ggml_new_tensor_1d(pc, GGML_TYPE_I32, 1);
+        ggml_tensor * rep  = ggml_new_tensor_1d(pc, GGML_TYPE_I32, 2);
+        ggml_tensor * gdnr = ggml_q35moe_try_gdnr(pc, q, k, v, g, b, states, ids, rep, pend, 0, mr->size);
+        ggml_tensor * gdnm = ggml_q35moe_try_gdnm(pc, states, pend, ids, rep, mr->size);
+        if (!gdnr || !gdnm || !ggml_backend_dev_supports_op(model.devices.front().dev, gdnr) ||
+                !ggml_backend_dev_supports_op(model.devices.front().dev, gdnm)) {
+            why = "the device does not take the replay ops";
+        }
+    }
+    if (why) {
+        LLAMA_LOG_WARN("%s: no effect of qwen35moe.gdn_replay: %s\n", __func__, why);
+        return;
+    }
+    mr->rs_replay = true;
+    LLAMA_LOG_INFO("%s: qwen35moe.gdn_replay: verification ubatches keep the delta net inputs of their tokens instead of one state snapshot per token\n", __func__);
+#endif
+}
+
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+// qwen35moe.gdn_replay: one graph of the replay op gdnm for the items on the device backend
+static void rs_replay_run(ggml_backend_t backend, llama_memory_recurrent * mr, const std::vector<llama_memory_recurrent::rs_replay_item> & items) {
+    if (items.empty()) {
+        return;
+    }
+    GGML_ASSERT(backend != nullptr);
+
+    const int n_layer = (int) mr->s_l.size();
+    const int n       = (int) items.size();
+
+    // per layer one node and two leafs (the state and pend tensors), plus ids and rep
+    const size_t graph_size = 2*(size_t) n_layer + 8;
+
+    ggml_context_ptr ctx{ggml_init({(size_t) (n_layer + 4)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true})};
+    ggml_tensor * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n);
+    ggml_tensor * rep = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 2*n);
+    ggml_set_input(ids);
+    ggml_set_input(rep);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    for (int il = 0; il < n_layer; ++il) {
+        if (!mr->rp_l[il]) {
+            continue;
+        }
+        ggml_tensor * op = ggml_q35moe_try_gdnm(ctx.get(), mr->s_l[il], mr->rp_l[il], ids, rep, mr->size);
+        GGML_ASSERT(op != nullptr);
+        ggml_build_forward_expand(gf, op);
+    }
+
+    ggml_gallocr_ptr galloc{ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend))};
+    if (!ggml_gallocr_alloc_graph(galloc.get(), gf)) {
+        throw std::runtime_error("qwen35moe.gdn_replay: failed to allocate the replay graph");
+    }
+    std::vector<int32_t> ids_data(n);
+    std::vector<int32_t> rep_data(2*n);
+    for (int i = 0; i < n; ++i) {
+        ids_data[i]       = items[i].row;
+        rep_data[2*i]     = items[i].n_keep;
+        rep_data[2*i + 1] = items[i].half;
+    }
+    ggml_backend_tensor_set(ids, ids_data.data(), 0, ggml_nbytes(ids));
+    ggml_backend_tensor_set(rep, rep_data.data(), 0, ggml_nbytes(rep));
+    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("qwen35moe.gdn_replay: failed to compute the replay graph");
+    }
+}
+#endif
+
+void llama_context::rs_replay_resolve(llama_seq_id seq_id, bool fix) {
+#ifdef GGML_INKLING_DEPTHMIX_GFX1103
+    llama_memory_recurrent * mr = rs_mem();
+    if (!mr || !mr->rs_replay) {
+        return;
+    }
+    ggml_backend_t backend = backend_from_dev(model.devices.front().dev);
+    if (mr->rs_fix) {
+        // the cells that seq_cp() shared get the rows of the snapshot form: first the rollback slots, which read the row of slot 0 and the kept
+        // tokens, then in a second graph slot 0 in place (one op must not read a row that another of its blocks writes)
+        rs_replay_run(backend, mr, mr->rs_fix_items(false));
+        rs_replay_run(backend, mr, mr->rs_fix_items(true));
+        mr->rs_replay_fixed();
+    }
+    if (!fix) {
+        rs_replay_run(backend, mr, mr->rs_replay_items(seq_id));
+    }
+#else
+    GGML_UNUSED(seq_id);
+    GGML_UNUSED(fix);
+#endif
+}
+
 void llama_context::layer_inp_dev_alloc() {
     synchronize();
 
@@ -2338,6 +2496,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // handle any pending shifts/copies
     memory_update(false);
+
+    // qwen35moe.gdn_replay: a cell that seq_cp() shared holds its state in the row of slot 0 before a graph reads it
+    if (llama_memory_recurrent * mr = rs_mem(); mr && mr->rs_fix) {
+        rs_replay_resolve(-1, true);
+    }
 
     llama_memory_context_ptr mctx;
 
@@ -3910,6 +4073,7 @@ size_t llama_context::state_get_size() {
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
     llama_io_write_host io(dst, size);
     try {
+        rs_replay_resolve(-1, false);
         return state_write_data(io);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
@@ -3952,6 +4116,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     }
 
     try {
+        rs_replay_resolve(seq_id, false);
+
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
@@ -4056,6 +4222,7 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
     // save the context state using stream saving
+    rs_replay_resolve(-1, false);
     llama_io_write_file io(&file);
     state_write_data(io);
 
@@ -4127,6 +4294,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
     // save the context state using stream saving
+    rs_replay_resolve(seq_id, false);
     llama_io_write_file io(&file);
     state_seq_write_data(io, seq_id, 0);
 

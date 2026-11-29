@@ -309,6 +309,13 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    // qwen35moe.gdn_replay: pairs (kept tokens, half) of the states, see llama_memory_recurrent::rs_replay; nullptr without the replay form
+    ggml_tensor * rs_rep      = nullptr; // I32 [2*n_rs]
+    ggml_tensor * rs_rep_main = nullptr; // I32 [2*n_seqs]
+
+    // fills s_copy and rs_rep
+    static void set_rs_inputs(const llm_graph_input_rs * inp, const llama_memory_recurrent_context * mctx);
+
     const llama_memory_recurrent_context * mctx;
 
     // used in view offsets, need to match for valid graph reuse

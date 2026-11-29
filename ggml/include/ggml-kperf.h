@@ -77,6 +77,7 @@ extern "C" {
     X(QWEN35MOE_PREPN,       "qwen35moe.prepn",       true,  "",                    "GGML_Q35MOE_PREPN",            "prep op for 2 to 5 tokens with snapshots") \
     X(QWEN35MOE_GDNN,        "qwen35moe.gdnn",        true,  "",                    "GGML_Q35MOE_GDNN",             "delta net op for 2 to 5 tokens with snapshots") \
     X(QWEN35MOE_GDNN_PRE,    "qwen35moe.gdnn_pre",    true,  "qwen35moe.gdnn",      "",                             "inside gdnn: q, k, v, gate and beta of all tokens are loaded before the token loop, the loads of a token do not wait for the snapshot stores of the one before") \
+    X(QWEN35MOE_GDN_REPLAY,  "qwen35moe.gdn_replay",  true,  "qwen35moe.gdnn_pre",  "",                             "verification batches keep the delta net state before the batch and the k, v, gate and beta of its tokens instead of one state snapshot per token; the next batch replays the kept tokens with the statements of gdnn_pre") \
     X(QWEN35MOE_POSTN,       "qwen35moe.postn",       true,  "",                    "GGML_Q35MOE_POSTN",            "gated norm op for 2 to 5 tokens") \
     X(QWEN35MOE_CONVPF,      "qwen35moe.convpf",      true,  "",                    "GGML_Q35MOE_CONVPF",           "prefill conv without the concat tensor") \
     X(QWEN35MOE_CONVPFRS,    "qwen35moe.convpfrs",    true,  "qwen35moe.convpf",    "GGML_Q35MOE_CONVPFRS",         "prefill conv also with rollback snapshots") \

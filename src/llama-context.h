@@ -17,6 +17,7 @@
 #include <vector>
 
 struct llama_model;
+class llama_memory_recurrent;
 class llama_batch_allocr;
 class llama_moe_cache;
 
@@ -267,6 +268,20 @@ private:
     bool h_nextn_dev_alloc();
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
+
+    //
+    // qwen35moe.gdn_replay (llama_memory_recurrent::rs_replay)
+    //
+
+    // the recurrent memory of the context, also inside a hybrid memory
+    llama_memory_recurrent * rs_mem() const;
+
+    // turns the replay form on when the device takes its ops
+    void rs_replay_init();
+
+    // gives the cells that seq_cp() shared the rows of the snapshot form (llama_memory_recurrent::rs_fix_items), then without fix replays
+    // the kept tokens of the cells that a state write of seq_id (-1: all) reads into the rows that it reads (rs_replay_items)
+    void rs_replay_resolve(llama_seq_id seq_id, bool fix);
 
     //
     // graph
