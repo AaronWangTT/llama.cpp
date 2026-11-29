@@ -261,6 +261,22 @@ static block_q8_1_mmq * q35moe_pfq8_keep(ggml_backend_cuda_context & ctx, const 
     return (block_q8_1_mmq *) qs.q8.ptr;
 }
 
+// A fused kernel writes the output of the last node of its chain (qwen35moe.pfq8 here, the decode kernels of q35moe-lfuse.cuh), and the
+// allocator may have given that output memory of a source that an earlier node of the chain was the last reader of. out and src may share
+// memory only as the same rows (same address, both contiguous, the same size) and only where alias says that each thread reads the values
+// of src that it then writes in out (or src is an output that the same thread wrote before at the same index), and no other thread reads
+// them. Any other overlap makes the caller take the stock nodes.
+static bool q35moe_disjoint(const ggml_tensor * out, const ggml_tensor * src, const bool alias) {
+    const char * o0 = (const char *) out->data;
+    const char * s0 = (const char *) src->data;
+    const char * o1 = o0 + ggml_nbytes(out);
+    const char * s1 = s0 + ggml_nbytes(src);
+    if (o1 <= s0 || s1 <= o0) {
+        return true;
+    }
+    return alias && o0 == s0 && o1 == s1 && ggml_is_contiguous(out) && ggml_is_contiguous(src);
+}
+
 static bool q35moe_pfq8_device(ggml_backend_cuda_context & ctx) {
     return q35moe_pfq8_enabled() && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 &&
         ggml_cuda_info().devices[ctx.device].warp_size == WARP_SIZE && ctx.stream_context().concurrent_events.empty();
@@ -285,6 +301,10 @@ static bool q35moe_pfq8_norm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
             x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 || !q35moe_pfq8_aligned(x->data) ||
             w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || ggml_nelements(w) != 2048 || !q35moe_pfq8_aligned(w->data) ||
             !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, x) || !q35moe_pfq8_aligned(mul->data)) {
+        return false;
+    }
+    // a block reads its row of x before it writes that row of the output
+    if (!q35moe_disjoint(mul, x, true) || !q35moe_disjoint(mul, w, false)) {
         return false;
     }
     const ggml_tensor * src1 = q35moe_pfq8_consumer(cgraph, i + 2, mul, suffixes, sizeof(suffixes)/sizeof(suffixes[0]));
@@ -342,6 +362,10 @@ static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &out_idx, 1)) {
         return 0;
     }
+    // the norm frees x and the SiLU frees z before the output is made: a warp reads its head row of x and z before it writes that row
+    if (!q35moe_disjoint(mul2, x, true) || !q35moe_disjoint(mul2, z, true) || !q35moe_disjoint(mul2, w, false)) {
+        return 0;
+    }
     const ggml_tensor * src1 = q35moe_pfq8_consumer(cgraph, k + 2, mul2, suffixes, 1);
     if (src1 == nullptr || src1->ne[0] != x->ne[0]*x->ne[1] || src1->ne[1] != n_tokens) {
         return 0;
@@ -374,6 +398,10 @@ static bool q35moe_pfq8_sgate_try(ggml_backend_cuda_context & ctx, const ggml_cg
             !ggml_is_contiguous(mul) || !ggml_are_same_shape(gate, attn) || !ggml_are_same_shape(mul, attn) ||
             mul->ne[0] % MATRIX_ROW_PADDING != 0 || mul->ne[1] < q35moe_pfq8_min_tokens || mul->ne[2] != 1 || mul->ne[3] != 1 ||
             !q35moe_pfq8_aligned(gate->data) || !q35moe_pfq8_aligned(attn->data) || !q35moe_pfq8_aligned(mul->data)) {
+        return false;
+    }
+    // a thread reads the values of gate and attn that it then writes in the output
+    if (!q35moe_disjoint(mul, gate, true) || !q35moe_disjoint(mul, attn, true)) {
         return false;
     }
     const ggml_tensor * src1 = q35moe_pfq8_consumer(cgraph, i + 2, mul, suffixes, 1);

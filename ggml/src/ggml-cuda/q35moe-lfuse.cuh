@@ -39,21 +39,6 @@ static bool q35moe_lf_aligned(const void * p) {
     return ((uintptr_t) p % 16) == 0;
 }
 
-// A fused kernel writes the output of the last node of its chain, and the allocator may have given that output memory of a source that an
-// earlier node of the chain was the last reader of. out and src may share memory only as the same rows (same address, both contiguous, the
-// same size) and only where alias says that each thread reads the values of src that it then writes in out (or src is an output that the
-// same thread wrote before at the same index), and no other thread reads them. Any other overlap makes the caller take the stock nodes.
-static bool q35moe_lf_disjoint(const ggml_tensor * out, const ggml_tensor * src, const bool alias) {
-    const char * o0 = (const char *) out->data;
-    const char * s0 = (const char *) src->data;
-    const char * o1 = o0 + ggml_nbytes(out);
-    const char * s1 = s0 + ggml_nbytes(src);
-    if (o1 <= s0 || s1 <= o0) {
-        return true;
-    }
-    return alias && o0 == s0 && o1 == s1 && ggml_is_contiguous(out) && ggml_is_contiguous(src);
-}
-
 //
 // Q8_1 copy
 //
@@ -281,7 +266,7 @@ static bool q35moe_lf_norm_nodes(const ggml_cgraph * cgraph, const int i, const 
             x->nb[0] != sizeof(float) || !ggml_cuda_is_aligned(x, 16) ||
             w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || ggml_nelements(w) != q35moe_lf_n_embd || !q35moe_lf_aligned(w->data) ||
             mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, x) || !q35moe_lf_aligned(mul->data) ||
-            !q35moe_lf_disjoint(mul, w, false)) {
+            !q35moe_disjoint(mul, w, false)) {
         return false;
     }
     *x_out = x;
@@ -304,7 +289,7 @@ static bool q35moe_lf_norm_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     }
     const ggml_tensor * mul = cgraph->nodes[i + 1];
     // a block reads its row of x before it writes that row of the output
-    if (!ggml_q35moe_fuse_marked(mul) || !q35moe_decq8_rows(cgraph, i + 2, mul) || !q35moe_lf_disjoint(mul, x, true)) {
+    if (!ggml_q35moe_fuse_marked(mul) || !q35moe_decq8_rows(cgraph, i + 2, mul) || !q35moe_disjoint(mul, x, true)) {
         return false;
     }
     block_q8_1 * y = q35moe_decq8_keep(ctx, mul, mul->ne[0], mul->ne[1], mul);
@@ -341,8 +326,8 @@ static int q35moe_lf_addnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     // source that the add read last): a thread reads its 4 values of both sources before it writes those 4 values of the sum and of the output,
     // as k_bin_bcast and rms_norm_f32 do. The output may also take the rows of the sum (norm and product in place when nothing else reads the
     // sum): a thread writes its 4 values of the sum, then those of the output, as the stock nodes leave that memory.
-    if (!q35moe_lf_disjoint(add, a, true) || !q35moe_lf_disjoint(add, b, true) || !q35moe_lf_disjoint(mul, a, true) || !q35moe_lf_disjoint(mul, b, true) ||
-            !q35moe_lf_disjoint(mul, add, true)) {
+    if (!q35moe_disjoint(add, a, true) || !q35moe_disjoint(add, b, true) || !q35moe_disjoint(mul, a, true) || !q35moe_disjoint(mul, b, true) ||
+            !q35moe_disjoint(mul, add, true)) {
         return 0;
     }
     block_q8_1 * y = nullptr;
@@ -478,7 +463,7 @@ static bool q35moe_lf_sgate_try(ggml_backend_cuda_context & ctx, const ggml_cgra
         return false;
     }
     // a thread reads the 4 values of gate and attn that it then writes in the output
-    if (!q35moe_decq8_rows(cgraph, i + 2, mul) || !q35moe_lf_disjoint(mul, gate, true) || !q35moe_lf_disjoint(mul, attn, true)) {
+    if (!q35moe_decq8_rows(cgraph, i + 2, mul) || !q35moe_disjoint(mul, gate, true) || !q35moe_disjoint(mul, attn, true)) {
         return false;
     }
     block_q8_1 * y = q35moe_decq8_keep(ctx, mul, mul->ne[0], ggml_nrows(mul), mul);
@@ -586,7 +571,7 @@ static int q35moe_lf_sumnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     // the last launch reads res (the other inputs are scratch of the op) and writes the op output and the norm output; both may take the
     // memory of res (a thread reads its 4 values of res before it writes those 4 values), and the norm output the rows of the op output (the
     // output norm of the last block runs in place: a thread writes its 4 values of the op output, then those of the norm output)
-    if (!q35moe_lf_disjoint(op, res, true) || !q35moe_lf_disjoint(mul, res, true) || !q35moe_lf_disjoint(mul, op, true)) {
+    if (!q35moe_disjoint(op, res, true) || !q35moe_disjoint(mul, res, true) || !q35moe_disjoint(mul, op, true)) {
         return 0;
     }
     block_q8_1 * y = nullptr;
@@ -773,7 +758,7 @@ static int q35moe_lf_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_cg
     }
     // the output may take the memory of the attention output that the product read last (a warp reads its row of 64 values before it
     // writes that row), never memory of the gate: the gate rows of other warps are read from it at other offsets
-    if (!q35moe_lf_disjoint(mul, src, true) || !q35moe_lf_disjoint(mul, g, false)) {
+    if (!q35moe_disjoint(mul, src, true) || !q35moe_disjoint(mul, g, false)) {
         return 0;
     }
     block_q8_1 * y = nullptr;
