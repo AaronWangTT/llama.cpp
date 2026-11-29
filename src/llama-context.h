@@ -276,12 +276,16 @@ private:
     // the recurrent memory of the context, also inside a hybrid memory
     llama_memory_recurrent * rs_mem() const;
 
-    // turns the replay form on when the device takes its ops
+    // turns the replay form on when the device takes its ops, and makes the replay graphs and their inputs
     void rs_replay_init();
 
+    // one graph of the replay op gdnm for the items of mr (rs_items) on the device backend; false if the compute fails
+    bool rs_replay_run(llama_memory_recurrent * mr);
+
     // gives the cells that seq_cp() shared the rows of the snapshot form (llama_memory_recurrent::rs_fix_items), then without fix replays
-    // the kept tokens of the cells that a state write of seq_id (-1: all) reads into the rows that it reads (rs_replay_items)
-    void rs_replay_resolve(llama_seq_id seq_id, bool fix);
+    // the kept tokens of the cells that a state write of seq_id (-1: all) reads into the rows that it reads (rs_replay_items).
+    // false if a replay fails: the cells still wait for the fix, a new call does it again.
+    bool rs_replay_resolve(llama_seq_id seq_id, bool fix);
 
     //
     // graph
@@ -507,6 +511,16 @@ private:
     ggml_context_ptr        ctx_logits_rows;
     ggml_backend_buffer_ptr buf_logits_rows;
     ggml_tensor *           logits_rows = nullptr;
+
+    // qwen35moe.gdn_replay: made once by rs_replay_init(), so that a replay allocates nothing. Graph n - 1 replays n items, with views of the
+    // first n entries of the inputs ids and rep (rs_replay_inp is their host copy).
+    ggml_context_ptr           ctx_rs_replay;
+    ggml_backend_buffer_ptr    buf_rs_replay;
+    ggml_backend_t             rs_replay_backend = nullptr;
+    ggml_tensor *              rs_replay_ids     = nullptr;
+    ggml_tensor *              rs_replay_rep     = nullptr;
+    std::vector<ggml_cgraph *> rs_replay_gf;
+    std::vector<int32_t>       rs_replay_inp;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

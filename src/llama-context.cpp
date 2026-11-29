@@ -1568,6 +1568,44 @@ void llama_context::rs_replay_init() {
             why = "the device does not take the replay ops";
         }
     }
+    // the replay graphs of rs_replay_run(), one per item count, and their inputs: a replay allocates nothing
+    if (!why) {
+        const int     n_layer    = (int) mr->rp_l.size();
+        const int64_t n_max      = mr->rs_replay_items_max();
+        const size_t  graph_size = 2*(size_t) n_layer + 8;
+        ctx_rs_replay.reset(ggml_init({(size_t) (2 + n_max*(n_layer + 2))*ggml_tensor_overhead() + n_max*ggml_graph_overhead_custom(graph_size, false),
+                nullptr, true}));
+        ggml_context * ctx = ctx_rs_replay.get();
+        rs_replay_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_max);
+        rs_replay_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2*n_max);
+        rs_replay_gf.resize(n_max);
+        for (int64_t n = 1; !why && n <= n_max; ++n) {
+            ggml_tensor * ids = ggml_view_1d(ctx, rs_replay_ids, n,   0);
+            ggml_tensor * rep = ggml_view_1d(ctx, rs_replay_rep, 2*n, 0);
+            ggml_cgraph * gf  = ggml_new_graph_custom(ctx, graph_size, false);
+            for (int il = 0; !why && il < n_layer; ++il) {
+                if (mr->rp_l[il]) {
+                    ggml_tensor * op = ggml_q35moe_try_gdnm(ctx, mr->s_l[il], mr->rp_l[il], ids, rep, mr->size);
+                    if (!op) {
+                        why = "the device does not take the replay ops";
+                        break;
+                    }
+                    ggml_build_forward_expand(gf, op);
+                }
+            }
+            rs_replay_gf[n - 1] = gf;
+        }
+        rs_replay_backend = backend_from_dev(model.devices.front().dev);
+        if (!why) {
+            buf_rs_replay.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_get_default_buffer_type(rs_replay_backend)));
+            if (!buf_rs_replay) {
+                why = "no device memory for the replay graphs";
+            } else {
+                rs_replay_inp.resize(3*n_max);
+                mr->rs_items.reserve(n_max);
+            }
+        }
+    }
     if (why) {
         LLAMA_LOG_WARN("%s: no effect of qwen35moe.gdn_replay: %s\n", __func__, why);
         return;
@@ -1577,75 +1615,67 @@ void llama_context::rs_replay_init() {
 #endif
 }
 
+bool llama_context::rs_replay_run(llama_memory_recurrent * mr) {
 #ifdef GGML_INKLING_DEPTHMIX_GFX1103
-// qwen35moe.gdn_replay: one graph of the replay op gdnm for the items on the device backend
-static void rs_replay_run(ggml_backend_t backend, llama_memory_recurrent * mr, const std::vector<llama_memory_recurrent::rs_replay_item> & items) {
+    const auto & items = mr->rs_items;
     if (items.empty()) {
-        return;
+        return true;
     }
-    GGML_ASSERT(backend != nullptr);
+    const size_t n     = items.size();
+    const size_t n_max = rs_replay_gf.size();
+    GGML_ASSERT(n <= n_max);
 
-    const int n_layer = (int) mr->s_l.size();
-    const int n       = (int) items.size();
-
-    // per layer one node and two leafs (the state and pend tensors), plus ids and rep
-    const size_t graph_size = 2*(size_t) n_layer + 8;
-
-    ggml_context_ptr ctx{ggml_init({(size_t) (n_layer + 4)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true})};
-    ggml_tensor * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n);
-    ggml_tensor * rep = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 2*n);
-    ggml_set_input(ids);
-    ggml_set_input(rep);
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_size, false);
-    for (int il = 0; il < n_layer; ++il) {
-        if (!mr->rp_l[il]) {
-            continue;
-        }
-        ggml_tensor * op = ggml_q35moe_try_gdnm(ctx.get(), mr->s_l[il], mr->rp_l[il], ids, rep, mr->size);
-        GGML_ASSERT(op != nullptr);
-        ggml_build_forward_expand(gf, op);
+    int32_t * ids = rs_replay_inp.data();
+    int32_t * rep = ids + n_max;
+    for (size_t i = 0; i < n; ++i) {
+        ids[i]       = items[i].row;
+        rep[2*i]     = items[i].n_keep;
+        rep[2*i + 1] = items[i].half;
     }
-
-    ggml_gallocr_ptr galloc{ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend))};
-    if (!ggml_gallocr_alloc_graph(galloc.get(), gf)) {
-        throw std::runtime_error("qwen35moe.gdn_replay: failed to allocate the replay graph");
+    // the inputs go on the stream of the compute, the compute waits for them on the device; it ends with a synchronize, so the host copy is free again
+    ggml_backend_tensor_set_async(rs_replay_backend, rs_replay_ids, ids, 0, n*sizeof(int32_t));
+    ggml_backend_tensor_set_async(rs_replay_backend, rs_replay_rep, rep, 0, 2*n*sizeof(int32_t));
+    if (ggml_backend_graph_compute(rs_replay_backend, rs_replay_gf[n - 1]) != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: qwen35moe.gdn_replay: failed to compute the replay graph\n", __func__);
+        return false;
     }
-    std::vector<int32_t> ids_data(n);
-    std::vector<int32_t> rep_data(2*n);
-    for (int i = 0; i < n; ++i) {
-        ids_data[i]       = items[i].row;
-        rep_data[2*i]     = items[i].n_keep;
-        rep_data[2*i + 1] = items[i].half;
-    }
-    ggml_backend_tensor_set(ids, ids_data.data(), 0, ggml_nbytes(ids));
-    ggml_backend_tensor_set(rep, rep_data.data(), 0, ggml_nbytes(rep));
-    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
-        throw std::runtime_error("qwen35moe.gdn_replay: failed to compute the replay graph");
-    }
-}
+    return true;
+#else
+    GGML_UNUSED(mr);
+    return true;
 #endif
+}
 
-void llama_context::rs_replay_resolve(llama_seq_id seq_id, bool fix) {
+bool llama_context::rs_replay_resolve(llama_seq_id seq_id, bool fix) {
 #ifdef GGML_INKLING_DEPTHMIX_GFX1103
     llama_memory_recurrent * mr = rs_mem();
     if (!mr || !mr->rs_replay) {
-        return;
+        return true;
     }
-    ggml_backend_t backend = backend_from_dev(model.devices.front().dev);
     if (mr->rs_fix) {
         // the cells that seq_cp() shared get the rows of the snapshot form: first the rollback slots, which read the row of slot 0 and the kept
         // tokens, then in a second graph slot 0 in place (one op must not read a row that another of its blocks writes)
-        rs_replay_run(backend, mr, mr->rs_fix_items(false));
-        rs_replay_run(backend, mr, mr->rs_fix_items(true));
+        mr->rs_fix_items(false);
+        if (!rs_replay_run(mr)) {
+            return false;
+        }
+        mr->rs_fix_items(true);
+        if (!rs_replay_run(mr)) {
+            return false;
+        }
         mr->rs_replay_fixed();
     }
     if (!fix) {
-        rs_replay_run(backend, mr, mr->rs_replay_items(seq_id));
+        mr->rs_replay_items(seq_id);
+        if (!rs_replay_run(mr)) {
+            return false;
+        }
     }
 #else
     GGML_UNUSED(seq_id);
     GGML_UNUSED(fix);
 #endif
+    return true;
 }
 
 void llama_context::layer_inp_dev_alloc() {
@@ -2499,7 +2529,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // qwen35moe.gdn_replay: a cell that seq_cp() shared holds its state in the row of slot 0 before a graph reads it
     if (llama_memory_recurrent * mr = rs_mem(); mr && mr->rs_fix) {
-        rs_replay_resolve(-1, true);
+        if (!rs_replay_resolve(-1, true)) {
+            return -3;
+        }
     }
 
     llama_memory_context_ptr mctx;
@@ -4073,7 +4105,10 @@ size_t llama_context::state_get_size() {
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
     llama_io_write_host io(dst, size);
     try {
-        rs_replay_resolve(-1, false);
+        if (!rs_replay_resolve(-1, false)) {
+            LLAMA_LOG_ERROR("%s: error saving state: the replay of kept tokens failed\n", __func__);
+            return 0;
+        }
         return state_write_data(io);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
@@ -4116,7 +4151,10 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     }
 
     try {
-        rs_replay_resolve(seq_id, false);
+        if (!rs_replay_resolve(seq_id, false)) {
+            LLAMA_LOG_ERROR("%s: error saving state: the replay of kept tokens failed\n", __func__);
+            return 0;
+        }
 
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
@@ -4212,6 +4250,11 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    if (!rs_replay_resolve(-1, false)) {
+        LLAMA_LOG_ERROR("%s: the replay of kept tokens failed\n", __func__);
+        return false;
+    }
+
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_SESSION_MAGIC);
@@ -4222,7 +4265,6 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
     // save the context state using stream saving
-    rs_replay_resolve(-1, false);
     llama_io_write_file io(&file);
     state_write_data(io);
 
@@ -4284,6 +4326,11 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    if (!rs_replay_resolve(seq_id, false)) {
+        LLAMA_LOG_ERROR("%s: the replay of kept tokens failed\n", __func__);
+        return 0;
+    }
+
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_STATE_SEQ_MAGIC);
@@ -4294,7 +4341,6 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
     // save the context state using stream saving
-    rs_replay_resolve(seq_id, false);
     llama_io_write_file io(&file);
     state_seq_write_data(io, seq_id, 0);
 

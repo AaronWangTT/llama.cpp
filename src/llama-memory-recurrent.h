@@ -99,12 +99,18 @@ public:
         int32_t half;
     };
 
+    // the items of the last rs_replay_items() or rs_fix_items(); the context reserves rs_replay_items_max() items, so that the calls allocate nothing
+    std::vector<rs_replay_item> rs_items;
+
+    // the most items of one call: one per cell, rs_fix_items(false) one per rollback slot of each cell
+    uint32_t rs_replay_items_max() const;
+
     // the replays that a state write of seq_id (-1: all) needs (no cell may wait for rs_fix_items())
-    std::vector<rs_replay_item> rs_replay_items(llama_seq_id seq_id) const;
+    const std::vector<rs_replay_item> & rs_replay_items(llama_seq_id seq_id);
 
     // the snapshot rows of the cells that wait for them: slot k gets the state after the first n - k tokens of the last ubatch of n tokens,
     // as the stock graph wrote it. Without in_place the slots 1..n-1 (they read the row of slot 0), with in_place slot 0 itself.
-    std::vector<rs_replay_item> rs_fix_items(bool in_place) const;
+    const std::vector<rs_replay_item> & rs_fix_items(bool in_place);
 
     // the replays of rs_fix_items() are done: the cells are in the snapshot form, keep no tokens and keep their rollback depth
     void rs_replay_fixed();

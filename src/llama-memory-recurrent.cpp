@@ -947,8 +947,13 @@ uint32_t llama_memory_recurrent::state_row_s(uint32_t i, uint32_t rs_idx_cur) co
     return rs_idx_cur * size + src;
 }
 
-std::vector<llama_memory_recurrent::rs_replay_item> llama_memory_recurrent::rs_replay_items(llama_seq_id seq_id) const {
-    std::vector<rs_replay_item> items;
+uint32_t llama_memory_recurrent::rs_replay_items_max() const {
+    return size * std::max<uint32_t>(n_rs_seq, 1);
+}
+
+const std::vector<llama_memory_recurrent::rs_replay_item> & llama_memory_recurrent::rs_replay_items(llama_seq_id seq_id) {
+    auto & items = rs_items;
+    items.clear();
     if (!rs_replay) {
         return items;
     }
@@ -970,8 +975,9 @@ std::vector<llama_memory_recurrent::rs_replay_item> llama_memory_recurrent::rs_r
     return items;
 }
 
-std::vector<llama_memory_recurrent::rs_replay_item> llama_memory_recurrent::rs_fix_items(bool in_place) const {
-    std::vector<rs_replay_item> items;
+const std::vector<llama_memory_recurrent::rs_replay_item> & llama_memory_recurrent::rs_fix_items(bool in_place) {
+    auto & items = rs_items;
+    items.clear();
     if (!rs_replay) {
         return items;
     }
