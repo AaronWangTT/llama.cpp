@@ -12,6 +12,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "ggml-kperf.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -2230,11 +2231,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+        // host.input_batch: a user input in host memory is copied on the stream of the split backend, which orders it after the work
+        // that read the previous contents, and one synchronize after the last copy lets the user overwrite the inputs again
+        bool input_batched = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                if ((input->flags & GGML_TENSOR_FLAG_INPUT) && split_backend->iface.set_tensor_async != NULL && ggml_kperf_on(GGML_KPERF_HOST_INPUT_BATCH)) {
+                    struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+                    if (input->buffer != NULL && ggml_backend_buffer_is_host(input->buffer) && input->view_src == NULL &&
+                        input_cpy->buffer != NULL && input_cpy->view_src == NULL &&
+                        ggml_backend_buffer_get_type(input_cpy->buffer) == ggml_backend_get_default_buffer_type(split_backend)) {
+                        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+                        input_batched = true;
+                        continue;
+                    }
+                }
                 ggml_backend_sched_copy_input(sched, split, input);
             }
+        }
+        if (input_batched) {
+            ggml_backend_synchronize(split_backend);
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
