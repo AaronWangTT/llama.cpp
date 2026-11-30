@@ -705,8 +705,19 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // only the MMA kernel reads K/V through kv_rows
     if (kv_rows) {
-        return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask && Q->ne[0] != 40 && Q->ne[0] != 72 ?
-            BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask && Q->ne[0] != 40 && Q->ne[0] != 72) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+        // AMD WMMA: the MMA kernel only has device code for ncols2 >= 2 (GQA optimization), >= 16 columns and DKQ <= 256,
+        // and for logit softcap only with DKQ 128/256 here; any other shape would run a trap stub (fattn-mma-f16.cuh).
+        if (amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256 && Q->ne[0] != 40 && Q->ne[0] != 72) {
+            float logit_softcap;
+            memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+            if (logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256) {
+                return BEST_FATTN_KERNEL_MMA_F16;
+            }
+        }
+        return BEST_FATTN_KERNEL_NONE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
@@ -781,8 +792,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
+    // gfx1103: for head sizes <= 128 a half-filled 16-column WMMA tile already beats the tile kernel, e.g. single-token
+    // decode with a GQA ratio of 8 (gpt-oss-20b at 8192 tokens of context: 24.4 -> 26.2 t/s, unchanged at depth 0).
+    const int wmma_min_cols = Q->ne[0] <= 128 ? (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 ? 7 : 8) : 16;
     if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
-            Q->ne[1] * gqa_ratio_eff > (Q->ne[0] <= 128 ? 8 : 16)) {
+            Q->ne[1] * gqa_ratio_eff > wmma_min_cols) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
