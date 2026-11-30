@@ -1,0 +1,404 @@
+# QWen3.6-35B-A3B-Fast
+
+Fast paths for the AMD Radeon 780M (gfx1103) on top of upstream llama.cpp v1.1.0, measured with Qwen3.6-35B-A3B and Qwen3.5-4B.
+
+## 1. Current state
+
+### What this branch is
+
+Upstream llama.cpp **v1.1.0** plus 25 commits (listed in section 6):
+- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (80 entries, 4 of them `host` entries for CPU code that acts in any build).
+- **Changes for gfx1103 in general:** MMVQ parameters, WMMA flash attention over K/V row lists and other fixes, which help any model on this GPU (section 4).
+- **Speculative decoding and server:** a vocabulary shortlist for the MTP draft head, and server options for long shared prompts on recurrent models.
+
+The bit-exact fast paths are on by default and give the same logits and state as the stock kernels of the same build. The two lossy entries are off by default (section 2).
+
+### Models and files
+
+| Model | Arch | Shape | Verified file |
+|---|---|---|---|
+| Qwen3.6-35B-A3B | `qwen35moe` | 40 blocks (30 gated delta net, 10 attention) + 1 MTP block; n_embd 2048; 16 query / 2 KV heads, head dim 256; 256 experts, 8 used, expert FFN 512, shared expert FFN 512; trained context 262144 | unsloth **UD-Q4_K_XL** with the MTP head: `Qwen3.6-35B-A3B-UD-Q4_K_XL-MTP.gguf`, 23,258,413,344 bytes, sha256 `c3c7b777c60af4c9afac1c06d9b4ecd631453c74cf076b987b60b4223ce0ddc2`, 753 tensors (the 733 tensors of UD-Q4_K_XL unchanged + the 20 `blk.40` MTP tensors, 856 MiB, of the unsloth MTP Q8_0 file) |
+| Qwen3.5-4B | `qwen35` | 32 blocks (24 gated delta net, 8 attention); n_embd 2560, FFN 9216; 16 query / 4 KV heads, head dim 256 | unsloth **Q4_K_M**: 2,740,937,888 bytes, 426 tensors |
+
+Tensor types of the 35B file, by bytes:
+
+| Type | Share | Tensors |
+|---|---|---|
+| Q4_K | 50.7% | routed expert gate/up in 39 of 40 layers |
+| Q5_K | 30.2% | routed expert down in 36 layers, gate/up in 1 layer |
+| Q8_0 | 14.9% | every dense tensor (attention, delta net projections), shared experts, token embedding, output head, the 11 matrices of the MTP block |
+| Q6_K | 3.8% | routed expert down in 4 layers |
+| F32, BF16 | 0.5% | routers, norms, small delta net tensors; the 2 MTP router tensors in BF16 |
+
+Other quantizations of these two architectures are expected to work but are not verified. Each fast path checks device, shapes and types and falls back to the stock kernel when they do not match. What a different file or setup loses:
+- **Device:** every GPU fast path needs a gfx1103 device with warp size 32 in a native gfx1103 HIP build. The `host` entries are CPU code and work with any backend.
+- **Context:** the `qwen35moe` graph ops need the whole model on one ROCm device, split mode `none` or `layer`, and no tensor overrides (`-ot`, `--cpu-moe`), LoRA, eval callback (so not under `llama-imatrix`) or training graph.
+- **Attention:** head dim 256 with 8 (35B) or 4 (4B) query heads per KV head. Decode attention takes F16 or Q8_0 K/V for the 35B and F16 for the 4B. It works on K/V row lists, which need `--kv-unified`. Prefill attention runs on F16 K/V.
+- **MoE:** the shapes of the 35B are compiled in. The fused decode FFN takes Q8_0, Q4_K, Q5_K or Q6_K experts and an F32 router. The prefill expert path takes Q4_K, Q5_K and Q6_K. IQ-type experts use the stock kernels.
+- **Dense:** `hip.mmq_dense_pipe`, `qwen35moe.qshare` and `qwen35moe.pfq8` need Q8_0 dense weights. A plain Q4_K_M of the 35B runs correctly, but without these speedups.
+
+### Configuration used for the numbers
+
+    llama-server -m Qwen3.6-35B-A3B-UD-Q4_K_XL-MTP.gguf -c 262144 --parallel 4 --kv-unified \
+        --cache-type-k q8_0 --cache-type-v q8_0 --ubatch-size 1024 --cache-ram 8192 --ctx-checkpoints 8 \
+        --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling probabilistic \
+        --spec-draft-shortlist <rank file> --spec-draft-shortlist-n 32768
+
+- The rank file holds token ids, most frequent first. `scripts/spec-draft-shortlist.py` writes it from sample text through the `/tokenize` endpoint of a running server. The file used here has 114,902 ids.
+- The K/V of the draft context is always F16.
+- Memory of this configuration: weights 21655 MiB, K/V 2720 MiB (Q8_0, 262144 cells, 10 attention layers), MTP draft K/V 512 MiB, recurrent state 1005 MiB, compute buffers 824 + 300 MiB.
+- Qwen3.5-4B: `-c 49152 --kv-unified`, F16 K/V.
+
+### Hardware
+
+| Item | Value |
+|---|---|
+| APU | AMD Ryzen 7 8845HS (8 cores / 16 threads, up to 5.1 GHz) in a mini PC |
+| GPU | integrated Radeon 780M, gfx1103 (RDNA3): 12 CUs (HIP reports 6 WGPs), wave32, 64 KB LDS, 2 MiB L2, up to 2700 MHz |
+| Memory | 2 x 32 GB DDR5-5600 SODIMM, dual channel. One 128-bit bus is shared by CPU and GPU: 89.6 GB/s theoretical, 83.1 GB/s measured sequential GPU read (92.7%). The model and K/V live in GTT (system memory), and the UMA carve-out is 1 GiB. |
+| Power | about 65 W package in sustained prefill (package power limit, GPU at 2700 MHz); about 42 W in plain decode and 49-50 W in MTP decode |
+| Software | Linux 7.0, ROCm 10.1.0 (HIP); Mesa RADV 26.0.8 for the Vulkan comparison |
+
+Other measured ceilings of the GPU (standalone microbenchmarks): WMMA f16 15.37 TFLOP/s (92.6% of 16.59), WMMA int8 15.4 TOP/s, LDS read 2141 GB/s.
+
+## 2. Quality
+
+### Bit-exact policy
+
+A fast path is **bit-exact** when the logits and the state are equal to the same build with every fast path off (`GGML_KPERF_OFF=all`), which runs the stock kernels. Every entry of the table is bit-exact unless it is marked lossy. Lossy entries are off by default and need their own variable.
+
+"Stock" means the stock path of this build:
+- A few changes have no entry and stay on with `OFF=all`: the MMVQ parameters for gfx1103, the rolled Q8_0 MMQ loop at J 32 on RDNA3, and the kernel choice for K/V row lists on WMMA (section 4). They do not change values.
+- Upstream v1.1.0 fuses RMS_NORM + MUL + ROPE also for MROPE/IMROPE (#32500). For qwen35 and qwen35moe the fused kernel gives other bits than the separate kernels, so a gfx1103 build keeps them separate. The lossy entry `hip.rope_fuse_mrope` turns the fusion back on.
+
+### What was verified
+
+On upstream v1.1.0, every fast path that is not marked lossy gives the same bits as the stock v1.1.0 kernels it replaces. Each model-level check below ran twice on the same gfx1103 build of this branch, once with the fast paths on and once with them off, and every pair gave the same result: equal hashes of the logits (and of the state in the memory soak and the slot file), or the same server outputs. The changes without a table entry ("Stock" above) are in both runs.
+
+Model level, Qwen3.6-35B-A3B with the verified file, defaults (78 of 80 entries on) against `GGML_KPERF_OFF=all`:
+- Q8_0 K/V at depth 32768: MTP verification batches of 2, 3, 4 and 5 tokens with a mixed sequence, with all drafts rejected and with all accepted; 4 and 5 tokens mixed with one-token steps; one-token decode.
+- 4-token verification at depth 102400.
+- F16 K/V at depth 4096.
+- The depth benchmark at depth 32768 and 102400.
+- Mixed ubatch 1024/512 prefill of two sequences on K/V row lists, and an 8192-token prompt prefill followed by a 4-token speculative step.
+- A 180-step soak of memory operations (sequence removal, copy, state save/restore).
+- Server runs, with `GGML_KPERF_OFF=all` set for this model through the preset key `env`: MTP answers at 32k and 104.8k depth (prose and code, T 0.6 and T 1.0) with the same text, tokens, drafts and accepted counts, and a byte-identical saved slot file at 32k.
+
+Model level, Qwen3.5-4B:
+- The depth benchmark at depth 8192: with `GGML_QWEN35_Q6K_MMQ=1`, against the same setting with every bit-exact entry off, so that only `qwen35.q6k_mmq` stays on; and with the defaults against `GGML_KPERF_OFF=all`.
+- 20 server requests with a GBNF grammar, with `GGML_QWEN35_Q6K_MMQ=1` and the bit-exact entries on against off: the same answer texts.
+
+Op level:
+- **Fixtures in `tests/`:** each fused op is compared with the stock ops it replaces on the device, bit for bit. These include decode ops, delta net replay chains, MoE FFN, shared Q8_1 copies, prefill fusions, F32 products and few-token attention. All of them ran on this build and passed, except the F32 products fixture (`q35moe-hip-pfmmn`); those products run in the prompt prefill of the model-level checks above.
+- **`test-backend-ops`:** on the GPU of this build, the cases of GATED_DELTA_NET, SSM_CONV, SWIGLU, RMS_NORM, ADD, MUL_MAT with K-quant weights and FLASH_ATTN_EXT with head size 256 and 2 to 8 tokens pass.
+
+These checks ran on a default build, which has `GGML_HIP_NO_VOPD` on (section 7). The option changes the device code but not the values: on an earlier state of this branch, builds of the same code with and without VOPD gave the same hashes in the verification batches, the depth benchmark, the server MTP answers and the slot file.
+
+### Lossy entries (off by default)
+
+| Entry | Variable | Effect |
+|---|---|---|
+| `hip.rope_fuse_mrope` | `GGML_HIP_ROPE_FUSE_MROPE=1` | the upstream fused RMS_NORM + MUL + ROPE for MROPE/IMROPE. All logits of qwen35/qwen35moe change slightly: top-1 the same in every row, KL at most 1.2e-3 (depth 32768). Below 1% of a decode step on gfx1103. |
+| `qwen35.q6k_mmq` | `GGML_QWEN35_Q6K_MMQ=1` | Q6_K products take MMQ at any batch size instead of dequantization + hipBLAS. Mean KL 6.3e-4 on the Qwen3.5-4B Q4_K_M file. |
+
+A lossy entry acts on every architecture that reaches its path. Set its variable for one model, for example with the `env` key of a model section in a llama-server preset.
+
+### Lossy choices of the configuration
+
+These choices are not fast paths, and each was measured on its own:
+- **Q8_0 K/V cache:** KL 0.0045 against 0.0040 for a one-ulp no-op control, over 6,749 positions from 2.8k to 94k depth. Top-1 agreement was 98.44% for both, and 11 of 11 details placed beyond 80k were recalled. Not tested beyond 94k.
+- **ubatch 1024:** not bit-exact against ubatch 512, because the ubatch boundaries move. KL 8e-5 to 8.5e-4, top-1 unchanged. Every fast path gives the stock bits at both sizes.
+- **MTP probabilistic drafting with the shortlist:** at T 1.0, a distribution test with 2000 continuations per prompt and arm found no significant shift (p 0.14 and 0.40). The detectable effect size was about 9%.
+
+## 3. Performance
+
+All numbers in this section are for Qwen3.6-35B-A3B with the verified file. They were measured with the commits up to and including "tests : test-kperf, server README section on the kperf table" (section 6, entry 21), built with `GGML_HIP_NO_VOPD=ON`. Commits 22-25 add prompt paths for Qwen3.5-4B, and three of their entries also act in qwen35moe (`qwen35moe.convl2`, `pfres`, `shgluq8`). With them, the server prefill of the 35B was 1.0-1.7% faster (4096 tokens at depth 0 and 32768, growth from 10240 to 32768), MTP decode was unchanged, and the outputs were the same. For Qwen3.5-4B, a 512-token prompt batch at depth 8192 dropped from 754.7 to 700.6 ms (-7.2%).
+
+### By context depth
+
+Server, configuration of section 1, one request at a time on one slot.
+
+**Prompt processing (t/s):**
+
+| Depth (tokens already in context) | Server, 4096-token chunk, mean +/- sd of 3 | Depth benchmark, 2048-token chunk, 3 runs |
+|---|---|---|
+| 0 | **875.9 +/- 0.6** | - |
+| 4096 | **807.3 +/- 0.3** | 816 / 829 / 832 |
+| 32768 | **570.9 +/- 1.0** | 577 / 576 / 577 |
+| 65536 | **427.2 +/- 0.4** | 427 / 426 / 428 |
+| 104791 (depth benchmark: 102400) | **328.6 +/- 0.3** | 330 / 331 / 330 |
+
+Longer chunks: 22528 new tokens on top of 10240 ran at 674.8 t/s, and 32768 new tokens on top of 32768 at 506.1 t/s.
+
+**Token generation (t/s):**
+
+| Depth | Plain decode, no MTP | MTP, T 0.6 (6 answers, mean +/- sd) | MTP, T 0.6, pooled | MTP, T 1.0, pooled | Prose / code, T 0.6 | ms per MTP step (prose, T 0.6) | Acceptance, T 0.6 (accepted per step) |
+|---|---|---|---|---|---|---|---|
+| 0 | **25.96 +/- 0.02** | - | - | - | - | - | - |
+| 4096 | **25.42 +/- 0.03** | **48.10 +/- 2.97** | 48.14 | 46.98 | 47.46 / 48.74 | 63.77 | 0.682 (2.02) |
+| 32768 | **22.54 +/- 0.01** | **40.75 +/- 3.45** | 40.15 | 40.76 | 38.02 / 43.48 | 70.35 | 0.606 (1.82) |
+| 65536 | **19.78 +/- 0.03** | **36.29 +/- 4.08** | 33.78 | 33.65 | 32.77 / 39.82 | 78.51 | 0.558 (1.66) |
+| 104791 (plain: 102400) | **17.35 +/- 0.03** | **30.86 +/- 2.92** | 29.78 | 30.48 | 28.37 / 33.36 | 88.46 | 0.549 (1.67) |
+
+How these were measured:
+- **Plain decode:** the depth benchmark, a small program that is not part of this branch. It fills the context to the depth, then times one 2048-token chunk and 128 generated tokens, with Q8_0 K/V, ubatch 1024 and K/V row lists. Values are the mean +/- sd of 3 runs. The depth-0 row is `llama-bench` tg128 with the same settings.
+- **MTP:** single-slot server requests with n_max 3, probabilistic drafting and the 32768-row shortlist. Each depth has one prose and one code prompt with seeds 1-3, and answers of up to 256 tokens.
+  - The 104791-token context is a long multi-turn conversation. The other depths are cut from it or from a 10240-token conversation.
+  - "Pooled" is total tokens / total time.
+  - Acceptance is accepted / drafted tokens. A step yields 1 + (accepted per step) tokens.
+- Prose acceptance falls with depth, from about 0.65-0.68 at 4k to 0.50-0.51 at 104.8k. Code stays at about 0.68-0.76. Several code answers end early at 65k and 104.8k, so the pooled value is the conservative one there.
+
+Against the same build with every fast path off (`GGML_KPERF_OFF=all`), with the same configuration and the depth benchmark at 32768:
+- prefill of a 2048-token chunk: 215 / 239 -> 577 t/s (2.5x);
+- plain decode: 14.6 -> 22.54 t/s (1.54x). With Q8_0 K/V the stock path converts the whole K/V cache to F16 on every call.
+
+### Against stock upstream v1.1.0 on the same machine
+
+`llama-bench -r 3`, without MTP, t/s +/- sd. All builds use the same file (the MTP block is loaded but not used), `-fa 1`, 8 threads and batch 2048. The stock builds are v1.1.0 unchanged, built with the same CMake flags for HIP gfx1103, and for Vulkan with HIP off.
+
+| Test | Settings | This branch | Stock v1.1.0 HIP | Stock v1.1.0 Vulkan | vs HIP | vs Vulkan |
+|---|---|---|---|---|---|---|
+| pp512 | F16 K/V, ub 512 | 795.20 +/- 7.57 | 564.52 +/- 1.89 | 487.89 +/- 1.66 | 1.41x | 1.63x |
+| pp4096 | F16 K/V, ub 512 | 814.07 +/- 5.18 | 550.80 +/- 1.79 | 474.84 +/- 1.32 | 1.48x | 1.71x |
+| pp8192 | F16 K/V, ub 512 | 784.95 +/- 2.06 | 524.22 +/- 4.86 | 448.71 +/- 5.92 | 1.50x | 1.75x |
+| pp16384 | F16 K/V, ub 512 | 734.00 +/- 0.49 | 482.08 +/- 2.26 | 416.84 +/- 0.83 | 1.52x | 1.76x |
+| pp512 @ d32768 | F16 K/V, ub 512 | 500.67 +/- 11.60 | 304.58 +/- 6.13 | 264.96 +/- 2.87 | 1.64x | 1.89x |
+| tg128 | F16 K/V, ub 512 | 26.01 +/- 0.06 | 19.72 +/- 0.07 | 23.08 +/- 0.18 | 1.32x | 1.13x |
+| tg128 @ d32768 | F16 K/V, ub 512 | 21.46 +/- 0.01 | 16.84 +/- 0.01 | 19.30 +/- 0.06 | 1.27x | 1.11x |
+| pp512 | Q8_0 K/V, ub 1024 | 786.02 +/- 4.72 | 564.01 +/- 3.24 | 490.88 +/- 3.07 | 1.39x | 1.60x |
+| pp512 @ d32768 | Q8_0 K/V, ub 1024 | 490.21 +/- 9.40 | 305.50 +/- 4.84 | 266.92 +/- 3.89 | 1.60x | 1.84x |
+| tg128 | Q8_0 K/V, ub 1024 | 25.96 +/- 0.02 | 19.71 +/- 0.01 | 23.27 +/- 0.01 | 1.32x | 1.12x |
+| tg128 @ d32768 | Q8_0 K/V, ub 1024 | **11.98 +/- 0.00** (see below) | 10.50 +/- 0.01 | 19.76 +/- 0.05 | 1.14x | **0.61x** |
+
+This branch at Q8_0 K/V, ub 1024: pp4096 898.69 +/- 8.02, pp8192 866.58 +/- 0.69, pp16384 802.25 +/- 0.29. The stock builds were not run at these settings.
+
+Summary: prefill is 1.39-1.64x stock HIP and 1.60-1.89x stock Vulkan. Plain decode is 1.27-1.32x stock HIP and 1.11-1.13x stock Vulkan. On this machine stock Vulkan decodes faster than stock HIP.
+
+**The `llama-bench` caveat (the bold row).** `llama-bench` creates its contexts without `kv_unified` and has no option for it. The fast Q8_0 decode attention works on K/V row lists, which need `kv_unified`. Without them this branch falls back to the stock path, which converts the whole Q8_0 K/V cache to F16 on every call. With `--kv-unified`, as in the server, the same decode runs at 22.54 t/s at depth 32768 (table above). Any `llama-bench` decode number with Q8_0 K/V at depth needs this note. To reproduce decode at depth with a tool of this repository, use `llama-batched-bench`, which takes `--kv-unified`:
+
+    llama-batched-bench -m Qwen3.6-35B-A3B-UD-Q4_K_XL-MTP.gguf -ngl 99 -fa on --kv-unified \
+        -ctk q8_0 -ctv q8_0 -c 33792 -b 2048 -ub 1024 -npp 32768 -ntg 128 -npl 1
+
+Here `S_TG` is decode from depth 32768. `S_PP` is the prefill of the whole 32768-token prompt from an empty context, so it is not comparable with `pp512 @ d32768`. These `llama-batched-bench` figures are not part of the tables above.
+
+### Against public Radeon 780M results
+
+These are the best public results we found, at the time of writing, for Qwen3.6-35B-A3B and models of the same 35B-A3B shape on a 780M. The public files, prompts and settings differ from ours.
+
+| Metric | This branch | Best public 780M result found | Public conditions |
+|---|---|---|---|
+| Prefill, short prompt | 795.2 (pp512, F16 K/V) | 440-445 (any engine); 409 +/- 25 (llama.cpp) | inference.rs, Vulkan, IQ4_XS experts, 7840U laptop; llama.cpp Vulkan pp512, MXFP4 |
+| Prefill, long prompt | 785.0 / 734.0 (pp8192 / pp16384, F16 K/V) | 287.3 / 263.5 | Q8_0 file, Q8_0 K/V, Vulkan, Ryzen 7 260 |
+| Prefill at depth | 500.7 (pp512 @ d32768); 328.6 (server at 104.8k) | 176.09 (pp512 @ d32768); 116.7 at about 57k-69k | ROCm, Q8_0 file; Q8_0 file with MTP. No public number above about 70k. |
+| MTP generation at depth | 40.75 (32k), 36.29 (65k), 30.86 (104.8k), T 0.6 | 21.86 at about 57k-69k | Q8_0 file, n-max 6, acceptance 0.94 |
+| MTP generation, short context | 48.10 at depth 4096, T 0.6, acceptance 0.68 | 36.0-38.6; 37.5-38.3 | inference.rs, greedy, 216-token turn, acceptance 80-99%; llmfit, 16 GB file, acceptance 0.71-0.73 |
+| Plain decode, depth 0 | 25.96 (tg128) | 27.9; 28.2-28.6; 21.4-24.1 for files of our size | 19.7 GB file; 16 GB file, Vulkan; several llama.cpp Vulkan/ROCm runs |
+| Plain decode at depth 32768 | 22.54 (`--kv-unified`); 21.46 (`llama-bench`, F16 K/V) | 16.68 (Vulkan), 13.19 (ROCm) | tg128 @ d32768, Q8_0 file |
+
+Public sources: llama.cpp discussions #27519, #32165 and #24222, issue #19894; inference.rs PRs #1006, #1009 and #1010; llmfit PR #6; the neurall/llama.cpp releases; lemonade-sdk/llamacpp-rocm issue #122; a llamaperf report and a Reddit benchmark.
+
+What the data supports:
+- **Prefill and long-context generation:** these are the fastest Qwen3.6-35B-A3B results on a Radeon 780M among the public results we found. Prefill is about 1.8x the best public short-prompt number of any engine, about 2.7-2.8x at 8k-16k prompts, and 2.8x at depth 32768 (the public numbers are for Q8_0 files). MTP decode at 32k-104.8k is 1.4-1.9x the only public deep-context number.
+- **Part of the lead comes from the machine.** Stock v1.1.0 already reaches pp512 565 t/s (HIP) and 488 t/s (Vulkan) here, above every public 780M prefill number. The stock columns above show the gain of the code alone.
+- **Plain decode is not ahead.** Smaller files (16-19.7 GB) and faster memory (LPDDR5X-7500 gives 120 GB/s, against 89.6 GB/s here) decode faster. Per byte read, this branch is not slower (next section). "Fastest Qwen3.6-35B-A3B on a 780M" without these qualifiers is not supported.
+
+### Cost model: how close to the hardware
+
+**Decode is bound by memory bandwidth.** Every decode step reads all the weights it uses, plus the K/V and the recurrent state. So a step has a floor:
+
+    t_step >= (bytes_read + bytes_written) / 83 GB/s
+
+The byte counts come from the GPU counters FETCH_SIZE and WRITE_SIZE.
+
+| Step | Read | Written | Floor | Measured | Share of floor |
+|---|---|---|---|---|---|
+| plain decode, one token, depth 0 | about 2880 MB (derived) | about 65 MB (estimated) | 35.5 ms (28.2 t/s) | 38.5 ms (25.96 t/s) | about 92% |
+| plain decode, one token, depth 32768 | 3237 MB | about 65 MB (estimated) | 39.8 ms (25.1 t/s) | 44.4 ms (22.54 t/s) | about 90% |
+| MTP step (3 drafts + 4-token verification), depth 32768 | 4785 MB | 241 MB | 60.6 ms | 70.35 ms | 86% |
+| MTP step, depth 104.8k | 6078 MB | 241 MB | 76.1 ms | 88.46 ms | 86% |
+
+- The depth-0 read is derived from the depth-32768 count minus the Q8_0 K/V of 32768 cells (356 MB).
+- The MTP counts were taken before `qwen35moe.gdn_replay` removed most of the state snapshot writes, so these two shares are lower bounds.
+- The 4-token verification graph alone takes 63.98 ms at depth 32768 and 72.98 ms at depth 102400. Its kernel byte floors are 58.67 and 64.66 ms, so it runs at about 92% and 89% of them.
+- Per kernel family at depth 32768:
+  - dense products + output head: 76.6 GB/s;
+  - MoE experts: 79.5 GB/s;
+  - router + shared expert: 67.2 GB/s;
+  - delta net: 60.1 GB/s;
+  - 2-4 token attention: 58.0 GB/s;
+  - small ops: 18.6 GB/s (launch-bound).
+- The weight products run at 92-96% of the 83 GB/s roof. The rest of the gap is in attention, the delta net, host time between graphs (about 1.7 ms per step) and launches. A launch inside a HIP graph costs 1.5-2.3 us.
+
+**Consequence: plain decode speed is set by the bytes per token.** At about 90% of the floor, a smaller file is faster per token on this machine almost in proportion to its size, whatever the kernels do. This file keeps every dense tensor in Q8_0, and those tensors are read for every token: the output head alone is about 540 MB. MTP gets past the floor per token, because one verification step reads the weights once for 4 tokens.
+
+**Prefill is bound by the matrix units, LDS and the memory pipeline.** For each kernel family the floor comes from timing-only variants of the same kernel, each keeping one part of the work (only the WMMA instructions, only the memory traffic, or the full arithmetic without stores). The floors are checked against the peaks:
+
+    t_kernel >= max( ops / 15.4 TOP/s,  DRAM bytes / 83 GB/s,  LDS bytes / 2141 GB/s )
+
+Per 1024-token ubatch, Q8_0 K/V:
+
+| Kernel family | Measured | WMMA-only floor | Memory-only floor | Tightest floor | Share |
+|---|---|---|---|---|---|
+| Prefill attention, one layer call at ~102.4k depth | 193 ms | 118 ms | 136 ms | 165-174 ms (WMMA + LDS + barriers) | 86-90%; WMMA at 61% of peak |
+| MoE expert products | 400.6 ms | 134 ms | 352 ms | 341 ms (compute only) | 85% |
+| Dense Q8_0 products | 304 ms | 204 ms | 171 ms | 266 ms (exact compute) | 87.5% |
+| Fused element-wise tails | - | - | bytes / 80 GB/s | - | 1-7% above the floor |
+
+These kernel rows were measured with VOPD on. With `GGML_HIP_NO_VOPD` the kernels of a 2048-token prefill at depth 32768 take 1.3% longer in all, most of it in the dense products. No roofline of a whole prefill ubatch has been measured.
+
+## 4. Improvements for gfx1103 itself
+
+The work targets Qwen because Qwen models are among the most downloaded open models. On this platform the model has to be an MoE:
+- A dense model like Qwen 27B reads all of its weights for every token. A 4-bit file is about 16.6 GB, so at the measured 83 GB/s it can decode about 5 tok/s at most. This is an estimate from bandwidth, not a measurement.
+- Qwen3.6-35B-A3B reads about 2.9 GB per token and fits: 26 t/s plain, 40-48 t/s with MTP.
+
+Many changes are not specific to Qwen. They help any model on the 780M:
+
+| Change | Scope | Effect |
+|---|---|---|
+| MMVQ parameters for gfx1103 | every quantized matrix-vector product (decode) | gfx1103 takes the RDNA2 parameter table with 1 warp per block. The RDNA3 table leaves most lanes idle for rows of 704-2880 values. tg128: Gemma 4 26B-A4B Q4_0 18.7 -> 27.7 t/s, gpt-oss-20b MXFP4 25.9 -> 28.5, Qwen3.6-35B-A3B Q8_0 15.3 -> 20.1. |
+| RDNA3 MMQ spill fix (upstream PR #31751) | Q8_0 MMQ at J 32 on RDNA3 | The PR reports the Q8_0 J=32 kernel at 256 VGPRs with 29 spills -> 127 VGPRs with no spills on gfx1100, and pp17/pp32 1.40-1.42x. |
+| WMMA flash attention for 8 GQA columns | head sizes up to 128 | gpt-oss-20b tg64 at 8192 tokens of context: 24.5 -> 26.2 t/s |
+| WMMA flash attention over K/V row lists | any model with a unified K/V cache and several sequences | Since #32901 the MMA kernel used the row list only on NVIDIA Turing and newer, and on AMD WMMA it read the wrong K/V rows for any list that is not 0..n-1. Now fixed, and row lists run on WMMA. test-backend-ops row-list cases: 494/494 (436/494 before). gpt-oss-20b, 4 sequences x 8192-token prompts: prefill 397 -> 580 t/s; one sequence decoding next to 3 x 8192 resident: 21.5 -> 26.3 t/s. |
+| Mask-scan bounds | flash attention with partial tiles | the mask scans read only the real query rows of the last tile and broadcast the mask slice as the loader does |
+| Dense Q8_0 MMQ: column groups and pipelined kernel (`hip.mmq_dense_order`, `hip.mmq_dense_pipe`) | dense Q8_0 products of large batches | The Q8_1 copy of a group stays in L2: memory read 18.2 -> 5.5 GiB per 1024-token ubatch of the 35B, 426 -> 334-341 ms. The pipelined kernel then gives 334 -> 304 ms. |
+| K-quant MMQ column order (`hip.mmq_kquant_order`) | Q4_K/Q5_K/Q6_K products of 289-384 or 480-512 columns | -1.8 to -2.9% (289-384 columns) and -1.4 to -2.4% (480-512) on the shapes of Qwen3.5-4B |
+| MoE tile width (`hip.moe_ncols32`) | MUL_MAT_ID on MMQ | tile width chosen for 32 columns per expert |
+| `GGML_HIP_NO_VOPD` | every GFX11.0/11.5 HIP build with a compiler that lacks the fix for LLVM #220348, such as ROCm 10.1 | VOPD dual-issue pairs can read a stale operand. On the 780M a probe reproduced the stale read in both the SRC0 and VSRC1 slots after a 16-bit half-register write. With the option the gfx1103 device code has no `v_dual_` instructions (229,478 without it). Cost: prefill 1-2% slower; decode and the MTP step within 0.3%. |
+| Host entries (`host.*`) | any backend, any architecture | Row list and KQ mask of a 1-token ubatch at 104791 cells: 207.4 -> 62.3 us. Top-k sampling from one pass: 177.5 -> 23.6 us per call (248320 logits, k 20). |
+| Recurrent memory fix | recurrent models with rollback snapshots and several sequences per batch | the snapshots of a recurrent cell move with the cell. Before, a sequence could lose its rollback and the server aborted. |
+
+The model-specific kernels (head size 256 attention with 4 or 8 query heads per KV head, the gated delta net kernels, the MoE ops) are written for gfx1103 and guarded by shapes. Other models with the same shapes would reach them.
+
+## 5. Key improvements
+
+### Prefill attention on the matrix units
+
+The stock flash-attention kernel already uses WMMA. At long context it was neither DRAM-bound nor WMMA-bound: it used 12% of the read bandwidth and 38% of the WMMA peak. A time model from the measured peaks (LDS 151 + WMMA 116 + other VALU 35 = 302 ms, against 296-307 ms measured) showed that the phases ran one after another.
+
+`qwen35moe.pfattn` and `qwen35.pfattn` are a rewritten WMMA kernel for head size 256: Q stays in LDS, K/V half tiles are loaded one step ahead, and V is stored transposed. One call at depth 102400: 378 -> 150 ms (ubatch 512, F16 K/V). Then five steps, each bit-exact:
+
+| Step | What it does | One call at ~102.4k depth, ubatch 1024 |
+|---|---|---|
+| `pfload` | the 4 row numbers of a warp in one 16-byte load; the second K half tile loaded before the QK products | 299.7 -> 228.0 ms (-24%); server prefill at 105k 228 -> 277 t/s |
+| `pfqk` | K in two stages of 128; one Q fragment read for both row slices of a warp | 227.9 -> 215.3 ms |
+| `pfbar` | the barriers of the K/V loop only order LDS, so global loads stay in flight | about 206 ms |
+| `pfoffset` | the F16 copies of Q8_0 K/V start 128 bytes past a 256-byte boundary, so a K stage load spans two blocks | slow aligned calls 221 -> 207 ms |
+| `pfvalu` | exp without an overflow test that cannot fire (checked for all 3,274,797,592 inputs), the mask in 2 loads, KQ to half with `permlanex16`, 32-bit offsets: 1166 -> 960 instructions per tile | 203 -> 193 ms; server prefill at 105k 311.7 -> 324.2 t/s |
+
+The kernel now runs at 193 ms against a floor of 165-174 ms, with WMMA at 61% of peak. Server prefill at 104.8k depth is now 328.6 t/s.
+
+### MoE expert kernels
+
+- **Decode, one token (`qwen35moe.ffn1`):** router, top-k, routed experts, shared expert and residual in one op.
+- **Decode, 2-4 tokens (`qwen35moe.ffnm`):** the same for a verification batch:
+  - `exponce`: tokens that picked the same expert share a warp and read its rows once.
+  - `ffnm_topk` and `ffnm_list`: the op per 4-token step of 40 layers 31.66 -> 28.79 ms.
+  - `ffnm_q32`: the shared expert down runs in the launch of the routed down. A MoE block now takes 5 launches instead of 15.
+  - In the verification step the expert products read at 79.5 GB/s, 96% of the measured roof.
+- **Prefill (`qwen35moe.exptail`):** the routed expert products of a ubatch (Q4_K, Q5_K, Q6_K) on their own MMQ kernel:
+  - `exptail_pipe`: loads the next k step during the dot products: 472.9 -> 411.4 ms per 1024 tokens.
+  - `exptail_ld16`, `mmids`, `idshare` and `gluq8`: 16-byte weight loads, id lists with 256 threads per expert, shared id lists for down, and a SwiGLU that writes the Q8_1 input of down directly. Expert path 464.5 -> 422.4 ms, id lists 18.3 -> 2.3 ms.
+  - The expert products now take 400.6 ms against a compute-only floor of 341 ms (85%).
+
+### MTP verification: fused few-token ops and delta net replay
+
+With MTP the server drafts 3 tokens with the MTP head and verifies them in one 4-token batch of the target model. That batch, not one-token decode, is the hot path, so it got its own ops:
+- **Attention (`qwen35moe.fagqa4`):** attention of 2-4 tokens over K/V rows that reads F16 or Q8_0 K/V as it is stored and loads each K/V row once for both query groups. One-token `qwen35moe.fagqa` does the same for decode. With Q8_0 K/V at depth 100k it lifted one-token decode from 8.1 to 15.9 t/s, because the stock path converted the whole cache to F16 on every call.
+- **Recurrent blocks (`prepn`, `gdnn`, `postn`):** conv/SiLU/norm/beta/gate, delta net and gated norm of all tokens in one op each. A 4-token recurrent block takes 13 launches instead of 27.
+- **Delta net replay (`qwen35moe.gdn_replay`):** to roll back rejected drafts, the stock path writes one recurrent-state snapshot per token. Instead, a verification batch now keeps the state before the batch and the k, v, gate and beta of its tokens. The next batch first replays the accepted tokens.
+  - The replay runs graphs made at context creation, with persistent inputs.
+  - Delta net per call: 148.1 -> 81.0 us. 4-token MTP step: 74.5 -> 72.3 ms at depth 32768, 94.2 -> 91.7 ms at 104.8k.
+  - Upstream #31669 rolls back by its own replay at graph level. The fused ops of a gfx1103 build work on snapshot rows, so such a build keeps the snapshots for qwen35/qwen35moe, and `gdn_replay` does the replay inside the fused kernels. A state save/restore after a verification batch works with both.
+
+### Launch fusion
+
+The small ops of a decode step are launch-bound: they move 18.6 GB/s, and a launch inside a HIP graph costs 1.5-2.3 us.
+- **One token:** `prep1`, `gdn1`, `post1`, `ba1` and `mvshare` fuse the recurrent block and share Q8_1 copies of the inputs. One-token graph at depth 4096: 1503 -> 1143 launches.
+- **4-token verification step at depth 32768:**
+  - `mvsharen` (the Q8_0 products of one input in one launch over all matrices), `ban` and `gdnn_pre`: 930 -> 800 launches.
+  - `decq8` (norms that write the Q8_1 copy of the next product), `addnorm`, `attnpost` and `sumnorm` (residual adds and block ends in the kernel next to them): 800 -> 619 launches, 0.67 ms per step.
+- **Prefill:** `qwen35moe.pfq8` cuts quantize launches per 1024 tokens from 161 (23.6 ms) to 42 (2.3 ms), and `ffntail` fuses the MoE tail. Server prefill at depth 0: 808 -> 834 t/s.
+
+### Draft vocabulary shortlist
+
+The MTP head ends in a 248320 x 2048 Q8_0 output matrix of about 540 MB, which every draft token reads. `--spec-draft-shortlist FILE --spec-draft-shortlist-n N` makes the head compute only N rows:
+- the control and user-defined tokens;
+- the tokens the sequences have seen;
+- the most frequent tokens of the file.
+
+The picked rows get the same products as in the whole head. The backend samplers see the list as candidates, so probabilistic acceptance still compares against the distribution the draft was sampled from. Drafting with 16384 rows at depth 4096: 24.6 -> 5.9 ms per step, and each further 16384 rows cost about 1.3 ms.
+
+`qwen35moe.mtpstore` ends the catch-up graph of the draft context once K and V of its tokens are stored, because nobody reads the rest of that graph. This saves about 5.7 ms per step at depth 102400.
+
+### The four classes of optimization
+
+| Class | Entries | Phase | Representative number |
+|---|---|---|---|
+| **1. Fuse small ops, cut launches** | one token: `qwen35moe.prep1/gdn1/post1/ba1/mvshare/ffn1`, `qwen35.prep1/gdn1/post1/mvshare`; 2-5 tokens: `qwen35moe.rs1/prepn/gdnn/postn/convpfrs/mvsharen/ban/gdnn_pre/decq8/addnorm/attnpost/sumnorm/ffnm_q32` | decode | 4-token verification step: 930 -> 800 -> 619 launches. One-token graph: 1503 -> 1143. MoE FFN: 15 -> 5 launches per block. 4-token recurrent block: 27 -> 13. |
+| **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/mtpstore/ffnm/exponce`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/pfq8/qshare/idshare`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
+| **3. Change the read pattern** | `qwen35moe.pfload/pfqk/pfbar/pfoffset/exptail_pipe/exptail_ld16/fagqa_burst/fagqa4_burst`, `hip.mmq_dense_pipe`, `qwen35.pfload/pfqk/pfbar` | prefill (bursts: decode) | Prefill attention at 102.4k: 299.7 -> 228.0 ms per call (-24%). Experts: 473 -> 411 ms per ubatch (-13%). Dense: 334 -> 304 ms (-9%). |
+| **4. Use the matrix units (WMMA)** | `qwen35moe.pfattn/pfvalu`, `qwen35.pfattn/pfvalu` | prefill | Prefill attention at depth 102400: 378 -> 150 ms per call. WMMA now at 61% of peak in that kernel. |
+
+Each number compares the build with the entry against the build without it, the same graph before and after, at the time the entry was added. The F32 router/beta/alpha products of a prompt (`qwen35moe.pfmmn`) use FP32 FMA tiles that give the bits of rocBLAS SGEMM, not WMMA. The int8 MMQ products already used WMMA in the stock build.
+
+## 6. All changes
+
+One entry per commit, in history order. `<entry>` names are rows of the kperf table.
+
+1. **server : allow input messages without the optional type.** Upstream PR #32150 (Mason M), unchanged.
+2. **hip : avoid RDNA3 MMQ spills in the J=32 kernel.** Upstream PR #31751 (ravel7524), unchanged.
+3. **server : Responses API fixes, pending cancellations before retried work.** Streamed events carry `created_at` and `model`. Unmappable input items are named in the error. Empty reasoning items are skipped. A rejected late system message gives HTTP 400. Pending cancellations go ahead of retried work again, so a retry can reuse the released prefix.
+4. **server : context checkpoint placement, slot reuse, per-model env, HTTP keep-alive.** Adds `--checkpoint-offsets`, `--checkpoint-mid-prompt`, `--checkpoint-keep-system`, `--slot-select-reuse`, `--ctx-exceed-fail-one`, the preset key `env` and `--http-keep-alive-timeout`, for several conversations that share a long system prompt on a recurrent or hybrid model. All are off by default.
+5. **common, llama, server : --grammar-forced-max, take the tokens that the grammar forces without sampling.** Tokens that every grammar path requires are appended without sampling and decoded in one batch with the next sampled token.
+6. **hip : gfx1103 MMVQ parameters, WMMA flash attention for 8 GQA columns and K/V row lists, mask scan bounds.** See section 4.
+7. **memory : the rollback snapshots of a recurrent cell move with the cell.** Fixes lost rollbacks (and a server abort) with three or more sequences per context. Test: `test-recurrent-rollback`.
+8. **ggml-hip : option GGML_HIP_NO_VOPD, on by default, no VOPD on GFX11.0/11.5.** See sections 4 and 7.
+9. **ggml : kperf table for the gfx1103 fast paths, GGML_HIP_GFX1103_FAST.** The table, `GGML_KPERF_OFF` / `GGML_KPERF_TRACE`, the start-up lines, and the first entries `hip.moe_ncols32` and the lossy `hip.rope_fuse_mrope`.
+10. **llama, common, server : host entries of the kperf table: lazy sampler clone, KQ mask runs, top-k first.** CPU work between the graphs of a speculative step: sampling and acceptance per MTP step 0.97 -> 0.17 ms at depth 4096.
+11. **qwen35 : fused one-token ops, one-token attention and prompt kernels on gfx1103.** `qwen35.mvshare/prep1/gdn1/post1/fagqa/pfattn/convpf`, and the lossy `qwen35.q6k_mmq`.
+12. **qwen35moe : fused one-token decode ops on gfx1103.** `qwen35moe.mvshare/prep1/gdn1/post1/ba1/ffn1/fagqa/rs1`. One-token graph 1503 -> 1143 launches. Q8_0 K/V decode at 100k 8.1 -> 15.9 t/s.
+13. **qwen35moe : ops for verification batches of 2 to 5 tokens.** `fagqa4`, `fagqa4_burst`, `fagqa_burst`, `prepn/gdnn/postn`, `ffnm/exponce/ffnm_topk/ffnm_list/ffnm_q32`.
+14. **qwen35moe : prompt conv op, prefill attention, expert products, shared Q8_1 copies and F32 products on gfx1103.** `pfattn` (378 -> 150 ms per call at 102400), `convpf/convpfrs`, `exptail`, `qshare`, `pfmmn`.
+15. **qwen35moe : delta net kernel for prompt batches.** `gdnpf` writes slot 0 only after a ubatch that cannot be rolled back. `gdnpf_order` keeps the q/k rows in L2: 4.56 -> 3.69 ms per call, 244 -> 135 MiB fetched.
+16. **speculative : draft-mtp vocabulary shortlist, MTP graphs without outputs only store K and V.** See section 5. Test: `test-speculative-shortlist`.
+17. **qwen35, qwen35moe : prefill attention of head size 256: row-number loads, staged QK, local barriers, fewer VALU ops, copy offset.** `pfload`, `pfqk`, `pfbar`, `pfvalu`, `pfoffset` (section 5).
+18. **hip : dense Q8_0 products on MMQ in column groups and with a pipelined kernel on gfx1103.** `hip.mmq_dense_order` (18.2 -> 5.5 GiB read per ubatch) and `hip.mmq_dense_pipe` (334 -> 304 ms per ubatch).
+19. **qwen35moe : prompt expert products and Q8_1 producers on gfx1103.** `exptail_pipe`, `exptail_ld16`, `mmids`, `idshare`, `gluq8`, `pfq8`, `ffntail`. Server prefill at depth 0: 808 -> 834 t/s.
+20. **qwen35moe : verification step with shared few-token products, fused decode norms and delta net replay.** `mvsharen`, `ban`, `gdnn_pre`, `decq8`, `addnorm`, `attnpost`, `sumnorm`, `gdn_replay`. Verification step 930 -> 619 launches.
+21. **tests : test-kperf, server README section on the kperf table.** `test-kperf` checks defaults, lists, needs chains, trace and start-up lines in child processes.
+22. **qwen35, qwen35moe : delta net prompt kernel for qwen35, q/k L2 norms in the convpf op.** `qwen35.gdnpf/gdnpf_order`, `qwen35.convl2`, `qwen35moe.convl2`.
+23. **qwen35, qwen35moe : prompt SwiGLU and add+norm kernels write the Q8_1 copy of the next product.** `qwen35.gluq8/qshare/pfaddnorm`, `qwen35moe.pfres/shgluq8`. For a 512-token Qwen3.5-4B batch, `qwen35.gluq8` saves 12-17 ms.
+24. **qwen35 : attention of 2 to 8 tokens on the fagqa4 kernel, convpf from 3 tokens.** `qwen35.fagqa4`: attention per graph at depth 8192 5.2-5.3 -> 3.9-4.0 ms (2-4 tokens). `qwen35.convpf_small`: conv kernels per graph 2.1-3.7 -> 0.14-0.56 ms.
+25. **hip : MMQ K-quant products of 289-384 or 480-512 columns in pairs of column tiles on gfx1103.** `hip.mmq_kquant_order` (section 4).
+
+## 7. Build and switches
+
+### Build
+
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_HIP=ON \
+        -DGPU_TARGETS=gfx1103 -DCMAKE_HIP_ARCHITECTURES=gfx1103 -DGGML_NATIVE=ON
+    cmake --build build -j
+
+- **`GGML_HIP_GFX1103_FAST`:** not a user option. CMake sets this define when `CMAKE_HIP_ARCHITECTURES` is exactly `gfx1103` and the C++ compiler is not hipcc, and only on the sources that hold the fast paths (`mmq.cu`, `ggml-cuda.cu`, `gated_delta_net.cu`, `mmvq.cu`). The other template instances stay unchanged. libllama gets it through a property of ggml-hip. Other targets build the plain v1.1.0 kernels, plus the general changes of section 4.
+- **`GGML_HIP_NO_VOPD`:** default `ON`. When a HIP target is GFX11.0/11.5 (gfx110x, gfx115x, gfx11-generic), it adds `-mllvm -amdgpu-enable-vopd=0` to the ggml-hip kernels (LLVM #220348). `-DGGML_HIP_NO_VOPD=OFF` keeps VOPD.
+
+### Runtime switches
+
+All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip`, `host`, `qwen35` and `qwen35moe`.
+
+- **Defaults:** bit-exact entries are on. The two lossy entries are off and each has its own variable:
+  - `GGML_HIP_ROPE_FUSE_MROPE=1`: `hip.rope_fuse_mrope`;
+  - `GGML_QWEN35_Q6K_MMQ=1`: `qwen35.q6k_mmq`.
+- **`GGML_KPERF_OFF=all | none | <list>`:** turns entries off, for A/B runs.
+  - A list item is an entry name or a family, separated by `,` or spaces. Case is ignored.
+  - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfload`, `pfqk`, `pfbar` and `pfvalu`.
+  - An unknown name aborts.
+- **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 59`, and qwen35 shows `on 28` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
+
+### Tests
+
+- **CPU:** `test-kperf`, `test-kv-cache`, `test-recurrent-rollback`, `test-speculative-shortlist` and `test-grammar-integration` run in any build.
+- **GPU fixtures (gfx1103):** standalone sources in `tests/`, built against the libraries of a gfx1103 build and run with the library directory as argument (see the header comment of each file). `qwen35-hip-decode`, `q35moe-hip-ffn`, `q35moe-hip-qshare`, `q35moe-hip-pfmmn`, `q35moe-hip-pffuse`, `q35moe-hip-lfuse`, `q35moe-hip-memops`, `qwen35-hip-pffuse` and `qwen35-hip-fagqa4` compare the fast paths with the stock ops. `test-backend-ops` has the new attention, MUL_MAT and fused-op cases.
