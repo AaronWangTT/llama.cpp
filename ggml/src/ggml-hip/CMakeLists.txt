@@ -113,6 +113,24 @@ if (GGML_HIP_EXPORT_METRICS)
     set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
 endif()
 
+# GFX11.0/11.5: compilers without the fix for LLVM #220348 can form VOPD pairs that read a stale operand.
+# Applies to all device targets of the build when one of them is GFX11.0/11.5.
+# The targets are the ones the compiler gets: CMAKE_HIP_ARCHITECTURES, or GPU_TARGETS with hipcc.
+if (GGML_HIP_NO_VOPD)
+    if (CXX_IS_HIPCC)
+        set(GGML_HIP_VOPD_TARGETS ${GPU_TARGETS})
+        set(GGML_HIP_VOPD_LANG CXX)
+    else()
+        set(GGML_HIP_VOPD_TARGETS ${CMAKE_HIP_ARCHITECTURES})
+        set(GGML_HIP_VOPD_LANG HIP)
+    endif()
+    list(FILTER GGML_HIP_VOPD_TARGETS INCLUDE REGEX "^gfx11[05][0-9a-f]|^gfx11-generic")
+    if (GGML_HIP_VOPD_TARGETS)
+        target_compile_options(ggml-hip PRIVATE "$<$<COMPILE_LANGUAGE:${GGML_HIP_VOPD_LANG}>:SHELL:-mllvm -amdgpu-enable-vopd=0>")
+        message(STATUS "HIP: VOPD off (GGML_HIP_NO_VOPD) for GFX11 targets")
+    endif()
+endif()
+
 if (NOT GGML_CUDA_FA)
     add_compile_definitions(GGML_CUDA_NO_FA)
 endif()

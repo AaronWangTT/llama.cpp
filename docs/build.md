@@ -402,6 +402,10 @@ You can download it from your Linux distro's package manager or from here: [ROCm
 
   Note: `GPU_TARGETS` is optional, omitting it will build the code for all GPUs in the current system.
 
+  Note: `GGML_HIP_NO_VOPD` (default `ON`) compiles the HIP kernels with `-mllvm -amdgpu-enable-vopd=0` when the targets include a GFX11.0 or GFX11.5 GPU (gfx110x, gfx115x).
+  Compilers without the fix for [LLVM #220348](https://github.com/llvm/llvm-project/issues/220348) can form VOPD dual-issue pairs that read a stale operand on these GPUs.
+  The flag is then used for all targets of the build. Set `-DGGML_HIP_NO_VOPD=OFF` to keep VOPD.
+
   Note that if you get the following error:
   ```
   clang: error: cannot find ROCm device library; provide its path via '--rocm-path' or '--rocm-device-lib-path', or pass '-nogpulib' to build without ROCm device library
