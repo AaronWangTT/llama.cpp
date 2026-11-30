@@ -52,8 +52,17 @@ bool ggml_qwen35_convpf_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35_CONVPF);
 }
 
+bool ggml_q35moe_convpf_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_CONVPF);
+}
+
+bool ggml_q35moe_convpfrs_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_CONVPFRS);
+}
+
 ggml_tensor * ggml_qwen35_try_convpf(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * past, ggml_tensor * weight) {
-    if (!ggml_qwen35_convpf_enabled() || !layout(cur, past, weight)) {
+    // each graph checks its own switch before it asks for the op
+    if ((!ggml_qwen35_convpf_enabled() && !ggml_q35moe_convpf_enabled()) || !layout(cur, past, weight)) {
         return nullptr;
     }
     ggml_tensor * args[] = { cur, past, weight };

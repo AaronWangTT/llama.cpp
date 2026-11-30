@@ -44,6 +44,8 @@ extern "C" {
     X(QWEN35MOE_PREPN,       "qwen35moe.prepn",       true,  "",                    "",                             "prep op for 2 to 5 tokens with snapshots") \
     X(QWEN35MOE_GDNN,        "qwen35moe.gdnn",        true,  "",                    "",                             "delta net op for 2 to 5 tokens with snapshots") \
     X(QWEN35MOE_POSTN,       "qwen35moe.postn",       true,  "",                    "",                             "gated norm op for 2 to 5 tokens") \
+    X(QWEN35MOE_CONVPF,      "qwen35moe.convpf",      true,  "",                    "",                             "prefill conv without the concat tensor") \
+    X(QWEN35MOE_CONVPFRS,    "qwen35moe.convpfrs",    true,  "qwen35moe.convpf",    "",                             "prefill conv also with rollback snapshots") \
     X(QWEN35MOE_FFN1,        "qwen35moe.ffn1",        true,  "",                    "",                             "one-token MoE feed-forward in one op") \
     X(QWEN35MOE_FFNM,        "qwen35moe.ffnm",        true,  "",                    "",                             "MoE feed-forward of 2 to 4 tokens in one op") \
     X(QWEN35MOE_EXPONCE,     "qwen35moe.exponce",     true,  "qwen35moe.ffnm",      "",                             "inside ffnm: the rows of an expert are read once per batch") \
@@ -54,6 +56,10 @@ extern "C" {
     X(QWEN35MOE_FAGQA_BURST, "qwen35moe.fagqa_burst", true,  "qwen35moe.fagqa",     "",                             "inside fagqa: with F16 K/V the list entries and the mask of the next K/V tile load during the current one, and the loads of a tile go out in fewer bursts") \
     X(QWEN35MOE_FAGQA4,      "qwen35moe.fagqa4",      true,  "",                    "",                             "attention of 2 to 4 tokens, D256, 8 query heads per KV head") \
     X(QWEN35MOE_FAGQA4_BURST, "qwen35moe.fagqa4_burst", true, "qwen35moe.fagqa4",   "",                             "inside fagqa4: 3 and 4 tokens with Q8_0 K/V and 16384 or more rows load 2 parts of the K row per burst, a K/V tile waits 2 times for K instead of 4") \
+    X(QWEN35MOE_PFATTN,      "qwen35moe.pfattn",      true,  "",                    "",                             "prefill attention, D256, 8 query heads per KV head") \
+    X(QWEN35MOE_EXPTAIL,     "qwen35moe.exptail",     true,  "",                    "",                             "expert products on MMQ, 16 to 64 columns per tile") \
+    X(QWEN35MOE_QSHARE,      "qwen35moe.qshare",      true,  "",                    "",                             "MMQ products of one input share one Q8_1 copy") \
+    X(QWEN35MOE_PFMMN,       "qwen35moe.pfmmn",       true,  "",                    "",                             "F32 router/beta/alpha products of 128 to 2048 tokens") \
     X(HOST_LAZY_CLONE,       "host.lazy_clone",       true,  "",                    "",                             "server: a draft verification clones the sampler only when it can restore the checkpoint") \
     X(HOST_MASK_ROWS,        "host.mask_rows",        true,  "",                    "",                             "KV cache: K/V row lists write full words of 64 cells as runs; the causal KQ mask over the rows of one sequence per slice only compares positions") \
     X(HOST_MASK_SEQPOS,      "host.mask_seqpos",      true,  "host.mask_rows",      "",                             "KV cache: that mask is written as two runs per row and the few cells at or after the first query position are found through the position index of the sequence") \

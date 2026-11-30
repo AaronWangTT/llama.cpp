@@ -2176,9 +2176,10 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     }
 
 #if defined(GGML_USE_HIP)
-    // qwen35.pfattn: prefill kernel for head size 256 with 4 query heads per KV head on gfx1103 (qwen35-pfattn.cuh), same results.
-    if constexpr (DKQ == 256 && DV == 256 && ncols1 == 16 && ncols2 == 4 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
-        constexpr ggml_kperf pf_switch = GGML_KPERF_QWEN35_PFATTN;
+    // Prefill kernel for head size 256 on gfx1103 (qwen35-pfattn.cuh), same results.
+    // qwen35.pfattn: 4 query heads per KV head. qwen35moe.pfattn: 8 query heads per KV head.
+    if constexpr (DKQ == 256 && DV == 256 && ((ncols1 == 16 && ncols2 == 4) || (ncols1 == 8 && ncols2 == 8)) && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+        constexpr ggml_kperf pf_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN;
         if (ggml_kperf_on(pf_switch) && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && logit_softcap == 0.0f && !use_sparse &&
                 KQV->src[3] != nullptr && KQV->src[4] == nullptr) {
             const fattn_kernel_t pf_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2>;

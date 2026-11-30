@@ -82,6 +82,7 @@
 #include "ggml-cuda/qwen35-decode.cuh"
 #include "ggml-cuda/q35moe-ffn.cuh"
 #include "ggml-cuda/q35moe-ffnm.cuh"
+#include "ggml-cuda/q35moe-pfmmn.cuh"
 #endif
 #include "ggml.h"
 #include "ggml-kperf.h"
@@ -1030,6 +1031,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
 #endif
     }
+#ifdef GGML_USE_HIP
+    if (qshare.n_kept > 0) {
+        GGML_LOG_INFO("%s: qwen35moe.qshare: %llu products quantized their input, %llu took the Q8_1 input of the product before\n",
+            __func__, (unsigned long long) qshare.n_kept, (unsigned long long) qshare.n_taken);
+    }
+    for (const ggml_cuda_qshare::buffer & b : { qshare.q8, qshare.ids_src1, qshare.ids_dst, qshare.tile_spec }) {
+        if (b.ptr != nullptr) {
+            CUDA_CHECK(cudaFree(b.ptr));
+        }
+    }
+#endif
 }
 
 
@@ -2569,6 +2581,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if (q35moe_pfmmn_supported(ctx.device, src0, src1, dst)) {
+        q35moe_pfmmn_launch(ctx, src0, src1, dst);
+        return;
+    }
+#endif
 
     if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
@@ -5423,8 +5442,57 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     return 0;
 }
 
+#ifdef GGML_USE_HIP
+// qwen35moe.qshare: start and end of a graph run, nothing is kept across it
+static void ggml_cuda_qshare_reset(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const bool captured) {
+    ggml_cuda_qshare & qs = ctx.qshare;
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_QSHARE) && qs.n_kept_graph > 0) {
+        GGML_LOG_INFO("%s: qwen35moe.qshare: graph of %d nodes, %d products quantized their input, %d took the Q8_1 input of the product before\n",
+            __func__, cgraph->n_nodes, qs.n_kept_graph, qs.n_taken_graph);
+    }
+    qs.node          = nullptr;
+    qs.captured      = captured;
+    qs.valid         = false;
+    qs.n_kept_graph  = 0;
+    qs.n_taken_graph = 0;
+}
+
+// qwen35moe.qshare: the nodes first..last were computed. Drops the kept Q8_1 input if one of them may have written into the
+// memory of the kept src1 or ids. A product that is a node of its own writes its output only. Any other op may also write into
+// a source (a copy or an in-place op through its view, a fused or custom op into a state tensor), so its sources count as well.
+// A new product path that writes into one of its sources needs a change here, else the next product takes a stale copy.
+static void ggml_cuda_qshare_written(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int first, const int last) {
+    ggml_cuda_qshare & qs = ctx.qshare;
+    qs.node = nullptr;
+    if (!qs.valid) {
+        return;
+    }
+    const auto touches = [&qs](const ggml_tensor * t) {
+        if (t == nullptr || t->data == nullptr) {
+            return false;
+        }
+        const char * lo = (const char *) t->data;
+        const char * hi = lo + ggml_nbytes(t);
+        return (lo < qs.src1_hi && qs.src1_lo < hi) || (qs.ids != nullptr && lo < qs.ids_hi && qs.ids_lo < hi);
+    };
+    for (int i = first; i <= last && qs.valid; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        const bool output_only = first == last && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->view_src == nullptr;
+        bool hit = touches(node);
+        for (int j = 0; j < GGML_MAX_SRC && !hit && !output_only; ++j) {
+            hit = touches(node->src[j]);
+        }
+        qs.valid = !hit;
+    }
+}
+#endif
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+
+#ifdef GGML_USE_HIP
+    ggml_cuda_qshare_reset(*cuda_ctx, cgraph, use_cuda_graph);
+#endif
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -5582,6 +5650,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+#ifdef GGML_USE_HIP
+                    ggml_cuda_qshare_written(*cuda_ctx, cgraph, i, i + nodes_to_skip);
+#endif
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -5608,11 +5679,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+#ifdef GGML_USE_HIP
+                // qwen35moe.qshare: only the product that is this node may keep or take a Q8_1 input
+                cuda_ctx->qshare.node = node;
+#endif
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+#ifdef GGML_USE_HIP
+                ggml_cuda_qshare_written(*cuda_ctx, cgraph, i, i);
+#endif
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -5650,6 +5728,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
     }
+
+#ifdef GGML_USE_HIP
+    ggml_cuda_qshare_reset(*cuda_ctx, cgraph, false);
+#endif
 }
 
 #ifdef USE_CUDA_GRAPH
