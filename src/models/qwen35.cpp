@@ -581,7 +581,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
 #ifdef GGML_HIP_GFX1103_FAST
     // many tokens of one sequence: one op reads the conv state and qkv_mixed, there is no concat tensor
-    if (!prep && ggml_qwen35_convpf_enabled() && n_seqs == 1 && n_seq_tokens >= ggml_qwen35_convpf_min_n_tokens && cparams.n_rs_seq == 0 &&
+    // (qwen35.convpf_small: also 3 to 31 tokens, the prompt end and the grammar-forced batches)
+    const int64_t convpf_min = ggml_qwen35_convpf_small_enabled() ? ggml_qwen35_convpf_small_min_n_tokens : ggml_qwen35_convpf_min_n_tokens;
+    if (!prep && ggml_qwen35_convpf_enabled() && n_seqs == 1 && n_seq_tokens >= convpf_min && cparams.n_rs_seq == 0 &&
             conv_kernel_size == ggml_qwen35_convpf_n_conv && qkv_mixed->ne[0] == conv_channels) {
         // a layer that is not on that device keeps the stock ops
         if (const auto dev_pf = qwen35_rocm_dev(cparams, model, loras); dev_pf && model.dev_layer(il) == dev_pf) {
@@ -594,8 +596,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
                 conv_states = ggml_reshape_2d(ctx0, conv_states, conv_kernel_size - 1, conv_channels);
 
-                // qwen35.convl2: the op also runs the L2 norms of q and k
-                ggml_tensor * conv_l2 = head_k_dim == ggml_qwen35_head_dim ?
+                // qwen35.convl2: the op also runs the L2 norms of q and k (from 32 tokens, the batches it was tested on)
+                ggml_tensor * conv_l2 = head_k_dim == ggml_qwen35_head_dim && n_seq_tokens >= ggml_qwen35_convpf_min_n_tokens ?
                     ggml_qwen35_try_convpf_l2(ctx0, qkv_mixed, conv_states, conv_kernel, 2*head_k_dim*num_k_heads, eps_norm/(float) head_k_dim,
                             1.0f/sqrtf((float) head_k_dim), ggml_qwen35_convl2_model_qwen35) : nullptr;
                 conv_output_silu = conv_l2 ? conv_l2 : ggml_qwen35_try_convpf(ctx0, qkv_mixed, conv_states, conv_kernel);

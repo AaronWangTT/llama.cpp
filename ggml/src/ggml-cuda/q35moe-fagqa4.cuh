@@ -16,17 +16,16 @@ static __device__ __forceinline__ int q35moe_fagqa4_rec(const int r) {
 }
 
 // Warps of a block: the kernel that this one replaces has nwarps_ref warps, and here one warp takes G groups of 16 Q columns.
-template<int ncols1, int G>
+template<int ncols, int G>
 static constexpr __device__ int q35moe_fagqa4_nwarps() {
-    return ggml_cuda_fattn_mma_get_nthreads(256, 256, ncols1*8) / ggml_cuda_get_physical_warp_size() / G;
+    return ggml_cuda_fattn_mma_get_nthreads(256, 256, ncols) / ggml_cuda_get_physical_warp_size() / G;
 }
 
 // half2 of the shared tile. At the end it has the result of all warps in the layout of flash_attn_ext_f16, which can need more.
-template<int ncols1, int G, int SA, int SQ>
+template<int ncols, int G, int SA, int SQ>
 static constexpr __device__ int q35moe_fagqa4_tile_ne() {
-    const int ncols      = ncols1*8;
     const int nwarps_ref = ggml_cuda_fattn_mma_get_nthreads(256, 256, ncols) / ggml_cuda_get_physical_warp_size();
-    const int ne_loop    = q35moe_fagqa4_nwarps<ncols1, G>()*(256/4)*SA + ncols*SQ;
+    const int ne_loop    = q35moe_fagqa4_nwarps<ncols, G>()*(256/4)*SA + ncols*SQ;
     const int ne_combine = nwarps_ref*16*(ggml_cuda_fattn_mma_get_nbatch_combine(256, 256, ncols) + 4);
     return ne_loop > ne_combine ? ne_loop : ne_combine;
 }
@@ -66,16 +65,16 @@ static __device__ __forceinline__ void q35moe_fagqa4_q8_store_A(
     }
 }
 
-// The K/V row tiles kb0_start to kb0_stop of one KV head for ncols1 query tokens of one sequence and the 8 query heads of the KV head (ne01 tokens are there).
-// It takes the place of flash_attn_ext_f16_process_tile<256, 256, ncols1, 8> with K/V rows from a list: for each Q column the WMMA and float operations
+// The K/V row tiles kb0_start to kb0_stop of one KV head for ncols1 query tokens of one sequence and the ncols2 query heads of the KV head (ne01 tokens are there).
+// It takes the place of flash_attn_ext_f16_process_tile<256, 256, ncols1, ncols2> with K/V rows from a list: for each Q column the WMMA and float operations
 // and their order are the same, so each value of the result has the same bits. That kernel has nwarps_ref warps: a warp there has 16 Q columns
-// (2 tokens) and 16 of the K/V rows of a tile, and np warps have the same columns. Here a warp has the same 16 K/V rows and G groups of 16 columns.
+// (16/ncols2 tokens) and 16 of the K/V rows of a tile, and np warps have the same columns. Here a warp has the same 16 K/V rows and G groups of 16 columns.
 // The loads and the use of shared memory are the ones of q35moe_fagqa_wmma_tile: a warp sends the loads of NB WMMA steps of K before it waits,
 // K goes to the WMMA registers, Q is in shared memory, the values of V go to shared memory as A tiles of the VKQ steps, half of a row at a time.
-// The warps of a block need no barrier in the loop over the K/V rows. With G == 2 a K/V row is loaded once for all 4 tokens.
+// The warps of a block need no barrier in the loop over the K/V rows. With G == 2 a K/V row is loaded once for all tokens.
 // Q8 == K and V are Q8_0 rows, stride_K and stride_V are still in units of 4 bytes. Each thread makes the halves of dequantize_block_q8_0_f16 in registers.
 // The caller gives a tile of q35moe_fagqa4_tile_ne() half2.
-template<int ncols1, int G, int NB, int SA, int SQ, bool needs_fixup, bool is_fixup, bool Q8>
+template<int ncols1, int ncols2, int G, int NB, int SA, int SQ, bool needs_fixup, bool is_fixup, bool Q8>
 static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
         const float2  * const __restrict__ Q_f2,
         const half2   * const __restrict__ K_h2,
@@ -97,7 +96,6 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
         const int kb0_stop) {
     constexpr int DKQ    = 256;
     constexpr int DV     = 256;
-    constexpr int ncols2 = 8;
     constexpr int ncols  = ncols1*ncols2;
     using     T_A_KQ     = typename mma_tile_sizes<DKQ, ncols>::T_A_KQ;
     using     T_B_KQ     = typename mma_tile_sizes<DKQ, ncols>::T_B_KQ;
@@ -110,7 +108,7 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
     constexpr int cols_per_warp  = T_B_KQ::I;
     constexpr int nwarps_ref     = ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols) / warp_size;
     constexpr int np             = nwarps_ref * cols_per_warp/ncols; // Number of parallel warps per Q column in the kernel that this one replaces.
-    constexpr int nwarps         = q35moe_fagqa4_nwarps<ncols1, G>();
+    constexpr int nwarps         = q35moe_fagqa4_nwarps<ncols, G>();
     constexpr int nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols);
     constexpr int nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols);
     constexpr int nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols);
@@ -121,7 +119,7 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
     constexpr int ne_tile_A     = nwarps*(DV/4)*S;               // A tiles of all warps: one record for each half2 of half a V row
     constexpr int tile_stride   = nbatch_combine + 4;
 
-    // The config of flash_attn_ext_f16<256, 256, ncols1, 8> that this code is made for.
+    // The config of flash_attn_ext_f16<256, 256, ncols1, ncols2> that this code is made for.
     static_assert(warp_size == 32 && cols_per_warp == 16 && ncols % cols_per_warp == 0 && (ncols/cols_per_warp) % G == 0, "other split of the Q columns");
     static_assert(np >= 2 && np*T_A_KQ::I == nbatch_fa && nwarps*G == nwarps_ref, "other split of the KV rows");
     static_assert(nbatch_K2 == DKQ/2 && nbatch_V2 == DV/2, "other tile sizes");
@@ -580,7 +578,7 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
 }
 
 // The K/V row tiles kb0_start to kb0_stop of the KV head that has the tile kbc.
-template<int ncols1, int G, int NB, int SA, int SQ, bool needs_fixup, bool is_fixup, bool Q8>
+template<int ncols1, int ncols2, int G, int NB, int SA, int SQ, bool needs_fixup, bool is_fixup, bool Q8>
 static __device__ __forceinline__ void q35moe_fagqa4_wmma_part(
         const char * const __restrict__ Q,
         const char * const __restrict__ K,
@@ -599,7 +597,7 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_part(
         const int32_t ne33, const int32_t nb31, const int64_t nb33,
         const int kbc, const int kb0_start, const int kb0_stop) {
     constexpr int DV        = 256;
-    constexpr int nbatch_fa = ggml_cuda_fattn_mma_get_nbatch_fa(256, DV, ncols1*8);
+    constexpr int nbatch_fa = ggml_cuda_fattn_mma_get_nbatch_fa(256, DV, ncols1*ncols2);
 
     const int gqa_ratio = ne02 / ne12;
     const int iter_k    = ne11 / nbatch_fa;
@@ -615,20 +613,20 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_part(
     const int32_t * rows   = KV_rows + int64_t(sequence)*ne11;
     float2        * dstk   = ((float2 *) dst) + (sequence*ne01*ne02 + zt_Q) * (DV/2);
 
-    q35moe_fagqa4_wmma_tile<ncols1, G, NB, SA, SQ, needs_fixup, is_fixup, Q8>
+    q35moe_fagqa4_wmma_tile<ncols1, ncols2, G, NB, SA, SQ, needs_fixup, is_fixup, Q8>
         (Q_f2, K_h2, V_h2, mask_h, rows, dstk, dst_meta, tile, scale, ne01, ne02,
          nb01 / sizeof(float2), nb02 / sizeof(float2), nb11 / sizeof(half2), nb21 / sizeof(half2), nb31 / sizeof(half),
          kb0_start, min(kb0_stop, KV_max[sequence] / nbatch_fa));
 }
 #endif // defined(AMD_WMMA_256B_AVAILABLE)
 
-// Attention over a list of K/V rows for 2 to ncols1 query tokens of each sequence (ncols1 is 2 or 4), 8 query heads per KV head, head size 256,
+// Attention over a list of K/V rows for up to ncols1 query tokens of each sequence, ncols2 query heads per KV head (ncols1*ncols2 is 16 or 32), head size 256,
 // one mask row per token for all heads. K and V are F16 or Q8_0 rows (Q8).
-// It takes the place of flash_attn_ext_f16<256, 256, ncols1, 8, false, false, false> with the Stream-K plan of launch_fattn: same grid, same KV rows per block,
+// It takes the place of flash_attn_ext_f16<256, 256, ncols1, ncols2, false, false, false> with the Stream-K plan of launch_fattn: same grid, same KV rows per block,
 // same blocks that start or end a KV head. The result has the same bits after the fixup kernel of that plan, see q35moe_fagqa4_wmma_tile.
 // G, NB, SA and SQ do not change the result: Q column groups per warp, WMMA steps of K per burst of loads, strides of the shared tile.
-template<int ncols1, int G, int NB, int SA, int SQ, bool Q8>
-__launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(256, 256, ncols1*8) / G, 1)
+template<int ncols1, int ncols2, int G, int NB, int SA, int SQ, bool Q8>
+__launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(256, 256, ncols1*ncols2) / G, 1)
 static __global__ void q35moe_fagqa4_wmma(
         const char * Q_ptr,
         const char * K_ptr,
@@ -646,9 +644,9 @@ static __global__ void q35moe_fagqa4_wmma(
         const int32_t ne33, const int32_t nb31, const int64_t nb33) {
 #if defined(FLASH_ATTN_AVAILABLE) && defined(AMD_WMMA_256B_AVAILABLE)
     constexpr int DV        = 256;
-    constexpr int nbatch_fa = ggml_cuda_fattn_mma_get_nbatch_fa(256, DV, ncols1*8);
+    constexpr int nbatch_fa = ggml_cuda_fattn_mma_get_nbatch_fa(256, DV, ncols1*ncols2);
 
-    __shared__ half2 tile[q35moe_fagqa4_tile_ne<ncols1, G, SA, SQ>()];
+    __shared__ half2 tile[q35moe_fagqa4_tile_ne<ncols1*ncols2, G, SA, SQ>()];
 
     const int iter_k = ne11 / nbatch_fa;
 
@@ -664,11 +662,11 @@ static __global__ void q35moe_fagqa4_wmma(
         // This block finishes a KV head, that part goes to dst.
         if (kb0_start == 0) {
             // The block has the whole KV head.
-            q35moe_fagqa4_wmma_part<ncols1, G, NB, SA, SQ, false, false, Q8>
+            q35moe_fagqa4_wmma_part<ncols1, ncols2, G, NB, SA, SQ, false, false, Q8>
                 (Q_ptr, K_ptr, V_ptr, mask_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, tile, scale,
                  ne01, ne02, nb01, nb02, nb03, ne11, ne12, nb11, nb12, nb21, nb22, ne33, nb31, nb33, kbc, kb0_start, kb0_stop);
         } else {
-            q35moe_fagqa4_wmma_part<ncols1, G, NB, SA, SQ, true, false, Q8>
+            q35moe_fagqa4_wmma_part<ncols1, ncols2, G, NB, SA, SQ, true, false, Q8>
                 (Q_ptr, K_ptr, V_ptr, mask_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, tile, scale,
                  ne01, ne02, nb01, nb02, nb03, ne11, ne12, nb11, nb12, nb21, nb22, ne33, nb31, nb33, kbc, kb0_start, kb0_stop);
         }
@@ -684,7 +682,7 @@ static __global__ void q35moe_fagqa4_wmma(
         return;
     }
 
-    q35moe_fagqa4_wmma_part<ncols1, G, NB, SA, SQ, false, true, Q8>
+    q35moe_fagqa4_wmma_part<ncols1, ncols2, G, NB, SA, SQ, false, true, Q8>
         (Q_ptr, K_ptr, V_ptr, mask_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, tile, scale,
          ne01, ne02, nb01, nb02, nb03, ne11, ne12, nb11, nb12, nb21, nb22, ne33, nb31, nb33, kbc, kb0_start, kb0_stop);
 #else
@@ -704,13 +702,14 @@ typedef void (* q35moe_fagqa4_kernel_t)(
         const int32_t, const int32_t, const int32_t, const int32_t, const int32_t, const int32_t,
         const int32_t, const int32_t, const int64_t);
 
-// The plan of launch_fattn and the launches for flash_attn_ext_f16<256, 256, ncols1, 8, false, false, false>, with q35moe_fagqa4_wmma in its place.
-template<int ncols1>
-static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool q8) {
+// The plan of launch_fattn and the launches for flash_attn_ext_f16<256, 256, ncols1, ncols2, false, false, false>, with q35moe_fagqa4_wmma in its place.
+// name: the kperf entry, for the log. Q8_0 K/V only with ncols2 8.
+template<int ncols1, int ncols2>
+static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool q8, const char * name) {
     constexpr int DKQ    = 256;
     constexpr int DV     = 256;
-    constexpr int ncols2 = 8;
     constexpr int ncols  = ncols1*ncols2;
+    static_assert(ncols == 16 || ncols == 32, "no layout for this tile");
 
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -730,21 +729,28 @@ static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_cont
     const int nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
     const int nwarps_ref     = nthreads / warp_size;
 
-    // The layout of the kernel (G, NB, SA, SQ of q35moe_fagqa4_wmma), the fastest one of those tried at a list of 102400 rows.
-    // 2 tokens: no padding. With it a block has more shared memory than a block of the kernel that this one replaces, and the kernel is slower than that one.
-    // 3 and 4 tokens: one warp has both groups of Q columns, padding.
-    constexpr int G  = ncols1 == 2 ? 1 : 2;
+    // The layout of the kernel (G, NB, SA, SQ of q35moe_fagqa4_wmma), the fastest one of those tried at a list of 102400 rows (qwen35moe).
+    // 16 columns: no padding. With it a block has more shared memory than a block of the kernel that this one replaces, and the kernel is slower than that one.
+    // 32 columns: one warp has both groups of Q columns, padding.
+    constexpr int G  = ncols == 16 ? 1 : 2;
     constexpr int NB = 4;
-    constexpr int SA = ncols1 == 2 ? 16 : 20;
-    constexpr int SQ = ncols1 == 2 ? 128 : 132;
-    q35moe_fagqa4_kernel_t kernel = q8 ? q35moe_fagqa4_wmma<ncols1, G, NB, SA, SQ, true> : q35moe_fagqa4_wmma<ncols1, G, NB, SA, SQ, false>;
+    constexpr int SA = ncols == 16 ? 16 : 20;
+    constexpr int SQ = ncols == 16 ? 128 : 132;
+    q35moe_fagqa4_kernel_t kernel = q35moe_fagqa4_wmma<ncols1, ncols2, G, NB, SA, SQ, false>;
+    if constexpr (ncols2 == 8) {
+        if (q8) {
+            kernel = q35moe_fagqa4_wmma<ncols1, ncols2, G, NB, SA, SQ, true>;
+        }
+    } else {
+        GGML_ASSERT(!q8);
+    }
     const int nwarps = nwarps_ref / G;
 
     // qwen35moe.fagqa4_burst: 3 and 4 tokens with Q8_0 K and V, one burst of loads has 2 parts of the K row (NB 8), so a K/V tile waits 2 times for K instead of 4.
     // F16 K and V, and lists of fewer than 16384 rows, stay at NB 4: there the larger burst is slower.
-    if constexpr (ncols1 == 4) {
+    if constexpr (ncols1 == 4 && ncols2 == 8) {
         if (q8 && rows->ne[0] >= 16384 && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FAGQA4_BURST)) {
-            kernel = q35moe_fagqa4_wmma<ncols1, G, 2*NB, SA, SQ, true>;
+            kernel = q35moe_fagqa4_wmma<ncols1, ncols2, G, 2*NB, SA, SQ, true>;
             if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FAGQA4_BURST)) {
                 GGML_LOG_INFO("Q35MOE_FAGQA4_BURST_HIT kv=%lld tokens=%lld sequences=%lld\n", (long long) rows->ne[0], (long long) Q->ne[1], (long long) Q->ne[3]);
             }
@@ -785,8 +791,8 @@ static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_cont
     static bool logged_use = false;
     if (!logged_use) {
         logged_use = true;
-        GGML_LOG_INFO("%s: qwen35moe.fagqa4 is used, K and V %s, kv = %lld, tokens = %lld, sequences = %lld, blocks = %d\n",
-            __func__, ggml_type_name(K->type), (long long) n_kv, (long long) Q->ne[1], (long long) Q->ne[3], nblocks);
+        GGML_LOG_INFO("%s: %s is used, K and V %s, kv = %lld, tokens = %lld, sequences = %lld, blocks = %d\n",
+            __func__, name, ggml_type_name(K->type), (long long) n_kv, (long long) Q->ne[1], (long long) Q->ne[3], nblocks);
     }
 
     ggml_cuda_pool & pool = ctx.pool();
@@ -926,9 +932,9 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4(ggml_backend_cuda_context & c
     }
 
     if (ncols1 == 2) {
-        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<2>(ctx, dst, q8);
+        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<2, ncols2>(ctx, dst, q8, "qwen35moe.fagqa4");
     } else {
-        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<4>(ctx, dst, q8);
+        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<4, ncols2>(ctx, dst, q8, "qwen35moe.fagqa4");
     }
 
     return true;

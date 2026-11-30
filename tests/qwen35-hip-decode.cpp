@@ -7,6 +7,7 @@
 //   2 to 5 tokens (the ops for a few tokens) against the stock graph that writes the snapshots, also when the state row is one of the rows that the batch writes.
 //   qwen35moe.mvsharen, ban: the Q8_0 and F32 products of 2 to 5 tokens with one input against one stock MUL_MAT per matrix.
 //   qwen35moe.convpf: the store of the conv state for many tokens, one copy per slot against the stock SET_ROWS store.
+//   qwen35.convpf_small: the conv op of qwen35.convpf for 3 to 33 tokens against the stock CONCAT, SSM_CONV and SILU.
 //   qwen35moe.gdnpf, qwen35.gdnpf: the delta net of a prompt batch, the node with the mark of the qwen35moe or qwen35 graph against the node without it,
 //   and the one-slot stores of such a batch against slot 0 of the stores with rollback slots, also with q and k as views of the conv output.
 //   The mark of a model whose entry is off must not act; with GGML_KPERF_TRACE on for gdnpf or gdnpf_order the fixture counts the launches.
@@ -707,6 +708,61 @@ static long run_store_keep(ggml_backend_t be) {
         std::printf("conv state store, %d tokens, cell %d: %ld/%zu differ, the stock store changed %ld values\n", N_T, cell, diff, r_data.size(), changed);
         check(changed > (long) D_R*(N_SLOTS - 1), "the stock store must write all slots");
         n_diff += diff;
+    }
+    return n_diff;
+}
+
+// The conv op (ggml_qwen35_try_convpf) against the stock graph of qwen35: CONCAT of the conv state and the transposed input, SSM_CONV, SILU.
+// 3 to 33 tokens, the input contiguous and a view of a wider tensor (a row stride); returns the number of values that differ
+static long run_convpf_small(ggml_backend_t be) {
+    const size_t fs = sizeof(float);
+    std::mt19937 rng(3072);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> w_data((size_t) N_CONV*C), past_data((size_t) (N_CONV - 1)*C);
+    for (auto & val : w_data)    { val = 0.5f*nd(rng); }
+    for (auto & val : past_data) { val = nd(rng); }
+
+    long n_diff = 0;
+    for (const int n_t : { 3, 4, 5, 6, 8, 9, 12, 16, 31, 32, 33 }) {
+        for (const int64_t pad : { 0, 256 }) {
+            std::vector<float> x_data((size_t) (C + pad)*n_t);
+            for (auto & val : x_data) { val = nd(rng); }
+            std::vector<float> res[2];
+            for (int fused = 0; fused < 2; ++fused) {
+                ggml_context * c  = ggml_init({32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+                ggml_cgraph *  gf = ggml_new_graph(c);
+                ggml_tensor * xin  = ggml_new_tensor_2d(c, GGML_TYPE_F32, C + pad, n_t); ggml_set_input(xin);
+                ggml_tensor * past = ggml_new_tensor_2d(c, GGML_TYPE_F32, N_CONV - 1, C); ggml_set_input(past);
+                ggml_tensor * w    = ggml_new_tensor_2d(c, GGML_TYPE_F32, N_CONV, C); ggml_set_input(w);
+                ggml_tensor * x    = ggml_view_2d(c, xin, C, n_t, xin->nb[1], 0);
+                ggml_tensor * out  = nullptr;
+                if (fused) {
+                    out = ggml_qwen35_try_convpf(c, x, past, w);
+                    check(out != nullptr, "convpf op");
+                } else {
+                    ggml_tensor * conv_x = ggml_concat(c, ggml_reshape_3d(c, past, N_CONV - 1, C, 1), ggml_transpose(c, x), 0);
+                    out = ggml_silu(c, ggml_ssm_conv(c, conv_x, w));
+                }
+                ggml_set_output(out);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+                check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
+                ggml_backend_tensor_set(xin,  x_data.data(),    0, x_data.size()*fs);
+                ggml_backend_tensor_set(past, past_data.data(), 0, past_data.size()*fs);
+                ggml_backend_tensor_set(w,    w_data.data(),    0, w_data.size()*fs);
+                check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
+                res[fused].resize((size_t) C*n_t);
+                ggml_backend_tensor_get(out, res[fused].data(), 0, res[fused].size()*fs);
+                ggml_gallocr_free(ga);
+                ggml_free(c);
+            }
+            long diff = 0;
+            for (size_t i = 0; i < res[0].size(); ++i) {
+                diff += std::memcmp(&res[0][i], &res[1][i], fs) != 0;
+            }
+            std::printf("conv op, %2d tokens, row stride %lld: %ld/%zu differ\n", n_t, (long long) (C + pad), diff, res[0].size());
+            n_diff += diff;
+        }
     }
     return n_diff;
 }
@@ -1503,10 +1559,12 @@ int main(int argc, char ** argv) {
         ggml_q35moe_post1_enabled();
     const bool run_pf    = ggml_q35moe_gdnpf_enabled() || ggml_qwen35_gdnpf_enabled();
     const bool run_l2    = ggml_qwen35_convl2_enabled() || ggml_q35moe_convl2_enabled();
-    check(run_qwen35 || run_moe || run_pf || run_l2 || ggml_q35moe_mvsharen_enabled() || ggml_q35moe_ban_enabled() || ggml_q35moe_gdn_replay_enabled(),
+    check(run_qwen35 || run_moe || run_pf || run_l2 || ggml_qwen35_convpf_small_enabled() || ggml_q35moe_mvsharen_enabled() || ggml_q35moe_ban_enabled() ||
+            ggml_q35moe_gdn_replay_enabled(),
             "the qwen35 or qwen35moe entries are off (GGML_KPERF_OFF)");
     const bool run_keep  = run_moe && ggml_q35moe_prepn_enabled() && ggml_q35moe_gdnn_enabled() && ggml_q35moe_postn_enabled();
     const bool run_store = ggml_q35moe_convpf_enabled();
+    const bool run_convs = ggml_qwen35_convpf_small_enabled();
     const bool run_rpl   = ggml_q35moe_gdnn_enabled() && ggml_q35moe_gdn_replay_enabled();
     ggml_backend_load_all_from_path(argv[1]);
     ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
@@ -1532,6 +1590,9 @@ int main(int argc, char ** argv) {
     if (run_store) {
         n_diff += run_store_keep(hip);
     }
+    if (run_convs) {
+        n_diff += run_convpf_small(hip);
+    }
     if (run_pf) {
         n_diff += run_gdnpf(hip, cpu, worst_cpu, ggml_gdnpf_model_qwen35moe);
         n_diff += run_gdnpf(hip, cpu, worst_cpu, ggml_gdnpf_model_qwen35);
@@ -1547,9 +1608,9 @@ int main(int argc, char ** argv) {
     }
     check(n_diff == 0, "a fused op is not bit-exact");
     check(worst_cpu < 1e-3, "cpu reference error above 1e-3");
-    std::printf("PASS bit-exact%s%s%s%s%s%s%s%s, worst cpu reference error %.2e\n", run_qwen35 ? " qwen35" : "", run_moe ? " qwen35moe" : "",
-            run_keep ? " qwen35moe-snapshots" : "", run_prod ? " products-few" : "", run_store ? " conv-store" : "", run_pf ? " delta-net-prompt" : "",
-            run_l2 ? " conv-l2-norm" : "", run_rpl ? " delta-net-replay" : "", worst_cpu);
+    std::printf("PASS bit-exact%s%s%s%s%s%s%s%s%s, worst cpu reference error %.2e\n", run_qwen35 ? " qwen35" : "", run_moe ? " qwen35moe" : "",
+            run_keep ? " qwen35moe-snapshots" : "", run_prod ? " products-few" : "", run_store ? " conv-store" : "", run_convs ? " conv-small" : "",
+            run_pf ? " delta-net-prompt" : "", run_l2 ? " conv-l2-norm" : "", run_rpl ? " delta-net-replay" : "", worst_cpu);
     ggml_backend_free(hip);
     ggml_backend_free(cpu);
     return 0;

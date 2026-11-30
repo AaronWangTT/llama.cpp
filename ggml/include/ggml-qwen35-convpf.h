@@ -6,6 +6,8 @@
 // out[c, t] = silu(sum_j x[t + j, c]*weight[j, c]), x = past followed by cur along the tokens. It replaces TRANSPOSE, CONCAT, SSM_CONV and SILU.
 extern "C" {
 GGML_API bool ggml_qwen35_convpf_enabled();
+// qwen35.convpf_small: the qwen35 graph also takes the op for 3 to 31 tokens
+GGML_API bool ggml_qwen35_convpf_small_enabled();
 // qwen35moe.convpf: the same op in the qwen35moe graph
 GGML_API bool ggml_q35moe_convpf_enabled();
 // qwen35moe.convpfrs: qwen35moe.convpf also acts in a context that keeps rollback snapshots (n_rs_seq > 0)
@@ -24,6 +26,8 @@ GGML_API ggml_tensor * ggml_qwen35_try_convpf_l2(ggml_context * ctx, ggml_tensor
 
 constexpr int ggml_qwen35_convpf_n_conv       = 4;
 constexpr int ggml_qwen35_convpf_min_n_tokens = 32;
+// the op itself takes from n_conv - 1 tokens: then the new conv state is the last tokens of cur
+constexpr int ggml_qwen35_convpf_small_min_n_tokens = ggml_qwen35_convpf_n_conv - 1;
 // op_params slots after ggml_custom_op_params
 constexpr int     ggml_qwen35_convpf_slot_n_norm   = 8;
 constexpr int     ggml_qwen35_convpf_slot_model    = 9;

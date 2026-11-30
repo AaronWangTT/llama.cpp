@@ -34,10 +34,12 @@ extern "C" {
     X(QWEN35_GDN1,           "qwen35.gdn1",           true,  "",                    "",                             "one-token delta net in one op") \
     X(QWEN35_POST1,          "qwen35.post1",          true,  "",                    "",                             "one-token gated norm in one op") \
     X(QWEN35_CONVPF,         "qwen35.convpf",         true,  "",                    "",                             "prefill conv without the concat tensor") \
+    X(QWEN35_CONVPF_SMALL,   "qwen35.convpf_small",   true,  "qwen35.convpf",       "",                             "the same conv op for 3 to 31 tokens of one sequence (from 32 tokens qwen35.convpf), no concat tensor") \
     X(QWEN35_GDNPF,          "qwen35.gdnpf",          true,  "",                    "",                             "delta net prompt kernel (the kernel of qwen35moe.gdnpf)") \
     X(QWEN35_GDNPF_ORDER,    "qwen35.gdnpf_order",    true,  "qwen35.gdnpf",        "",                             "inside gdnpf: the blocks of 4 q/k heads and their 8 value heads run together, the q and k rows stay in L2") \
     X(QWEN35_CONVL2,         "qwen35.convl2",         true,  "qwen35.convpf",       "",                             "the convpf op also runs the L2 norms of q and k, the graph has no norm nodes for them (not with an eval callback)") \
     X(QWEN35_FAGQA,          "qwen35.fagqa",          true,  "",                    "",                             "one-token attention, D256, 4 query heads per KV head") \
+    X(QWEN35_FAGQA4,         "qwen35.fagqa4",         true,  "",                    "",                             "attention of 2 to 8 tokens, D256, 4 query heads per KV head, F16 K/V (the kernel of qwen35moe.fagqa4)") \
     X(QWEN35_PFATTN,         "qwen35.pfattn",         true,  "",                    "",                             "prefill attention, D256, 4 query heads per KV head") \
     X(QWEN35_PFLOAD,         "qwen35.pfload",         true,  "qwen35.pfattn",       "",                             "inside pfattn: the row numbers of a warp in one 16-byte load, the second K half tile loaded before the QK products") \
     X(QWEN35_PFQK,           "qwen35.pfqk",           true,  "qwen35.pfload",       "",                             "inside pfload: K in two stages of 128 elements, one Q fragment read for the QK products of both row slices of a warp") \

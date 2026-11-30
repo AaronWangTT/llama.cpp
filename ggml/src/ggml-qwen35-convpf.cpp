@@ -15,7 +15,7 @@ bool layout(const ggml_tensor * cur, const ggml_tensor * past, const ggml_tensor
     }
     const int64_t n_channels = cur->ne[0];
     const int64_t n_tokens   = cur->ne[1];
-    return n_channels > 0 && n_channels % 128 == 0 && n_tokens >= ggml_qwen35_convpf_min_n_tokens && cur->ne[2] == 1 && cur->ne[3] == 1 &&
+    return n_channels > 0 && n_channels % 128 == 0 && n_tokens >= ggml_qwen35_convpf_small_min_n_tokens && cur->ne[2] == 1 && cur->ne[3] == 1 &&
         cur->nb[0] == sizeof(float) && cur->nb[1] >= (size_t) n_channels*sizeof(float) && cur->nb[1] % sizeof(float) == 0 &&
         ggml_is_contiguous(past) && ggml_nelements(past) == (n_conv - 1)*n_channels && past->ne[0] == n_conv - 1 && past->ne[1] == n_channels &&
         ggml_is_contiguous(weight) && ggml_nelements(weight) == n_conv*n_channels && weight->ne[0] == n_conv && weight->ne[1] == n_channels;
@@ -73,6 +73,10 @@ bool convl2_on(const int32_t model) {
 
 bool ggml_qwen35_convpf_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35_CONVPF);
+}
+
+bool ggml_qwen35_convpf_small_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN35_CONVPF_SMALL);
 }
 
 bool ggml_q35moe_convpf_enabled() {

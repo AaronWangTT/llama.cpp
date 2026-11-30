@@ -14720,6 +14720,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 4, 4096, 1024, 1, 5));
 
+    // qwen35 attention for 2 to 8 query tokens per slice (the prompt end and the grammar-forced batches, qwen35.fagqa4): head size 256, GQA 4
+    for (int64_t nb = 2; nb <= 8; ++nb) {
+        for (int64_t n_slices : {1, 2}) {
+            for (int64_t kv : {256, 1024}) {
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 4, 4*kv, kv, nb, n_slices));
+            }
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 4, 16384, 4096, nb, n_slices, GGML_TYPE_F16, false, true));
+        }
+        // other numbers of K/V heads: Stream-K with the general fixup, and one block per head
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 5, 4, 4096, 1024, nb, 1));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 12, 4, 4096, 1024, nb, 2));
+    }
+
     // qwen35moe one-token attention: head size 256, 2 K/V heads, GQA 8, F16 and Q8_0 K/V
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         for (int64_t n_slices : {1, 2, 3, 4, 5, 6}) {
