@@ -13,7 +13,21 @@ GGML_API bool ggml_q35moe_convpfrs_enabled();
 // cur: [n_channels, n_tokens] (rows may have a stride), past: [n_conv - 1, n_channels], weight: [n_conv, n_channels], all F32
 GGML_API ggml_tensor * ggml_qwen35_try_convpf(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * past, ggml_tensor * weight);
 GGML_API bool ggml_qwen35_is_convpf(const ggml_tensor * op);
+// qwen35.convl2, qwen35moe.convl2: the same op that also runs the L2 norms of q and k (build_gdn_l2_norm: RMS_NORM with eps, SCALE with scale)
+// on its first n_norm channels (heads of 128) and writes their results in place of the conv output of these channels. A graph asks for it only
+// where no eval callback can read the nodes of the norms. model: ggml_qwen35_convl2_model_*; nullptr if the entry of the model is off.
+GGML_API bool ggml_qwen35_convl2_enabled();
+GGML_API bool ggml_q35moe_convl2_enabled();
+GGML_API ggml_tensor * ggml_qwen35_try_convpf_l2(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * past, ggml_tensor * weight, int64_t n_norm, float eps,
+        float scale, int32_t model);
 }
 
 constexpr int ggml_qwen35_convpf_n_conv       = 4;
 constexpr int ggml_qwen35_convpf_min_n_tokens = 32;
+// op_params slots after ggml_custom_op_params
+constexpr int     ggml_qwen35_convpf_slot_n_norm   = 8;
+constexpr int     ggml_qwen35_convpf_slot_model    = 9;
+constexpr int     ggml_qwen35_convpf_slot_eps      = 10;
+constexpr int     ggml_qwen35_convpf_slot_scale    = 11;
+constexpr int32_t ggml_qwen35_convl2_model_qwen35moe = 1;
+constexpr int32_t ggml_qwen35_convl2_model_qwen35    = 2;

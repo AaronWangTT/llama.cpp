@@ -1081,9 +1081,17 @@ bool ggml_q35moe_gdnpf_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF);
 }
 
-// the shape that the kernel replays: one slot, heads of 128, scalar gate, more than one token
+bool ggml_qwen35_gdnpf_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF);
+}
+
+static bool gdnpf_model_on(const int32_t model) {
+    return (model == ggml_gdnpf_model_qwen35moe && ggml_q35moe_gdnpf_enabled()) || (model == ggml_gdnpf_model_qwen35 && ggml_qwen35_gdnpf_enabled());
+}
+
+// the shape that the kernel replays: one slot, heads of 128, scalar gate, more than one token, no pending tokens
 static bool gdnpf_layout(const ggml_tensor * gdn) {
-    if (!gdn || gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || ggml_get_op_params_i32(gdn, 0) != 1) {
+    if (!gdn || gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || ggml_get_op_params_i32(gdn, 0) != 1 || gdn->src[6]) {
         return false;
     }
     const ggml_tensor * q = gdn->src[0];
@@ -1092,12 +1100,28 @@ static bool gdnpf_layout(const ggml_tensor * gdn) {
     return q->ne[0] == head_dim && v->ne[0] == head_dim && g->ne[0] == 1 && v->ne[2] > 1;
 }
 
-void ggml_q35moe_gdnpf_mark(ggml_tensor * gdn) {
-    if (ggml_q35moe_gdnpf_enabled() && gdnpf_layout(gdn)) {
-        ggml_set_op_params_i32(gdn, ggml_q35moe_gdnpf_slot_mark, 1);
+static void gdnpf_mark(ggml_tensor * gdn, const int32_t model) {
+    if (gdnpf_model_on(model) && gdnpf_layout(gdn)) {
+        ggml_set_op_params_i32(gdn, ggml_q35moe_gdnpf_slot_mark, model);
     }
 }
 
+void ggml_q35moe_gdnpf_mark(ggml_tensor * gdn) {
+    gdnpf_mark(gdn, ggml_gdnpf_model_qwen35moe);
+}
+
+void ggml_qwen35_gdnpf_mark(ggml_tensor * gdn) {
+    gdnpf_mark(gdn, ggml_gdnpf_model_qwen35);
+}
+
+int32_t ggml_q35moe_gdnpf_model(const ggml_tensor * gdn) {
+    if (!gdnpf_layout(gdn)) {
+        return 0;
+    }
+    const int32_t model = ggml_get_op_params_i32(gdn, ggml_q35moe_gdnpf_slot_mark);
+    return gdnpf_model_on(model) ? model : 0;
+}
+
 bool ggml_q35moe_is_gdnpf(const ggml_tensor * gdn) {
-    return ggml_q35moe_gdnpf_enabled() && gdnpf_layout(gdn) && ggml_get_op_params_i32(gdn, ggml_q35moe_gdnpf_slot_mark) == 1;
+    return ggml_q35moe_gdnpf_model(gdn) != 0;
 }

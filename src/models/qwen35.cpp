@@ -521,6 +521,35 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     ggml_tensor * conv_output_silu = nullptr;
 
+    // the convolved Q, K, V from the conv output
+    auto split_qkv = [&](ggml_tensor * conv_qkv_mix) {
+        // Calculate the total conv dimension
+        int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+        int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, qkv_dim);
+
+        q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
+                ggml_row_size(conv_qkv_mix->type, head_k_dim),
+                nb1_qkv,
+                nb1_qkv * n_seq_tokens,
+                0);
+
+        k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
+                ggml_row_size(conv_qkv_mix->type, head_k_dim),
+                nb1_qkv,
+                nb1_qkv * n_seq_tokens,
+                head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));
+
+        v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+                ggml_row_size(conv_qkv_mix->type, head_v_dim),
+                nb1_qkv,
+                nb1_qkv * n_seq_tokens,
+                ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));
+
+        cb(q_conv, "q_conv", il);
+        cb(k_conv, "k_conv", il);
+        cb(v_conv, "v_conv", il);
+    };
+
 #ifdef GGML_HIP_GFX1103_FAST
     // many tokens of one sequence: one op reads the conv state and qkv_mixed, there is no concat tensor
     if (!prep && ggml_qwen35_convpf_enabled() && n_seqs == 1 && n_seq_tokens >= ggml_qwen35_convpf_min_n_tokens && cparams.n_rs_seq == 0 &&
@@ -536,10 +565,18 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
                 conv_states = ggml_reshape_2d(ctx0, conv_states, conv_kernel_size - 1, conv_channels);
 
-                conv_output_silu = ggml_qwen35_try_convpf(ctx0, qkv_mixed, conv_states, conv_kernel);
+                // qwen35.convl2: the op also runs the L2 norms of q and k
+                ggml_tensor * conv_l2 = head_k_dim == ggml_qwen35_head_dim ?
+                    ggml_qwen35_try_convpf_l2(ctx0, qkv_mixed, conv_states, conv_kernel, 2*head_k_dim*num_k_heads, eps_norm/(float) head_k_dim,
+                            1.0f/sqrtf((float) head_k_dim), ggml_qwen35_convl2_model_qwen35) : nullptr;
+                conv_output_silu = conv_l2 ? conv_l2 : ggml_qwen35_try_convpf(ctx0, qkv_mixed, conv_states, conv_kernel);
                 GGML_ASSERT(conv_output_silu != nullptr);
                 // the op reads the old state, so it goes into the graph before the store of the new state
                 ggml_build_forward_expand(gf, conv_output_silu);
+                if (conv_l2) {
+                    // q_conv and k_conv are after the L2 norm
+                    split_qkv(conv_output_silu);
+                }
 
                 // new state: the last tokens of qkv_mixed, the same values as the tail of the concat tensor
                 ggml_tensor * last = ggml_view_3d(ctx0, qkv_mixed, conv_channels, conv_kernel_size - 1, n_seqs,
@@ -577,37 +614,12 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         }
         cb(conv_output_silu, "conv_output_silu", il);
 
-        ggml_tensor * conv_qkv_mix = conv_output_silu;
+        if (!q_conv) {
+            split_qkv(conv_output_silu);
 
-        // Calculate the total conv dimension
-        int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
-        int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, qkv_dim);
-
-        // Extract the convolved Q, K, V from conv_output
-        q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
-                ggml_row_size(conv_qkv_mix->type, head_k_dim),
-                nb1_qkv,
-                nb1_qkv * n_seq_tokens,
-                0);
-
-        k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
-                ggml_row_size(conv_qkv_mix->type, head_k_dim),
-                nb1_qkv,
-                nb1_qkv * n_seq_tokens,
-                head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));
-
-        v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
-                ggml_row_size(conv_qkv_mix->type, head_v_dim),
-                nb1_qkv,
-                nb1_qkv * n_seq_tokens,
-                ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));
-
-        cb(q_conv, "q_conv", il);
-        cb(k_conv, "k_conv", il);
-        cb(v_conv, "v_conv", il);
-
-        q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
-        k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+            q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
+            k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+        }
     }
 
     cb(q_conv, "q_conv_predelta", il);
@@ -636,6 +648,14 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
             cb(state, "state_predelta", il);
         }
         output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+#ifdef GGML_HIP_GFX1103_FAST
+        // qwen35.gdnpf: the delta net node of a batch of more than one token per sequence (output is a view of it)
+        if (ggml_qwen35_gdnpf_enabled() && n_seq_tokens > 1 && cparams.n_rs_seq == 0 && !cparams.rs_replay) {
+            if (const auto dev_pf = qwen35_rocm_dev(cparams, model, loras); dev_pf && model.dev_layer(il) == dev_pf) {
+                ggml_qwen35_gdnpf_mark(output->view_src);
+            }
+        }
+#endif
     }
 
     // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]

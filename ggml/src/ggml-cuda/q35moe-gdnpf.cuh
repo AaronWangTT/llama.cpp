@@ -7,8 +7,8 @@
 #error "Compile this kernel for gfx1103 only"
 #endif
 
-// qwen35moe.gdnpf: gated delta net of a prompt batch of qwen35moe (heads of 128, scalar gate, one state slot).
-// The kernel is gated_delta_net_cuda<128, false, true, 4>, statement by statement, so the results have the same bits.
+// qwen35moe.gdnpf, qwen35.gdnpf: gated delta net of a prompt batch of qwen35moe or qwen35 (heads of 128, scalar gate, one state slot).
+// The kernel is gated_delta_net_cuda<128, false, true, false, 4>, statement by statement, so the results have the same bits.
 // That instance stores the state in the token loop. It loads the values of a token before it needs them, the instance
 // without snapshots waits for two loads in the middle of a token. The lane exchange of the two sums is a DPP move here.
 
@@ -144,9 +144,10 @@ static __global__ void q35moe_gdnpf(
     }
 }
 
-static bool q35moe_gdnpf_supported(const int device, const ggml_tensor * gdn) {
+// the model of the mark (ggml_gdnpf_model_*) if the node takes the kernel, else 0
+static int32_t q35moe_gdnpf_supported(const int device, const ggml_tensor * gdn) {
     const auto & info = ggml_cuda_info().devices[device];
-    return info.cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && info.warp_size == 32 && ggml_q35moe_is_gdnpf(gdn);
+    return info.cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && info.warp_size == 32 ? ggml_q35moe_gdnpf_model(gdn) : 0;
 }
 
 // the arguments and the block layout of launch_gated_delta_net
@@ -154,7 +155,8 @@ static void q35moe_gdnpf_launch(
         const float * q_d, const float * k_d, const float * v_d, const float * g_d, const float * b_d, const float * s_d,
         float * dst_d, float * state_d, const int64_t H, const int64_t n_tokens, const int64_t n_seqs,
         const int64_t sq1, const int64_t sq2, const int64_t sq3, const int64_t sv1, const int64_t sv2, const int64_t sv3,
-        const int64_t sb1, const int64_t sb2, const int64_t sb3, const int64_t neqk1, const int64_t rq3, const float scale, cudaStream_t stream) {
+        const int64_t sb1, const int64_t sb2, const int64_t sb3, const int64_t neqk1, const int64_t rq3, const float scale,
+        const int32_t model, cudaStream_t stream) {
     constexpr int S_v           = q35moe_gdnpf_S_v;
     constexpr int cols_per_warp = q35moe_gdnpf_cols_per_warp;
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
@@ -165,20 +167,26 @@ static void q35moe_gdnpf_launch(
     const dim3 grid_dims(H, n_seqs, (S_v + cols_per_warp * num_warps - 1) / (cols_per_warp * num_warps));
     const dim3 block_dims(32, num_warps, 1);
 
-    static bool logged_use = false;
-    if (!logged_use) {
-        logged_use = true;
-        GGML_LOG_INFO("%s: qwen35moe.gdnpf is used, heads = %lld, tokens = %lld, sequences = %lld\n", __func__,
+    const bool qwen35 = model == ggml_gdnpf_model_qwen35;
+    static bool logged_use[2] = {};
+    if (!logged_use[qwen35]) {
+        logged_use[qwen35] = true;
+        GGML_LOG_INFO("%s: %s.gdnpf is used, heads = %lld, tokens = %lld, sequences = %lld\n", __func__, qwen35 ? "qwen35" : "qwen35moe",
             (long long) H, (long long) n_tokens, (long long) n_seqs);
     }
+    if (qwen35 && ggml_kperf_trace(GGML_KPERF_QWEN35_GDNPF)) {
+        GGML_LOG_INFO("QWEN35_GDNPF_HIT heads=%lld tokens=%lld sequences=%lld\n", (long long) H, (long long) n_tokens, (long long) n_seqs);
+    }
 
-    // qwen35moe.gdnpf_order: value heads h and h + neqk1 read the same q and k rows; groups of 8 heads keep them in L2
-    const bool qk_groups = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_ORDER) && num_warps == 4 && H == 2 * neqk1 && neqk1 % 4 == 0;
+    // gdnpf_order: value heads h and h + neqk1 read the same q and k rows; groups of 8 heads keep them in L2
+    const ggml_kperf order = qwen35 ? GGML_KPERF_QWEN35_GDNPF_ORDER : GGML_KPERF_QWEN35MOE_GDNPF_ORDER;
+    const bool qk_groups = ggml_kperf_on(order) && num_warps == 4 && H == 2 * neqk1 && neqk1 % 4 == 0;
 
     // one slot: the state after the last token
     if (qk_groups) {
-        if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_ORDER)) {
-            GGML_LOG_INFO("Q35MOE_GDNPF_ORDER_HIT heads=%lld tokens=%lld sequences=%lld\n", (long long) H, (long long) n_tokens, (long long) n_seqs);
+        if (ggml_kperf_trace(order)) {
+            GGML_LOG_INFO("%s_GDNPF_ORDER_HIT heads=%lld tokens=%lld sequences=%lld\n", qwen35 ? "QWEN35" : "Q35MOE",
+                (long long) H, (long long) n_tokens, (long long) n_seqs);
         }
         const dim3 grid_groups(8, n_seqs, grid_dims.z * (H / 8));
         q35moe_gdnpf<true><<<grid_groups, block_dims, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,

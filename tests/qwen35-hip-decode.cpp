@@ -7,8 +7,11 @@
 //   2 to 5 tokens (the ops for a few tokens) against the stock graph that writes the snapshots, also when the state row is one of the rows that the batch writes.
 //   qwen35moe.mvsharen, ban: the Q8_0 and F32 products of 2 to 5 tokens with one input against one stock MUL_MAT per matrix.
 //   qwen35moe.convpf: the store of the conv state for many tokens, one copy per slot against the stock SET_ROWS store.
-//   qwen35moe.gdnpf: the delta net of a prompt batch, the node with the mark of the qwen35moe graph against the node without it,
-//   and the one-slot stores of such a batch against slot 0 of the stores with rollback slots.
+//   qwen35moe.gdnpf, qwen35.gdnpf: the delta net of a prompt batch, the node with the mark of the qwen35moe or qwen35 graph against the node without it,
+//   and the one-slot stores of such a batch against slot 0 of the stores with rollback slots, also with q and k as views of the conv output.
+//   The mark of a model whose entry is off must not act; with GGML_KPERF_TRACE on for gdnpf or gdnpf_order the fixture counts the launches.
+//   qwen35.convl2, qwen35moe.convl2: the prompt conv op with the L2 norms of q and k against the stock conv op and norm nodes, also with a row stride
+//   of the input; with GGML_KPERF_TRACE on for an entry the fixture counts the launches with the norms.
 //   qwen35moe.gdn_replay: chains of verification batches in replay form (gdnr, gdnm) against the stock graph with snapshots and against gdnn,
 //   every token count with every number of accepted tokens, cell moves, a stock batch in between and the state write at the end; and the rows
 //   that seq_cp, seq_rm / seq_keep and state writes after a rollback leave to the next graph (run_replay_memops).
@@ -17,6 +20,7 @@
 #include "ggml-backend.h"
 #include "ggml-qwen35-convpf.h"
 #include "ggml-qwen35-decode.h"
+#include "ggml-kperf.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 // sizes of the gated delta net of qwen3.5-4b and of qwen3.6-35b
@@ -707,26 +712,38 @@ static long run_store_keep(ggml_backend_t be) {
 }
 
 // The delta net of a prompt batch as build_recurrent_attn() builds it for one slot, with the state copy into the cache.
-// mark: the node gets the mark of the qwen35moe graph (qwen35moe.gdnpf). k_slots > 1: the stock node with rollback slots.
-// Returns the attention output followed by the whole state cache
-static std::vector<float> run_gdn_prompt(ggml_backend_t be, const states_keep & st, const bool mark, const int64_t k_slots, const int n_t, const int n_seqs,
-        const int cell, const std::vector<float> & qk, const std::vector<float> & conv, const std::vector<float> & gb, const std::vector<float> & s0,
-        const std::vector<float> & s_all) {
+// mark: 0 the stock node; ggml_gdnpf_model_*: the node gets the mark of that graph; minus a model: the mark of a model whose entry is off,
+// set by hand, the node must not take the kernel. k_slots > 1: the stock node with rollback slots. qk_view: q and k are views of the conv output
+// (row stride C, as with the convl2 entries), qk is then unused. Returns the attention output followed by the whole state cache
+static std::vector<float> run_gdn_prompt(ggml_backend_t be, const states_keep & st, const int32_t mark, const int64_t k_slots, const int n_t, const int n_seqs,
+        const int cell, const bool qk_view, const std::vector<float> & qk, const std::vector<float> & conv, const std::vector<float> & gb,
+        const std::vector<float> & s0, const std::vector<float> & s_all) {
     const size_t   fs = sizeof(float);
     ggml_context * c  = ggml_init({64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
     ggml_cgraph *  gf = ggml_new_graph(c);
-    ggml_tensor * q    = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, H_K, n_t, n_seqs); ggml_set_input(q);
-    ggml_tensor * k    = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, H_K, n_t, n_seqs); ggml_set_input(k);
     ggml_tensor * cv   = ggml_new_tensor_3d(c, GGML_TYPE_F32, C, n_t, n_seqs);      ggml_set_input(cv);
+    ggml_tensor * q    = qk_view ? ggml_view_4d(c, cv, S, H_K, n_t, n_seqs, S*fs, C*fs, C*fs*n_t, 0) : ggml_new_tensor_4d(c, GGML_TYPE_F32, S, H_K, n_t, n_seqs);
+    ggml_tensor * k    = qk_view ? ggml_view_4d(c, cv, S, H_K, n_t, n_seqs, S*fs, C*fs, C*fs*n_t, KEY*fs) : ggml_new_tensor_4d(c, GGML_TYPE_F32, S, H_K, n_t, n_seqs);
+    if (!qk_view) {
+        ggml_set_input(q);
+        ggml_set_input(k);
+    }
     ggml_tensor * g    = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, H, n_t, n_seqs);   ggml_set_input(g);
     ggml_tensor * b    = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, H, n_t, n_seqs);   ggml_set_input(b);
     ggml_tensor * s    = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, S, H, n_seqs);     ggml_set_input(s);
     // v is a part of the conv output, as in build_layer_attn_linear()
     ggml_tensor * v    = ggml_view_4d(c, cv, S, H, n_t, n_seqs, S*fs, C*fs, C*fs*n_t, 2*KEY*fs);
     ggml_tensor * gdn  = ggml_gated_delta_net(c, q, k, v, g, b, s, k_slots);
-    if (mark) {
-        ggml_q35moe_gdnpf_mark(gdn);
-        check(ggml_q35moe_is_gdnpf(gdn), "the node must take the mark");
+    if (mark > 0) {
+        if (mark == ggml_gdnpf_model_qwen35) {
+            ggml_qwen35_gdnpf_mark(gdn);
+        } else {
+            ggml_q35moe_gdnpf_mark(gdn);
+        }
+        check(ggml_q35moe_gdnpf_model(gdn) == mark, "the node must take the mark of its model");
+    } else if (mark < 0) {
+        gdn->op_params[ggml_q35moe_gdnpf_slot_mark] = -mark;
+        check(!ggml_q35moe_is_gdnpf(gdn), "the mark of a model whose entry is off must not act");
     }
     const int64_t n_written = std::min<int64_t>(n_t, k_slots);
     ggml_tensor * src = ggml_view_3d(c, gdn, D_S, n_seqs, n_written, D_S*fs, D_S*fs*n_seqs, (size_t) VAL*n_t*n_seqs*fs);
@@ -740,8 +757,10 @@ static std::vector<float> run_gdn_prompt(ggml_backend_t be, const states_keep & 
 
     ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
     check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
-    ggml_backend_tensor_set(q,    qk.data(),                 0, ggml_nbytes(q));
-    ggml_backend_tensor_set(k,    qk.data() + ggml_nelements(q), 0, ggml_nbytes(k));
+    if (!qk_view) {
+        ggml_backend_tensor_set(q, qk.data(),                     0, ggml_nbytes(q));
+        ggml_backend_tensor_set(k, qk.data() + ggml_nelements(q), 0, ggml_nbytes(k));
+    }
     ggml_backend_tensor_set(cv,   conv.data(),               0, ggml_nbytes(cv));
     ggml_backend_tensor_set(g,    gb.data(),                 0, ggml_nbytes(g));
     ggml_backend_tensor_set(b,    gb.data() + ggml_nelements(g), 0, ggml_nbytes(b));
@@ -756,16 +775,35 @@ static std::vector<float> run_gdn_prompt(ggml_backend_t be, const states_keep & 
     return res;
 }
 
-// qwen35moe.gdnpf: the marked node against the stock node with one slot (all bits) and against the stock node with rollback slots
-// (attention output and slot 0), on the device; the stock node on the CPU is the reference for the size of the values
-static long run_gdnpf(ggml_backend_t hip, ggml_backend_t cpu, double & worst_cpu) {
+// qwen35moe.gdnpf, qwen35.gdnpf: the marked node against the stock node with one slot (all bits) and against the stock node with rollback slots
+// (attention output and slot 0), on the device; the stock node on the CPU is the reference for the size of the values.
+// The two models have the same delta net shapes. If the entry of the model is off, the node gets its mark by hand and must run the stock kernel.
+// With GGML_KPERF_TRACE the marked node must launch the kernel (QWEN35_GDNPF_HIT) and its gdnpf_order form (*_GDNPF_ORDER_HIT) once
+static int gdnpf_hits = 0, gdnpf_order_hits = 0;
+
+static void gdnpf_log(ggml_log_level, const char * text, void *) {
+    gdnpf_hits       += std::strstr(text, "QWEN35_GDNPF_HIT") != nullptr;
+    gdnpf_order_hits += std::strstr(text, "_GDNPF_ORDER_HIT") != nullptr;
+    std::fputs(text, stderr);
+}
+
+static long run_gdnpf(ggml_backend_t hip, ggml_backend_t cpu, double & worst_cpu, const int32_t model) {
+    const bool qwen35 = model == ggml_gdnpf_model_qwen35;
+    const bool on     = qwen35 ? ggml_qwen35_gdnpf_enabled() : ggml_q35moe_gdnpf_enabled();
+    const char * name = qwen35 ? "qwen35" : "qwen35moe";
+    const ggml_kperf order = qwen35 ? GGML_KPERF_QWEN35_GDNPF_ORDER : GGML_KPERF_QWEN35MOE_GDNPF_ORDER;
+    // qwen35moe has no trace of its own for the kernel
+    const bool trace       = qwen35 && ggml_kperf_trace(GGML_KPERF_QWEN35_GDNPF);
+    const bool trace_order = ggml_kperf_trace(order);
     const states_keep st     = make_states_keep(hip);
     const states_keep st_cpu = make_states_keep(cpu);
     std::mt19937 rng(4096);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::uniform_real_distribution<float> ud(0.0f, 1.0f);
-    struct tcase { int n_t, n_seqs, cell; };
-    const tcase cases[] = { { 512, 1, 0 }, { 508, 1, 1 }, { 5, 1, 2 }, { 6, 1, 0 }, { 33, 1, 1 }, { 129, 1, 2 }, { 2, 1, 0 }, { 64, 2, 0 }, { 37, 2, 1 } };
+    struct tcase { int n_t, n_seqs, cell; bool qk_view; };
+    const tcase cases[] = { { 512, 1, 0, false }, { 508, 1, 1, false }, { 5, 1, 2, false }, { 6, 1, 0, false }, { 33, 1, 1, false }, { 129, 1, 2, false },
+        { 2, 1, 0, false }, { 64, 2, 0, false }, { 37, 2, 1, false }, { 33, 1, 2, true }, { 512, 1, 1, true } };
+    ggml_log_set(gdnpf_log, nullptr);
     long n_diff = 0;
     for (const tcase & tc : cases) {
         const size_t n_qk = (size_t) KEY*tc.n_t*tc.n_seqs;
@@ -780,11 +818,26 @@ static long run_gdnpf(ggml_backend_t hip, ggml_backend_t cpu, double & worst_cpu
         for (size_t i = 0; i < gb.size(); ++i) { gb[i] = i < gb.size()/2 ? -4.0f*ud(rng)*ud(rng) : ud(rng); }
         for (auto & val : s0)    { val = 0.1f*nd(rng); }
         for (auto & val : s_all) { val = nd(rng); }
+        if (tc.qk_view) {
+            // the unit vectors of q and k in the first 2*KEY channels of each conv output row
+            for (size_t r = 0; r < (size_t) tc.n_t*tc.n_seqs; ++r) {
+                std::memcpy(&conv[r*C],       &qk[r*KEY],        KEY*sizeof(float));
+                std::memcpy(&conv[r*C + KEY], &qk[n_qk + r*KEY], KEY*sizeof(float));
+            }
+        }
 
-        const std::vector<float> ref  = run_gdn_prompt(hip, st, false, 1, tc.n_t, tc.n_seqs, tc.cell, qk, conv, gb, s0, s_all);
-        const std::vector<float> got  = run_gdn_prompt(hip, st, true,  1, tc.n_t, tc.n_seqs, tc.cell, qk, conv, gb, s0, s_all);
-        const std::vector<float> keep = run_gdn_prompt(hip, st, false, N_SLOTS, tc.n_t, tc.n_seqs, tc.cell, qk, conv, gb, s0, s_all);
-        const std::vector<float> host = run_gdn_prompt(cpu, st_cpu, false, 1, tc.n_t, tc.n_seqs, tc.cell, qk, conv, gb, s0, s_all);
+        const std::vector<float> ref  = run_gdn_prompt(hip, st, 0, 1, tc.n_t, tc.n_seqs, tc.cell, tc.qk_view, qk, conv, gb, s0, s_all);
+        const int hits0 = gdnpf_hits, order0 = gdnpf_order_hits;
+        const std::vector<float> got  = run_gdn_prompt(hip, st, on ? model : -model, 1, tc.n_t, tc.n_seqs, tc.cell, tc.qk_view, qk, conv, gb, s0, s_all);
+        const int hits = gdnpf_hits - hits0, order_hits = gdnpf_order_hits - order0;
+        const std::vector<float> keep = run_gdn_prompt(hip, st, 0, N_SLOTS, tc.n_t, tc.n_seqs, tc.cell, tc.qk_view, qk, conv, gb, s0, s_all);
+        const std::vector<float> host = run_gdn_prompt(cpu, st_cpu, 0, 1, tc.n_t, tc.n_seqs, tc.cell, tc.qk_view, qk, conv, gb, s0, s_all);
+        if (trace) {
+            check(hits == (on ? 1 : 0), "the marked node must launch the kernel once while the entry is on");
+        }
+        if (trace_order) {
+            check(order_hits == (on && ggml_kperf_on(order) ? 1 : 0), "the marked node must take gdnpf_order once while the entries are on");
+        }
         const size_t n_out = (size_t) VAL*tc.n_t*tc.n_seqs;
         long diff = 0, diff_keep = 0, changed = 0;
         double err = 0.0, norm = 0.0;
@@ -803,10 +856,123 @@ static long run_gdnpf(ggml_backend_t hip, ggml_backend_t cpu, double & worst_cpu
         }
         const double rel = std::sqrt(err/norm);
         worst_cpu = std::max(worst_cpu, rel);
-        std::printf("delta net prompt kernel, %d tokens, %d sequences, cell %d: %ld/%zu differ from the stock node, %ld from slot 0 of the node with %d slots, "
-                "%ld values outside the cell changed, cpu reference error %.2e\n", tc.n_t, tc.n_seqs, tc.cell, diff, ref.size(), diff_keep, N_SLOTS, changed, rel);
+        std::printf("delta net prompt kernel %s%s, %d tokens, %d sequences, cell %d%s: %ld/%zu differ from the stock node, %ld from slot 0 of the node with %d slots, "
+                "%ld values outside the cell changed, cpu reference error %.2e, launches %s, order %s\n", name, on ? "" : " (entry off, stock kernel)", tc.n_t,
+                tc.n_seqs, tc.cell, tc.qk_view ? ", q/k views of the conv output" : "", diff, ref.size(), diff_keep, N_SLOTS, changed, rel,
+                trace ? std::to_string(hits).c_str() : "(no trace)", trace_order ? std::to_string(order_hits).c_str() : "(no trace)");
         n_diff += diff + diff_keep + changed;
     }
+    ggml_log_set(nullptr, nullptr);
+    return n_diff;
+}
+
+// qwen35.convl2, qwen35moe.convl2: the conv op of a prompt batch and the L2 norms of q and k after it, as the graphs build them.
+// model 0: the stock nodes (convpf, RMS_NORM and SCALE of build_gdn_l2_norm); else the convpf op of that model with the norms (the graph falls back
+// to the stock nodes if the entry is off). Returns q and k after the norm, v and the conv state store
+static std::vector<float> run_convl2_graph(ggml_backend_t be, const int n_t, const int stride, const int32_t model,
+        const std::vector<float> & cur_d, const std::vector<float> & past_d, const std::vector<float> & w_d) {
+    const size_t   fs = sizeof(float);
+    ggml_context * c  = ggml_init({64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+    ggml_cgraph *  gf = ggml_new_graph(c);
+    ggml_tensor * cur_all = ggml_new_tensor_2d(c, GGML_TYPE_F32, stride, n_t);     ggml_set_input(cur_all);
+    ggml_tensor * past    = ggml_new_tensor_2d(c, GGML_TYPE_F32, N_CONV - 1, C);   ggml_set_input(past);
+    ggml_tensor * w       = ggml_new_tensor_2d(c, GGML_TYPE_F32, N_CONV, C);       ggml_set_input(w);
+    ggml_tensor * state   = ggml_new_tensor_1d(c, GGML_TYPE_F32, D_R);             ggml_set_input(state);
+    ggml_tensor * cur     = ggml_view_2d(c, cur_all, C, n_t, cur_all->nb[1], 0);
+    ggml_tensor * conv    = model ? ggml_qwen35_try_convpf_l2(c, cur, past, w, 2*KEY, EPS/(float) S, 1.0f/sqrtf((float) S), model) : nullptr;
+    const bool    l2      = conv != nullptr;
+    if (!l2) {
+        conv = ggml_qwen35_try_convpf(c, cur, past, w);
+    }
+    check(conv != nullptr, "the conv op");
+    ggml_build_forward_expand(gf, conv);
+    auto qk = [&](size_t offs) {
+        ggml_tensor * x = ggml_view_4d(c, conv, S, H_K, n_t, 1, S*fs, C*fs, C*fs*n_t, offs);
+        // build_gdn_l2_norm()
+        ggml_tensor * y = l2 ? ggml_cont(c, x) : ggml_scale(c, ggml_rms_norm(c, x, EPS/(float) S), 1.0f/sqrtf((float) S));
+        ggml_set_output(y);
+        ggml_build_forward_expand(gf, y);
+        return y;
+    };
+    ggml_tensor * qn = qk(0);
+    ggml_tensor * kn = qk((size_t) KEY*fs);
+    ggml_tensor * last = ggml_view_2d(c, cur, C, N_CONV - 1, cur->nb[1], (n_t - (N_CONV - 1))*cur->nb[1]);
+    ggml_build_forward_expand(gf, ggml_cpy(c, ggml_transpose(c, last), ggml_view_2d(c, state, N_CONV - 1, C, (N_CONV - 1)*fs, 0)));
+    ggml_tensor * vo = ggml_cont(c, ggml_view_4d(c, conv, S, H, n_t, 1, S*fs, C*fs, C*fs*n_t, (size_t) 2*KEY*fs));
+    ggml_set_output(vo);
+    ggml_build_forward_expand(gf, vo);
+
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+    check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
+    ggml_backend_tensor_set(cur_all, cur_d.data(),  0, ggml_nbytes(cur_all));
+    ggml_backend_tensor_set(past,    past_d.data(), 0, ggml_nbytes(past));
+    ggml_backend_tensor_set(w,       w_d.data(),    0, ggml_nbytes(w));
+    ggml_backend_tensor_set(state,   past_d.data(), 0, ggml_nbytes(state));
+    check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
+    std::vector<float> res;
+    for (ggml_tensor * t : { qn, kn, vo, state }) {
+        const size_t n0 = res.size();
+        res.resize(n0 + ggml_nelements(t));
+        ggml_backend_tensor_get(t, res.data() + n0, 0, ggml_nbytes(t));
+    }
+    ggml_gallocr_free(ga);
+    ggml_free(c);
+    return res;
+}
+
+static int convl2_hits = 0;
+
+static void convl2_log(ggml_log_level, const char * text, void *) {
+    convl2_hits += std::strstr(text, "_CONVL2_HIT") != nullptr;
+    std::fputs(text, stderr);
+}
+
+// qwen35.convl2, qwen35moe.convl2: the op with the norms against the stock nodes (all bits, on the device); on the CPU the callback with the norms
+// for the size of the values. Both models have the same head layout (16 q and k heads of 128, 32 v heads). With GGML_KPERF_TRACE on for an entry
+// the kernel with the norms must run once per graph of that model while the entry is on
+static long run_convl2(ggml_backend_t hip, ggml_backend_t cpu, double & worst_cpu) {
+    struct tcase { int n_t, pad; };
+    const tcase cases[] = { { 32, 0 }, { 33, 64 }, { 64, 0 }, { 129, 64 }, { 512, 0 } };
+    std::mt19937 rng(1024);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> past((size_t) (N_CONV - 1)*C), w((size_t) N_CONV*C);
+    for (auto & val : past) { val = nd(rng); }
+    for (auto & val : w)    { val = 0.5f*nd(rng); }
+    ggml_log_set(convl2_log, nullptr);
+    long n_diff = 0;
+    for (const int32_t model : { ggml_qwen35_convl2_model_qwen35, ggml_qwen35_convl2_model_qwen35moe }) {
+        const bool qwen35 = model == ggml_qwen35_convl2_model_qwen35;
+        const bool on     = qwen35 ? ggml_qwen35_convl2_enabled() : ggml_q35moe_convl2_enabled();
+        const bool trace  = ggml_kperf_trace(qwen35 ? GGML_KPERF_QWEN35_CONVL2 : GGML_KPERF_QWEN35MOE_CONVL2);
+        for (const tcase & tc : cases) {
+            const int stride = C + tc.pad;
+            std::vector<float> cur((size_t) stride*tc.n_t);
+            for (auto & val : cur) { val = nd(rng); }
+            const std::vector<float> ref  = run_convl2_graph(hip, tc.n_t, stride, 0, cur, past, w);
+            const int hits0 = convl2_hits;
+            const std::vector<float> got  = run_convl2_graph(hip, tc.n_t, stride, model, cur, past, w);
+            const int hits = convl2_hits - hits0;
+            const std::vector<float> host = run_convl2_graph(cpu, tc.n_t, stride, model, cur, past, w);
+            check(ref.size() == got.size() && ref.size() == host.size(), "result size");
+            long diff = 0;
+            double err = 0.0, norm = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                check(std::isfinite(got[i]), "finite");
+                diff += std::memcmp(&ref[i], &got[i], sizeof(float)) != 0;
+                err  += ((double) got[i] - host[i])*((double) got[i] - host[i]);
+                norm += (double) host[i]*host[i];
+            }
+            const double rel = std::sqrt(err/norm);
+            worst_cpu = std::max(worst_cpu, rel);
+            std::printf("conv with the q/k norms %s%s, %d tokens, row stride %d: %ld/%zu differ from the stock nodes, kernel with the norms runs %s, cpu reference error %.2e\n",
+                    qwen35 ? "qwen35" : "qwen35moe", on ? "" : " (entry off)", tc.n_t, stride, diff, ref.size(), trace ? std::to_string(hits).c_str() : "(no trace)", rel);
+            if (trace) {
+                check(hits == (on ? 1 : 0), "the kernel with the norms must run once per graph of the model");
+            }
+            n_diff += diff;
+        }
+    }
+    ggml_log_set(nullptr, nullptr);
     return n_diff;
 }
 
@@ -1335,8 +1501,9 @@ int main(int argc, char ** argv) {
     const bool run_qwen35 = ggml_qwen35_mvshare_enabled() && ggml_qwen35_prep1_enabled() && ggml_qwen35_gdn1_enabled() && ggml_qwen35_post1_enabled();
     const bool run_moe    = ggml_q35moe_mvshare_enabled() && ggml_q35moe_ba1_enabled() && ggml_q35moe_prep1_enabled() && ggml_q35moe_gdn1_enabled() &&
         ggml_q35moe_post1_enabled();
-    const bool run_pf    = ggml_q35moe_gdnpf_enabled();
-    check(run_qwen35 || run_moe || run_pf || ggml_q35moe_mvsharen_enabled() || ggml_q35moe_ban_enabled() || ggml_q35moe_gdn_replay_enabled(),
+    const bool run_pf    = ggml_q35moe_gdnpf_enabled() || ggml_qwen35_gdnpf_enabled();
+    const bool run_l2    = ggml_qwen35_convl2_enabled() || ggml_q35moe_convl2_enabled();
+    check(run_qwen35 || run_moe || run_pf || run_l2 || ggml_q35moe_mvsharen_enabled() || ggml_q35moe_ban_enabled() || ggml_q35moe_gdn_replay_enabled(),
             "the qwen35 or qwen35moe entries are off (GGML_KPERF_OFF)");
     const bool run_keep  = run_moe && ggml_q35moe_prepn_enabled() && ggml_q35moe_gdnn_enabled() && ggml_q35moe_postn_enabled();
     const bool run_store = ggml_q35moe_convpf_enabled();
@@ -1366,7 +1533,11 @@ int main(int argc, char ** argv) {
         n_diff += run_store_keep(hip);
     }
     if (run_pf) {
-        n_diff += run_gdnpf(hip, cpu, worst_cpu);
+        n_diff += run_gdnpf(hip, cpu, worst_cpu, ggml_gdnpf_model_qwen35moe);
+        n_diff += run_gdnpf(hip, cpu, worst_cpu, ggml_gdnpf_model_qwen35);
+    }
+    if (run_l2) {
+        n_diff += run_convl2(hip, cpu, worst_cpu);
     }
     if (run_rpl) {
         n_diff += run_replay(hip, true, worst_cpu);
@@ -1376,9 +1547,9 @@ int main(int argc, char ** argv) {
     }
     check(n_diff == 0, "a fused op is not bit-exact");
     check(worst_cpu < 1e-3, "cpu reference error above 1e-3");
-    std::printf("PASS bit-exact%s%s%s%s%s%s%s, worst cpu reference error %.2e\n", run_qwen35 ? " qwen35" : "", run_moe ? " qwen35moe" : "",
+    std::printf("PASS bit-exact%s%s%s%s%s%s%s%s, worst cpu reference error %.2e\n", run_qwen35 ? " qwen35" : "", run_moe ? " qwen35moe" : "",
             run_keep ? " qwen35moe-snapshots" : "", run_prod ? " products-few" : "", run_store ? " conv-store" : "", run_pf ? " delta-net-prompt" : "",
-            run_rpl ? " delta-net-replay" : "", worst_cpu);
+            run_l2 ? " conv-l2-norm" : "", run_rpl ? " delta-net-replay" : "", worst_cpu);
     ggml_backend_free(hip);
     ggml_backend_free(cpu);
     return 0;

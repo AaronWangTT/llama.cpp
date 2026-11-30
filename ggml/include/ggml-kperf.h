@@ -34,6 +34,9 @@ extern "C" {
     X(QWEN35_GDN1,           "qwen35.gdn1",           true,  "",                    "",                             "one-token delta net in one op") \
     X(QWEN35_POST1,          "qwen35.post1",          true,  "",                    "",                             "one-token gated norm in one op") \
     X(QWEN35_CONVPF,         "qwen35.convpf",         true,  "",                    "",                             "prefill conv without the concat tensor") \
+    X(QWEN35_GDNPF,          "qwen35.gdnpf",          true,  "",                    "",                             "delta net prompt kernel (the kernel of qwen35moe.gdnpf)") \
+    X(QWEN35_GDNPF_ORDER,    "qwen35.gdnpf_order",    true,  "qwen35.gdnpf",        "",                             "inside gdnpf: the blocks of 4 q/k heads and their 8 value heads run together, the q and k rows stay in L2") \
+    X(QWEN35_CONVL2,         "qwen35.convl2",         true,  "qwen35.convpf",       "",                             "the convpf op also runs the L2 norms of q and k, the graph has no norm nodes for them (not with an eval callback)") \
     X(QWEN35_FAGQA,          "qwen35.fagqa",          true,  "",                    "",                             "one-token attention, D256, 4 query heads per KV head") \
     X(QWEN35_PFATTN,         "qwen35.pfattn",         true,  "",                    "",                             "prefill attention, D256, 4 query heads per KV head") \
     X(QWEN35_PFLOAD,         "qwen35.pfload",         true,  "qwen35.pfattn",       "",                             "inside pfattn: the row numbers of a warp in one 16-byte load, the second K half tile loaded before the QK products") \
@@ -56,6 +59,7 @@ extern "C" {
     X(QWEN35MOE_POSTN,       "qwen35moe.postn",       true,  "",                    "",                             "gated norm op for 2 to 5 tokens") \
     X(QWEN35MOE_CONVPF,      "qwen35moe.convpf",      true,  "",                    "",                             "prefill conv without the concat tensor") \
     X(QWEN35MOE_CONVPFRS,    "qwen35moe.convpfrs",    true,  "qwen35moe.convpf",    "",                             "prefill conv also with rollback snapshots") \
+    X(QWEN35MOE_CONVL2,      "qwen35moe.convl2",      true,  "qwen35moe.convpf",    "",                             "the convpf op also runs the L2 norms of q and k, the graph has no norm nodes for them (not with an eval callback)") \
     X(QWEN35MOE_GDNPF,       "qwen35moe.gdnpf",       true,  "",                    "",                             "delta net prompt kernel") \
     X(QWEN35MOE_GDNPF_ORDER, "qwen35moe.gdnpf_order", true,  "qwen35moe.gdnpf",     "",                             "inside gdnpf: the blocks of 4 q/k heads and their 8 value heads run together, the q and k rows stay in L2") \
     X(QWEN35MOE_FFN1,        "qwen35moe.ffn1",        true,  "",                    "",                             "one-token MoE feed-forward in one op") \

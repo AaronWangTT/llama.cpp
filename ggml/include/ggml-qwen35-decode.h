@@ -114,8 +114,14 @@ GGML_API bool ggml_q35moe_postn_enabled();
 // qwen35moe.gdnpf: a batch of more than n_rs_seq + 1 tokens per sequence in the qwen35moe graph (a prompt batch).
 // The memory takes no rollback after such a batch, so the graph writes rollback slot 0 only, like a context without snapshots.
 // The graph marks its GGML_OP_GATED_DELTA_NET node (one slot, head_dim 128, scalar gate) for the kernel of q35moe-gdnpf.cuh.
+// qwen35.gdnpf: the same kernel for a batch of more than one token per sequence in the qwen35 graph (no rollback snapshots).
+// The mark holds the model: a node takes the kernel only while the entry of that model is on.
 GGML_API bool ggml_q35moe_gdnpf_enabled();
+GGML_API bool ggml_qwen35_gdnpf_enabled();
 GGML_API void ggml_q35moe_gdnpf_mark(ggml_tensor * gdn);
+GGML_API void ggml_qwen35_gdnpf_mark(ggml_tensor * gdn);
+// the model of the mark (ggml_gdnpf_model_*) if the node takes the kernel, else 0
+GGML_API int32_t ggml_q35moe_gdnpf_model(const ggml_tensor * gdn);
 GGML_API bool ggml_q35moe_is_gdnpf(const ggml_tensor * gdn);
 }
 
@@ -145,5 +151,7 @@ constexpr int ggml_q35moe_prepn_slot_slot_rows = 12;
 constexpr int ggml_q35moe_gdnn_slot_slot_rows  = 8;
 constexpr int ggml_q35moe_gdnr_slot_slot_rows  = 8;
 constexpr int ggml_q35moe_gdnr_slot_cell       = 9;
-// op_params slot of GGML_OP_GATED_DELTA_NET after the slot count
+// op_params slot of GGML_OP_GATED_DELTA_NET after the slot count; a replay node keeps n_pend there, so the mark is read only on nodes without src[6]
 constexpr int ggml_q35moe_gdnpf_slot_mark      = 1;
+constexpr int32_t ggml_gdnpf_model_qwen35moe  = 1;
+constexpr int32_t ggml_gdnpf_model_qwen35     = 2;
