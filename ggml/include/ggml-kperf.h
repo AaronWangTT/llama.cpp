@@ -26,7 +26,11 @@ extern "C" {
 // X(id, name, exact, needs, variable, description); an entry that needs another one comes after it; variable: the one that turns a lossy entry on, "" for a bit-exact entry
 #define GGML_KPERF_LIST(X) \
     X(HIP_MOE_NCOLS32,       "hip.moe_ncols32",       true,  "",                    "",                             "MUL_MAT_ID on MMQ: tile width chosen for 32 columns per expert") \
-    X(HIP_ROPE_FUSE_MROPE,   "hip.rope_fuse_mrope",   false, "",                    "GGML_HIP_ROPE_FUSE_MROPE",     "fused RMS_NORM + MUL + ROPE also for MROPE/IMROPE (upstream #32500), as upstream does; off in this build because it changes the values of the qwen35/qwen35moe attention blocks")
+    X(HIP_ROPE_FUSE_MROPE,   "hip.rope_fuse_mrope",   false, "",                    "GGML_HIP_ROPE_FUSE_MROPE",     "fused RMS_NORM + MUL + ROPE also for MROPE/IMROPE (upstream #32500), as upstream does; off in this build because it changes the values of the qwen35/qwen35moe attention blocks") \
+    X(HOST_LAZY_CLONE,       "host.lazy_clone",       true,  "",                    "",                             "server: a draft verification clones the sampler only when it can restore the checkpoint") \
+    X(HOST_MASK_ROWS,        "host.mask_rows",        true,  "",                    "",                             "KV cache: K/V row lists write full words of 64 cells as runs; the causal KQ mask over the rows of one sequence per slice only compares positions") \
+    X(HOST_MASK_SEQPOS,      "host.mask_seqpos",      true,  "host.mask_rows",      "",                             "KV cache: that mask is written as two runs per row and the few cells at or after the first query position are found through the position index of the sequence") \
+    X(HOST_TOPK_FIRST,       "host.topk_first",       true,  "",                    "",                             "sampling: a chain whose first sampler that acts is top-k gets the k largest logits of one pass, not the whole vocabulary (the whole one when values tie at or inside the boundary)")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, desc) GGML_KPERF_##id,
