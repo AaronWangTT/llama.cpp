@@ -76,6 +76,7 @@
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml.h"
+#include "ggml-kperf.h"
 
 #include <algorithm>
 #include <array>
@@ -492,6 +493,15 @@ static ggml_cuda_device_info ggml_cuda_init() {
     for (int id = 0; id < info.device_count; ++id) {
         info.default_tensor_split[id] /= total_vram;
     }
+
+#ifdef GGML_USE_HIP
+    // for the kperf log line only, the fast paths check the device themselves
+    for (int id = 0; id < info.device_count; ++id) {
+        if (info.devices[id].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && info.devices[id].warp_size == 32) {
+            ggml_kperf_set_device_ok(true);
+        }
+    }
+#endif // GGML_USE_HIP
 
     // configure logging to stdout
     // CUBLAS_CHECK(cublasLoggerConfigure(1, 1, 0, nullptr));
@@ -3579,6 +3589,16 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
         return false;
     }
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // gfx1103 build: the fused kernel for MROPE/IMROPE (upstream #32500) does not give the bits of rms_norm, mul and rope_multi run one
+    // after the other. With it the q/k of every attention block of qwen35/qwen35moe (IMROPE) change, so the logits no longer match the
+    // separate kernels that the fast paths of this build were checked against. It saves well below 1% of a decode step or a prompt ubatch
+    // of Qwen3.6-35B-A3B here, so it stays off; the lossy entry hip.rope_fuse_mrope (GGML_HIP_ROPE_FUSE_MROPE=1) turns it on.
+    if ((mode & GGML_ROPE_TYPE_MROPE) && !ggml_kperf_on(GGML_KPERF_HIP_ROPE_FUSE_MROPE)) {
+        return false;
+    }
+#endif
 
     if (mode & GGML_ROPE_TYPE_MROPE) {
         int sections[4];

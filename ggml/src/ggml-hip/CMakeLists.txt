@@ -81,6 +81,20 @@ endif()
 
 add_compile_definitions(GGML_USE_HIP)
 
+# Compile the kperf paths (ggml-kperf.h) into native gfx1103 HIP builds only.
+# GGML_HIP_GFX1103_FAST stays local to these sources so the stock template instances remain unchanged.
+if (NOT CXX_IS_HIPCC AND CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1103")
+    get_filename_component(GFX1103_FAST_MMQ_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/mmq.cu" ABSOLUTE)
+    set_property(SOURCE "${GFX1103_FAST_MMQ_SOURCE}" APPEND PROPERTY COMPILE_DEFINITIONS GGML_HIP_GFX1103_FAST)
+    get_filename_component(GFX1103_FAST_DISPATCH_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/ggml-cuda.cu" ABSOLUTE)
+    set_property(SOURCE "${GFX1103_FAST_DISPATCH_SOURCE}" APPEND PROPERTY COMPILE_DEFINITIONS GGML_HIP_GFX1103_FAST)
+    get_filename_component(GFX1103_FAST_GDN_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/gated_delta_net.cu" ABSOLUTE)
+    set_property(SOURCE "${GFX1103_FAST_GDN_SOURCE}" APPEND PROPERTY COMPILE_DEFINITIONS GGML_HIP_GFX1103_FAST)
+    get_filename_component(GFX1103_FAST_MMVQ_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/mmvq.cu" ABSOLUTE)
+    set_property(SOURCE "${GFX1103_FAST_MMVQ_SOURCE}" APPEND PROPERTY COMPILE_DEFINITIONS GGML_HIP_GFX1103_FAST)
+    set_property(TARGET ggml-hip PROPERTY GGML_HIP_GFX1103_FAST ON)
+endif()
+
 if (GGML_CUDA_FORCE_MMQ)
     add_compile_definitions(GGML_CUDA_FORCE_MMQ)
 endif()

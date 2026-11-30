@@ -254,6 +254,13 @@ void ggml_cuda_mul_mat_q(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+
+#if defined(GGML_USE_HIP)
+            // hip.moe_ncols32: on gfx1103 the MoE tile width is chosen for 32 columns. The tiling does not change the K order of a value.
+            if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && ggml_kperf_on(GGML_KPERF_HIP_MOE_NCOLS32)) {
+                ncols_opt = 32;
+            }
+#endif // defined(GGML_USE_HIP)
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);

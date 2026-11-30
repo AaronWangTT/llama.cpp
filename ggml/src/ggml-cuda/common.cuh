@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
+#include "ggml-kperf.h"
 
 #include <cstdint>
 #include <cstdlib>
