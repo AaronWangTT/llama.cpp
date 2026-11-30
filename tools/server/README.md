@@ -430,6 +430,18 @@ Related flags: `--cors-origins`, `--cors-methods`, `--cors-headers`, `--cors-cre
 
 If your host reaches the internet through a corporate proxy, export `HTTP_PROXY` and `HTTPS_PROXY` before running commands that download models (e.g. `export HTTPS_PROXY=http://proxy.example.com:8080`). Hosts listed in `NO_PROXY` and loopback addresses are contacted directly.
 
+### Fast paths of the native gfx1103 HIP build (kperf)
+
+A HIP build for `gfx1103` only (`-DGPU_TARGETS=gfx1103 -DGGML_NATIVE=ON`) has fast paths for some model architectures. They are listed in one table, `ggml/include/ggml-kperf.h`. The entries of the `host` family are CPU code of libllama and the server and act in any build. The bit-exact paths are on by default. A lossy path is off by default; turn it on for one model with the `env` key of its preset section, for example `env = GGML_QWEN35_Q6K_MMQ=1`. Each model instance logs its state after `initializing`:
+
+```
+srv  load_model: kperf: arch qwen35moe, gfx1103 yes, on 55: hip.moe_ncols32 hip.mmq_dense_order hip.mmq_dense_pipe qwen35moe.mvshare qwen35moe.mvsharen ...; off: none; lossy on: none
+```
+
+- `GGML_KPERF_OFF=all | none | <list>`: turn paths off, for A/B runs. A list item is an entry name (`qwen35moe.fagqa4`) or a family (`hip`, `host`, `qwen35`, `qwen35moe`); items are separated by `,` or spaces. `all` also turns off the lossy paths. An unknown name aborts the process.
+- `GGML_KPERF_TRACE=all | <list>`: log a line when a path runs (the fixtures in `tests/` use it).
+- Neither variable is needed in normal use.
+
 ## Build
 
 `llama-server` is built alongside everything else from the root of the project
