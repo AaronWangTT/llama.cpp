@@ -4,6 +4,10 @@
 
 #include <cstdint>
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+#include "q35moe-gdnpf.cuh"
+#endif
+
 constexpr int gdn_cols_per_warp = 4;
 
 // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
@@ -507,6 +511,14 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
     }
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // qwen35moe.gdnpf: a prompt batch of the qwen35moe graph, same results
+    if (q35moe_gdnpf_supported(ctx.device, dst)) {
+        q35moe_gdnpf_launch(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
+            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, stream);
+        return;
+    }
+#endif
     if (kda) {
         if (keep_rs) {
             GDN_LAUNCH(true, true, false);
