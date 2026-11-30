@@ -35,6 +35,14 @@ extern "C" {
     X(QWEN35_FAGQA,          "qwen35.fagqa",          true,  "",                    "",                             "one-token attention, D256, 4 query heads per KV head") \
     X(QWEN35_PFATTN,         "qwen35.pfattn",         true,  "",                    "",                             "prefill attention, D256, 4 query heads per KV head") \
     X(QWEN35_Q6K_MMQ,        "qwen35.q6k_mmq",        false, "",                    "GGML_QWEN35_Q6K_MMQ",          "Q6_K takes MMQ at any batch size (other rounding than dequantization + hipBLAS)") \
+    X(QWEN35MOE_MVSHARE,     "qwen35moe.mvshare",     true,  "",                    "",                             "one-token products that share one input") \
+    X(QWEN35MOE_BA1,         "qwen35moe.ba1",         true,  "",                    "",                             "one-token F32 beta/alpha products in one launch") \
+    X(QWEN35MOE_PREP1,       "qwen35moe.prep1",       true,  "",                    "",                             "one-token conv, SiLU, norm, beta and gate in one op") \
+    X(QWEN35MOE_GDN1,        "qwen35moe.gdn1",        true,  "",                    "",                             "one-token delta net in one op") \
+    X(QWEN35MOE_POST1,       "qwen35moe.post1",       true,  "",                    "",                             "one-token gated norm in one op") \
+    X(QWEN35MOE_RS1,         "qwen35moe.rs1",         true,  "",                    "",                             "the one-token ops also with rollback snapshots") \
+    X(QWEN35MOE_FFN1,        "qwen35moe.ffn1",        true,  "",                    "",                             "one-token MoE feed-forward in one op") \
+    X(QWEN35MOE_FAGQA,       "qwen35moe.fagqa",       true,  "",                    "",                             "one-token attention, D256, 8 query heads per KV head") \
     X(HOST_LAZY_CLONE,       "host.lazy_clone",       true,  "",                    "",                             "server: a draft verification clones the sampler only when it can restore the checkpoint") \
     X(HOST_MASK_ROWS,        "host.mask_rows",        true,  "",                    "",                             "KV cache: K/V row lists write full words of 64 cells as runs; the causal KQ mask over the rows of one sequence per slice only compares positions") \
     X(HOST_MASK_SEQPOS,      "host.mask_seqpos",      true,  "host.mask_rows",      "",                             "KV cache: that mask is written as two runs per row and the few cells at or after the first query position are found through the position index of the sequence") \

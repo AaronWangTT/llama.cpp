@@ -2,8 +2,8 @@
 
 #include "ggml.h"
 
-// Native gfx1103 build only. One-token ops of the gated delta net blocks (qwen35), one kperf entry per op.
-// The kperf entry qwen35.<op> allows an op in the qwen35 graph (ggml-kperf.h).
+// Native gfx1103 build only. One-token ops of the gated delta net blocks (qwen35, qwen35moe), one kperf entry per op.
+// The kperf entry qwen35.<op> allows an op in the qwen35 graph, qwen35moe.<op> in the qwen35moe graph (ggml-kperf.h).
 extern "C" {
 // qwen35.mvshare: several quantized matrices times the same vector, the vector is quantized once.
 // x: n_cols F32, w[i]: [n_cols, n_rows_i] quantized weight leafs; result: [w[0]*x, w[1]*x, ...], sum of n_rows_i F32
@@ -36,9 +36,26 @@ GGML_API bool ggml_qwen35_is_gdn1(const ggml_tensor * op);
 GGML_API bool ggml_qwen35_post1_enabled();
 GGML_API ggml_tensor * ggml_qwen35_try_post1(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_tensor * z, float eps);
 GGML_API bool ggml_qwen35_is_post1(const ggml_tensor * op);
+
+// qwen35moe.mvshare, qwen35moe.prep1, qwen35moe.gdn1, qwen35moe.post1: the four ops above in the qwen35moe graph
+GGML_API bool ggml_q35moe_mvshare_enabled();
+GGML_API bool ggml_q35moe_prep1_enabled();
+GGML_API bool ggml_q35moe_gdn1_enabled();
+GGML_API bool ggml_q35moe_post1_enabled();
+
+// qwen35moe.ba1: several F32 matrices times the same vector in one launch (the beta and alpha products of qwen35moe).
+// x: n_cols F32, w[i]: [n_cols, n_rows_i] F32 weight leafs; result: [w[0]*x, w[1]*x, ...], sum of n_rows_i F32
+GGML_API bool ggml_q35moe_ba1_enabled();
+GGML_API ggml_tensor * ggml_q35moe_try_mvf(ggml_context * ctx, ggml_tensor ** w, int n_w, ggml_tensor * x);
+GGML_API bool ggml_q35moe_is_mvf(const ggml_tensor * op);
+
+// qwen35moe.rs1: the five one-token ops of qwen35moe also in a context that keeps rollback snapshots (n_rs_seq > 0).
+// The ops read the row that the memory names (a rollback slot or slot 0) and write slot 0, as the stock graph of one token does.
+GGML_API bool ggml_q35moe_rs1_enabled();
 }
 
 constexpr int ggml_qwen35_mvshare_max = 8;
+constexpr int ggml_q35moe_mvf_max     = 4;
 // the kernels replay the stock kernels of these sizes only
 constexpr int ggml_qwen35_head_dim = 128;
 constexpr int ggml_qwen35_n_conv   = 4;
