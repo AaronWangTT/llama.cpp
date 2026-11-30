@@ -13,22 +13,33 @@
 #define QWEN35_PF_NBYTES_SHARED ((64*QWEN35_PF_STRIDE + 128*QWEN35_PF_STRIDE_VT)*sizeof(half2) + 16*(64 + 8)*sizeof(half))
 
 // K/V row numbers of 4 rows of a half tile. Warp w takes the rows 4*w .. 4*w + 3 from row0.
+// pfload: no branch, the compiler makes one 16-byte load of the 4 numbers; indices must be set and 16-byte aligned, and qwen35_pf_load_rows<true> clamps the padding rows.
+template<bool pfload>
 static __device__ __forceinline__ void qwen35_pf_load_index(
         int32_t * const __restrict__ idx, const int row0, const int32_t * const __restrict__ indices) {
+    if constexpr (pfload) {
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const int i = row0 + threadIdx.y*4 + q;
-        // K/V rows given per mask column, negative rows are padding
-        idx[q] = indices ? max(indices[i], 0) : i;
+        for (int q = 0; q < 4; ++q) {
+            idx[q] = indices[row0 + threadIdx.y*4 + q];
+        }
+    } else {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int i = row0 + threadIdx.y*4 + q;
+            // K/V rows given per mask column, negative rows are padding
+            idx[q] = indices ? max(indices[i], 0) : i;
+        }
     }
 }
 
 // Global loads of 4 rows of K or V, 16 bytes per lane and row.
+template<bool pfload>
 static __device__ __forceinline__ void qwen35_pf_load_rows(
         half2 (* __restrict__ R)[4], const half2 * const __restrict__ KV, const int stride_KV, const int32_t * const __restrict__ idx) {
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-        ggml_cuda_memcpy_1<16>(R[q], KV + int64_t(idx[q])*stride_KV + threadIdx.x*4);
+        const int i = pfload ? max(idx[q], 0) : idx[q];
+        ggml_cuda_memcpy_1<16>(R[q], KV + int64_t(i)*stride_KV + threadIdx.x*4);
     }
 }
 
@@ -82,10 +93,135 @@ static __device__ __forceinline__ void qwen35_pf_store_rows_t(half2 * const __re
     }
 }
 
+// Barrier of the K/V loop. With pfbar it only orders shared memory: __syncthreads() also waits for all global loads of the wave and invalidates the L0 cache
+// (workgroup scope in WGP mode), but the loop shares data only through shared memory, so the global loads of the next half tile stay in flight across it.
+template<bool pfbar>
+static __device__ __forceinline__ void qwen35_pf_sync() {
+    if constexpr (pfbar) {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+        __builtin_amdgcn_s_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+    } else {
+        __syncthreads();
+    }
+}
+
+// pfqk: a K stage is the elements 0-127 or 128-255 of all 64 rows of a tile, 64 half2 per row and the padding.
+#define QWEN35_PF_STRIDE_KS (64 + 4)
+
+// pfx: parts of the pfvalu kernel (qwen35.pfvalu, qwen35moe.pfvalu, needs pfbar) with fewer instructions for the same values. 0 is the pfbar kernel.
+#define QWEN35_PFX_EXP   1 // exp of the softmax without the overflow test, its arguments are not above 0
+#define QWEN35_PFX_MASK  2 // mask rows in shared memory with the even keys first: 2 loads of 16 bytes per lane instead of 16 loads of 2 bytes
+#define QWEN35_PFX_CVT   4 // KQ to the B tiles of the PV products: pairs converted to half, swapped across the half warps with permlanex16 instead of shared memory
+#define QWEN35_PFX_ADDR  8 // K/V rows at 32-bit offsets from the base of the head: one 24-bit multiply-add per row instead of 64-bit arithmetic
+#define QWEN35_PFX_VALU (QWEN35_PFX_EXP | QWEN35_PFX_MASK | QWEN35_PFX_CVT | QWEN35_PFX_ADDR)
+
+// expf as the compiler expands it for gfx1103 (llvm.exp.f32 without fast-math flags: x*log2(e) as a sum of two parts, v_exp_f32 of the fraction, ldexp, 0 below the underflow limit),
+// without the test for the overflow limit: the softmax only takes arguments that are not above 0 (or NaN). The same operations on the same values otherwise.
+static __device__ __forceinline__ float qwen35_pf_expf_nonpos(const float x) {
+#pragma clang fp contract(off)
+    const float ph = x * 0x1.715476p+0f;
+    const float pl = __builtin_fmaf(x, 0x1.4ae0bep-26f, __builtin_fmaf(x, 0x1.715476p+0f, -ph));
+    const float e  = __builtin_rintf(ph);
+    const float r  = __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f((ph - e) + pl), int(e));
+    return x < -0x1.9d1da0p+6f ? 0.0f : r;
+}
+
+// The value of lane i^16 (__shfl_xor_sync with offset 16 in a warp of 32) without shared memory.
+static __device__ __forceinline__ uint32_t qwen35_pf_swap16(const uint32_t v) {
+    return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+}
+
+static __device__ __forceinline__ float qwen35_pf_swap16(const float v) {
+    return __uint_as_float(qwen35_pf_swap16(__float_as_uint(v)));
+}
+
+// pfx ADDR: global loads of 4 rows of K or V, 16 bytes per lane and row, at offset row*stride_b + lane_b from KV. The caller makes sure that the rows and strides
+// are below 2^24 and that the offsets fit into 31 bits.
+static __device__ __forceinline__ void qwen35_pf_load_rows_off(
+        half2 (* __restrict__ R)[4], const char * const __restrict__ KV, const uint32_t stride_b, const int32_t * const __restrict__ idx) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        // unsigned offsets: the base stays in scalar registers and the load takes the 32-bit offset
+        const uint32_t off = uint32_t(__umul24(max(idx[q], 0), stride_b)) + threadIdx.x*16;
+        ggml_cuda_memcpy_1<16>(R[q], KV + off);
+    }
+}
+
+static __device__ __forceinline__ void qwen35_pf_load_rows_ks_off(
+        half2 (* __restrict__ R)[4], const char * const __restrict__ K, const uint32_t stride_b, const int32_t (* __restrict__ idx)[4], const int s) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int i0 = idx[0][q];
+        const int i1 = idx[1][q];
+        const uint32_t off = uint32_t(__umul24(max(threadIdx.x < 16 ? i0 : i1, 0), stride_b)) + uint32_t(s*256) + (threadIdx.x % 16)*16;
+        ggml_cuda_memcpy_1<16>(R[q], K + off);
+    }
+}
+
+// pfx MASK: the keys 2*lane (low half of M) and 2*lane + 1 (high half) at the places lane and 32 + lane of the row: a lane of a KQ tile reads its 8 keys of one parity at once.
+template<int ncols1, int nwarps, int nbatch_fa>
+static __device__ __forceinline__ void qwen35_pf_store_mask_eo(half * const __restrict__ tile_mask, const uint32_t * const __restrict__ M) {
+#pragma unroll
+    for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
+        uint16_t * row = (uint16_t *) (tile_mask + (j1 + threadIdx.y)*(nbatch_fa + 8));
+        row[threadIdx.x]      = M[j1/nwarps] & 0xFFFFu;
+        row[32 + threadIdx.x] = M[j1/nwarps] >> 16;
+    }
+}
+
+// pfx CVT: get_half2 of a KQ tile for the PV products. Lane i < 16 gets (x[l] of lane i, x[l] of lane i + 16), lane i >= 16 the same pair.
+// Each value is converted to half by itself as in get_half2 (make_half2 of two floats), the conversions of a pair come first and the halves are then moved.
+template<typename T_B, typename T_C>
+static __device__ __forceinline__ T_B qwen35_pf_get_half2(const T_C & c) {
+    static_assert(T_B::ne == T_C::ne && T_C::ne % 2 == 0, "bad tiles");
+    // own halves at the bottom (lanes < 16) or at the top (lanes >= 16) of each half2
+    const uint32_t sel = threadIdx.x < 16 ? 0x05040100u : 0x01000504u;
+    T_B ret;
+#pragma unroll
+    for (int l = 0; l < T_C::ne; l += 2) {
+        const half2    own2 = make_half2(c.x[l + 0], c.x[l + 1]);
+        const uint32_t own  = *((const uint32_t *) &own2);
+        const uint32_t oth  = qwen35_pf_swap16(own);
+        const uint32_t r0   = ggml_hip_perm(oth, own, sel);
+        const uint32_t r1   = ggml_hip_perm(oth, own, sel + 0x02020202u);
+        ret.x[l + 0] = *((const half2 *) &r0);
+        ret.x[l + 1] = *((const half2 *) &r1);
+    }
+    return ret;
+}
+
+// pfqk: global loads of stage s of K for the 8 rows of a warp. Load q: lanes 0-15 take the row q of the first half tile, lanes 16-31 the row q of the second one, 16 bytes per lane.
+static __device__ __forceinline__ void qwen35_pf_load_rows_ks(
+        half2 (* __restrict__ R)[4], const half2 * const __restrict__ K, const int stride_K, const int32_t (* __restrict__ idx)[4], const int s) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        // both numbers first and a select of the values: a select of idx[0][q] or idx[1][q] as places becomes a lane-dependent index into idx (compares and selects)
+        const int i0 = idx[0][q];
+        const int i1 = idx[1][q];
+        const int i  = max(threadIdx.x < 16 ? i0 : i1, 0);
+        ggml_cuda_memcpy_1<16>(R[q], K + int64_t(i)*stride_K + s*64 + (threadIdx.x % 16)*4);
+    }
+}
+
+// pfqk: one stage of K as tile[row][element of the stage], rows 0-31 from the first half tile, 32-63 from the second one.
+static __device__ __forceinline__ void qwen35_pf_store_rows_ks(half2 * const __restrict__ tile, const half2 (* __restrict__ R)[4]) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int row = (threadIdx.x / 16)*32 + threadIdx.y*4 + q;
+        ggml_cuda_memcpy_1<16>(tile + row*QWEN35_PF_STRIDE_KS + (threadIdx.x % 16)*4, R[q]);
+    }
+}
+
 // One output tile of 64 Q columns: 16 queries and 4 query heads of a KV head, or 8 queries and 8 query heads.
 // For each query the float operations and their order are the same as in flash_attn_ext_f16_process_tile<256, 256, ncols1, ncols2, 8, false, false, false>.
 // Q stays in shared memory. K and V come in half tiles of 32 rows. The global loads of a half tile go out before the product of the half tile before it, and their row numbers one step earlier.
-template<int ncols1, int ncols2, bool needs_fixup, bool is_fixup>
+// pfload (qwen35.pfload, qwen35moe.pfload): the row numbers come in 16-byte loads and the loads of the second K half tile stay before the QK products of the first one, the same results.
+// pfqk (qwen35.pfqk, qwen35moe.pfqk, needs pfload): K comes in two stages of 128 elements of all 64 rows instead of two half tiles, so that each Q fragment is read once for the
+// products of both row slices of a warp (rows r0 and nrows + r0). Each KQ_C[h] still sums its 16 k steps in the same order, the same results.
+// pfbar (qwen35.pfbar, qwen35moe.pfbar, needs pfqk): the barriers of the K/V loop only order shared memory (qwen35_pf_sync), the same operations on the same values.
+// pfx (qwen35.pfvalu, qwen35moe.pfvalu, needs pfbar): bits QWEN35_PFX_*, fewer instructions for the same operations on the same values.
+template<int ncols1, int ncols2, bool needs_fixup, bool is_fixup, bool pfload, bool pfqk, bool pfbar, int pfx>
 static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         const float2 * const __restrict__ Q_f2,
         const half2  * const __restrict__ K_h2,
@@ -136,6 +272,18 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
     constexpr int stride_tile_Q = QWEN35_PF_STRIDE;
     constexpr int stride_tile_K = QWEN35_PF_STRIDE;
     static_assert(stride_tile_Q == DKQ/2 + 4 && QWEN35_PF_STRIDE_VT == nrows + 4 && nrows*stride_tile_K <= (DV/2)*QWEN35_PF_STRIDE_VT, "bad tile strides");
+    static_assert(!pfqk || (pfload && QWEN35_PF_STRIDE_KS == DKQ/4 + 4 && nbatch_fa*QWEN35_PF_STRIDE_KS <= (DV/2)*QWEN35_PF_STRIDE_VT),
+        "pfqk: needs the pfload loads, and a K stage must fit into the K/V buffer");
+    static_assert(!pfbar || pfqk, "pfbar: needs the pfqk kernel");
+    static_assert(pfx == 0 || pfbar, "pfx: needs the pfbar kernel");
+    constexpr bool x_exp   = pfx & QWEN35_PFX_EXP;
+    constexpr bool x_mask  = pfx & QWEN35_PFX_MASK;
+    constexpr bool x_cvt   = pfx & QWEN35_PFX_CVT;
+    constexpr bool x_addr  = pfx & QWEN35_PFX_ADDR;
+    static_assert(!x_mask || (np*T_C_KQ::J == nbatch_fa/2 && T_C_KQ::ne == 8), "pfx MASK: a lane reads 8 keys of one parity per KQ tile");
+    // pfx ADDR: byte strides of the K/V rows
+    const uint32_t stride_K_b = stride_K*sizeof(half2);
+    const uint32_t stride_V_b = stride_V*sizeof(half2);
 
     extern __shared__ half2 tile_Q[];
     half2 * tile_KV   = tile_Q + ncols * stride_tile_Q;
@@ -186,9 +334,15 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
     __align__(16) half2 R[4][4];
     uint32_t M[ncols1/nwarps];
     int32_t idx[2][4];
-    qwen35_pf_load_index(idx[0], kb0*nbatch_fa,         indices);
-    qwen35_pf_load_index(idx[1], kb0*nbatch_fa + nrows, indices);
-    qwen35_pf_load_rows(R, K_h2, stride_K, idx[0]);
+    qwen35_pf_load_index<pfload>(idx[0], kb0*nbatch_fa,         indices);
+    qwen35_pf_load_index<pfload>(idx[1], kb0*nbatch_fa + nrows, indices);
+    if constexpr (x_addr) {
+        qwen35_pf_load_rows_ks_off(R, (const char *) K_h2, stride_K_b, idx, 0);
+    } else if constexpr (pfqk) {
+        qwen35_pf_load_rows_ks(R, K_h2, stride_K, idx, 0);
+    } else {
+        qwen35_pf_load_rows<pfload>(R, K_h2, stride_K, idx[0]);
+    }
     qwen35_pf_load_mask<ncols1, nwarps>(M, mask_h, stride_mask, kb0*nbatch_fa, jt*ncols1, ne01);
 
     __syncthreads();
@@ -199,34 +353,86 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         const bool has_next = kb0 + 1 < kb0_stop;
         T_C_KQ KQ_C[nbatch_fa/(np*T_C_KQ::J)];
 
-        qwen35_pf_store_mask<ncols1, nwarps, nbatch_fa>(tile_mask, M);
+        if constexpr (x_mask) {
+            qwen35_pf_store_mask_eo<ncols1, nwarps, nbatch_fa>(tile_mask, M);
+        } else {
+            qwen35_pf_store_mask<ncols1, nwarps, nbatch_fa>(tile_mask, M);
+        }
 
         // Calculate tile of KQ:
+        if constexpr (pfqk) {
+            // Stage s holds the k steps 8*s .. 8*s + 7 of both row slices: one Q fragment for two products, each KQ_C[h] gets its k steps in order.
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            qwen35_pf_store_rows(tile_KV, R);
-            __syncthreads();
+            for (int s = 0; s < 2; ++s) {
+                qwen35_pf_store_rows_ks(tile_KV, R);
+                qwen35_pf_sync<pfbar>();
 
-            if (h == 0) {
-                qwen35_pf_load_rows(R, K_h2, stride_K, idx[1]);
-            } else {
-                qwen35_pf_load_rows(R, V_h2, stride_V, idx[0]);
-                if (has_next) {
-                    qwen35_pf_load_index(idx[0], k_VKQ_0 + nbatch_fa, indices);
+                if (s == 0) {
+                    if constexpr (x_addr) {
+                        qwen35_pf_load_rows_ks_off(R, (const char *) K_h2, stride_K_b, idx, 1);
+                    } else {
+                        qwen35_pf_load_rows_ks(R, K_h2, stride_K, idx, 1);
+                    }
+                    // otherwise the compiler moves these loads behind the QK products
+                    __builtin_amdgcn_sched_barrier(0);
+                } else {
+                    if constexpr (x_addr) {
+                        qwen35_pf_load_rows_off(R, (const char *) V_h2, stride_V_b, idx[0]);
+                    } else {
+                        qwen35_pf_load_rows<pfload>(R, V_h2, stride_V, idx[0]);
+                    }
+                    if (has_next) {
+                        qwen35_pf_load_index<pfload>(idx[0], k_VKQ_0 + nbatch_fa, indices);
+                    }
+                }
+
+#pragma unroll
+                for (int k_KQ_0 = 0; k_KQ_0 < DKQ/4; k_KQ_0 += T_A_KQ::J) {
+                    T_B_KQ Q_B;
+                    load_ldmatrix(Q_B, tile_Q + j0*stride_tile_Q + s*(DKQ/4) + k_KQ_0, stride_tile_Q);
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        T_A_KQ K_A;
+                        load_ldmatrix(K_A, tile_KV + (h*nrows + r0)*QWEN35_PF_STRIDE_KS + k_KQ_0, QWEN35_PF_STRIDE_KS);
+                        mma(KQ_C[h], K_A, Q_B);
+                    }
+                }
+
+                if (s == 0) {
+                    qwen35_pf_sync<pfbar>();
                 }
             }
+        } else {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                qwen35_pf_store_rows(tile_KV, R);
+                __syncthreads();
+
+                if (h == 0) {
+                    qwen35_pf_load_rows<pfload>(R, K_h2, stride_K, idx[1]);
+                    if constexpr (pfload) {
+                        // otherwise the compiler moves these loads behind the QK products
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                } else {
+                    qwen35_pf_load_rows<pfload>(R, V_h2, stride_V, idx[0]);
+                    if (has_next) {
+                        qwen35_pf_load_index<pfload>(idx[0], k_VKQ_0 + nbatch_fa, indices);
+                    }
+                }
 
 #pragma unroll
-            for (int k_KQ_0 = 0; k_KQ_0 < DKQ/2; k_KQ_0 += T_A_KQ::J) {
-                T_B_KQ Q_B;
-                load_ldmatrix(Q_B, tile_Q + j0*stride_tile_Q + k_KQ_0, stride_tile_Q);
-                T_A_KQ K_A;
-                load_ldmatrix(K_A, tile_KV + r0*stride_tile_K + k_KQ_0, stride_tile_K);
-                mma(KQ_C[h], K_A, Q_B);
-            }
+                for (int k_KQ_0 = 0; k_KQ_0 < DKQ/2; k_KQ_0 += T_A_KQ::J) {
+                    T_B_KQ Q_B;
+                    load_ldmatrix(Q_B, tile_Q + j0*stride_tile_Q + k_KQ_0, stride_tile_Q);
+                    T_A_KQ K_A;
+                    load_ldmatrix(K_A, tile_KV + r0*stride_tile_K + k_KQ_0, stride_tile_K);
+                    mma(KQ_C[h], K_A, Q_B);
+                }
 
-            if (h == 0) {
-                __syncthreads();
+                if (h == 0) {
+                    __syncthreads();
+                }
             }
         }
 
@@ -237,6 +443,20 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         }
         float KQ_rowsum_add[cols_per_thread] = {0.0f};
 
+        if constexpr (x_mask) {
+            // the keys i0 + 2*l + lane/16 of KQ_C[i00/(np*T_C_KQ::J)] are at (lane/16)*32 + i0/2 + l, the query of the lane is the same for all l
+            const int j = ((threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(0)) / ncols2;
+#pragma unroll
+            for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
+                const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
+                __align__(16) half mv[T_C_KQ::ne];
+                ggml_cuda_memcpy_1<sizeof(mv)>(mv, tile_mask + j*(nbatch_fa + 8) + (threadIdx.x / 16)*(nbatch_fa/2) + i0/2);
+#pragma unroll
+                for (int l = 0; l < T_C_KQ::ne; ++l) {
+                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += __half2float(mv[l]);
+                }
+            }
+        } else {
 #pragma unroll
         for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
             const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
@@ -248,6 +468,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
 
                 KQ_C[i00/(np*T_C_KQ::J)].x[l] += __half2float(tile_mask[j*(nbatch_fa + 8) + i]);
             }
+        }
         }
 
         // Calculate softmax for each KQ column using the current max. value.
@@ -268,7 +489,11 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
             constexpr int offset_last  = 16;
 #pragma unroll
             for (int offset = offset_first; offset >= offset_last; offset >>= 1) {
+                if constexpr (x_cvt) {
+                    KQ_max_new[col] = fmaxf(KQ_max_new[col], qwen35_pf_swap16(KQ_max_new[col]));
+                } else {
                 KQ_max_new[col] = fmaxf(KQ_max_new[col], __shfl_xor(KQ_max_new[col], offset, warp_size));
+                }
             }
         }
 
@@ -277,7 +502,11 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
 #pragma unroll
             for (int l = 0; l < T_C_KQ::ne; ++l) {
                 constexpr int KQ_idx = 0;
+                if constexpr (x_exp) {
+                    KQ_C[(k0/(np*T_C_KQ::J))].x[l] = qwen35_pf_expf_nonpos(KQ_C[(k0/(np*T_C_KQ::J))].x[l] - KQ_max_new[KQ_idx]);
+                } else {
                 KQ_C[(k0/(np*T_C_KQ::J))].x[l] = expf(KQ_C[(k0/(np*T_C_KQ::J))].x[l] - KQ_max_new[KQ_idx]);
+                }
                 KQ_rowsum_add[KQ_idx] += KQ_C[(k0/(np*T_C_KQ::J))].x[l];
             }
         }
@@ -287,7 +516,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
 #pragma unroll
             for (int col = 0; col < cols_per_thread; ++col) {
                 const float KQ_max_diff = KQ_max[col] - KQ_max_new[col];
-                KQ_max_scale[col] = expf(KQ_max_diff);
+                KQ_max_scale[col] = x_exp ? qwen35_pf_expf_nonpos(KQ_max_diff) : expf(KQ_max_diff);
                 KQ_max[col] = KQ_max_new[col];
 
                 *((uint32_t *) &KQ_max_scale[col]) *= KQ_max_diff >= SOFTMAX_FTZ_THRESHOLD;
@@ -310,24 +539,38 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         T_B_VKQ B[nbatch_fa/(np*2*T_B_VKQ::J)];
 #pragma unroll
         for (int k = 0; k < nbatch_fa/(np*2*T_B_VKQ::J); ++k) {
+            if constexpr (x_cvt) {
+                B[k] = qwen35_pf_get_half2<T_B_VKQ>(KQ_C[k]);
+            } else {
             B[k] = get_half2(KQ_C[k]);
+            }
         }
 
-        __syncthreads();
+        qwen35_pf_sync<pfbar>();
 
         // Calculate VKQ tile:
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             qwen35_pf_store_rows_t(tile_KV, R);
-            __syncthreads();
+            qwen35_pf_sync<pfbar>();
 
             if (h == 0) {
-                qwen35_pf_load_rows(R, V_h2, stride_V, idx[1]);
+                if constexpr (x_addr) {
+                    qwen35_pf_load_rows_off(R, (const char *) V_h2, stride_V_b, idx[1]);
+                } else {
+                qwen35_pf_load_rows<pfload>(R, V_h2, stride_V, idx[1]);
+                }
                 if (has_next) {
-                    qwen35_pf_load_index(idx[1], k_VKQ_0 + nbatch_fa + nrows, indices);
+                    qwen35_pf_load_index<pfload>(idx[1], k_VKQ_0 + nbatch_fa + nrows, indices);
                 }
             } else if (has_next) {
-                qwen35_pf_load_rows(R, K_h2, stride_K, idx[0]);
+                if constexpr (x_addr) {
+                    qwen35_pf_load_rows_ks_off(R, (const char *) K_h2, stride_K_b, idx, 0);
+                } else if constexpr (pfqk) {
+                    qwen35_pf_load_rows_ks(R, K_h2, stride_K, idx, 0);
+                } else {
+                    qwen35_pf_load_rows<pfload>(R, K_h2, stride_K, idx[0]);
+                }
                 qwen35_pf_load_mask<ncols1, nwarps>(M, mask_h, stride_mask, k_VKQ_0 + nbatch_fa, jt*ncols1, ne01);
             }
 
@@ -343,7 +586,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
                 mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[h]);
             }
 
-            __syncthreads();
+            qwen35_pf_sync<pfbar>();
         }
     } while (++kb0 < kb0_stop);
 
@@ -512,8 +755,18 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
 #endif // defined(FLASH_ATTN_AVAILABLE) && defined(AMD_WMMA_256B_AVAILABLE)
 }
 
+// pfx ADDR on the host: the rows and the byte strides of K or V are below 2^24 and the offsets of the rows of a head below 2^31, as they are and as F16 copies.
+static bool qwen35_pf_offsets_fit(const ggml_tensor * t) {
+    const int64_t bs  = ggml_blck_size(t->type);
+    const int64_t ts  = ggml_type_size(t->type);
+    const int64_t nb1 = std::max({int64_t(t->nb[1]), int64_t(t->nb[1])*bs*int64_t(sizeof(half))/ts, t->ne[0]*int64_t(sizeof(half))});
+    return t->ne[1] < (int64_t(1) << 24) && nb1 < (int64_t(1) << 24) && t->ne[1]*nb1 + 1024 <= INT32_MAX;
+}
+
 // Same work split over the blocks as flash_attn_ext_f16<256, 256, ncols1, ncols2, false, false, false>. The caller makes sure that there is a mask, no sinks and no logit softcap.
-template<int DKQ, int DV, int ncols1, int ncols2>
+// With pfload the caller makes sure that KV_rows is set, 16-byte aligned, and that ne11 is a multiple of 4. pfqk needs pfload, pfbar needs pfqk, pfx needs pfbar.
+// With pfx ADDR the caller makes sure that qwen35_pf_offsets_fit holds for K and V.
+template<int DKQ, int DV, int ncols1, int ncols2, bool pfload = false, bool pfqk = false, bool pfbar = false, int pfx = 0>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void qwen35_pfattn_f16(
         const float2 * Q_in,
@@ -606,12 +859,12 @@ static __global__ void qwen35_pfattn_f16(
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // The block is working on an entire tile.
-            qwen35_pfattn_process_tile<ncols1, ncols2, needs_fixup, is_fixup>
+            qwen35_pfattn_process_tile<ncols1, ncols2, needs_fixup, is_fixup, pfload, pfqk, pfbar, pfx>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dst_meta, scale,
                  ne01, ne02, gqa_ratio, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
         } else {
             constexpr bool needs_fixup = true; // The block is missing the beginning of a tile.
-            qwen35_pfattn_process_tile<ncols1, ncols2, needs_fixup, is_fixup>
+            qwen35_pfattn_process_tile<ncols1, ncols2, needs_fixup, is_fixup, pfload, pfqk, pfbar, pfx>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dst_meta, scale,
                  ne01, ne02, gqa_ratio, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
         }
@@ -649,7 +902,7 @@ static __global__ void qwen35_pfattn_f16(
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
-    qwen35_pfattn_process_tile<ncols1, ncols2, needs_fixup, is_fixup>
+    qwen35_pfattn_process_tile<ncols1, ncols2, needs_fixup, is_fixup, pfload, pfqk, pfbar, pfx>
         (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dst_meta, scale,
          ne01, ne02, gqa_ratio, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
 #else

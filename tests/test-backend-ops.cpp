@@ -10343,6 +10343,29 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     }
 };
 
+// Q and K with a wide range: KQ values far apart, so that exp underflows to 0 and the maximum jumps by more than the flush threshold between K/V tiles.
+struct test_flash_attn_ext_kv_rows_wide : public test_flash_attn_ext_kv_rows {
+    const float range;
+
+    test_flash_attn_ext_kv_rows_wide(int64_t hs, int64_t nh, int64_t gqa, int64_t n_cells, int64_t kv, int64_t nb, int64_t n_slices, ggml_type type_KV, bool skew, float range)
+        : test_flash_attn_ext_kv_rows(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, false, skew), range(range) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext_kv_rows::vars() + "," + VARS_TO_STR1(range);
+    }
+
+    // a softmax this peaked amplifies the different rounding of Q (F16 on the GPU, Q8_0 for the CPU dot products with Q8_0 K)
+    double max_nmse_err() override {
+        return 5e-3;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_kv_rows::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"),  -range, range);
+        init_tensor_uniform(ggml_get_tensor(ctx, "k0"), -range, range);
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -14618,6 +14641,40 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 32768, 16384, nb, n_slices, GGML_TYPE_Q8_0, false, true));
         }
     }
+
+    // prefill attention of qwen35 (GQA 4) and qwen35moe (GQA 8), head size 256: K/V row lists with F16 and Q8_0 K/V, and GQA 8 without a row list
+    for (int64_t nb : {64, 512}) {
+        for (int64_t n_slices : {1, 4}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, n_slices, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 4, 4096, 1024, nb, n_slices));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 4096, nb, 4, GGML_TYPE_Q8_0, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 4, 16384, 4096, nb, 4, GGML_TYPE_F16, false, true));
+        for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+        }
+    }
+    // a whole ubatch of 1024 queries on a list of 4096 rows: 64 K/V tiles per block and more blocks than fit on the GPU at once (qwen35moe.pfbar, qwen35.pfbar)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4096, 1024, 1, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 4, 8192, 4096, 1024, 1));
+    // the same kernels with a last tile that has fewer queries than the tile (13 for GQA 8, 20 for GQA 4), and with one tile per head on a long list,
+    // so that the blocks split the list inside a tile (the fixup paths)
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t n_slices : {1, 4}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, 13, n_slices, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 4, 4096, 1024, 20, n_slices, type_KV));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 32768, 16384,  8, 1, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 4, 32768, 16384, 16, 1, type_KV));
+    }
+
+    // the same prefill kernels with KQ values far apart (exp underflow, large jumps of the maximum; qwen35moe.pfvalu, qwen35.pfvalu)
+    for (int64_t nb : {64, 1024}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows_wide(256, 2, 8, 8192, 4096, nb, 1, GGML_TYPE_Q8_0, false, 8.0f));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows_wide(256, 4, 4, 8192, 4096, nb, 1, GGML_TYPE_F16,  false, 8.0f));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_wide(256, 2, 8, 16384, 4096, 64, 4, GGML_TYPE_Q8_0, true, 8.0f));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_wide(256, 4, 4, 16384, 4096, 64, 4, GGML_TYPE_F16,  true, 8.0f));
 
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows_mask(256,  5, 1,  8, 1));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows_mask(512, 32, 4, 32, 2));
