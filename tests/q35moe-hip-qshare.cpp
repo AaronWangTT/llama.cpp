@@ -9,12 +9,17 @@
 // The fixture checks these counts: the expected number with the entry on, none in the reference graphs and with the entry off.
 // A second run of a graph is a captured graph, which takes no part; with GGML_CUDA_DISABLE_GRAPHS=1 it runs node by node and
 // must not see the copy that the first run kept.
-// "hash" covers all results; it must be the same with the entry on and off.
+// qwen35moe.idshare: the down product of the routed experts takes the column lists of gate and up (counted per graph);
+// qwen35moe.gluq8: the SwiGLU of the routed experts and the down product run as one step (Q35MOE_GLUQ8_HIT lines are counted).
+// The case "SwiGLU and down of the routed experts" has a reference in which the SwiGLU output has a second reader and down
+// reads other ids, so neither of them applies there.
+// "hash" covers all results; it must be the same with the entries on and off.
 //   [GGML_KPERF_OFF=qwen35moe.qshare] [GGML_CUDA_DISABLE_GRAPHS=1] q35moe-hip-qshare ABS_LIBDIR [BACKEND]
 // BACKEND (default ROCm0): with CPU the fixture only checks its own graphs against their references.
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
+#include "ggml-q35moe-ffn.h"
 
 #include <cmath>
 #include <cstdint>
@@ -62,13 +67,21 @@ static void check(bool ok, const char * what) {
 // counts of the log lines of the backend since the last reset
 static int g_kept  = 0;
 static int g_taken = 0;
+static int g_lists = 0;
+static int g_glu   = 0;
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
-    int nodes = 0, kept = 0, taken = 0;
+    int nodes = 0, kept = 0, taken = 0, lists = 0;
     const char * p = std::strstr(text, "qwen35moe.qshare: graph of ");
-    if (p && std::sscanf(p, "qwen35moe.qshare: graph of %d nodes, %d products quantized their input, %d took", &nodes, &kept, &taken) == 3) {
+    if (p && std::sscanf(p, "qwen35moe.qshare: graph of %d nodes, %d products quantized their input, %d took the Q8_1 input of the product before, %d down",
+            &nodes, &kept, &taken, &lists) >= 3) {
         g_kept  += kept;
         g_taken += taken;
+        g_lists += lists;
+        return;
+    }
+    if (std::strstr(text, "Q35MOE_GLUQ8_HIT")) {
+        g_glu++;
         return;
     }
     if (level != GGML_LOG_LEVEL_DEBUG) {
@@ -212,6 +225,12 @@ struct test_case {
     int          taken;       // products that take a kept copy in the shared graph with the switch on
     int          taken_again; // the same in a second run of the shared graph with z as its first input, -1: no second run
     std::function<void(graph &, const model &, const data &, bool)> build;
+    int          lists     = -1; // down products that take the column lists in the shared graph / the reference with the switch on, -1: not checked
+    int          lists_ref = -1;
+    int          glu       = -1; // SwiGLU nodes that run with their down product in the shared graph / the reference, -1: not checked
+    int          glu_ref   = -1;
+    bool         lists_ref_glu = false; // the reference takes the lists only with gluq8: a SwiGLU node of its own may get the memory of the
+                                        // dead input of gate, which drops the kept lists
 };
 
 static ggml_tensor * mm(graph & g, const model & m, int w, ggml_tensor * x) {
@@ -374,20 +393,41 @@ static const test_case cases[] = {
         ggml_tensor * x3   = per_token(g, x);
         ggml_tensor * up   = mm_id(g, m, W_UP_EXPS, x3, selected);
         ggml_tensor * gate = mm_id(g, m, W_GATE_EXPS, shared ? x3 : per_token(g, copy()), selected);
-        ggml_tensor * experts = ggml_mul_mat_id(c, m.w[W_DOWN_EXPS], ggml_swiglu_split(c, gate, up), selected);
+        // the graph code of qwen35moe marks the SwiGLU of the routed experts for qwen35moe.gluq8 when no eval callback is set
+        ggml_tensor * glu = ggml_swiglu_split(c, gate, up);
+        ggml_q35moe_fuse_mark(glu);
+        ggml_tensor * experts = ggml_mul_mat_id(c, m.w[W_DOWN_EXPS], glu, selected);
         g.out(ggml_mul(c, experts, weights));
         // build_ffn() of the shared expert
         ggml_tensor * tmp = mm(g, m, W_UP_SHEXP, copy());
         ggml_tensor * cur = mm(g, m, W_GATE_SHEXP, copy());
         g.out(mm(g, m, W_DOWN_SHEXP, ggml_swiglu_split(c, cur, tmp)));
-    } },
+    }, 1, 1, 1, 1, true },
+    { "SwiGLU and down of the routed experts", 1, -1, [](graph & g, const model & m, const data & d, bool shared) {
+        ggml_context * c   = g.c;
+        ggml_tensor *  x3  = per_token(g, var(g, d.x, N, d.n));
+        ggml_tensor *  ids = g.in_ids(d.sel);
+        ggml_tensor *  up   = mm_id(g, m, W_UP_EXPS, x3, ids);
+        ggml_tensor *  gate = mm_id(g, m, W_GATE_EXPS, shared ? x3 : per_token(g, var(g, d.x, N, d.n)), ids);
+        ggml_tensor *  glu  = ggml_swiglu_split(c, gate, up);
+        ggml_q35moe_fuse_mark(glu);
+        if (shared) {
+            g.out(ggml_mul_mat_id(c, m.w[W_DOWN_EXPS], glu, ids));
+        } else {
+            // a second reader of the SwiGLU output, other ids with the same values
+            g.step(ggml_scale(c, glu, 1.0f));
+            g.out(ggml_mul_mat_id(c, m.w[W_DOWN_EXPS], glu, g.in_ids(d.sel)));
+        }
+    }, 1, 0, 1, 0 },
 };
 
 int main(int argc, char ** argv) {
     check(argc == 2 || argc == 3, "usage: q35moe-hip-qshare ABS_LIBDIR [BACKEND]");
-    setenv("GGML_KPERF_TRACE", "qwen35moe.qshare", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.qshare,qwen35moe.gluq8", 1);
     const bool on_cpu = argc == 3 && std::strcmp(argv[2], "CPU") == 0;
     const bool on     = ggml_kperf_on(GGML_KPERF_QWEN35MOE_QSHARE) && !on_cpu;
+    const bool on_ids = ggml_kperf_on(GGML_KPERF_QWEN35MOE_IDSHARE) && !on_cpu;
+    const bool on_glu = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GLUQ8) && !on_cpu;
     const bool graphs = std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr; // a second run of a graph is captured
     check(on_cpu || ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL), "qwen35moe.exptail must be on");
 
@@ -453,8 +493,9 @@ int main(int argc, char ** argv) {
         for (const test_case & tc : cases) {
             graph ref;
             tc.build(ref, m, d, false);
-            g_kept = g_taken = 0;
+            g_kept = g_taken = g_lists = g_glu = 0;
             std::vector<float> want = run(m, ref);
+            const int lists_ref = g_lists, glu_ref = g_glu;
             if (tc.taken_again >= 0) {
                 // the reference of the second run: its own graph with z in every input
                 data d2 = d;
@@ -468,9 +509,9 @@ int main(int argc, char ** argv) {
 
             graph shared;
             tc.build(shared, m, d, true);
-            g_kept = g_taken = 0;
+            g_kept = g_taken = g_lists = g_glu = 0;
             const std::vector<float> got = run(m, shared, tc.taken_again >= 0 ? &d.z : nullptr);
-            const int taken = g_taken, kept = g_kept;
+            const int taken = g_taken, kept = g_kept, lists = g_lists, glu = g_glu;
 
             check(want.size() == got.size() && !got.empty(), "result size");
             long diff = 0, first = -1;
@@ -485,9 +526,16 @@ int main(int argc, char ** argv) {
                 hash = (hash ^ ((const unsigned char *) got.data())[i])*0x100000001b3ull;
             }
             const int  expect   = on ? tc.taken + (tc.taken_again >= 0 && !graphs ? tc.taken_again : 0) : 0;
-            const bool count_ok = taken == expect && taken_ref == 0;
-            std::printf("%4lld tokens, %s: %ld/%zu differ, taken %d (expected %d), kept %d, taken in the reference graph %d%s",
-                (long long) n, tc.name, diff, got.size(), taken, expect, kept, taken_ref, count_ok ? "" : " COUNT");
+            // a ubatch of up to 8 tokens takes the vector kernels: no lists, no MMQ down product
+            const bool mmq      = n > 8;
+            const int  e_lists  = tc.lists < 0 ? lists     : (on_ids && mmq ? tc.lists     : 0);
+            const int  e_lref   = tc.lists < 0 ? lists_ref : (on_ids && mmq && (on_glu || !tc.lists_ref_glu) ? tc.lists_ref : 0);
+            const int  e_glu    = tc.glu   < 0 ? glu       : (on_glu && mmq ? tc.glu       : 0);
+            const int  e_gref   = tc.glu   < 0 ? glu_ref   : (on_glu && mmq ? tc.glu_ref   : 0);
+            const bool count_ok = taken == expect && taken_ref == 0 && lists == e_lists && lists_ref == e_lref && glu == e_glu && glu_ref == e_gref;
+            std::printf("%4lld tokens, %s: %ld/%zu differ, taken %d (expected %d), kept %d, taken in the reference graph %d, lists %d/%d (expected %d/%d), glu %d/%d (expected %d/%d)%s",
+                (long long) n, tc.name, diff, got.size(), taken, expect, kept, taken_ref, lists, lists_ref, e_lists, e_lref, glu, glu_ref, e_glu, e_gref,
+                count_ok ? "" : " COUNT");
             if (first >= 0) {
                 std::printf(", first at %ld: %a reference, %a shared", first, want[first], got[first]);
             }
@@ -499,7 +547,8 @@ int main(int argc, char ** argv) {
     std::printf("hash %016llx\n", (unsigned long long) hash);
     check(n_diff == 0, "a shared graph differs from its reference");
     check(n_count == 0, "unexpected number of products that took a kept copy");
-    std::printf("PASS switch %s, a second run of a graph %s\n", on ? "on" : "off", graphs ? "is captured" : "runs node by node");
+    std::printf("PASS switch %s, idshare %s, gluq8 %s, a second run of a graph %s\n", on ? "on" : "off", on_ids ? "on" : "off", on_glu ? "on" : "off",
+        graphs ? "is captured" : "runs node by node");
     ggml_backend_buffer_free(wbuf);
     ggml_free(wctx);
     if (m.be != m.cpu) {

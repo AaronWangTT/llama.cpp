@@ -19,6 +19,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-q35moe-ffn.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8903,6 +8904,129 @@ struct test_moe_reduce : public test_case {
     }
 };
 
+// The end of the qwen35moe feed-forward in the order of a prompt ubatch with qwen35moe.ffntail: weighted sum of the experts, then the
+// sigmoid gate of the shared expert and the two adds (one kernel on gfx1103)
+struct test_moe_tail : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    test_moe_tail(int64_t n_embd, int64_t n_tokens) : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_embd, n_tokens);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_TAIL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_used = 8;
+        ggml_tensor * experts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, n_tokens);
+        ggml_set_name(experts, "experts");
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
+        ggml_set_name(weights, "weights");
+        ggml_tensor * shexp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(shexp, "shexp");
+        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_tokens);
+        ggml_set_name(gate, "gate");
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(res, "res");
+
+        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
+        std::vector<ggml_tensor *> views(n_used);
+        for (int64_t e = 0; e < n_used; ++e) {
+            views[e] = ggml_view_2d(ctx, weighted, n_embd, n_tokens, weighted->nb[2], e*weighted->nb[1]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, views[e]);
+            }
+        }
+        ggml_tensor * moe = views[0];
+        for (int64_t e = 1; e < n_used; ++e) {
+            moe = ggml_add(ctx, moe, views[e]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, moe);
+            }
+        }
+        // marked as the qwen35moe graph code marks it without an eval callback
+        ggml_tensor * sig = ggml_sigmoid(ctx, gate);
+        ggml_q35moe_fuse_mark(sig);
+        ggml_tensor * gated = ggml_mul(ctx, shexp, sig);
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, moe, gated), res);
+        ggml_set_name(out, "moe_tail");
+        return out;
+    }
+};
+
+// qwen35moe.pfq8: a producer of the input of dense Q8_0 products of qwen35moe in a prompt ubatch (a block norm, the gated norm of a delta
+// net block, the gate of an attention block); on gfx1103 it also writes the Q8_1 copy that the products read
+struct test_q35moe_pfq8 : public test_case {
+    const int     kind; // 0: block norm and two products, 1: gated norm, 2: attention gate
+    const int64_t n_tokens;
+    ggml_tensor * produced = nullptr;
+    ggml_tensor * prod0    = nullptr;
+    ggml_tensor * prod1    = nullptr;
+
+    test_q35moe_pfq8(int kind, int64_t n_tokens) : kind(kind), n_tokens(n_tokens) {}
+
+    std::string vars() override {
+        return VARS_TO_STR2(kind, n_tokens);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q35MOE_PFQ8";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (prod1) {
+            return { produced, prod0, prod1 };
+        }
+        return { produced, prod0 };
+    }
+
+    ggml_tensor * weight(ggml_context * ctx, const char * name, int64_t k, int64_t n) {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
+        ggml_set_name(w, name);
+        return w;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        if (kind == 0) {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, n_tokens);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2048);
+            produced = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+            prod0 = ggml_mul_mat(ctx, weight(ctx, "blk.0.attn_qkv.weight", 2048, 512), produced);
+            prod1 = ggml_mul_mat(ctx, weight(ctx, "blk.0.attn_gate.weight", 2048, 256), produced);
+            ggml_build_forward_expand(gf, prod0);
+            return prod1;
+        }
+        if (kind == 1) {
+            // the delta net output is a view of a larger tensor
+            ggml_tensor * big = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 32, n_tokens + 3);
+            ggml_tensor * x = ggml_view_4d(ctx, big, 128, 32, n_tokens, 1, big->nb[1], big->nb[2], big->nb[2]*n_tokens, big->nb[2]);
+            ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4096, n_tokens);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+            ggml_tensor * z4 = ggml_reshape_4d(ctx, z, 128, 32, n_tokens, 1);
+            ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+            produced = ggml_mul(ctx, normed, ggml_silu(ctx, z4));
+            ggml_q35moe_fuse_mark(produced);
+            prod0 = ggml_mul_mat(ctx, weight(ctx, "blk.0.ssm_out.weight", 4096, 512), ggml_reshape_2d(ctx, produced, 4096, n_tokens));
+            return prod0;
+        }
+        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4096, n_tokens);
+        ggml_tensor * attn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4096, n_tokens);
+        produced = ggml_mul(ctx, attn, ggml_sigmoid(ctx, gate));
+        prod0 = ggml_mul_mat(ctx, weight(ctx, "blk.0.attn_output.weight", 4096, 512), produced);
+        return prod0;
+    }
+};
+
 // mul_mat with src1 in [0, 1]: a zero-mean src1 hides errors in the zero point or the min of a quantized src0
 struct test_mul_mat_pos : public test_mul_mat {
     using test_mul_mat::test_mul_mat;
@@ -15010,6 +15134,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+    // the end of the qwen35moe feed-forward of a prompt ubatch (qwen35moe.ffntail on gfx1103 from 64 tokens), and fewer tokens
+    for (int64_t n_tokens : {1024, 77, 16}) {
+        test_cases.emplace_back(new test_moe_tail(2048, n_tokens));
+    }
+    // producers that also write the Q8_1 input of the next product (qwen35moe.pfq8 on gfx1103 from 64 tokens), and fewer tokens
+    for (int kind : {0, 1, 2}) {
+        for (int64_t n_tokens : {1024, 300, 64, 16}) {
+            test_cases.emplace_back(new test_q35moe_pfq8(kind, n_tokens));
+        }
+    }
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     for (bool keep : { true, false }) {
