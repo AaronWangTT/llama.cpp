@@ -5,9 +5,13 @@
 //   qwen35.mvshare, prep1, gdn1, post1: the shapes of qwen3.5-4b. qwen35moe.mvshare, ba1, prep1, gdn1, post1: the shapes of qwen3.6-35b.
 //   qwen35moe.prepn, gdnn, postn in addition: state caches with rollback slots. One token (the one-token ops, as with qwen35moe.rs1) and
 //   2 to 5 tokens (the ops for a few tokens) against the stock graph that writes the snapshots, also when the state row is one of the rows that the batch writes.
+//   qwen35moe.mvsharen, ban: the Q8_0 and F32 products of 2 to 5 tokens with one input against one stock MUL_MAT per matrix.
 //   qwen35moe.convpf: the store of the conv state for many tokens, one copy per slot against the stock SET_ROWS store.
 //   qwen35moe.gdnpf: the delta net of a prompt batch, the node with the mark of the qwen35moe graph against the node without it,
 //   and the one-slot stores of such a batch against slot 0 of the stores with rollback slots.
+//   qwen35moe.gdn_replay: chains of verification batches in replay form (gdnr, gdnm) against the stock graph with snapshots and against gdnn,
+//   every token count with every number of accepted tokens, cell moves, a stock batch in between and the state write at the end; and the rows
+//   that seq_cp, seq_rm / seq_keep and state writes after a rollback leave to the next graph (run_replay_memops).
 // GGML_KPERF_OFF=<entries or family> leaves out the parts of the entries it turns off, e.g. GGML_KPERF_OFF=qwen35 runs qwen3.6-35b only.
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -806,15 +810,537 @@ static long run_gdnpf(ggml_backend_t hip, ggml_backend_t cpu, double & worst_cpu
     return n_diff;
 }
 
+// qwen35moe.mvsharen and qwen35moe.ban: the products of 2 to 5 tokens with one input, the fused ops against one stock MUL_MAT per matrix
+// (all bits, on the device; the CPU callbacks against the stock ops on the CPU). Q8_0 sets of the linear attention (qkv, z) and of the
+// attention (q with gate, k, v), F32 beta and alpha. Returns the number of values that differ
+static long run_products_few(ggml_backend_t hip, ggml_backend_t cpu) {
+    constexpr int N = 2048;
+    struct mset { const char * name; ggml_type type; int n_w; int rows[3]; bool fused_f32; };
+    const mset sets[] = {
+        { "qkv z",   GGML_TYPE_Q8_0, 2, { C, VAL, 0 },   false },
+        { "q k v",   GGML_TYPE_Q8_0, 3, { 8192, 512, 512 }, false },
+        { "beta alpha", GGML_TYPE_F32, 2, { H, H, 0 }, true },
+    };
+    std::mt19937 rng(8192);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    long n_diff = 0;
+    for (const mset & ms : sets) {
+        if (ms.fused_f32 ? !ggml_q35moe_ban_enabled() : !ggml_q35moe_mvsharen_enabled()) {
+            continue;
+        }
+        std::vector<std::vector<float>> wdata(ms.n_w);
+        for (int j = 0; j < ms.n_w; ++j) {
+            wdata[j].resize((size_t) N*ms.rows[j]);
+            for (auto & val : wdata[j]) { val = 0.05f*nd(rng); }
+        }
+        for (int n_t = 2; n_t <= ggml_q35moe_few_max; ++n_t) {
+            std::vector<float> x((size_t) N*n_t);
+            for (auto & val : x) { val = nd(rng); }
+            std::vector<float> res[2][2];
+            for (int dev = 0; dev < 2; ++dev) {
+                ggml_backend_t be = dev == 0 ? hip : cpu;
+                for (int fused = 0; fused < 2; ++fused) {
+                    ggml_context * cw = ggml_init({8*ggml_tensor_overhead(), nullptr, true});
+                    ggml_tensor * w[3] = {};
+                    for (int j = 0; j < ms.n_w; ++j) {
+                        w[j] = ggml_new_tensor_2d(cw, ms.type, N, ms.rows[j]);
+                    }
+                    ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors(cw, be);
+                    ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    for (int j = 0; j < ms.n_w; ++j) {
+                        if (ms.type == GGML_TYPE_F32) {
+                            ggml_backend_tensor_set(w[j], wdata[j].data(), 0, ggml_nbytes(w[j]));
+                        } else {
+                            std::vector<uint8_t> q(ggml_nbytes(w[j]));
+                            ggml_quantize_chunk(ms.type, wdata[j].data(), q.data(), 0, ms.rows[j], N, nullptr);
+                            ggml_backend_tensor_set(w[j], q.data(), 0, q.size());
+                        }
+                    }
+                    ggml_context * c  = ggml_init({32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+                    ggml_cgraph *  gf = ggml_new_graph(c);
+                    ggml_tensor * xt = ggml_new_tensor_2d(c, GGML_TYPE_F32, N, n_t); ggml_set_input(xt);
+                    std::vector<ggml_tensor *> outs;
+                    if (fused) {
+                        ggml_tensor * op = ms.fused_f32 ? ggml_q35moe_try_mvfn(c, w, ms.n_w, xt) : ggml_q35moe_try_mvsharen(c, w, ms.n_w, xt);
+                        check(op && (ms.fused_f32 ? ggml_q35moe_is_mvfn(op) : ggml_q35moe_is_mvsharen(op)), "the fused product op");
+                        check(dev == 1 || ggml_backend_supports_op(be, op), "the backend must take the fused product op");
+                        outs.push_back(op);
+                    } else {
+                        for (int j = 0; j < ms.n_w; ++j) {
+                            outs.push_back(ggml_mul_mat(c, w[j], xt));
+                        }
+                    }
+                    for (ggml_tensor * t : outs) {
+                        ggml_set_output(t);
+                        ggml_build_forward_expand(gf, t);
+                    }
+                    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+                    check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
+                    ggml_backend_tensor_set(xt, x.data(), 0, ggml_nbytes(xt));
+                    check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
+                    // both layouts are the [rows of w[j], n_t] blocks one after the other
+                    for (ggml_tensor * t : outs) {
+                        const size_t n0 = res[dev][fused].size();
+                        res[dev][fused].resize(n0 + ggml_nelements(t));
+                        ggml_backend_tensor_get(t, res[dev][fused].data() + n0, 0, ggml_nbytes(t));
+                    }
+                    ggml_gallocr_free(ga);
+                    ggml_free(c);
+                    ggml_backend_buffer_free(bw);
+                    ggml_free(cw);
+                }
+            }
+            long diff = 0;
+            double amax = 0.0, dmax = 0.0;
+            check(res[0][0].size() == res[0][1].size() && res[1][0].size() == res[0][0].size(), "product sizes");
+            for (size_t i = 0; i < res[0][0].size(); ++i) {
+                check(std::isfinite(res[0][0][i]) && std::isfinite(res[0][1][i]), "finite");
+                diff += std::memcmp(&res[0][0][i], &res[0][1][i], sizeof(float)) != 0;
+                amax = std::max(amax, (double) std::fabs(res[1][0][i]));
+                dmax = std::max(dmax, (double) std::fabs(res[1][0][i] - res[1][1][i]));
+            }
+            std::printf("products %s, %d tokens: %ld/%zu differ from the stock products; cpu callback max diff %.3e (max|ref| %.3f)\n",
+                    ms.name, n_t, diff, res[0][0].size(), dmax, amax);
+            // the stock CPU products quantize the input (Q8_0 weights), the callbacks take it as it is
+            check(dmax/amax < (ms.fused_f32 ? 1e-3 : 5e-2), "cpu reference of the fused products is off");
+            n_diff += diff;
+        }
+    }
+    return n_diff;
+}
+
+//
+// qwen35moe.gdn_replay: verification batches in replay form against the stock graph with snapshots (and against gdnn)
+//
+
+// a cache with rollback slots as in run_keep, and the pend rows of the replay form
+struct states_replay {
+    ggml_context * ctx;
+    ggml_tensor *  s, * p;
+};
+
+static states_replay make_states_replay(ggml_backend_t be) {
+    states_replay st;
+    st.ctx = ggml_init({4*ggml_tensor_overhead(), nullptr, true});
+    st.s   = ggml_new_tensor_2d(st.ctx, GGML_TYPE_F32, D_S, N_ROWS);
+    st.p   = ggml_new_tensor_2d(st.ctx, GGML_TYPE_F32, ggml_q35moe_gdnr_pend_row(H, H_K), N_CELLS);
+    check(ggml_backend_alloc_ctx_tensors(st.ctx, be) != nullptr, "allocation");
+    return st;
+}
+
+// the delta net inputs of n_t tokens: q and k with unit rows, v, gate (log decay) and beta
+struct gdn_inputs {
+    std::vector<float> q, k, v, g, b;
+};
+
+static gdn_inputs make_gdn_inputs(std::mt19937 & rng, int n_t) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    gdn_inputs in;
+    in.q.resize((size_t) KEY*n_t); in.k.resize((size_t) KEY*n_t); in.v.resize((size_t) VAL*n_t); in.g.resize((size_t) H*n_t); in.b.resize((size_t) H*n_t);
+    for (auto * x : { &in.q, &in.k }) {
+        for (size_t h = 0; h < x->size()/S; ++h) {
+            float n2 = 0.0f;
+            for (int i = 0; i < S; ++i) { (*x)[h*S + i] = nd(rng); n2 += (*x)[h*S + i]*(*x)[h*S + i]; }
+            for (int i = 0; i < S; ++i) { (*x)[h*S + i] /= std::sqrt(n2); }
+        }
+    }
+    for (auto & x : in.v) { x = nd(rng); }
+    for (auto & x : in.g) { x = -0.5f*std::fabs(nd(rng)); }
+    for (auto & x : in.b) { x = 1.0f/(1.0f + std::exp(-nd(rng))); }
+    return in;
+}
+
+enum gdn_kind { GDN_STOCK, GDN_GDNN, GDN_GDNR };
+
+// one batch of n_t tokens of one sequence on a cache: state row `row`, the batch goes to cell `cell`. GDN_STOCK and GDN_GDNN write one
+// snapshot per token, GDN_GDNR replays rep (kept tokens, half) and keeps the inputs. With settle (GDN_STOCK only) the replay op gdnm first
+// writes the state of the replay form to row `row`. Returns the attention output.
+static std::vector<float> run_gdn_batch(ggml_backend_t be, ggml_tensor * s, ggml_tensor * p, gdn_kind kind, const gdn_inputs & in, int n_t,
+        int row, int cell, const int32_t * rep, bool settle) {
+    ggml_context * c  = ggml_init({64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+    ggml_cgraph *  gf = ggml_new_graph(c);
+    const size_t   fs = sizeof(float);
+    ggml_tensor * q   = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, H_K, n_t, 1); ggml_set_input(q);
+    ggml_tensor * k   = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, H_K, n_t, 1); ggml_set_input(k);
+    ggml_tensor * v   = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, H,   n_t, 1); ggml_set_input(v);
+    ggml_tensor * g   = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, H, n_t, 1);   ggml_set_input(g);
+    ggml_tensor * b   = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, H, n_t, 1);   ggml_set_input(b);
+    ggml_tensor * ids = ggml_new_tensor_1d(c, GGML_TYPE_I32, 1);              ggml_set_input(ids);
+    ggml_tensor * rp  = ggml_new_tensor_1d(c, GGML_TYPE_I32, 2);              ggml_set_input(rp);
+    ggml_tensor * cell_s = ggml_view_2d(c, s, s->ne[0], 1, s->nb[1], cell*s->nb[1]);
+
+    ggml_tensor * out = nullptr;
+    if (kind == GDN_GDNR) {
+        out = ggml_q35moe_try_gdnr(c, q, k, v, g, b, s, ids, rp, p, cell, N_CELLS);
+        check(out && ggml_q35moe_is_gdnr(out) && ggml_backend_supports_op(be, out), "the backend must take gdnr");
+        ggml_set_output(out);
+    } else if (kind == GDN_GDNN) {
+        out = ggml_q35moe_try_gdnn(c, q, k, v, g, b, s, ids, cell_s, N_CELLS);
+        check(out && ggml_q35moe_is_gdnn(out) && ggml_backend_supports_op(be, out), "the backend must take gdnn");
+        ggml_set_output(out);
+    } else {
+        if (settle) {
+            ggml_tensor * op = ggml_q35moe_try_gdnm(c, s, p, ids, rp, N_CELLS);
+            check(op && ggml_q35moe_is_gdnm(op) && ggml_backend_supports_op(be, op), "the backend must take gdnm");
+            ggml_build_forward_expand(gf, op);
+        }
+        ggml_tensor * state = ggml_get_rows(c, s, ids);
+        ggml_build_forward_expand(gf, state);
+        state = ggml_reshape_4d(c, state, S, S, H, 1);
+        ggml_tensor * res = ggml_gated_delta_net(c, q, k, v, g, b, state, N_SLOTS);
+        ggml_tensor * src = ggml_view_3d(c, res, D_S, 1, n_t, D_S*fs, D_S*fs, (size_t) VAL*n_t*fs);
+        ggml_tensor * dst = ggml_view_3d(c, s, D_S, 1, n_t, s->nb[1], N_CELLS*s->nb[1], cell*s->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(c, src, dst));
+        out = ggml_cont(c, ggml_view_4d(c, res, S, H, n_t, 1, S*fs, VAL*fs, (size_t) VAL*n_t*fs, 0));
+        ggml_set_output(out);
+    }
+    ggml_build_forward_expand(gf, out);
+
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+    check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
+    const int32_t rep0[2] = { rep ? rep[0] : 0, rep ? rep[1] : 0 };
+    ggml_backend_tensor_set(q,   in.q.data(), 0, in.q.size()*fs);
+    ggml_backend_tensor_set(k,   in.k.data(), 0, in.k.size()*fs);
+    ggml_backend_tensor_set(v,   in.v.data(), 0, in.v.size()*fs);
+    ggml_backend_tensor_set(g,   in.g.data(), 0, in.g.size()*fs);
+    ggml_backend_tensor_set(b,   in.b.data(), 0, in.b.size()*fs);
+    ggml_backend_tensor_set(ids, &row,        0, sizeof(row));
+    // the stock and gdnn graphs have no replay pair
+    if (kind == GDN_GDNR || settle) {
+        ggml_backend_tensor_set(rp, rep0, 0, sizeof(rep0));
+    }
+    check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
+    std::vector<float> res((size_t) VAL*n_t);
+    ggml_backend_tensor_get(out, res.data(), 0, res.size()*fs);
+    ggml_gallocr_free(ga);
+    ggml_free(c);
+    return res;
+}
+
+// gdnm alone for several sequences (llama_context::rs_replay_resolve)
+static void run_gdnm(ggml_backend_t be, ggml_tensor * s, ggml_tensor * p, const std::vector<int32_t> & ids_v, const std::vector<int32_t> & rep_v) {
+    ggml_context * c  = ggml_init({16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+    ggml_cgraph *  gf = ggml_new_graph(c);
+    ggml_tensor * ids = ggml_new_tensor_1d(c, GGML_TYPE_I32, ids_v.size()); ggml_set_input(ids);
+    ggml_tensor * rp  = ggml_new_tensor_1d(c, GGML_TYPE_I32, rep_v.size()); ggml_set_input(rp);
+    ggml_tensor * op  = ggml_q35moe_try_gdnm(c, s, p, ids, rp, N_CELLS);
+    check(op && ggml_q35moe_is_gdnm(op) && ggml_backend_supports_op(be, op), "the backend must take gdnm");
+    ggml_build_forward_expand(gf, op);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+    check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
+    ggml_backend_tensor_set(ids, ids_v.data(), 0, ggml_nbytes(ids));
+    ggml_backend_tensor_set(rp,  rep_v.data(), 0, ggml_nbytes(rp));
+    check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
+    ggml_gallocr_free(ga);
+    ggml_free(c);
+}
+
+static std::vector<float> get_row(ggml_tensor * s, int row) {
+    std::vector<float> r(s->ne[0]);
+    ggml_backend_tensor_get(s, r.data(), (size_t) row*s->nb[1], s->nb[1]);
+    return r;
+}
+
+static long count_diff(const std::vector<float> & a, const std::vector<float> & b, double * dmax = nullptr) {
+    check(a.size() == b.size(), "sizes");
+    long diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        check(std::isfinite(a[i]) && std::isfinite(b[i]), "finite");
+        diff += std::memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        if (dmax) {
+            *dmax = std::max(*dmax, (double) std::fabs(a[i] - b[i]));
+        }
+    }
+    return diff;
+}
+
+// A chain of verification batches of one sequence: every token count 2 to N_SLOTS with every number of accepted tokens (1 = all drafts
+// rejected, n_t = all accepted), cell moves between batches, a start from a rollback slot, a stock batch in the middle (the settle of a
+// replay form before a non-replay ubatch) and the resolve of a state write at the end. Reference: the stock graph with snapshots, also gdnn.
+// On the CPU backend the callbacks against the stock CPU ops, with a tolerance.
+static long run_replay(ggml_backend_t be, bool exact, double & worst) {
+    std::mt19937 rng(31669);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const states_replay ref = make_states_replay(be);
+    const states_replay alt = make_states_replay(be);
+    const states_replay rpl = make_states_replay(be);
+
+    std::vector<float> s0((size_t) D_S*N_ROWS);
+    for (auto & x : s0) { x = 0.05f*nd(rng); }
+    std::vector<float> p0((size_t) ggml_nelements(rpl.p));
+    for (auto & x : p0) { x = 1e3f*nd(rng); } // never read when no token is kept
+    for (const auto * st : { &ref, &alt, &rpl }) {
+        ggml_backend_tensor_set(st->s, s0.data(), 0, s0.size()*sizeof(float));
+        ggml_backend_tensor_set(st->p, p0.data(), 0, p0.size()*sizeof(float));
+    }
+
+    // (tokens, accepted): all combinations twice in a shuffled order
+    std::vector<std::pair<int, int>> steps;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int n_t = 2; n_t <= N_SLOTS; ++n_t) {
+            for (int a = 1; a <= n_t; ++a) {
+                steps.emplace_back(n_t, a);
+            }
+        }
+    }
+    std::shuffle(steps.begin(), steps.begin() + steps.size()/2, rng);
+    std::shuffle(steps.begin() + steps.size()/2, steps.end(), rng);
+
+    long n_diff = 0;
+    // the sequence starts in a rollback slot of cell 1 (the state of the stock form)
+    int r_prev = 2, c_prev = 1;
+    int32_t rep[2] = { 0, 0 }; // kept tokens and half of the replay form
+    for (size_t i = 0; i < steps.size(); ++i) {
+        const int n_t = steps[i].first;
+        const int a   = steps[i].second;
+        // a cell move every third batch (find_slot gives the sequence another cell)
+        const int cell = i % 3 == 2 ? (c_prev + 1) % N_CELLS : c_prev;
+        const int row  = r_prev*N_CELLS + c_prev;
+        const gdn_inputs in = make_gdn_inputs(rng, n_t);
+
+        const auto o_ref = run_gdn_batch(be, ref.s, ref.p, GDN_STOCK, in, n_t, row, cell, nullptr, false);
+        std::vector<float> o_alt;
+        if (exact) {
+            o_alt = run_gdn_batch(be, alt.s, alt.p, GDN_GDNN, in, n_t, row, cell, nullptr, false);
+        }
+        // batch 7: a stock batch in the replay form (settle, then the stock graph), the cell holds no tokens after it
+        const bool stock = i == 7;
+        const auto o_rpl = run_gdn_batch(be, rpl.s, rpl.p, stock ? GDN_STOCK : GDN_GDNR, in, n_t, row, cell, rep, stock);
+
+        double dmax = 0.0;
+        const long d_rpl = count_diff(o_ref, o_rpl, &dmax);
+        const long d_alt = exact ? count_diff(o_ref, o_alt) : 0;
+        std::printf("replay batch %2zu: tokens %d accepted %d row %2d cell %d kept %d half %d%s: output %ld/%zu differ (gdnn %ld), max diff %.3e\n",
+                i, n_t, a, row, cell, rep[0], rep[1], stock ? " stock" : "", d_rpl, o_ref.size(), d_alt, dmax);
+        if (exact) {
+            n_diff += d_rpl + d_alt;
+        } else {
+            double amax = 0.0;
+            for (float x : o_ref) { amax = std::max(amax, (double) std::fabs(x)); }
+            worst = std::max(worst, dmax/amax);
+        }
+
+        // acceptance: a rollback of n_t - a tokens
+        r_prev = n_t - a;
+        c_prev = cell;
+        if (stock) {
+            rep[0] = 0;
+            rep[1] = 0;
+        } else {
+            rep[1] = 1 - rep[1];
+            rep[0] = a;
+        }
+    }
+
+    // the state of the sequence: a state write takes it from a row that the replay form does not use, the stock form from its slot
+    const int r_out = std::max(r_prev, 1)*N_CELLS + c_prev;
+    run_gdnm(be, rpl.s, rpl.p, { r_out }, { rep[0], rep[1] });
+    double dmax = 0.0;
+    const auto st_ref = get_row(ref.s, r_prev*N_CELLS + c_prev);
+    const long d_state = count_diff(st_ref, get_row(rpl.s, r_out), &dmax);
+    std::printf("replay final state (kept %d, slot %d): %ld/%zu differ, max diff %.3e\n", rep[0], r_prev, d_state, st_ref.size(), dmax);
+    if (exact) {
+        n_diff += d_state;
+    } else {
+        double amax = 0.0;
+        for (float x : st_ref) { amax = std::max(amax, (double) std::fabs(x)); }
+        worst = std::max(worst, dmax/amax);
+    }
+
+    // several sequences in one gdnm (the settle of a multi-sequence ubatch): two cells in replay form, written in place (slot 0) and to slot 2
+    if (exact) {
+        const states_replay ref2 = make_states_replay(be);
+        const states_replay rpl2 = make_states_replay(be);
+        for (const auto * st : { &ref2, &rpl2 }) {
+            ggml_backend_tensor_set(st->s, s0.data(), 0, s0.size()*sizeof(float));
+            ggml_backend_tensor_set(st->p, p0.data(), 0, p0.size()*sizeof(float));
+        }
+        const int n_t = 4;
+        const gdn_inputs in0 = make_gdn_inputs(rng, n_t);
+        const gdn_inputs in2 = make_gdn_inputs(rng, n_t);
+        const int32_t none[2] = { 0, 0 };
+        run_gdn_batch(be, ref2.s, ref2.p, GDN_STOCK, in0, n_t, 0, 0, nullptr, false);
+        run_gdn_batch(be, ref2.s, ref2.p, GDN_STOCK, in2, n_t, 2, 2, nullptr, false);
+        run_gdn_batch(be, rpl2.s, rpl2.p, GDN_GDNR,  in0, n_t, 0, 0, none, false);
+        run_gdn_batch(be, rpl2.s, rpl2.p, GDN_GDNR,  in2, n_t, 2, 2, none, false);
+        // cell 0: all accepted (slot 0), cell 2: one accepted (slot 3)
+        run_gdnm(be, rpl2.s, rpl2.p, { 0, 3*N_CELLS + 2 }, { 4, 1, 1, 1 });
+        const long d0 = count_diff(get_row(ref2.s, 0), get_row(rpl2.s, 0));
+        const long d2 = count_diff(get_row(ref2.s, 3*N_CELLS + 2), get_row(rpl2.s, 3*N_CELLS + 2));
+        std::printf("replay gdnm of two sequences: %ld + %ld differ\n", d0, d2);
+        n_diff += d0 + d2;
+        ggml_free(ref2.ctx);
+        ggml_free(rpl2.ctx);
+    }
+    return n_diff;
+}
+
+// The rows that the memory operations after a verification batch leave to the next graph or state write (llama_memory_recurrent, rs_fix_items,
+// rs_replay_items; llama_context::rs_replay_resolve), in replay form against the stock graph with snapshots. Each chain starts with a batch of
+// 2 to 4 tokens of sequence A in cell 0 and a rollback of r tokens (0 to n - 1), then:
+//   copy    seq_cp(A, B): the cell gets the snapshot rows (slots 1..n-1 from slot 0 and the kept tokens, then slot 0 in place in a second op);
+//           all n rows must equal the snapshots. Then A (rollback index r) takes a batch in cell 1 from row r, B (index 0) one in cell 0 from
+//           row 0, then A rolls back one token and both take a ubatch of two sequences (gdnm settles both: row 1 of cell 1, row 0 in place).
+//   copy-rm seq_cp(A, B), then A leaves (seq_rm or seq_keep(B)): B rolls back k = 1 token of the copied batch (the snapshot form allows it,
+//           the copy keeps the rollback depth), the snapshot rows are made, B takes a batch from row k.
+//   write   no copy: a state write of A (gdnm into row max(r, 1)), then A continues in replay form from its kept tokens, and the written row,
+//           restored into cell 2 (state read), takes a batch from row 2.
+// The attention outputs of every batch and every state row that the stock form reads must have the same bits.
+// the inputs of a batch of n_t tokens in half h of the pend row of cell (ggml_q35moe_gdnr_pend_half()): values that differ from in
+static long pend_diff(ggml_tensor * p, int cell, int h, const gdn_inputs & in, int n_t) {
+    std::vector<float> row(p->ne[0]);
+    ggml_backend_tensor_get(p, row.data(), (size_t) cell*p->nb[1], p->nb[1]);
+    const float * x  = row.data() + h*ggml_q35moe_gdnr_pend_half(H, H_K);
+    const int     nm = ggml_q35moe_few_max;
+    long d = 0;
+    for (int t = 0; t < n_t; ++t) {
+        for (int i = 0; i < KEY; ++i) { d += std::memcmp(&x[t*KEY + i], &in.k[(size_t) t*KEY + i], sizeof(float)) != 0; }
+        for (int i = 0; i < VAL; ++i) { d += std::memcmp(&x[nm*KEY + t*VAL + i], &in.v[(size_t) t*VAL + i], sizeof(float)) != 0; }
+        for (int i = 0; i < H; ++i) {
+            d += std::memcmp(&x[nm*(KEY + VAL) + t*H + i], &in.g[(size_t) t*H + i], sizeof(float)) != 0;
+            d += std::memcmp(&x[nm*(KEY + VAL + H) + t*H + i], &in.b[(size_t) t*H + i], sizeof(float)) != 0;
+        }
+    }
+    return d;
+}
+
+static long run_replay_memops(ggml_backend_t be, bool exact, double & worst) {
+    std::mt19937 rng(40177);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> s0((size_t) D_S*N_ROWS);
+    for (auto & x : s0) { x = 0.05f*nd(rng); }
+    std::vector<float> p0;
+
+    long n_diff = 0;
+    const auto cmp = [&](const char * what, const std::vector<float> & a, const std::vector<float> & b) {
+        // a value that is not finite counts as a difference here (the chain goes on and shows the others)
+        long nf_a = 0, nf_b = 0;
+        for (size_t i = 0; i < a.size(); ++i) { nf_a += !std::isfinite(a[i]); nf_b += !std::isfinite(b[i]); }
+        if (nf_a || nf_b) {
+            std::printf("  %-44s not finite: stock %ld, replay %ld of %zu\n", what, nf_a, nf_b, a.size());
+            n_diff += nf_a + nf_b;
+            worst = std::max(worst, 1.0);
+            return;
+        }
+        double dmax = 0.0;
+        const long d = count_diff(a, b, &dmax);
+        if (exact) {
+            n_diff += d;
+        } else {
+            double amax = 0.0;
+            for (float x : a) { amax = std::max(amax, (double) std::fabs(x)); }
+            worst = std::max(worst, dmax/amax);
+        }
+        if (exact || d != 0) {
+            std::printf("  %-44s %ld/%zu differ, max diff %.3e\n", what, d, a.size(), dmax);
+        }
+    };
+
+    for (const char * chain : { "copy", "copy-rm", "write" }) {
+        for (int n = 2; n <= 4; ++n) {
+            for (int r = 0; r < n; ++r) {
+                const states_replay ref = make_states_replay(be);
+                const states_replay rpl = make_states_replay(be);
+                if (p0.empty()) {
+                    p0.resize((size_t) ggml_nelements(rpl.p));
+                    for (auto & x : p0) { x = 1e3f*nd(rng); } // never read when no token is kept
+                }
+                for (const auto * st : { &ref, &rpl }) {
+                    ggml_backend_tensor_set(st->s, s0.data(), 0, s0.size()*sizeof(float));
+                    ggml_backend_tensor_set(st->p, p0.data(), 0, p0.size()*sizeof(float));
+                }
+                std::printf("replay memops %s: batch of %d tokens, rollback %d\n", chain, n, r);
+                // the batch of A in cell 0 from row 0; the replay form keeps its inputs in half 1 of the pend row of cell 0
+                const int32_t none[2] = { 0, 0 };
+                const gdn_inputs in0 = make_gdn_inputs(rng, n);
+                cmp("first batch", run_gdn_batch(be, ref.s, ref.p, GDN_STOCK, in0, n, 0, 0, nullptr, false),
+                        run_gdn_batch(be, rpl.s, rpl.p, GDN_GDNR, in0, n, 0, 0, none, false));
+                const int half = 1;
+                if (std::strcmp(chain, "write") == 0) {
+                    // the state write of A (rollback index r) and its row in the stock form
+                    const int r_out = std::max(r, 1)*N_CELLS;
+                    run_gdnm(be, rpl.s, rpl.p, { r_out }, { n - r, half });
+                    cmp("state write", get_row(ref.s, r*N_CELLS), get_row(rpl.s, r_out));
+                    // the state read of that row into cell 2 (slot 0), with no kept tokens
+                    const auto st = get_row(rpl.s, r_out);
+                    for (const auto * x : { &ref, &rpl }) {
+                        ggml_backend_tensor_set(x->s, st.data(), (size_t) 2*x->s->nb[1], x->s->nb[1]);
+                    }
+                    const gdn_inputs in2 = make_gdn_inputs(rng, 3);
+                    cmp("restored copy, batch from row 2", run_gdn_batch(be, ref.s, ref.p, GDN_STOCK, in2, 3, 2, 2, nullptr, false),
+                            run_gdn_batch(be, rpl.s, rpl.p, GDN_GDNR, in2, 3, 2, 2, none, false));
+                    // A goes on from its kept tokens (the write left the replay form as it was)
+                    const int32_t keep[2] = { n - r, half };
+                    const gdn_inputs in1 = make_gdn_inputs(rng, 2);
+                    cmp("A after the write", run_gdn_batch(be, ref.s, ref.p, GDN_STOCK, in1, 2, r*N_CELLS, 0, nullptr, false),
+                            run_gdn_batch(be, rpl.s, rpl.p, GDN_GDNR, in1, 2, r*N_CELLS, 0, keep, false));
+                    // its state: the stock slot 0, the replay of its 2 kept tokens (half 1 - half) into a free row
+                    run_gdnm(be, rpl.s, rpl.p, { (N_SLOTS - 1)*N_CELLS }, { 2, 1 - half });
+                    cmp("A state after the write", get_row(ref.s, 0), get_row(rpl.s, (N_SLOTS - 1)*N_CELLS));
+                    ggml_free(ref.ctx);
+                    ggml_free(rpl.ctx);
+                    continue;
+                }
+                // seq_cp: the snapshot rows of cell 0, first the rollback slots, then slot 0 in place
+                std::vector<int32_t> ids, rep;
+                for (int k = 1; k < n; ++k) {
+                    ids.push_back(k*N_CELLS);
+                    rep.push_back(n - k);
+                    rep.push_back(half);
+                }
+                run_gdnm(be, rpl.s, rpl.p, ids, rep);
+                run_gdnm(be, rpl.s, rpl.p, { 0 }, { n, half });
+                for (int k = 0; k < n; ++k) {
+                    char what[64];
+                    std::snprintf(what, sizeof(what), "copy, snapshot row of slot %d", k);
+                    cmp(what, get_row(ref.s, k*N_CELLS), get_row(rpl.s, k*N_CELLS));
+                }
+                // the cells keep no tokens now; the next batches keep theirs in the other half (find_slot() takes the half of the cell)
+                const int32_t after_copy[2] = { 0, half };
+                if (std::strcmp(chain, "copy-rm") == 0) {
+                    // A left, B rolls back one token of the copied batch: its next batch reads slot 1
+                    const gdn_inputs in1 = make_gdn_inputs(rng, 3);
+                    cmp("B after a rollback of the copy", run_gdn_batch(be, ref.s, ref.p, GDN_STOCK, in1, 3, N_CELLS, 0, nullptr, false),
+                            run_gdn_batch(be, rpl.s, rpl.p, GDN_GDNR, in1, 3, N_CELLS, 0, after_copy, false));
+                    run_gdnm(be, rpl.s, rpl.p, { (N_SLOTS - 1)*N_CELLS }, { 3, 1 - half });
+                    cmp("B state", get_row(ref.s, 0), get_row(rpl.s, (N_SLOTS - 1)*N_CELLS));
+                    ggml_free(ref.ctx);
+                    ggml_free(rpl.ctx);
+                    continue;
+                }
+                // A moves to cell 1 and reads slot r of cell 0, B stays in cell 0 and reads slot 0; both keep their tokens in half 1 - half
+                const gdn_inputs ina = make_gdn_inputs(rng, 3);
+                const gdn_inputs inb = make_gdn_inputs(rng, 2);
+                cmp("A batch from slot r of the copied cell", run_gdn_batch(be, ref.s, ref.p, GDN_STOCK, ina, 3, r*N_CELLS, 1, nullptr, false),
+                        run_gdn_batch(be, rpl.s, rpl.p, GDN_GDNR, ina, 3, r*N_CELLS, 1, after_copy, false));
+                cmp("B batch from slot 0 of the copied cell", run_gdn_batch(be, ref.s, ref.p, GDN_STOCK, inb, 2, 0, 0, nullptr, false),
+                        run_gdn_batch(be, rpl.s, rpl.p, GDN_GDNR, inb, 2, 0, 0, after_copy, false));
+                const long dp = pend_diff(rpl.p, 1, 1 - half, ina, 3) + pend_diff(rpl.p, 0, 1 - half, inb, 2);
+                std::printf("  %-44s %ld differ\n", "kept inputs of A and B in their pend rows", dp);
+                n_diff += exact ? dp : 0;
+                // A rolls back one token (keeps 2), B keeps 2; a ubatch of both sequences settles them: A into slot 1 of cell 1, B in place
+                run_gdnm(be, rpl.s, rpl.p, { N_CELLS + 1, 0 }, { 2, 1 - half, 2, 1 - half });
+                cmp("A settled (slot 1 of cell 1)", get_row(ref.s, N_CELLS + 1), get_row(rpl.s, N_CELLS + 1));
+                cmp("B settled (slot 0 of cell 0)", get_row(ref.s, 0), get_row(rpl.s, 0));
+                ggml_free(ref.ctx);
+                ggml_free(rpl.ctx);
+            }
+        }
+    }
+    return n_diff;
+}
+
 int main(int argc, char ** argv) {
     check(argc == 2, "usage: qwen35-hip-decode ABS_LIBDIR");
     const bool run_qwen35 = ggml_qwen35_mvshare_enabled() && ggml_qwen35_prep1_enabled() && ggml_qwen35_gdn1_enabled() && ggml_qwen35_post1_enabled();
     const bool run_moe    = ggml_q35moe_mvshare_enabled() && ggml_q35moe_ba1_enabled() && ggml_q35moe_prep1_enabled() && ggml_q35moe_gdn1_enabled() &&
         ggml_q35moe_post1_enabled();
     const bool run_pf    = ggml_q35moe_gdnpf_enabled();
-    check(run_qwen35 || run_moe || run_pf, "the qwen35 or qwen35moe entries are off (GGML_KPERF_OFF)");
+    check(run_qwen35 || run_moe || run_pf || ggml_q35moe_mvsharen_enabled() || ggml_q35moe_ban_enabled() || ggml_q35moe_gdn_replay_enabled(),
+            "the qwen35 or qwen35moe entries are off (GGML_KPERF_OFF)");
     const bool run_keep  = run_moe && ggml_q35moe_prepn_enabled() && ggml_q35moe_gdnn_enabled() && ggml_q35moe_postn_enabled();
     const bool run_store = ggml_q35moe_convpf_enabled();
+    const bool run_rpl   = ggml_q35moe_gdnn_enabled() && ggml_q35moe_gdn_replay_enabled();
     ggml_backend_load_all_from_path(argv[1]);
     ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
     ggml_backend_t cpu = ggml_backend_init_by_name("CPU", nullptr);
@@ -832,16 +1358,27 @@ int main(int argc, char ** argv) {
     if (run_keep) {
         n_diff += run_shape_keep(SHAPE_MOE, hip, cpu, worst_cpu);
     }
+    const bool run_prod = ggml_q35moe_mvsharen_enabled() || ggml_q35moe_ban_enabled();
+    if (run_prod) {
+        n_diff += run_products_few(hip, cpu);
+    }
     if (run_store) {
         n_diff += run_store_keep(hip);
     }
     if (run_pf) {
         n_diff += run_gdnpf(hip, cpu, worst_cpu);
     }
+    if (run_rpl) {
+        n_diff += run_replay(hip, true, worst_cpu);
+        run_replay(cpu, false, worst_cpu);
+        n_diff += run_replay_memops(hip, true, worst_cpu);
+        run_replay_memops(cpu, false, worst_cpu);
+    }
     check(n_diff == 0, "a fused op is not bit-exact");
     check(worst_cpu < 1e-3, "cpu reference error above 1e-3");
-    std::printf("PASS bit-exact%s%s%s%s%s, worst cpu reference error %.2e\n", run_qwen35 ? " qwen35" : "", run_moe ? " qwen35moe" : "",
-            run_keep ? " qwen35moe-snapshots" : "", run_store ? " conv-store" : "", run_pf ? " delta-net-prompt" : "", worst_cpu);
+    std::printf("PASS bit-exact%s%s%s%s%s%s%s, worst cpu reference error %.2e\n", run_qwen35 ? " qwen35" : "", run_moe ? " qwen35moe" : "",
+            run_keep ? " qwen35moe-snapshots" : "", run_prod ? " products-few" : "", run_store ? " conv-store" : "", run_pf ? " delta-net-prompt" : "",
+            run_rpl ? " delta-net-replay" : "", worst_cpu);
     ggml_backend_free(hip);
     ggml_backend_free(cpu);
     return 0;

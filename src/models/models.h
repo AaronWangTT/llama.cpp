@@ -3228,9 +3228,16 @@ struct llama_model_qwen35moe : public llama_model_base {
                             int   il);
 
         // a few tokens of one sequence with rollback snapshots, same build; nullptr when no op is on or the batch is another one
+        // (never for a replay ubatch of qwen35moe.gdn_replay)
         ggml_tensor * build_layer_attn_linear_few(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
+                            int   il);
+
+        // qwen35moe.gdn_replay, a ubatch that is not a replay ubatch: the kept tokens of its cells are replayed into the rows that the graph
+        // reads, the extra states move with their pend rows
+        void build_rs_replay_settle(
+             llm_graph_input_rs * inp,
                             int   il);
 
         ggml_tensor * build_layer_ffn(
@@ -3247,6 +3254,10 @@ struct llama_model_qwen35moe : public llama_model_base {
                     ggml_tensor * weights,
                     ggml_tensor * gate,
                             int   layer);
+
+        // qwen35moe.mvsharen: the Q8_0 products of a 2- to 5-token batch with the same input in one op; false (no node) when it is off or not usable.
+        // out[j] is the [rows of w[j], n_tokens] result of w[j]
+        bool build_mvsharen(ggml_tensor * const * w, const ggml_tensor * const * w_s, int n_w, ggml_tensor * cur, int il, ggml_tensor ** out);
 
         // returns pair of qkv, z
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(

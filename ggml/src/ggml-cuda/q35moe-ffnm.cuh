@@ -2,6 +2,8 @@
 #include "q35moe-ffn.cuh"
 #include "ggml-kperf.h"
 
+#include <functional>
+
 // The feed-forward of 2 to ggml_q35moe_ffnm_max tokens in six launches (qwen35moe.ffnm). Every token gets the value that the stock kernels of a batch of that size give it:
 //   router, gate of the shared expert   mul_mat_vec_f<float, float, n, 256>: the sum of a column does not depend on the other columns
 //   quantized vectors, top-k            quantize_q8_1, topk_moe_cuda<256, false>: one warp per block or row, as for one token
@@ -583,7 +585,10 @@ static void q35moe_ffnm_with_count(int n_tok, F && f) {
     }
 }
 
-static void q35moe_ffnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
+// the last launch in place of q35moe_ffnm_sum (qwen35moe.sumnorm, q35moe-lfuse.cuh): d_exps, weights, d_shexp, gate, res, n_tok
+using q35moe_ffnm_last = std::function<void(const float *, const float *, const float *, const float *, const float *, int)>;
+
+static void q35moe_ffnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op, const q35moe_ffnm_last * last = nullptr) {
     cudaStream_t stream = ctx.stream();
 
     const int  n_tok = op->ne[1];
@@ -694,8 +699,12 @@ static void q35moe_ffnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     });
     CUDA_CHECK(cudaGetLastError());
 
-    q35moe_ffnm_sum<<<dim3(q35moe_n_embd/256, n_tok), 256, 0, stream>>>(
-        d_exps, weights, d_shexp, gate, res, static_cast<float *>(op->data));
+    if (last != nullptr) {
+        (*last)(d_exps, weights, d_shexp, gate, res, n_tok);
+    } else {
+        q35moe_ffnm_sum<<<dim3(q35moe_n_embd/256, n_tok), 256, 0, stream>>>(
+            d_exps, weights, d_shexp, gate, res, static_cast<float *>(op->data));
+    }
     CUDA_CHECK(cudaGetLastError());
 
     // for the fixtures: one line per op

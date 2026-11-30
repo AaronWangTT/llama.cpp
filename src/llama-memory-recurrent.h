@@ -83,6 +83,43 @@ public:
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
+    // qwen35moe.gdn_replay (ggml_q35moe_try_gdnr): a verification ubatch of one sequence keeps the state before it in the row of slot 0
+    // of the cell and the inputs of its tokens in the row of the cell in rp_l, instead of one snapshot per token in the rows of the other
+    // slots. A rollback lowers the count of the kept tokens; the graph replays the kept ones before it reads the state.
+    // rp_l exists when the context may use it, gdn_replay is set by the context after its device check.
+    // (rs_replay above is the replay of upstream #31669, which the gfx1103 build keeps off for qwen35moe)
+    bool gdn_replay = false;
+
+    // true for a ubatch that the graph gives to the replay op: 2 to ggml_q35moe_few_max tokens, at most n_rs_seq + 1, of one sequence
+    bool rs_replay_ubatch(const llama_ubatch & ubatch) const;
+
+    // seq_cp() shared a cell with kept tokens (mem_cell::rs_fix): the kept count belongs to one sequence, the rollback index of each sequence
+    // names a snapshot. Before the next graph or state write the context gives such a cell the rows of the snapshot form (rs_fix_items()).
+    bool rs_fix = false;
+
+    // a replay of the kept tokens of cell c = row % size, written to row
+    struct rs_replay_item {
+        int32_t row;
+        int32_t n_keep;
+        int32_t half;
+    };
+
+    // the items of the last rs_replay_items() or rs_fix_items(); the context reserves rs_replay_items_max() items, so that the calls allocate nothing
+    std::vector<rs_replay_item> rs_items;
+
+    // the most items of one call: one per cell, rs_fix_items(false) one per rollback slot of each cell
+    uint32_t rs_replay_items_max() const;
+
+    // the replays that a state write of seq_id (-1: all) needs (no cell may wait for rs_fix_items())
+    const std::vector<rs_replay_item> & rs_replay_items(llama_seq_id seq_id);
+
+    // the snapshot rows of the cells that wait for them: slot k gets the state after the first n - k tokens of the last ubatch of n tokens,
+    // as the stock graph wrote it. Without in_place the slots 1..n-1 (they read the row of slot 0), with in_place slot 0 itself.
+    const std::vector<rs_replay_item> & rs_fix_items(bool in_place);
+
+    // the replays of rs_fix_items() are done: the cells are in the snapshot form, keep no tokens and keep their rollback depth
+    void rs_replay_fixed();
+
     // computed before each graph build
     uint32_t n = 0;
 
@@ -101,8 +138,15 @@ public:
         uint32_t rs_max = 0;
 
         // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
+        // qwen35moe.gdn_replay (replay form): tokens of the last ubatch that are kept in half rs_half of the pend row, 0 if the cell holds its
+        // state in a row; rs_rep, rs_rep_half are set by find_slot() for the ubatch: kept tokens of the source cell that the graph replays, and their half
         uint32_t rs_pend = 0;
-        uint32_t rs_rep  = 0;
+        uint32_t rs_half = 0;
+        uint32_t rs_rep      = 0;
+        uint32_t rs_rep_half = 0;
+
+        // seq_cp() shared the cell while it kept tokens, see rs_fix
+        bool rs_fix = false;
 
         std::set<llama_seq_id> seq_id;
 
@@ -131,6 +175,9 @@ public:
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
 
+    // pend rows of the replay form, see gdn_replay
+    std::vector<ggml_tensor *> rp_l;
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
@@ -150,7 +197,11 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+                          const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_s) const;
+
+    // the row from which a state write takes the delta net state of cell i, see rs_replay_items()
+    uint32_t state_row_s(uint32_t i, uint32_t rs_idx_cur) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
@@ -204,6 +255,15 @@ public:
 
     bool     get_rs_replay() const;
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
+
+    ggml_tensor * get_rp_l(int32_t il) const;
+
+
+    // qwen35moe.gdn_replay
+    bool gdn_replay() const;
+    bool rs_replay_ubatch(const llama_ubatch & ubatch) const;
+    // replay pair (kept tokens, half) of state i, as s_copy(i)
+    void rs_rep(int i, int32_t * pair) const;
 
 private:
     const llama_memory_status status;

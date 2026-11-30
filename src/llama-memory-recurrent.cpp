@@ -6,6 +6,10 @@
 #include "llama-batch.h"
 #include "llama-model.h"
 
+#ifdef GGML_HIP_GFX1103_FAST
+#include "ggml-qwen35-decode.h"
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <cstring>
@@ -55,7 +59,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (it == ctx_map.end()) {
             ggml_init_params params = {
                 // r and s per layer, plus the separate PLE conv row where the model has one
-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 6u : 5u)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 7u : 6u)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -79,6 +83,15 @@ llama_memory_recurrent::llama_memory_recurrent(
     spk_l.resize(n_layer);
     spv_l.resize(n_layer);
     spgb_l.resize(n_layer);
+    rp_l.resize(n_layer);
+
+#ifdef GGML_HIP_GFX1103_FAST
+    // qwen35moe.gdn_replay: the pend rows of the replay form, for a qwen35moe state in device memory with rollback snapshots
+    const bool replay_rows = n_rs_seq > 0 && offload && model.arch == LLM_ARCH_QWEN35MOE && ggml_q35moe_gdn_replay_enabled() && type_s == GGML_TYPE_F32 &&
+        hparams.ssm_d_state == ggml_qwen35_head_dim && hparams.ssm_dt_rank > 0 && hparams.ssm_n_group > 0 &&
+        hparams.ssm_dt_rank % hparams.ssm_n_group == 0 && hparams.ssm_d_inner == (int64_t) ggml_qwen35_head_dim*hparams.ssm_dt_rank &&
+        hparams.n_embd_s() == (int64_t) ggml_qwen35_head_dim*ggml_qwen35_head_dim*hparams.ssm_dt_rank;
+#endif
 
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
@@ -135,6 +148,13 @@ llama_memory_recurrent::llama_memory_recurrent(
             spv_l[i]  = spv;
             spgb_l[i] = spgb;
         }
+#ifdef GGML_HIP_GFX1103_FAST
+        if (replay_rows) {
+            ggml_tensor * rp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ggml_q35moe_gdnr_pend_row(hparams.ssm_dt_rank, hparams.ssm_n_group), mem_size);
+            ggml_format_name(rp, "cache_rp_l%d", i);
+            rp_l[i] = rp;
+        }
+#endif
 
         // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
@@ -184,11 +204,15 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].tail = -1;
         cells[i].rs_max = 0;
         cells[i].rs_pend = 0;
+        cells[i].rs_half = 0;
         cells[i].rs_rep = 0;
+        cells[i].rs_rep_half = 0;
+        cells[i].rs_fix = false;
     }
 
     head = 0;
     used = 0;
+    rs_fix = false;
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
@@ -251,6 +275,12 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                         cell.rs_pend -= rollback;
                         cell.rs_max = 0;
                     } else {
+                        // qwen35moe.gdn_replay (replay form): the next ubatch replays fewer of the kept tokens (rs_max < rs_pend); the conv state still takes the slot.
+                        // A cell that waits for its snapshot rows (rs_fix) takes the rollback index as the snapshot form does.
+                        if (cell.rs_pend > 0 && !cell.rs_fix) {
+                            GGML_ASSERT((uint32_t) rollback < cell.rs_pend);
+                            cell.rs_pend -= (uint32_t) rollback;
+                        }
                         set_rs_idx(seq_id, (uint32_t) rollback);
                     }
                     cell.pos = p0 - 1;
@@ -287,6 +317,8 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 }
                 cells[i].pos = -1;
                 cells[i].src = -1;
+                cells[i].rs_pend = 0;
+                cells[i].rs_fix = false;
                 if (new_head == size) {
                     new_head = i;
                 }
@@ -327,6 +359,8 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
             if (cell_dst.seq_id.empty()) {
                 cell_dst.pos = -1;
                 cell_dst.src = -1;
+                cell_dst.rs_pend = 0;
+                cell_dst.rs_fix = false;
                 used -= 1;
             }
         }
@@ -335,6 +369,13 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 
             cell_src.seq_id.insert(seq_id_dst);
             tail_dst.tail = tail_src.tail;
+
+            // the kept tokens of a cell are counted for one sequence (rs_pend = tokens of the batch - its rollback), the copy may take another
+            // rollback index or none: the cell gets the rows of the snapshot form before the next graph or state write reads it
+            if (gdn_replay && cell_src.rs_pend > 0) {
+                cell_src.rs_fix = true;
+                rs_fix = true;
+            }
         }
     }
 }
@@ -354,6 +395,8 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
 
             cells[i].pos = -1;
             cells[i].src = -1;
+            cells[i].rs_pend = 0;
+            cells[i].rs_fix = false;
             cells[i].seq_id.clear();
 
             if (new_head == size){
@@ -599,6 +642,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                     if (cell.seq_id.empty()) {
                         cell.pos = -1;
                         cell.src = -1;
+                        cell.rs_pend = 0;
+                        cell.rs_fix = false;
                         used -= 1;
                     }
                 }
@@ -658,6 +703,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 empty_cell.pos = orig_cell.pos;
                 empty_cell.src = orig_cell.src;
                 empty_cell.rs_pend = orig_cell.rs_pend;
+                empty_cell.rs_half = orig_cell.rs_half;
+                empty_cell.rs_fix  = orig_cell.rs_fix;
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
@@ -687,11 +734,13 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             auto & src_cell = cells[src_id];
 
             // [TAG_RECURRENT_ROLLBACK_MOVE]
-            // the cell moved out of the way keeps its rollback depth, build_rs() moves its snapshots
+            // the cell moved out of the way keeps its rollback depth, build_rs() moves its snapshots (rs_replay: its pending inputs)
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);
             std::swap(dst_cell.rs_max, src_cell.rs_max);
             std::swap(dst_cell.rs_pend, src_cell.rs_pend);
+            std::swap(dst_cell.rs_half, src_cell.rs_half);
+            std::swap(dst_cell.rs_fix,  src_cell.rs_fix);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
 
             // swap tails
@@ -725,6 +774,15 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
             cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+        } else if (gdn_replay) {
+            // llama_context::decode() gave a cell that seq_cp() shared its snapshot rows before this ubatch
+            GGML_ASSERT(!cell.rs_fix);
+            // the graph replays the kept tokens of the source, a replay ubatch then keeps its own tokens in the other half
+            cell.rs_rep      = cell.src >= 0 ? cell.rs_pend : 0;
+            cell.rs_rep_half = cell.rs_half;
+            const bool keep  = rs_replay_ubatch(ubatch);
+            cell.rs_pend = keep ? n_seq_tokens : 0;
+            cell.rs_half = keep ? 1 - cell.rs_rep_half : 0;
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
@@ -846,6 +904,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
+    std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data_s; // the same for the delta net state (replay form)
     uint32_t cell_count = 0;
 
     // Count the number of cells with the specified seq_id
@@ -884,6 +943,12 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
             } else {
                 cell_ranges_data.back().second++;
             }
+            const uint32_t cell_id_s = state_row_s(i, rs_idx_cur);
+            if (cell_ranges_data_s.empty() || cell_ranges_data_s.back().second != cell_id_s) {
+                cell_ranges_data_s.emplace_back(cell_id_s, cell_id_s + 1);
+            } else {
+                cell_ranges_data_s.back().second++;
+            }
 
             if (cell_range_begin == size) {
                 cell_range_begin = i;
@@ -919,7 +984,101 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     io.write(&cell_count, sizeof(cell_count));
 
     state_write_meta(io, cell_ranges, seq_id);
-    state_write_data(io, cell_ranges_data);
+    state_write_data(io, cell_ranges_data, cell_ranges_data_s);
+}
+
+uint32_t llama_memory_recurrent::state_row_s(uint32_t i, uint32_t rs_idx_cur) const {
+    const auto & cell = cells[i];
+    const uint32_t src = cell.src >= 0 ? (uint32_t) cell.src : i;
+    // replay form: rs_replay_items() wrote the state to a row of a slot that the replay form does not use (slot 0 holds the state before the kept tokens)
+    if (gdn_replay && cell.rs_pend > 0) {
+        return std::max<uint32_t>(rs_idx_cur, 1) * size + src;
+    }
+    return rs_idx_cur * size + src;
+}
+
+uint32_t llama_memory_recurrent::rs_replay_items_max() const {
+    return size * std::max<uint32_t>(n_rs_seq, 1);
+}
+
+const std::vector<llama_memory_recurrent::rs_replay_item> & llama_memory_recurrent::rs_replay_items(llama_seq_id seq_id) {
+    auto & items = rs_items;
+    items.clear();
+    if (!gdn_replay) {
+        return items;
+    }
+    // the rows of a cell that waits for rs_fix_items() would be taken with the kept count of another sequence
+    GGML_ASSERT(!rs_fix);
+    for (uint32_t i = 0; i < size; ++i) {
+        const auto & cell = cells[i];
+        if (cell.rs_pend == 0 || cell.is_empty()) {
+            continue;
+        }
+        if (seq_id != -1 && !cell.has_seq_id(seq_id)) {
+            continue;
+        }
+        // the rollback index that state_write() takes for this cell
+        const llama_seq_id seq = seq_id != -1 ? seq_id : *cell.seq_id.begin();
+        const uint32_t rs_idx_cur = n_rs_seq != 0 && seq >= 0 && (size_t) seq < rs_idx.size() ? rs_idx[seq] : 0;
+        items.push_back({ (int32_t) state_row_s(i, rs_idx_cur), (int32_t) cell.rs_pend, (int32_t) cell.rs_half });
+    }
+    return items;
+}
+
+const std::vector<llama_memory_recurrent::rs_replay_item> & llama_memory_recurrent::rs_fix_items(bool in_place) {
+    auto & items = rs_items;
+    items.clear();
+    if (!gdn_replay) {
+        return items;
+    }
+    for (uint32_t i = 0; i < size; ++i) {
+        const auto & cell = cells[i];
+        if (!cell.rs_fix || cell.rs_pend == 0 || cell.is_empty()) {
+            continue;
+        }
+        // the batch of the kept tokens had rs_max + 1 tokens (find_slot()), the pend row still holds all of them
+        const uint32_t n_tok = cell.rs_max + 1;
+        GGML_ASSERT(cell.rs_pend <= n_tok && n_tok <= n_rs_seq + 1);
+        const uint32_t src = cell.src >= 0 ? (uint32_t) cell.src : i;
+        if (in_place) {
+            items.push_back({ (int32_t) src, (int32_t) n_tok, (int32_t) cell.rs_half });
+        } else {
+            for (uint32_t k = 1; k <= cell.rs_max; ++k) {
+                items.push_back({ (int32_t) (k*size + src), (int32_t) (n_tok - k), (int32_t) cell.rs_half });
+            }
+        }
+    }
+    return items;
+}
+
+void llama_memory_recurrent::rs_replay_fixed() {
+    for (uint32_t i = 0; i < size; ++i) {
+        auto & cell = cells[i];
+        if (cell.rs_fix) {
+            // the rows of slots 0..rs_max hold the snapshots of the last ubatch: rollbacks read them as in the snapshot form
+            cell.rs_pend = 0;
+            cell.rs_fix  = false;
+        }
+    }
+    rs_fix = false;
+}
+
+bool llama_memory_recurrent::rs_replay_ubatch(const llama_ubatch & ubatch) const {
+    if (!gdn_replay || ubatch.n_seqs != 1 || ubatch.n_seq_tokens < 2 || ubatch.n_seq_tokens > n_rs_seq + 1) {
+        return false;
+    }
+#ifdef GGML_HIP_GFX1103_FAST
+    if (ubatch.n_seq_tokens > (uint32_t) ggml_q35moe_few_max) {
+        return false;
+    }
+#endif
+    // a token of several sequences shares the cell
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -951,6 +1110,15 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     if (n_rs_seq != 0) {
         set_rs_idx(seq_id, 0);
     }
+
+    // replay form: the restored cells hold their state in the row of slot 0
+    // (rs_replay restores rs_pend with the pending inputs, the next ubatch replays them)
+    for (auto & cell : cells) {
+        if (gdn_replay && (seq_id == -1 || cell.has_seq_id(seq_id))) {
+            cell.rs_pend = 0;
+            cell.rs_fix  = false;
+        }
+    }
 }
 
 void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
@@ -976,7 +1144,8 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+        const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_s) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
 
@@ -1032,7 +1201,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 
             // Write each logical cell row range. With pending recurrent rollback,
             // the logical current state may live in a rollback snapshot plane.
-            for (const auto & range : cell_ranges) {
+            for (const auto & range : cell_ranges_s) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * s_size_row;
                 io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
@@ -1493,6 +1662,30 @@ bool llama_memory_recurrent_context::get_rs_replay() const {
 
 uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_rp_l(int32_t il) const {
+    return mem->rp_l[il];
+}
+
+bool llama_memory_recurrent_context::gdn_replay() const {
+    return mem->gdn_replay;
+}
+
+bool llama_memory_recurrent_context::rs_replay_ubatch(const llama_ubatch & ubatch) const {
+    return mem->rs_replay_ubatch(ubatch);
+}
+
+void llama_memory_recurrent_context::rs_rep(int i, int32_t * pair) const {
+    pair[0] = 0;
+    pair[1] = 0;
+    // the extra states of the ubatch are moved with their kept tokens, not replayed
+    if (is_full || (uint32_t) i >= ubatches[i_next].n_seqs) {
+        return;
+    }
+    const auto & cell = mem->cells[i + mem->head];
+    pair[0] = (int32_t) cell.rs_rep;
+    pair[1] = (int32_t) cell.rs_rep_half;
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {

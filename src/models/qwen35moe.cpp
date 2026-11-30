@@ -118,6 +118,27 @@ static bool q35moe_prompt_order(const ggml_kperf entry, const char * name, const
     }
     return true;
 }
+
+// Fewer launches in a decode batch of up to 8 tokens (q35moe-lfuse.cuh). The backend fuses a node with the nodes next to it only if it is
+// marked here, so a fused kernel that does not write an intermediate node never runs where an eval callback could read that node.
+//   qwen35moe.decq8:   the MUL of a block norm, the MUL of the attention gate, the gated norm op: they also write the Q8_1 copy of their output
+//   qwen35moe.addnorm: the ADD of the residual after the attention, with the RMS_NORM and MUL after it
+//   qwen35moe.sumnorm: the feed-forward op of 2 to 4 tokens, with the RMS_NORM and MUL of the next block after it
+//   qwen35moe.attnpost: the MUL of the attention gate, with the Hadamard product, the copy of the gate and its sigmoid before it
+// entry2: a second entry that the mark is for
+static void q35moe_lf_mark(ggml_tensor * node, const ggml_op op, const ggml_kperf entry, const char * name, const llama_cparams & cparams,
+        const llama_model & model, const llama_adapter_loras * loras, const int il, const int64_t n_tokens, const ggml_kperf entry2 = GGML_KPERF_COUNT) {
+    const bool on = ggml_kperf_on(entry) || (entry2 != GGML_KPERF_COUNT && ggml_kperf_on(entry2));
+    if (node == nullptr || node->op != op || !on || n_tokens > 8) {
+        return;
+    }
+    const char * why = nullptr;
+    if (!q35moe_rocm_dev(cparams, model, loras, il, false, &why)) {
+        q35moe_log_off(name, why);
+        return;
+    }
+    ggml_q35moe_fuse_mark(node);
+}
 #endif
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
@@ -298,6 +319,9 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
 
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
+#ifdef GGML_HIP_GFX1103_FAST
+        q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens);
+#endif
 
         ggml_build_forward_expand(gf, cur);
 
@@ -318,6 +342,9 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         // Residual connection
         cur = ggml_add(ctx0, cur, inpSA);
         cb(cur, "attn_residual", il);
+#ifdef GGML_HIP_GFX1103_FAST
+        q35moe_lf_mark(cur, GGML_OP_ADD, GGML_KPERF_QWEN35MOE_ADDNORM, "qwen35moe.addnorm", cparams, model, loras, il, n_tokens);
+#endif
 
         // Save the tensor before post-attention norm for residual connection
         ggml_tensor * ffn_residual = cur;
@@ -328,6 +355,11 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
 
         // MOE FFN layer; 1 to 4 tokens on a ROCm device can take the feed-forward and its residual as one op
         cur = build_layer_ffn_one(attn_post_norm, ffn_residual, il);
+#ifdef GGML_HIP_GFX1103_FAST
+        if (cur != nullptr && cur->ne[1] > 1) {
+            q35moe_lf_mark(cur, GGML_OP_CUSTOM, GGML_KPERF_QWEN35MOE_SUMNORM, "qwen35moe.sumnorm", cparams, model, loras, il, n_tokens);
+        }
+#endif
         if (cur == nullptr) {
             cur = build_layer_ffn(attn_post_norm, il);
             cb(cur, "ffn_out", il);
@@ -347,6 +379,9 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
 
     // post-norm hidden state feeds both the LM head and the MTP seed below
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+#ifdef GGML_HIP_GFX1103_FAST
+    q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, n_layer - 1, n_tokens);
+#endif
 
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
@@ -365,11 +400,69 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
+bool llama_model_qwen35moe::graph::build_mvsharen(ggml_tensor * const * w, const ggml_tensor * const * w_s, int n_w, ggml_tensor * cur, int il,
+        ggml_tensor ** out) {
+#ifdef GGML_HIP_GFX1103_FAST
+    if (!ggml_q35moe_mvsharen_enabled() || cur->ne[1] < 2 || cur->ne[1] > ggml_q35moe_few_max) {
+        return false;
+    }
+    const char * why = nullptr;
+    const auto dev = q35moe_rocm_dev(cparams, model, loras, il, false, &why);
+    if (!dev) {
+        q35moe_log_off("qwen35moe.mvsharen", why);
+        return false;
+    }
+    // weights that build_lora_mm() gives to one plain MUL_MAT
+    for (int j = 0; j < n_w; ++j) {
+        if (!w[j] || w_s[j] || (hdmd && hdmd->rot.count(w[j])) || prec_policy.prec_src1.count(w[j]) || prec_policy.prec_acc.count(w[j])) {
+            return false;
+        }
+    }
+    ggml_tensor * ws[ggml_q35moe_mvsharen_max] = {};
+    std::copy(w, w + n_w, ws);
+    ggml_context_ptr probe{ggml_init({2*ggml_tensor_overhead(), nullptr, true})};
+    ggml_tensor * candidate = ggml_q35moe_try_mvsharen(probe.get(), ws, n_w, cur);
+    if (!candidate || !ggml_backend_dev_supports_op(dev, candidate)) {
+        return false;
+    }
+    ggml_tensor * shared = ggml_q35moe_try_mvsharen(ctx0, ws, n_w, cur);
+    cb(shared, "mvsharen", il);
+    const int64_t n_t = cur->ne[1];
+    size_t offs = 0;
+    for (int j = 0; j < n_w; ++j) {
+        const int64_t n_rows = w[j]->ne[1];
+        out[j] = ggml_view_2d(ctx0, shared, n_rows, n_t, n_rows*sizeof(float), offs);
+        offs += n_rows*n_t*sizeof(float);
+    }
+    return true;
+#else
+    GGML_UNUSED(w);
+    GGML_UNUSED(w_s);
+    GGML_UNUSED(n_w);
+    GGML_UNUSED(cur);
+    GGML_UNUSED(il);
+    GGML_UNUSED(out);
+    return false;
+#endif
+}
+
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35moe::graph::build_qkvz(
                 ggml_tensor * input,
                         int   il) {
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+
+    {
+        ggml_tensor * const w[]   = { model.layers[il].wqkv,   model.layers[il].wqkv_gate };
+        ggml_tensor * const w_s[] = { model.layers[il].wqkv_s, model.layers[il].wqkv_gate_s };
+        ggml_tensor * out[2] = {};
+        if (build_mvsharen(w, w_s, 2, input, il, out)) {
+            ggml_tensor * qkv_mixed = ggml_reshape_3d(ctx0, out[0], out[0]->ne[0], n_seq_tokens, n_seqs);
+            cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+            cb(out[1], "z", il);
+            return { qkv_mixed, out[1] };
+        }
+    }
 
     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
@@ -403,11 +496,30 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     // Order: joint QG projection, QG split, Q norm, KV projection, K norm, RoPE, attention
 
     // Qwen3Next uses a single Q projection that outputs query + gate
-    auto [Qcur_full, Kcur, Vcur] = build_qkv(model.layers[il], cur,
-            n_embd_head * 2, n_head,
-            n_embd_head,     n_head_kv,
-            n_embd_head,     n_head_kv,
-            il, false);
+    ggml_tensor * Qcur_full = nullptr;
+    ggml_tensor * Kcur      = nullptr;
+    ggml_tensor * Vcur      = nullptr;
+    {
+        const auto & layer = model.layers[il];
+        ggml_tensor * const w[]   = { layer.wq,   layer.wk,   layer.wv };
+        ggml_tensor * const w_s[] = { layer.wq_s, layer.wk_s, layer.wv_s };
+        ggml_tensor * out[3] = {};
+        // the separate Q/K/V path of build_qkv() without biases: three plain products
+        if (!layer.wqkv && !layer.wq_b && !layer.wk_b && !layer.wv_b && build_mvsharen(w, w_s, 3, cur, il, out)) {
+            Qcur_full = out[0];
+            Kcur      = out[1];
+            Vcur      = out[2];
+        } else {
+            auto qkv = build_qkv(layer, cur,
+                    n_embd_head * 2, n_head,
+                    n_embd_head,     n_head_kv,
+                    n_embd_head,     n_head_kv,
+                    il, false);
+            Qcur_full = qkv.q;
+            Kcur      = qkv.k;
+            Vcur      = qkv.v;
+        }
+    }
     cb(Qcur_full, "Qcur_full", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
@@ -456,6 +568,9 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
 
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
+#ifdef GGML_HIP_GFX1103_FAST
+    q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens, GGML_KPERF_QWEN35MOE_ATTNPOST);
+#endif
 
     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
     cb(cur, "attn_output", il);
@@ -482,12 +597,18 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
 
 #ifdef GGML_HIP_GFX1103_FAST
+    // qwen35moe.gdn_replay: a replay ubatch takes the few path, any other ubatch first gets the state of its cells into the rows it reads
+    const bool replay_ub = mctx_cur->gdn_replay() && mctx_cur->rs_replay_ubatch(ubatch);
+    if (mctx_cur->gdn_replay() && !replay_ub) {
+        build_rs_replay_settle(inp, il);
+    }
     if (ggml_tensor * one = build_layer_attn_linear_one(inp, cur, il)) {
         return one;
     }
     if (ggml_tensor * few = build_layer_attn_linear_few(inp, cur, il)) {
         return few;
     }
+    GGML_ASSERT(!replay_ub && "a replay ubatch takes the few path");
 #endif
 
     // Input projections
@@ -905,6 +1026,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_one(
     }
     if (!attn_out_norm) {
         attn_out_norm = build_norm_gated(output, layer.ssm_norm, z_2d, il);
+    } else {
+        q35moe_lf_mark(attn_out_norm, GGML_OP_CUSTOM, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens);
     }
 
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
@@ -919,6 +1042,33 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_one(
 #endif
 
 #ifdef GGML_HIP_GFX1103_FAST
+void llama_model_qwen35moe::graph::build_rs_replay_settle(
+        llm_graph_input_rs * inp,
+        int                  il) {
+    const auto * mctx_cur = inp->mctx;
+
+    ggml_tensor * ssm_states_all = mctx_cur->get_s_l(il);
+    ggml_tensor * pend           = mctx_cur->get_rp_l(il);
+    GGML_ASSERT(pend != nullptr && inp->rs_rep_main != nullptr);
+
+    // the replay reads the pend rows before the move below writes them
+    ggml_tensor * settle = ggml_q35moe_try_gdnm(ctx0, ssm_states_all, pend, inp->s_copy_main, inp->rs_rep_main, mctx_cur->get_size());
+    GGML_ASSERT(settle != nullptr);
+    cb(settle, "rs_replay_settle", il);
+    ggml_build_forward_expand(gf, settle);
+
+    // [TAG_RECURRENT_ROLLBACK_MOVE] the extra states keep their kept tokens: their pend rows move with them, s_copy() gives their source rows
+    const int64_t n_rs   = mctx_cur->get_n_rs();
+    const int64_t n_seqs = ubatch.n_seqs;
+    if (n_rs > n_seqs) {
+        ggml_tensor * extra_copy = ggml_view_1d(ctx0, inp->s_copy, n_rs - n_seqs, n_seqs*inp->s_copy->nb[0]);
+        ggml_build_forward_expand(gf,
+            ggml_cpy(ctx0,
+                ggml_get_rows(ctx0, pend, extra_copy),
+                ggml_view_2d(ctx0, pend, pend->ne[0], n_rs - n_seqs, pend->nb[1], (mctx_cur->get_head() + n_seqs)*pend->nb[1])));
+    }
+}
+
 // build_layer_attn_linear() for 2 to n_rs_seq + 1 tokens of one sequence in a context with rollback snapshots (a draft verification
 // batch) on a single ROCm device. qwen35moe.prepn, gdnn and postn give one part each to an op of ggml-qwen35-decode.h,
 // a part whose op is off or not usable gets the stock nodes
@@ -929,12 +1079,24 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     const auto * mctx_cur = inp->mctx;
     const auto & layer    = model.layers[il];
 
-    if (!ggml_q35moe_prepn_enabled() && !ggml_q35moe_gdnn_enabled() && !ggml_q35moe_postn_enabled()) {
+    // qwen35moe.gdn_replay: the memory keeps this ubatch in replay form, so the delta net must be the replay op
+    const bool replay_ub = mctx_cur->gdn_replay() && mctx_cur->rs_replay_ubatch(ubatch);
+
+    if (!replay_ub && !ggml_q35moe_prepn_enabled() && !ggml_q35moe_gdnn_enabled() && !ggml_q35moe_postn_enabled()) {
         return nullptr;
     }
     // a reason that holds for the whole context goes to the log once; the shape of the batch does not
     const char * why = nullptr;
-    const auto dev = q35moe_rocm_dev(cparams, model, loras, il, false, &why);
+    auto dev = q35moe_rocm_dev(cparams, model, loras, il, false, &why);
+    // the other fused parts of the block; with a LoRA adapter a replay ubatch takes the stock nodes for them (the replay op reads no weight,
+    // the context checked the conditions of the whole context when it turned the replay form on)
+    bool parts = true;
+    if (replay_ub && why) {
+        q35moe_log_off("qwen35moe.prepn, gdnn, postn", why);
+        why   = nullptr;
+        parts = false;
+        dev   = model.devices.front().dev;
+    }
 
     const int64_t d_inner       = hparams.ssm_d_inner;
     const int64_t head_k_dim    = hparams.ssm_d_state;
@@ -964,6 +1126,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     // 2 to ggml_q35moe_few_max tokens are checked against the stock graph (fixture, spec-ab.sh)
     if (n_t < 2 || n_t > (int64_t) cparams.n_rs_seq + 1 || n_t > ggml_q35moe_few_max || ubatch.n_seqs != 1 ||
             mctx_cur->get_n_rs() != 1) {
+        GGML_ASSERT(!replay_ub);
         return nullptr;
     }
 
@@ -988,12 +1151,31 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
 
-    ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur, layer.ssm_beta_s);
-    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_t, 1);
+    ggml_tensor * beta  = nullptr;
+    ggml_tensor * alpha = nullptr;
+    // qwen35moe.ban: the two F32 products of cur in one launch
+    const bool ba_plain = !layer.ssm_beta_s && !layer.ssm_alpha_s && layer.ssm_beta && layer.ssm_alpha &&
+        (!hdmd || (!hdmd->rot.count(layer.ssm_beta) && !hdmd->rot.count(layer.ssm_alpha))) &&
+        (!prec_policy.prec_src1.count(layer.ssm_beta) && !prec_policy.prec_src1.count(layer.ssm_alpha) &&
+         !prec_policy.prec_acc.count(layer.ssm_beta) && !prec_policy.prec_acc.count(layer.ssm_alpha)) &&
+        layer.ssm_beta->ne[1] == num_v_heads && layer.ssm_alpha->ne[1] == num_v_heads;
+    if (parts && ggml_q35moe_ban_enabled() && ba_plain) {
+        ggml_tensor * w[] = { layer.ssm_beta, layer.ssm_alpha };
+        ggml_context_ptr probe{ggml_init({2*ggml_tensor_overhead(), nullptr, true})};
+        if (usable(ggml_q35moe_try_mvfn(probe.get(), w, 2, cur))) {
+            ggml_tensor * ba = ggml_q35moe_try_mvfn(ctx0, w, 2, cur);
+            cb(ba, "beta_alpha", il);
+            beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_t, 1, fs, num_v_heads*fs, num_v_heads*n_t*fs, 0);
+            alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_t, 1, num_v_heads*fs, num_v_heads*n_t*fs, num_v_heads*n_t*fs);
+        }
+    }
+    if (!beta) {
+        beta = build_lora_mm(layer.ssm_beta, cur, layer.ssm_beta_s);
+        beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_t, 1);
+        alpha = build_lora_mm(layer.ssm_alpha, cur, layer.ssm_alpha_s);
+        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_t, 1);
+    }
     cb(beta, "beta", il);
-
-    ggml_tensor * alpha = build_lora_mm(layer.ssm_alpha, cur, layer.ssm_alpha_s);
-    alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_t, 1);
     cb(alpha, "alpha", il);
 
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
@@ -1011,7 +1193,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     ggml_tensor * v_conv = nullptr;
 
     // conv, SiLU, L2 norm, beta and gate of all tokens in one op, which also writes the rollback windows of the conv state
-    if (ggml_q35moe_prepn_enabled() && conv_channels == qkv_mixed->ne[0]) {
+    if (parts && ggml_q35moe_prepn_enabled() && conv_channels == qkv_mixed->ne[0]) {
         auto make = [&](ggml_context * ctx) {
             return ggml_q35moe_try_prepn(ctx, qkv_mixed, beta, alpha, conv_kernel, layer.ssm_dt, layer.ssm_a,
                     conv_states_all, inp->s_copy_main, cell_of(ctx, conv_states_all),
@@ -1035,7 +1217,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     }
 
     // with the fused delta net the state stays in the cache: no copy of it here
-    const bool gdn_few = ggml_q35moe_gdnn_enabled();
+    const bool gdn_few = replay_ub || ggml_q35moe_gdnn_enabled();
 
     ggml_tensor * state = nullptr;
     if (!q_conv) {
@@ -1085,7 +1267,21 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
 
     // the delta net reads the state row of the sequence and writes the snapshots of the tokens
     ggml_tensor * output = nullptr;
-    if (gdn_few) {
+    if (replay_ub) {
+        // qwen35moe.gdn_replay: replays the kept tokens of the cell, keeps the state before the batch and the inputs of its tokens
+        ggml_tensor * pend = mctx_cur->get_rp_l(il);
+        auto make = [&](ggml_context * ctx) {
+            return ggml_q35moe_try_gdnr(ctx, q_conv, k_conv, v_conv, gate, beta, ssm_states_all, inp->s_copy_main, inp->rs_rep_main, pend,
+                    mctx_cur->get_head(), slot_rows);
+        };
+        ggml_context_ptr probe{ggml_init({3*ggml_tensor_overhead(), nullptr, true})};
+        if (!usable(make(probe.get()))) {
+            GGML_ABORT("qwen35moe.gdn_replay: the replay op does not take the tensors of a verification ubatch");
+        }
+        clear_zero_state(ssm_states_all);
+        output = make(ctx0);
+        cb(output, "attn_output", il);
+    } else if (gdn_few) {
         auto make = [&](ggml_context * ctx) {
             return ggml_q35moe_try_gdnn(ctx, q_conv, k_conv, v_conv, gate, beta, ssm_states_all, inp->s_copy_main, cell_of(ctx, ssm_states_all),
                     slot_rows);
@@ -1111,7 +1307,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
 
     // Apply gated normalization: self.norm(core_attn_out, z)
     ggml_tensor * attn_out_norm = nullptr;
-    if (ggml_q35moe_postn_enabled()) {
+    if (parts && ggml_q35moe_postn_enabled()) {
         ggml_context_ptr probe{ggml_init({2*ggml_tensor_overhead(), nullptr, true})};
         if (usable(ggml_qwen35_try_post1(probe.get(), output, layer.ssm_norm, z_2d, eps_norm))) {
             attn_out_norm = ggml_qwen35_try_post1(ctx0, output, layer.ssm_norm, z_2d, eps_norm);
@@ -1119,6 +1315,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
     }
     if (!attn_out_norm) {
         attn_out_norm = build_norm_gated(output, layer.ssm_norm, z_2d, il);
+    } else {
+        q35moe_lf_mark(attn_out_norm, GGML_OP_CUSTOM, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens);
     }
 
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
@@ -1458,6 +1656,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
+#ifdef GGML_HIP_GFX1103_FAST
+    q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens);
+#endif
 
     auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
             n_embd_head * 2, n_head,
@@ -1527,11 +1728,17 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(cur, "mtp_attn_pregate", il);
 
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
+#ifdef GGML_HIP_GFX1103_FAST
+    q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens, GGML_KPERF_QWEN35MOE_ATTNPOST);
+#endif
     cur = build_lora_mm(layer.wo, cur, layer.wo_s);
     cb(cur, "mtp_attn_out", il);
 
     cur = ggml_add(ctx0, cur, inpSA);
     cb(cur, "mtp_attn_residual", il);
+#ifdef GGML_HIP_GFX1103_FAST
+    q35moe_lf_mark(cur, GGML_OP_ADD, GGML_KPERF_QWEN35MOE_ADDNORM, "qwen35moe.addnorm", cparams, model, loras, il, n_tokens);
+#endif
 
     ggml_tensor * ffn_residual = cur;
     cur = build_norm(cur, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
@@ -1589,6 +1796,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
             : model.output_norm;
     GGML_ASSERT(head_norm_w && "QWEN35MOE MTP: missing both nextn.shared_head_norm and output_norm");
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
+#ifdef GGML_HIP_GFX1103_FAST
+    q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens);
+#endif
 
     cb(cur, "h_nextn", -1);
     res->t_h_nextn= cur;

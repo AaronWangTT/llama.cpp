@@ -12,6 +12,8 @@
 //   eS       sequence S ends, a new one starts in its place
 //   kS, lS   save and restore a checkpoint of S (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
 //   rS.M     one more rollback of M tokens of S, the memory must answer as for the sequence alone
+//
+// Then a save and restore of a sequence after each rollback of a verification batch: the next batch must give the logits it gives without them.
 #include "llama-cpp.h"
 
 #include <algorithm>
@@ -350,6 +352,76 @@ struct runner {
         }
         return res;
     }
+
+    // toks of sequence seq from position pos, logits for all
+    std::vector<float> decode_all(llama_context * ctx, const std::vector<llama_token> & toks, const llama_seq_id seq, const llama_pos pos) const {
+        llama_batch_ext_ptr batch(llama_batch_ext_init(ctx));
+        for (size_t i = 0; i < toks.size(); ++i) {
+            const int32_t   idx = llama_batch_ext_add_token(batch.get(), seq, toks[i]);
+            const llama_pos p   = pos + (llama_pos) i;
+            if (idx < 0 || !llama_batch_ext_set_pos(batch.get(), idx, &p) || !llama_batch_ext_set_output_logits(batch.get(), idx, true)) {
+                die("batch");
+            }
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            die("llama_process");
+        }
+        std::vector<float> out;
+        for (size_t i = 0; i < toks.size(); ++i) {
+            const float * v = llama_get_logits_ith(ctx, (int32_t) i);
+            out.insert(out.end(), v, v + n_vocab);
+        }
+        return out;
+    }
+
+    // a verification batch of N_RS_SEQ + 1 tokens keeps `keep` of them (with rs_replay they stay pending), then the sequence is saved.
+    // The next batch after a restore into the same and into a new context must give the logits it gives without the restore.
+    double state_round_trip(const int keep) const {
+        const int          n_seq    = 3;
+        const int          n_prompt = 8;
+        const int          n_ver    = N_RS_SEQ + 1;
+        const llama_seq_id s        = 1;
+        auto toks = [&](const int seq, const int n, const uint64_t salt) {
+            std::vector<llama_token> t(n);
+            for (int i = 0; i < n; ++i) {
+                t[i] = (llama_token) (mix64(salt * 1000003ull + (uint64_t) seq * 7919ull + (uint64_t) i) % (uint64_t) n_vocab);
+            }
+            return t;
+        };
+
+        llama_context * ctx = new_ctx(n_seq);
+        for (int q = 0; q < n_seq; ++q) {
+            decode_all(ctx, toks(q, n_prompt, 1), q, 0);
+        }
+        decode_all(ctx, toks(s, n_ver, 2), s, n_prompt);
+        if (keep < n_ver && !llama_memory_seq_rm(llama_get_memory(ctx), s, n_prompt + keep, -1)) {
+            die("rollback before the state save");
+        }
+
+        std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx, s, 0));
+        if (llama_state_seq_get_data_ext(ctx, state.data(), state.size(), s, 0) != state.size()) {
+            die("state save");
+        }
+        const std::vector<llama_token> next = toks(s, 3, 3);
+        const llama_pos                pos  = n_prompt + keep;
+        const std::vector<float>       ref  = decode_all(ctx, next, s, pos);
+
+        llama_context * ctx_new = new_ctx(n_seq);
+        double diff = 0.0;
+        for (llama_context * c : { ctx, ctx_new }) {
+            if (llama_state_seq_set_data_ext(c, state.data(), state.size(), s, 0) == 0) {
+                die("state restore");
+            }
+            const std::vector<float> out = decode_all(c, next, s, pos);
+            for (size_t e = 0; e < out.size(); ++e) {
+                const double d = fabs((double) ref[e] - (double) out[e]);
+                diff = std::max(diff, std::isfinite(d) ? d : 1e30);
+            }
+        }
+        llama_free(ctx_new);
+        llama_free(ctx);
+        return diff;
+    }
 };
 
 int main(int argc, char ** argv) {
@@ -439,9 +511,19 @@ int main(int argc, char ** argv) {
         }
     }
     llama_free(ctx_one);
+
+    for (int keep = 1; keep <= (int) N_RS_SEQ + 1; ++keep) {
+        const double d = R.state_round_trip(keep);
+        max_diff = std::max(max_diff, d);
+        if (d > TOL) {
+            n_fail++;
+            printf("FAIL state round trip after a verification batch that kept %d of %u tokens: largest logit difference %g\n", keep, N_RS_SEQ + 1, d);
+        }
+    }
+
     llama_model_free(R.model);
     llama_backend_free();
 
-    printf("%zu schedules, %d failed, largest logit difference %g (limit %g)\n", list.size(), n_fail, max_diff, TOL);
+    printf("%zu schedules and %u state round trips, %d failed, largest logit difference %g (limit %g)\n", list.size(), N_RS_SEQ + 1, n_fail, max_diff, TOL);
     return n_fail == 0 ? 0 : 1;
 }

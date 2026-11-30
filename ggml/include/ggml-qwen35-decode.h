@@ -43,11 +43,24 @@ GGML_API bool ggml_q35moe_prep1_enabled();
 GGML_API bool ggml_q35moe_gdn1_enabled();
 GGML_API bool ggml_q35moe_post1_enabled();
 
+// qwen35moe.mvsharen: several Q8_0 matrices times the same n_tokens columns (2 to ggml_q35moe_few_max), the columns are quantized once and
+// one launch takes the rows of all matrices; every row is the product of the one-warp block of mul_mat_vec_q.
+// x: [n_cols, n_tokens] F32, w[i]: [n_cols, n_rows_i] Q8_0 weight leafs; result: [w[0]*x as [n_rows_0, n_tokens], w[1]*x, ...], F32
+GGML_API bool ggml_q35moe_mvsharen_enabled();
+GGML_API ggml_tensor * ggml_q35moe_try_mvsharen(ggml_context * ctx, ggml_tensor ** w, int n_w, ggml_tensor * x);
+GGML_API bool ggml_q35moe_is_mvsharen(const ggml_tensor * op);
+
 // qwen35moe.ba1: several F32 matrices times the same vector in one launch (the beta and alpha products of qwen35moe).
 // x: n_cols F32, w[i]: [n_cols, n_rows_i] F32 weight leafs; result: [w[0]*x, w[1]*x, ...], sum of n_rows_i F32
 GGML_API bool ggml_q35moe_ba1_enabled();
 GGML_API ggml_tensor * ggml_q35moe_try_mvf(ggml_context * ctx, ggml_tensor ** w, int n_w, ggml_tensor * x);
 GGML_API bool ggml_q35moe_is_mvf(const ggml_tensor * op);
+
+// qwen35moe.ban: ggml_q35moe_try_mvf for 2 to ggml_q35moe_few_max columns. x: [n_cols, n_tokens] F32;
+// result: [w[0]*x as [n_rows_0, n_tokens], w[1]*x, ...] F32; every product is the one of mul_mat_vec_f<float, float, n_tokens, 256>
+GGML_API bool ggml_q35moe_ban_enabled();
+GGML_API ggml_tensor * ggml_q35moe_try_mvfn(ggml_context * ctx, ggml_tensor ** w, int n_w, ggml_tensor * x);
+GGML_API bool ggml_q35moe_is_mvfn(const ggml_tensor * op);
 
 // qwen35moe.rs1: the five one-token ops of qwen35moe also in a context that keeps rollback snapshots (n_rs_seq > 0).
 // The ops read the row that the memory names (a rollback slot or slot 0) and write slot 0, as the stock graph of one token does.
@@ -75,6 +88,26 @@ GGML_API ggml_tensor * ggml_q35moe_try_gdnn(ggml_context * ctx, ggml_tensor * q,
         ggml_tensor * g, ggml_tensor * b, ggml_tensor * states, ggml_tensor * ids, ggml_tensor * cell, int64_t slot_rows);
 GGML_API bool ggml_q35moe_is_gdnn(const ggml_tensor * op);
 
+// qwen35moe.gdn_replay: gdnn without the snapshots. A cell in replay form keeps the state before its last batch in its row of slot 0
+// and the inputs of the tokens of that batch in its row of pend; a rollback only lowers the count of the kept tokens. An op replays the
+// kept tokens with the statements of the gdnn token loop, so every state value is the one that gdnn wrote to a snapshot.
+// pend: [ggml_q35moe_gdnr_pend_row(n_h, n_h_k), n_cells] F32, two halves of ggml_q35moe_gdnr_pend_half() floats per row: an op reads one
+// half and writes the other one, so that no block reads a value that another block of the same op writes.
+// rep: I32 pairs (number of kept tokens, half of pend that holds them), one pair per sequence.
+GGML_API bool ggml_q35moe_gdn_replay_enabled();
+// gdnr: gdnn for n_tokens tokens of one sequence (rep: one pair). The state is the row ids[0] of states when no token is kept, else the kept
+// tokens of the cell c = ids[0] % slot_rows are replayed on its row c. Row cell of states (slot 0 of the cell of the batch) gets the state
+// before the n_tokens tokens, row cell of pend gets their k, v, g and beta in the other half. result: [head_dim, n_heads, n_tokens]
+GGML_API ggml_tensor * ggml_q35moe_try_gdnr(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
+        ggml_tensor * g, ggml_tensor * b, ggml_tensor * states, ggml_tensor * ids, ggml_tensor * rep, ggml_tensor * pend,
+        int64_t cell, int64_t slot_rows);
+GGML_API bool ggml_q35moe_is_gdnr(const ggml_tensor * op);
+// gdnm: for sequence i with a kept token count above 0, the kept tokens of the cell c = ids[i] % slot_rows are replayed on its row c and the
+// state is written to row ids[i], the row that the stock graph then reads. ids: n_seqs I32, rep: n_seqs pairs; result: one F32 (not used)
+GGML_API ggml_tensor * ggml_q35moe_try_gdnm(ggml_context * ctx, ggml_tensor * states, ggml_tensor * pend, ggml_tensor * ids, ggml_tensor * rep,
+        int64_t slot_rows);
+GGML_API bool ggml_q35moe_is_gdnm(const ggml_tensor * op);
+
 // qwen35moe.postn: ggml_qwen35_try_post1 takes the heads of several tokens in the qwen35moe graph
 GGML_API bool ggml_q35moe_postn_enabled();
 
@@ -88,11 +121,20 @@ GGML_API bool ggml_q35moe_is_gdnpf(const ggml_tensor * gdn);
 
 constexpr int ggml_qwen35_mvshare_max = 8;
 constexpr int ggml_q35moe_mvf_max     = 4;
+constexpr int ggml_q35moe_mvsharen_max = 4;
 // most tokens of a batch that PREPN and GDNN have a kernel for (checked against the stock graph); the dense products of such a batch are vector kernels
 constexpr int ggml_q35moe_few_max     = 5;
 // the kernels replay the stock kernels of these sizes only
 constexpr int ggml_qwen35_head_dim = 128;
 constexpr int ggml_qwen35_n_conv   = 4;
+
+// gdn_replay: floats of one half of a row of pend, for ggml_q35moe_few_max tokens: k of the key heads, v of the value heads, g and b of the value heads
+constexpr int64_t ggml_q35moe_gdnr_pend_half(int64_t n_h, int64_t n_h_k) {
+    return ggml_q35moe_few_max*(ggml_qwen35_head_dim*(n_h_k + n_h) + 2*n_h);
+}
+constexpr int64_t ggml_q35moe_gdnr_pend_row(int64_t n_h, int64_t n_h_k) {
+    return 2*ggml_q35moe_gdnr_pend_half(n_h, n_h_k);
+}
 
 // op_params slots after ggml_custom_op_params
 constexpr int ggml_qwen35_prep1_slot_n_norm = 8;
@@ -101,5 +143,7 @@ constexpr int ggml_qwen35_prep1_slot_scale  = 11;
 constexpr int ggml_qwen35_post1_slot_eps    = 8;
 constexpr int ggml_q35moe_prepn_slot_slot_rows = 12;
 constexpr int ggml_q35moe_gdnn_slot_slot_rows  = 8;
+constexpr int ggml_q35moe_gdnr_slot_slot_rows  = 8;
+constexpr int ggml_q35moe_gdnr_slot_cell       = 9;
 // op_params slot of GGML_OP_GATED_DELTA_NET after the slot count
 constexpr int ggml_q35moe_gdnpf_slot_mark      = 1;
