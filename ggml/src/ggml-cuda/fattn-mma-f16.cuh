@@ -2073,6 +2073,8 @@ static __global__ void flash_attn_ext_f16(
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2);
 
+#include "qwen35-pfattn.cuh"
+
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
 void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
@@ -2172,6 +2174,36 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             shared_memory_limit_raised[id] = true;
         }
     }
+
+#if defined(GGML_USE_HIP)
+    // qwen35.pfattn: prefill kernel for head size 256 with 4 query heads per KV head on gfx1103 (qwen35-pfattn.cuh), same results.
+    if constexpr (DKQ == 256 && DV == 256 && ncols1 == 16 && ncols2 == 4 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+        constexpr ggml_kperf pf_switch = GGML_KPERF_QWEN35_PFATTN;
+        if (ggml_kperf_on(pf_switch) && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && logit_softcap == 0.0f && !use_sparse &&
+                KQV->src[3] != nullptr && KQV->src[4] == nullptr) {
+            const fattn_kernel_t pf_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2>;
+
+            // The work split of launch_fattn depends on the occupancy: take the kernel only if it splits like the generic one.
+            static int same_split[GGML_CUDA_MAX_DEVICES] = {0};
+            if (same_split[id] == 0) {
+                int occupancy_ref = 0;
+                int occupancy_pf  = 0;
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref, fattn_kernel, nthreads, nbytes_shared_total));
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_pf,  pf_kernel,    nthreads, QWEN35_PF_NBYTES_SHARED));
+                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(pf_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
+                same_split[id] = occupancy_ref == occupancy_pf ? 1 : -1;
+                if (same_split[id] < 0) {
+                    GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(pf_switch), occupancy_pf, occupancy_ref);
+                }
+            }
+            if (same_split[id] > 0) {
+                launch_fattn<DV, ncols1, ncols2, T_K, T_V>
+                    (ctx, dst, pf_kernel, nwarps, QWEN35_PF_NBYTES_SHARED, nbatch_fa, true, true, true, false, warp_size_host, false);
+                return;
+            }
+        }
+    }
+#endif // defined(GGML_USE_HIP)
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>

@@ -15,6 +15,9 @@
 #include "ggml-cuda/clamp.cuh"
 #include "ggml-cuda/col2im-1d.cuh"
 #include "ggml-cuda/concat.cuh"
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+#include "ggml-cuda/qwen35-convpf.cuh"
+#endif
 #include "ggml-cuda/conv-transpose-1d.cuh"
 #include "ggml-cuda/conv2d.cuh"
 #include "ggml-cuda/conv2d-dw.cuh"
@@ -75,6 +78,9 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+#include "ggml-cuda/qwen35-decode.cuh"
+#endif
 #include "ggml.h"
 #include "ggml-kperf.h"
 
@@ -2980,6 +2986,23 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_L2_NORM:
             ggml_cuda_op_l2_norm(ctx, dst);
             break;
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        case GGML_OP_CUSTOM:
+            if (qwen35_mvshare_supported(ctx.device, dst)) {
+                qwen35_mvshare_launch(ctx, dst);
+            } else if (qwen35_prep1_supported(ctx.device, dst)) {
+                qwen35_prep1_launch(ctx, dst);
+            } else if (qwen35_gdn1_supported(ctx.device, dst)) {
+                qwen35_gdn1_launch(ctx, dst);
+            } else if (qwen35_post1_supported(ctx.device, dst)) {
+                qwen35_post1_launch(ctx, dst);
+            } else if (qwen35_convpf_supported(ctx.device, dst)) {
+                qwen35_convpf_launch(ctx, dst);
+            } else {
+                return false;
+            }
+            break;
+#endif
         case GGML_OP_CONCAT:
             ggml_cuda_op_concat(ctx, dst);
             break;
@@ -6689,6 +6712,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         case GGML_OP_REPEAT_BACK:
                 return op->type == GGML_TYPE_F32 && (op->src[0]->ne[2]*op->src[0]->ne[3]) <= (1 << 15);
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        case GGML_OP_CUSTOM:
+            return qwen35_mvshare_supported(dev_ctx->device, op) || qwen35_prep1_supported(dev_ctx->device, op) ||
+                qwen35_gdn1_supported(dev_ctx->device, op) || qwen35_post1_supported(dev_ctx->device, op) ||
+                qwen35_convpf_supported(dev_ctx->device, op);
+#endif
         case GGML_OP_CONCAT:
             {
                 ggml_type src0_type = op->src[0]->type;

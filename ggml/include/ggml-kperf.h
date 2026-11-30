@@ -27,6 +27,14 @@ extern "C" {
 #define GGML_KPERF_LIST(X) \
     X(HIP_MOE_NCOLS32,       "hip.moe_ncols32",       true,  "",                    "",                             "MUL_MAT_ID on MMQ: tile width chosen for 32 columns per expert") \
     X(HIP_ROPE_FUSE_MROPE,   "hip.rope_fuse_mrope",   false, "",                    "GGML_HIP_ROPE_FUSE_MROPE",     "fused RMS_NORM + MUL + ROPE also for MROPE/IMROPE (upstream #32500), as upstream does; off in this build because it changes the values of the qwen35/qwen35moe attention blocks") \
+    X(QWEN35_MVSHARE,        "qwen35.mvshare",        true,  "",                    "",                             "one-token products that share one input") \
+    X(QWEN35_PREP1,          "qwen35.prep1",          true,  "",                    "",                             "one-token conv, SiLU, norm, beta and gate in one op") \
+    X(QWEN35_GDN1,           "qwen35.gdn1",           true,  "",                    "",                             "one-token delta net in one op") \
+    X(QWEN35_POST1,          "qwen35.post1",          true,  "",                    "",                             "one-token gated norm in one op") \
+    X(QWEN35_CONVPF,         "qwen35.convpf",         true,  "",                    "",                             "prefill conv without the concat tensor") \
+    X(QWEN35_FAGQA,          "qwen35.fagqa",          true,  "",                    "",                             "one-token attention, D256, 4 query heads per KV head") \
+    X(QWEN35_PFATTN,         "qwen35.pfattn",         true,  "",                    "",                             "prefill attention, D256, 4 query heads per KV head") \
+    X(QWEN35_Q6K_MMQ,        "qwen35.q6k_mmq",        false, "",                    "GGML_QWEN35_Q6K_MMQ",          "Q6_K takes MMQ at any batch size (other rounding than dequantization + hipBLAS)") \
     X(HOST_LAZY_CLONE,       "host.lazy_clone",       true,  "",                    "",                             "server: a draft verification clones the sampler only when it can restore the checkpoint") \
     X(HOST_MASK_ROWS,        "host.mask_rows",        true,  "",                    "",                             "KV cache: K/V row lists write full words of 64 cells as runs; the causal KQ mask over the rows of one sequence per slice only compares positions") \
     X(HOST_MASK_SEQPOS,      "host.mask_seqpos",      true,  "host.mask_rows",      "",                             "KV cache: that mask is written as two runs per row and the few cells at or after the first query position are found through the position index of the sequence") \
