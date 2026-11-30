@@ -302,6 +302,7 @@ bool server_http_context::init_listener(const common_params & params) {
     // set timeouts and change hostname and port
     srv->set_read_timeout (params.timeout_read);
     srv->set_write_timeout(params.timeout_write);
+    srv->set_keep_alive_timeout(params.timeout_keep_alive);
     srv->set_socket_options([reuse_port = params.reuse_port](const socket_t sock) {
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
         if (reuse_port) {
@@ -760,6 +761,8 @@ static void process_handler_response(server_http_req_ptr && request, server_http
         res.status = response->status;
         // Tell Nginx to not buffer any streamed response
         response->headers["X-Accel-Buffering"] = "no";
+        // httplib closes the connection after the stream (the provider returns false at the end), tell the client not to reuse it
+        response->headers["Connection"] = "close";
         set_headers(res, response->headers);
         const std::string content_type = response->content_type;
         // convert to shared_ptr as both chunked_content_provider() and on_complete() need to use it

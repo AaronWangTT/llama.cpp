@@ -653,14 +653,20 @@ struct common_params {
     bool    reuse_port          = false;         // allow multiple sockets to bind to the same port
     int32_t timeout_read        = 3600;          // http read timeout in seconds
     int32_t timeout_write       = timeout_read;  // http write timeout in seconds
+    int32_t timeout_keep_alive  = 5;             // seconds an idle http connection stays open
     int32_t sse_ping_interval   = 30;            // SSE ping interval in seconds
     int32_t n_threads_http      = -1;    // number of threads to process HTTP requests (TODO: support threadpool)
     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
+    bool    slot_select_reuse   = false; // take the idle slot or cached prompt with the longest reusable prefix, keep the states of other conversations
+    bool    ctx_exceed_fail_one = false; // when the context is exceeded, fail only the request that does not fit
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    std::vector<int32_t> checkpoint_offsets;     // context checkpoints that many tokens before the end of the prompt, empty = default
+    bool    checkpoint_mid_prompt = false; // context checkpoints between the batches of a prompt, min step apart
+    bool    checkpoint_keep_system = false; // context checkpoint at the end of a prefix shared with another state, the first checkpoint stays
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 

@@ -166,9 +166,14 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--kv-unified-per-slot N` | context limit per parallel slot (default: unset, behavior unchanged).<br/>when set without -c/--ctx-size, the shared KV pool is sized to n_parallel*N<br/>(env: LLAMA_ARG_KV_UNIFIED_PER_SLOT) |
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
+| `--checkpoint-offsets N0,N1,...` | create the context checkpoints near the end of the prompt that many tokens before its end (default: ubatch size + 4, 4)<br/>(env: LLAMA_ARG_CHECKPOINT_OFFSETS) |
+| `--checkpoint-mid-prompt, --no-checkpoint-mid-prompt` | also create context checkpoints between the batches of a long prompt, at least --checkpoint-min-step tokens apart (default: disabled)<br/>(env: LLAMA_ARG_CHECKPOINT_MID_PROMPT) |
+| `--checkpoint-keep-system, --no-checkpoint-keep-system` | make a context checkpoint 64 tokens before the end of the prefix that a prompt shares with the state of a slot or of the prompt cache (the system prompt and the tools of an agent) when it is at least --checkpoint-min-step tokens past the restored part, and keep the first context checkpoint of a state when --ctx-checkpoints is reached, so that later prompts with that prefix start from it; it counts toward --ctx-checkpoints (default: disabled)<br/>(env: LLAMA_ARG_CHECKPOINT_KEEP_SYSTEM) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
+| `--slot-select-reuse, --no-slot-select-reuse` | give a request the idle slot or cached prompt with the longest prefix that it can reuse, and save the state of another conversation before the request changes it; --slot-prompt-similarity is then the smallest share of the prompt that a state must make reusable; a request waits when its cached prompt has no room next to the active requests (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SELECT_REUSE) |
+| `--ctx-exceed-fail-one, --no-ctx-exceed-fail-one` | when the context is exceeded, fail only the request that does not fit instead of all active requests (default: disabled)<br/>(env: LLAMA_ARG_CTX_EXCEED_FAIL_ONE) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
 | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
 | `-sp, --special` | special tokens output enabled (default: false) |
@@ -222,6 +227,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--ssl-cert-file FNAME` | path to file a PEM-encoded SSL certificate<br/>(env: LLAMA_ARG_SSL_CERT_FILE) |
 | `--chat-template-kwargs STRING` | sets additional params for the json template parser, must be a valid json object string, e.g. '{"key1":"value1","key2":"value2"}'<br/>(env: LLAMA_ARG_CHAT_TEMPLATE_KWARGS) |
 | `-to, --timeout N` | server read/write timeout in seconds (default: 3600)<br/>(env: LLAMA_ARG_TIMEOUT) |
+| `--http-keep-alive-timeout N` | seconds before the server closes an idle keep-alive HTTP connection; set it above the idle time of the client's connection pool (default: 5)<br/>(env: LLAMA_ARG_HTTP_KEEP_ALIVE_TIMEOUT) |
 | `--sse-ping-interval N` | server SSE ping interval in seconds (-1 = disabled, default: 30)<br/>(env: LLAMA_ARG_SSE_PING_INTERVAL) |
 | `--threads-http N` | number of threads used to process HTTP requests (default: -1)<br/>(env: LLAMA_ARG_THREADS_HTTP) |
 | `--cache-prompt, --no-cache-prompt` | whether to enable prompt caching (default: enabled)<br/>(env: LLAMA_ARG_CACHE_PROMPT) |
@@ -2189,6 +2195,7 @@ We also offer additional options that are exclusive to presets (these aren't tre
 - `load-on-startup` (boolean): Controls whether the model loads automatically when the server starts. Only applies at startup: if the model list is reloaded later (for example after editing the preset file), a newly added model is listed but not loaded
 - `stop-timeout` (int, seconds): After requested unload, wait for this many seconds before forcing termination (default: 10)
 - `dedup-cache-models` (boolean): When the preset uses `hf-repo` pointing to a model that is already downloaded, hide the corresponding cached model entry from `GET /models` (the preset entry remains visible). Set it in the `[*]` section to apply to all presets.
+- `env` (string): Environment variables of the model instance, as `NAME=VALUE` pairs separated by spaces, for example `env = HIP_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4`. A variable given here replaces the value the instance inherits from `llama-server`, for this model only. Like any other key, `env` in a model section replaces the whole `env` of the `[*]` section. A value cannot contain spaces, `;` or `#`. `LLAMA_SERVER_ROUTER_PORT` and `LLAMA_SERVER_CHILD_ROLE` are set by the router and cannot be set here. The log shows the names only, and `GET /models` does not show this key.
 
 ### Routing requests
 

@@ -81,7 +81,36 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+bool server_prompt_cache::has(const server_tokens & tokens) const {
+    for (const auto & state : states) {
+        if (state.prompt.tokens.get_common_prefix(tokens) == tokens.size()) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::put_back(std::list<server_prompt_cache_state> & taken) {
+    const auto it = taken.begin();
+
+    auto pos = states.begin();
+    while (pos != states.end() && pos->seq <= it->seq) {
+        ++pos;
+    }
+
+    states.splice(pos, taken);
+
+    return it;
+}
+
+void server_prompt_cache::demote(std::list<server_prompt_cache_state>::iterator it) {
+    it->seq = 0;
+
+    states.splice(states.begin(), states, it);
+}
+
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, bool evict) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -104,6 +133,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0 && state_size_new > limit_size) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return nullptr;
+    }
+
+    if (!evict && limit_size > 0 && size() + state_size_new > limit_size) {
+        SRV_TRC(" - no room for the prompt state (%.3f MiB) without removing another one, skipping\n", state_size_new / (1024.0 * 1024.0));
         return nullptr;
     }
 
@@ -150,16 +184,14 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-            /*.lora        =*/ prompt.lora,
-        },
+        /*.prompt =*/ prompt.clone(),
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
         },
     });
+
+    states.back().seq = seq_next++;
 
     return &states.back();
 }
@@ -229,46 +261,62 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
 
-        {
-            const auto & data = it_best->data.main;
+        const int    n_tokens = it_best->prompt.n_tokens();
+        const size_t size     = it_best->data.size();
+
+        if (!load_state(*it_best, false, prompt, ctx_tgt, ctx_dft, id_slot)) {
+            return false;
+        }
+
+        states.erase(it_best);
+
+        // the whole cached prompt is a prefix of the new one
+        if (lcp_best == n_tokens) {
+            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+        }
+
+        SRV_INF("loaded cached prompt into slot %d: %d tokens, common prefix %d, %.3f MiB, %.2f ms\n",
+                id_slot, n_tokens, lcp_best, size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+    }
+
+    return true;
+}
+
+bool server_prompt_cache::load_state(server_prompt_cache_state & state, bool keep, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+    {
+        const auto & data = state.data.main;
+
+        const size_t size = data.size();
+        const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+        if (n != size) {
+            SRV_ERR("failed to restore state with size %zu\n", size);
+
+            return false;
+        }
+    }
+
+    {
+        const auto & data = state.data.drft;
+
+        if (!data.empty()) {
+            GGML_ASSERT(ctx_dft);
 
             const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+            const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
             if (n != size) {
-                SRV_ERR("failed to restore state with size %zu\n", size);
+                SRV_WRN("failed to restore state with size %zu\n", size);
 
                 return false;
             }
         }
+    }
 
-        {
-            const auto & data = it_best->data.drft;
+    SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
 
-            if (!data.empty()) {
-                GGML_ASSERT(ctx_dft);
-
-                const size_t size = data.size();
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
-                if (n != size) {
-                    SRV_WRN("failed to restore state with size %zu\n", size);
-
-                    return false;
-                }
-            }
-        }
-
-        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
-
-        // the whole cached prompt is a prefix of the new one
-        if (lcp_best == (int) it_best->prompt.tokens.size()) {
-            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
-        }
-
-        prompt = std::move(it_best->prompt);
-
-        states.erase(it_best);
-
-        SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
+    if (keep) {
+        prompt = state.prompt.clone();
+    } else {
+        prompt = std::move(state.prompt);
     }
 
     return true;

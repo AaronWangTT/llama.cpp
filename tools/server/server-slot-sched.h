@@ -28,9 +28,15 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // the request that used this state last: length of its prompt and its prompt_cache_key (see --slot-select-reuse)
+    int32_t     n_tokens_task = 0;
+    std::string cache_key;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        n_tokens_task = 0;
+        cache_key.clear();
     }
 
     int n_tokens() const {
@@ -42,6 +48,8 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            n_tokens_task,
+            cache_key,
         };
     }
 
@@ -65,6 +73,12 @@ struct server_prompt_data {
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+
+    // llama_memory_seq_pos_min() of the saved state, tells if a prefix of it needs a context checkpoint
+    llama_pos pos_min = -1;
+
+    // number of the save, keeps the order of the list when a prompt leaves it for a moment; 0 = goes first
+    uint64_t seq = 0;
 
     size_t size() const {
         size_t res = data.size();
@@ -93,9 +107,21 @@ struct server_prompt_cache {
 
     size_t size() const;
 
+    uint64_t seq_next = 1;
+
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // true if a cached prompt starts with these tokens
+    bool has(const server_tokens & tokens) const;
+
+    // put a prompt that was taken out of the list back at its place
+    std::list<server_prompt_cache_state>::iterator put_back(std::list<server_prompt_cache_state> & taken);
+
+    // make a cached prompt the first one to go when room is needed
+    void demote(std::list<server_prompt_cache_state>::iterator it);
+
+    // evict = false: the new prompt must not cost another one its place, nullptr when there is no room for it
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, bool evict = true);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
@@ -106,6 +132,10 @@ struct server_prompt_cache {
 
     // restore the result of find_better into the slot `id_slot`
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+
+    // restore a cached prompt into a slot; with keep the slot gets a copy, otherwise the caller removes the entry
+    // the entry is complete after a failed restore
+    bool load_state(server_prompt_cache_state & state, bool keep, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
 };

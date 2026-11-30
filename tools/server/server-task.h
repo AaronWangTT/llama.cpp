@@ -175,6 +175,9 @@ struct server_task {
     int id_target = -1;
     int id_slot   = -1;
 
+    // prompt_cache_key of the request, names the conversation (see --slot-select-reuse)
+    std::string cache_key;
+
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;
     // temporary store of child tasks for scheduling

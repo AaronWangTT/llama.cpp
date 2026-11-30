@@ -1696,6 +1696,44 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-offsets"}, "N0,N1,...",
+        "create the context checkpoints near the end of the prompt that many tokens before its end (default: ubatch size + 4, 4)",
+        [](common_params & params, const std::string & value) {
+            // an empty value gives one empty field, it is rejected too
+            std::vector<int32_t> offsets;
+            for (const auto & field : string_split<std::string>(value, ',')) {
+                size_t n_read = 0;
+                int offset = 0;
+                try {
+                    offset = std::stoi(field, &n_read);
+                } catch (const std::exception &) {
+                    // not a number or too large: the offset stays 0 and is rejected below
+                }
+                if (offset <= 0 || n_read != field.size()) {
+                    throw std::invalid_argument("checkpoint-offsets must be a list of positive integers, invalid value: \"" + field + "\"");
+                }
+                offsets.push_back(offset);
+            }
+            params.checkpoint_offsets = offsets;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_OFFSETS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--checkpoint-mid-prompt"},
+        {"--no-checkpoint-mid-prompt"},
+        "also create context checkpoints between the batches of a long prompt, at least --checkpoint-min-step tokens apart (default: disabled)",
+        [](common_params & params, bool value) {
+            params.checkpoint_mid_prompt = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_MID_PROMPT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--checkpoint-keep-system"},
+        {"--no-checkpoint-keep-system"},
+        "make a context checkpoint 64 tokens before the end of the prefix that a prompt shares with the state of a slot or of the prompt cache (the system prompt and the tools of an agent) when it is at least --checkpoint-min-step tokens past the restored part, and keep the first context checkpoint of a state when --ctx-checkpoints is reached, so that later prompts with that prefix start from it; it counts toward --ctx-checkpoints (default: disabled)",
+        [](common_params & params, bool value) {
+            params.checkpoint_keep_system = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_KEEP_SYSTEM").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -1720,6 +1758,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_idle_slots = value;
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-select-reuse"},
+        {"--no-slot-select-reuse"},
+        "give a request the idle slot or cached prompt with the longest prefix that it can reuse, and save the state of another conversation before the request changes it; --slot-prompt-similarity is then the smallest share of the prompt that a state must make reusable; a request waits when its cached prompt has no room next to the active requests (default: disabled)",
+        [](common_params & params, bool value) {
+            params.slot_select_reuse = value;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SELECT_REUSE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ctx-exceed-fail-one"},
+        {"--no-ctx-exceed-fail-one"},
+        "when the context is exceeded, fail only the request that does not fit instead of all active requests (default: disabled)",
+        [](common_params & params, bool value) {
+            params.ctx_exceed_fail_one = value;
+        }
+    ).set_env("LLAMA_ARG_CTX_EXCEED_FAIL_ONE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
@@ -3614,6 +3668,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TIMEOUT"));
     add_opt(common_arg(
+        {"--http-keep-alive-timeout"}, "N",
+        string_format("seconds before the server closes an idle keep-alive HTTP connection; set it above the idle time of the client's connection pool (default: %d)", params.timeout_keep_alive),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("http-keep-alive-timeout must be at least 1");
+            }
+            params.timeout_keep_alive = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_HTTP_KEEP_ALIVE_TIMEOUT"));
+    add_opt(common_arg(
         {"--sse-ping-interval"}, "N",
         string_format("server SSE ping interval in seconds (-1 = disabled, default: %d)", params.sse_ping_interval),
         [](common_params & params, int value) {
@@ -4870,6 +4934,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         "in server router mode, hide a cached model from the model list when this preset resolves to the same model file",
         [](common_params &, const std::string &) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
+
+    args.push_back(common_arg(
+        {"env"}, "NAME=VALUE ...",
+        "in server router mode, set environment variables of the model instance (space-separated NAME=VALUE pairs)",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_ENV).set_preset_only());
 
     // args.push_back(common_arg(
     //     {"pin"},
