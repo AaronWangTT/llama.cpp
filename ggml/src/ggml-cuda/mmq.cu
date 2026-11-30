@@ -202,13 +202,24 @@ static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cu
 #endif // defined(GGML_USE_HIP)
 
 #if defined(GGML_USE_HIP)
-// hip.mmq_dense_order: column tiles per group for a dense Q8_0 product on gfx1103, 0 for the default order (see launch_mul_mat_q)
+// hip.mmq_dense_order (Q8_0) and hip.mmq_kquant_order (Q4_K, Q5_K, Q6_K): column tiles per group for a dense product on gfx1103,
+// 0 for the default order (see launch_mul_mat_q)
 static int mmq_dense_col_group(const ggml_tensor * src0, const ggml_tensor * src1, const int cc, const int J, const int64_t ntj,
         const bool fallback, const ggml_prec prec_src1, const bool fusion) {
-    if (!ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_ORDER) || cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || src0->type != GGML_TYPE_Q8_0 ||
+    const bool kquant = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K;
+    if (!ggml_kperf_on(kquant ? GGML_KPERF_HIP_MMQ_KQUANT_ORDER : GGML_KPERF_HIP_MMQ_DENSE_ORDER) || (!kquant && src0->type != GGML_TYPE_Q8_0) ||
+            cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 ||
             fallback || fusion || prec_src1 != GGML_PREC_Q8 || ggml_cuda_mmq_get_stream_k(src0->type, J, fallback, cc, prec_src1) ||
             src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
         return 0;
+    }
+    if (kquant) {
+        // Pairs of column tiles at any K, only for the column counts where the Qwen3.5 4B prompt products (K 2560, 4096 and 9216, 1024 to
+        // 9216 rows) were faster in sum: 289 to 384 (3 tiles of 128) and 480 to 512 (4 tiles of 128). Slower with 3 tiles of 96 (257 to 288
+        // columns), no gain at 385 to 479. The gain comes from K 2560 (and K 4096 from 480 columns); the K 9216 products are slightly slower
+        // with pairs. Groups of 1 were not faster; more column tiles keep the default order (not measured).
+        const int64_t ncols = src1->ne[1];
+        return (ntj == 3 || ntj == 4) && ((ncols > 288 && ncols <= 384) || ncols >= 480) ? 2 : 0;
     }
     // The Q8_1 copy of src1 that a group reads must fit in about half of the 2 MiB L2: 4 column tiles of 128 x 2048 or 2 of 128 x 4096.
     // No groups when the whole copy fits (shared expert down: 1024 x 512) or a group of 2 does not (K > 4096, not measured).
@@ -406,8 +417,12 @@ void ggml_cuda_mul_mat_q(
         int col_group = 0;
 #if defined(GGML_USE_HIP)
         col_group = mmq_dense_col_group(src0, src1, cc, J_best, ntj, fallback, prec_src1, fusion != nullptr);
-        if (col_group > 0 && ggml_kperf_trace(GGML_KPERF_HIP_MMQ_DENSE_ORDER)) {
+        if (col_group > 0 && src0->type == GGML_TYPE_Q8_0 && ggml_kperf_trace(GGML_KPERF_HIP_MMQ_DENSE_ORDER)) {
             GGML_LOG_INFO("HIP_MMQ_DENSE_ORDER_HIT %s rows=%lld k=%lld cols=%lld J=%d group=%d\n", dst->name,
+                (long long) ne01, (long long) ne00, (long long) ne11, J_best, col_group);
+        }
+        if (col_group > 0 && src0->type != GGML_TYPE_Q8_0 && ggml_kperf_trace(GGML_KPERF_HIP_MMQ_KQUANT_ORDER)) {
+            GGML_LOG_INFO("HIP_MMQ_KQUANT_ORDER_HIT %s type=%s rows=%lld k=%lld cols=%lld J=%d group=%d\n", dst->name, ggml_type_name(src0->type),
                 (long long) ne01, (long long) ne00, (long long) ne11, J_best, col_group);
         }
 #endif // defined(GGML_USE_HIP)

@@ -27,6 +27,7 @@ extern "C" {
 #define GGML_KPERF_LIST(X) \
     X(HIP_MOE_NCOLS32,       "hip.moe_ncols32",       true,  "",                    "",                             "MUL_MAT_ID on MMQ: tile width chosen for 32 columns per expert") \
     X(HIP_MMQ_DENSE_ORDER,   "hip.mmq_dense_order",   true,  "",                    "",                             "dense Q8_0 products on MMQ: the row tiles run for groups of 2 or 4 column tiles, the Q8_1 copy of a group stays in L2") \
+    X(HIP_MMQ_KQUANT_ORDER,  "hip.mmq_kquant_order",  true,  "hip.mmq_dense_order", "",                             "inside mmq_dense_order: dense Q4_K/Q5_K/Q6_K products of 289 to 384 or 480 to 512 columns on MMQ (3 or 4 column tiles), the row tiles run for one pair of column tiles after the other") \
     X(HIP_MMQ_DENSE_PIPE,    "hip.mmq_dense_pipe",    true,  "",                    "",                             "dense Q8_0 products of 128 or more columns on MMQ: 8 warps per 64 x 128 tile, K in register-pipelined stages of 128 (4 tiles per WGP), int32 to float by subtraction") \
     X(HIP_ROPE_FUSE_MROPE,   "hip.rope_fuse_mrope",   false, "",                    "GGML_HIP_ROPE_FUSE_MROPE",     "fused RMS_NORM + MUL + ROPE also for MROPE/IMROPE (upstream #32500), as upstream does; off in this build because it changes the values of the qwen35/qwen35moe attention blocks") \
     X(QWEN35_MVSHARE,        "qwen35.mvshare",        true,  "",                    "",                             "one-token products that share one input") \

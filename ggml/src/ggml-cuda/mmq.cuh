@@ -1528,9 +1528,9 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     if (has_fusion || !config.stream_k) {
         GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
 #if defined(GGML_USE_HIP)
-        // hip.mmq_dense_order: the row tiles run for one group of column tiles after the other, so the part of src1 that a group
-        // reads stays in L2. The default order reads all of src1 for each row tile. Each tile computes the same values.
-        if constexpr (type == GGML_TYPE_Q8_0 && !fallback && !has_fusion) {
+        // hip.mmq_dense_order and hip.mmq_kquant_order: the row tiles run for one group of column tiles after the other, so the part of src1
+        // that a group reads stays in L2. The default order reads all of src1 for each row tile. Each tile computes the same values.
+        if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) && !fallback && !has_fusion) {
             if (args.col_group > 0) {
                 GGML_ASSERT(!args.ids_dst && ntzw == 1 && !config.stream_k);
                 const dim3 block_nums_groups(args.col_group, nti, (args.ntj + args.col_group - 1) / args.col_group);

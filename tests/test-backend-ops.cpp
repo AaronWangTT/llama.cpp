@@ -13494,6 +13494,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             {512, 1024, 2048}, {4096, 1024, 2048}, {2048, 1024, 4096}, {2048, 1024, 512}, {512, 600, 2048}, {256, 300, 4096}}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mnk[0], mnk[1], mnk[2], {1, 1}, {1, 1}));
     }
+    // hip.mmq_kquant_order on gfx1103 (dense K-quant products of 289 to 384 or 480 to 512 columns on MMQ run in pairs of column tiles):
+    // in pairs 512, 480, 384, 300 and 289 (a last tile of 33 columns); in the default order 479, 449, 385, 288 and 270 (3 tiles of 96),
+    // 2 tiles (192, 200) and 5 tiles (640); K 2560, 4096 and 9216. Q6_K over 128 columns needs qwen35.q6k_mmq.
+    for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (const auto & mnk : std::vector<std::array<int64_t, 3>>{{512, 512, 4096}, {512, 300, 4096}, {256, 200, 4096}, {512, 192, 9216},
+                {512, 449, 9216}, {512, 512, 2560}, {256, 270, 2560}, {512, 640, 4096}, {512, 288, 2560}, {512, 289, 2560}, {256, 384, 4096},
+                {256, 385, 4096}, {256, 479, 9216}, {256, 480, 9216}}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, mnk[0], mnk[1], mnk[2], {1, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2560, 512, 9216, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 2560, 512, 9216, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 2560, 512, 4096, {1, 1}, {1, 1}));
     // hip.mmq_dense_pipe on gfx1103 (K a multiple of 256, tiles of 128 columns): one buffer with a last tile of 44 columns, two buffers
     // (up to 24 tiles) with the smallest K, one buffer with a last tile of 1 column, two buffers with a last tile of 44 columns;
     // K % 256 == 128 takes mul_mat_q. With 129 columns mul_mat_q takes tiles of 96 columns, so those cases do not reach the kernel.
