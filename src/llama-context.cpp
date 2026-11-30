@@ -1667,6 +1667,95 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     return true;
 }
 
+bool llama_context::set_logits_rows(const llama_token * rows, int32_t n_rows) {
+    // the graphs in flight read the list
+    synchronize();
+
+    auto reset = [&]() {
+        if (logits_rows != nullptr) {
+            sched_need_reserve = true;
+        }
+        logits_rows = nullptr;
+        buf_logits_rows.reset();
+        ctx_logits_rows.reset();
+    };
+
+    if (rows == nullptr || n_rows <= 0) {
+        reset();
+        return n_rows == 0;
+    }
+
+    const int32_t n_vocab = model.vocab.n_tokens();
+
+    // only the MTP graph of qwen35moe takes the list, and it was verified for a Q8_0 head on a ROCm device only (the gfx1103 fast paths are a ROCm build):
+    // other head types have kernels that read two matrix rows per block, and a head on the CPU reserves n_vocab x n_rows work values
+    ggml_backend_dev_t dev = model.dev_output();
+
+    const ggml_tensor * head = nullptr;
+    if (model.arch == LLM_ARCH_QWEN35MOE && model.layers.size() > (size_t) model.hparams.n_layer()) {
+        const auto & nextn = model.layers[model.hparams.n_layer()].nextn;
+        head = nextn.shared_head_head ? nextn.shared_head_head : model.output;
+    }
+
+    const char * why =
+        cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP                           ? "the context is not an MTP context" :
+        model.arch != LLM_ARCH_QWEN35MOE                                     ? "only the MTP head of qwen35moe takes a row list" :
+        model.devices.size() != 1 || model.devices.front().is_meta           ? "the model is not on one plain device" :
+        model.has_tensor_overrides()                                         ? "tensor overrides are set (-ot, --cpu-moe)" :
+        dev == nullptr || dev != model.devices.front().dev                   ? "the output head is not on the device" :
+        std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0 ? "the device is not a ROCm device" :
+        backend_from_dev(dev) == nullptr                                     ? "the context has no backend for the device" :
+        head == nullptr || head->type != GGML_TYPE_Q8_0                      ? "the output head is not a Q8_0 tensor" :
+        n_rows < 256 || n_rows > n_vocab                                     ? "the list must have 256 to n_vocab rows" : nullptr;
+
+    if (why == nullptr) {
+        std::vector<bool> seen(n_vocab, false);
+        for (int32_t i = 0; i < n_rows && why == nullptr; ++i) {
+            if (rows[i] < 0 || rows[i] >= n_vocab || seen[rows[i]]) {
+                why = "a token id of the list is out of range or repeated";
+            } else {
+                seen[rows[i]] = true;
+            }
+        }
+    }
+
+    if (why != nullptr) {
+        LLAMA_LOG_WARN("%s: the row list (%d rows) is not used, the logits keep the whole vocabulary: %s\n", __func__, n_rows, why);
+        reset();
+        return false;
+    }
+
+    if (logits_rows == nullptr || logits_rows->ne[0] != n_rows) {
+        reset();
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_logits_rows.reset(ggml_init(params));
+
+        logits_rows = ggml_new_tensor_1d(ctx_logits_rows.get(), GGML_TYPE_I32, n_rows);
+        ggml_set_name(logits_rows, "logits_rows");
+
+        buf_logits_rows.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_logits_rows.get(), ggml_backend_dev_buffer_type(dev)));
+        if (!buf_logits_rows) {
+            LLAMA_LOG_WARN("%s: failed to allocate the row list, the logits keep the whole vocabulary\n", __func__);
+            reset();
+            return false;
+        }
+
+        sched_need_reserve = true;
+
+        LLAMA_LOG_INFO("%s: logits for %d of %d vocabulary rows\n", __func__, n_rows, n_vocab);
+    }
+
+    static_assert(sizeof(llama_token) == sizeof(int32_t), "the row list is a tensor of token ids");
+    ggml_backend_tensor_set(logits_rows, rows, 0, ggml_nbytes(logits_rows));
+
+    return true;
+}
+
 bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
     if (cparams.ctx_state_src != ctx_src) {
         sched_need_reserve = true;
@@ -3082,6 +3171,7 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.logits_rows   =*/ logits_rows,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -4738,6 +4828,10 @@ bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
+}
+
+bool llama_set_logits_rows(llama_context * ctx, const llama_token * rows, int32_t n_rows) {
+    return ctx->set_logits_rows(rows, n_rows);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {

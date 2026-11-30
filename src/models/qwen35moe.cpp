@@ -1,5 +1,8 @@
 #include "models.h"
+#include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
+
+#include "ggml-kperf.h"
 
 #include <atomic>
 #include <mutex>
@@ -1259,6 +1262,50 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn_one(ggml_tensor * cu
 #endif
 }
 
+// qwen35moe.mtpstore: a graph of the MTP head without outputs only stores K and V
+// such a graph is the catch-up after a target decode: nothing reads what the block computes for these tokens,
+// later graphs only need their K and V, and those do not depend on the attention or on the feed-forward
+static bool q35moe_mtpstore(const llama_cparams & cparams, const int64_t n_outputs) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_MTPSTORE) || n_outputs != 0) {
+        return false;
+    }
+
+    const char * why =
+        cparams.training                                             ? "the graph is for training" :
+        cparams.cb_eval != nullptr                                   ? "an eval callback is set" :
+        cparams.embeddings                                           ? "the context outputs embeddings" :
+        cparams.embeddings_nextn && !cparams.embeddings_nextn_masked ? "the hidden rows of all tokens are read" : nullptr;
+
+    // one line when it is used, one per reason when it is not (string literals)
+    static std::atomic<const char *> logged { nullptr };
+    const char * state = why != nullptr ? why : "used";
+    if (logged.exchange(state) != state) {
+        if (why != nullptr) {
+            LLAMA_LOG_WARN("qwen35moe: no effect of qwen35moe.mtpstore: %s\n", why);
+        } else {
+            LLAMA_LOG_INFO("qwen35moe: qwen35moe.mtpstore is used, MTP graphs without outputs only store K and V\n");
+        }
+    }
+
+    return why == nullptr;
+}
+
+// an MTP graph that keeps the whole head although a row list is set, once per reason (a string literal) with the graph it first happens for
+// the graph that reserves memory has one output per sequence, so the line also comes when no decode has that many outputs yet
+static void q35moe_log_rows_off(const char * why, const int64_t n_out, const int64_t n_rows) {
+    static std::mutex mutex;
+    static std::vector<const char *> seen;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const char * s : seen) {
+        if (s == why) {
+            return;
+        }
+    }
+    seen.push_back(why);
+    LLAMA_LOG_WARN("qwen35moe: an MTP graph with %lld outputs computes the whole output head, the logits row list (%lld rows, --spec-draft-shortlist) is not used there: %s\n",
+            (long long) n_out, (long long) n_rows, why);
+}
+
 // LLM_GRAPH_TYPE_DECODER_MTP draft head for Qwen3.5/3.6 MoE
 llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
@@ -1304,8 +1351,10 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     res->add_input(std::move(inp));
 
+    const bool store_only = q35moe_mtpstore(cparams, n_outputs);
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = store_only ? nullptr : build_inp_out_ids();
 
     auto * inp_attn = build_attn_inp_kv();
 
@@ -1358,6 +1407,32 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
+
+    if (store_only) {
+        // the K and V nodes of build_attn() in its order, without the query and the attention
+        const auto * mctx_cur = inp_attn->mctx;
+
+        if (inp_attn->self_k_rot[il]) {
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot[il]);
+        }
+        if (inp_attn->self_v_rot[il]) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);
+        }
+        if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
+            Kcur = ggml_div(ctx0, Kcur, scale);
+        }
+        if (ggml_tensor * scale = mctx_cur->get_v_scale(il)) {
+            Vcur = ggml_div(ctx0, Vcur, scale);
+        }
+
+        ggml_build_forward_expand(gf, Vcur);
+        ggml_build_forward_expand(gf, Kcur);
+
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
+
+        return;
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
@@ -1434,7 +1509,48 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
-    cur = build_lora_mm(head_w, cur, head_s);
+
+    // row list (llama_set_logits_rows()): the head as one 1-row matrix per token id, the list picks the rows
+    // the products of the picked rows are the ones of the whole head; the samplers map the list entries back to token ids
+    const int64_t n_out = cur->ne[1];
+    const bool head_plain = head_s == nullptr && loras->empty() && hdmd == nullptr &&
+        (prec_policy.prec_acc.count(head_w) == 0 && prec_policy.prec_src1.count(head_w) == 0);
+    // the raw logits of an output without a backend sampler go to the host with one value per token id
+    bool all_sampled = !samplers.empty();
+    for (uint32_t i = 0; i < ubatch.n_tokens && all_sampled; ++i) {
+        all_sampled = !ubatch.output[i] || (ubatch.n_seq_id[i] == 1 && samplers.count(ubatch.seq_id[i][0]) > 0);
+    }
+    // a graph with outputs that keeps the whole head although a list is set goes to the log, once per reason
+    const char * rows_off = logits_rows == nullptr || n_out < 1 ? nullptr :
+        !loras->empty()                                         ? "a LoRA adapter is in use" :
+        !head_plain                                             ? "the output head has a scale, a rotation or a precision policy" :
+        ggml_n_dims(head_w) != 2 || !ggml_is_contiguous(head_w) ? "the output head is not a plain matrix" :
+        !all_sampled                                            ? "an output has no backend sampler" :
+        n_out > 8                                               ? "more than 8 outputs" :
+        n_out*logits_rows->ne[0] > head_w->ne[1]                ? "outputs x rows is above the vocabulary size" : nullptr;
+    if (rows_off != nullptr) {
+        q35moe_log_rows_off(rows_off, n_out, logits_rows->ne[0]);
+    }
+    // one product per output: the kernels for several vectors at a time read two matrix rows per block, here a matrix is one row
+    if (logits_rows != nullptr && n_out >= 1 && rows_off == nullptr) {
+        const int64_t n_rows = logits_rows->ne[0];
+
+        ggml_tensor * head_rows = ggml_reshape_3d(ctx0, head_w, head_w->ne[0], 1, head_w->ne[1]);
+        ggml_tensor * ids       = ggml_reshape_2d(ctx0, logits_rows, n_rows, 1);
+
+        ggml_tensor * h_out = cur;
+        cur = nullptr;
+        for (int64_t i = 0; i < n_out; ++i) {
+            ggml_tensor * h_i = n_out == 1 ? h_out : ggml_view_1d(ctx0, h_out, h_out->ne[0], i*h_out->nb[1]);
+            ggml_tensor * l_i = ggml_mul_mat_id(ctx0, head_rows, ggml_reshape_3d(ctx0, h_i, h_out->ne[0], 1, 1), ids);
+            l_i = ggml_reshape_2d(ctx0, l_i, n_rows, 1);
+            cur = cur == nullptr ? l_i : ggml_concat(ctx0, cur, l_i, 1);
+        }
+
+        res->t_logits_rows = logits_rows;
+    } else {
+        cur = build_lora_mm(head_w, cur, head_s);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

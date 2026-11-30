@@ -9,6 +9,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "speculative-shortlist.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1967,6 +1968,112 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // shortlist of the draft head (llama_set_logits_rows()): the markers, the tokens the sequences have seen, then the file order
+    common_speculative_shortlist sl;
+    std::vector<llama_token> sl_rows;  // the list as it was sent to the context
+    bool sl_cut_logged = false;
+
+    void sl_push() {
+        if (sl.n == 0 || !sl.dirty) {
+            return;
+        }
+
+        sl.rows(sl_rows);
+        GGML_ASSERT((int32_t) sl_rows.size() == sl.n);
+
+        if (sl.cut && !sl_cut_logged) {
+            sl_cut_logged = true;
+            SPC_WRN("draft shortlist: the sequences have seen %d tokens, only the most recent ones keep a row (%d of %d rows); --spec-draft-shortlist-n is small for this load\n",
+                    sl.n_seen_all, sl.n_seen, sl.n);
+        }
+
+        if (!llama_set_logits_rows(params.ctx_dft, sl_rows.data(), sl.n)) {
+            SPC_WRN("%s", "the draft context does not take the shortlist, drafting with the whole output head\n");
+            llama_set_logits_rows(params.ctx_dft, nullptr, 0);
+            sl.n = 0;
+        }
+    }
+
+    void sl_init(const common_params_speculative_draft & p) {
+        if (p.shortlist_n <= 0) {
+            if (!p.shortlist.empty()) {
+                SPC_WRN("the draft shortlist file '%s' is not used, --spec-draft-shortlist-n is not set\n", p.shortlist.c_str());
+            }
+            return;
+        }
+
+        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(p.ctx_dft));
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+        const bool all_backend = std::all_of(backend_chains.begin(), backend_chains.end(), [](const llama_sampler * c) { return c != nullptr; });
+        const char * why =
+            p.shortlist.empty() ? "no file, --spec-draft-shortlist is not set" :
+            !all_backend        ? "the draft is not sampled on the backend" :
+            is_mem_shared       ? "the draft context shares the memory of the target" :
+            chain_heads         ? "the model has several MTP heads" : nullptr;
+        if (why != nullptr) {
+            SPC_WRN("the draft shortlist (%d rows) is not used, drafting with the whole output head: %s\n", p.shortlist_n, why);
+            return;
+        }
+
+        std::vector<llama_token> file_ids;
+        {
+            std::ifstream f(p.shortlist);
+            std::string line;
+            while (f && std::getline(f, line)) {
+                if (line.empty() || line[0] == '#') {
+                    continue;
+                }
+                char * end = nullptr;
+                const long id = std::strtol(line.c_str(), &end, 10);
+                if (end == line.c_str() || id < 0 || id >= n_vocab) {
+                    continue;
+                }
+                file_ids.push_back((llama_token) id);
+            }
+        }
+        if (file_ids.empty()) {
+            SPC_WRN("no token ids in the draft shortlist file '%s', drafting with the whole output head\n", p.shortlist.c_str());
+            return;
+        }
+
+        const int32_t n_rows = std::min(std::max(p.shortlist_n, 1024), n_vocab);
+        if (n_rows != p.shortlist_n) {
+            SPC_WRN("the draft shortlist has %d rows, not %d (1024 to %d)\n", n_rows, p.shortlist_n, n_vocab);
+        }
+
+        // chat, reasoning and tool call markers always have a row, no text file ranks them
+        std::vector<llama_token> marks;
+        for (llama_token id = 0; id < n_vocab; ++id) {
+            if (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) {
+                marks.push_back(id);
+            }
+        }
+
+        sl.init(n_rows, n_vocab, (int32_t) n_seq, file_ids, marks);
+        if (sl.n_mark == 0 && !marks.empty()) {
+            SPC_WRN("the %zu control and user defined tokens do not fit in a draft shortlist of %d rows, they get a row when a sequence has seen them\n", marks.size(), sl.n);
+        }
+
+        sl_push();
+
+        if (sl.n > 0) {
+            SPC_INF("draft shortlist: logits for %d of %d rows of the output head (%d control and user defined tokens, %zu token ids in '%s')\n",
+                    sl.n, n_vocab, sl.n_mark, file_ids.size(), p.shortlist.c_str());
+        }
+    }
+
+    // the tokens of seq_id start over with the prompt
+    void sl_begin(llama_seq_id seq_id, const llama_tokens & prompt) {
+        if (sl.n == 0) {
+            return;
+        }
+        sl.begin(seq_id, prompt.data(), prompt.size());
+
+        SPC_TRC("draft shortlist: seq %d, %d rows = %d control and user defined tokens + %d of %d seen tokens + %d of the file\n",
+                (int) seq_id, sl.n, sl.n_mark, sl.n_seen, sl.n_seen_all, sl.n - sl.n_mark - sl.n_seen);
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2054,10 +2161,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        sl_init(this->params);
     }
 
     ~common_speculative_impl_draft_mtp() override {
         auto * ctx_dft = this->params.ctx_dft;
+        if (sl.n > 0 && ctx_dft) {
+            llama_set_logits_rows(ctx_dft, nullptr, 0);
+        }
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
@@ -2077,6 +2189,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+
+        sl_begin(seq_id, prompt);
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2117,6 +2231,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     if (i_batch_beg[seq_id] < 0) {
                         i_batch_beg[seq_id] = k;
                     }
+                    sl.add(seq_id, batch_in.tokens[k].id);
                 }
             }
         }
@@ -2283,7 +2398,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (chain_heads) {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
             }
+
+            sl.add(seq_id, dp.id_last);
         }
+
+        sl_push();
 
         int i = 0;
 
