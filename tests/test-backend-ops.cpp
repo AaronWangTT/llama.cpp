@@ -13365,6 +13365,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
 
+    // dense Q8_0 products of the qwen35moe prompt ubatch (hip.mmq_dense_order on gfx1103: 2 or 4 column tiles per group, partial last groups, no groups when src1 is small)
+    for (const auto & mnk : std::vector<std::array<int64_t, 3>>{
+            {512, 1024, 2048}, {4096, 1024, 2048}, {2048, 1024, 4096}, {2048, 1024, 512}, {512, 600, 2048}, {256, 300, 4096}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mnk[0], mnk[1], mnk[2], {1, 1}, {1, 1}));
+    }
+    // hip.mmq_dense_pipe on gfx1103 (K a multiple of 256, tiles of 128 columns): one buffer with a last tile of 44 columns, two buffers
+    // (up to 24 tiles) with the smallest K, one buffer with a last tile of 1 column, two buffers with a last tile of 44 columns;
+    // K % 256 == 128 takes mul_mat_q. With 129 columns mul_mat_q takes tiles of 96 columns, so those cases do not reach the kernel.
+    for (const auto & mnk : std::vector<std::array<int64_t, 3>>{{1024, 300, 1280}, {128, 256, 256}, {128, 1921, 256}, {256, 300, 768},
+            {1024, 300, 640}, {128, 256, 128}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mnk[0], mnk[1], mnk[2], {1, 1}, {1, 1}));
+    }
+
 #if 0
     {
         // Test paths in OpenCL

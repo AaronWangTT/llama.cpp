@@ -166,6 +166,60 @@ static int ggml_cuda_mmq_get_J_best(
 #include "q35moe-qshare.cuh"
 #endif
 
+#include "mmq-dense-pipe.cuh"
+
+#if defined(GGML_USE_HIP)
+// hip.mmq_dense_pipe: the kernel of mmq-dense-pipe.cuh takes a dense Q8_0 product with 128-column tiles on gfx1103.
+// K must be a multiple of the K step of mul_mat_q (256 here): with K % 256 == 128 mul_mat_q also adds the (zero) products of 4 blocks
+// past the end of the row, the stages of 128 values do not. Not fallback means rows % 128 == 0, so the row tiles of 64 are whole.
+static bool mmq_dense_pipe_wanted(const ggml_tensor * src0, const ggml_tensor * src1, const int cc, const int J, const bool fallback,
+        const ggml_prec prec_src1, const bool fusion) {
+    return ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_PIPE) && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && src0->type == GGML_TYPE_Q8_0 &&
+        !fallback && !fusion && prec_src1 == GGML_PREC_Q8 && J == mmq_dense_pipe_J && !ggml_cuda_mmq_get_stream_k(src0->type, J, fallback, cc, prec_src1) &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && src0->ne[0] % ggml_cuda_mmq_get_K_vram(src0->type, J, fallback, cc, prec_src1) == 0;
+}
+
+static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cudaStream_t stream) {
+    constexpr int nwr = 4;
+    constexpr int nwc = 2;
+    constexpr int I   = 16*nwr;
+    const int nti = args.nrows_x / I;
+    const int G   = col_group > 0 ? col_group : args.ntj;
+    const dim3 block_nums(G, nti, (args.ntj + G - 1) / G);
+    const dim3 block_dims(32, nwr*nwc, 1);
+    const size_t nbytes_stage = (I*mmq_dense_pipe_xs + mmq_dense_pipe_J*mmq_dense_pipe_ys) * sizeof(int);
+    // Up to 24 tiles (one round of 4 tiles per WGP) the latency of a stage is not hidden by other tiles: two buffers.
+    if (nti*args.ntj <= 24) {
+        mmq_dense_pipe<nwr, nwc, true, 4><<<block_nums, block_dims, 2*nbytes_stage, stream>>>(
+            args.x, args.y, args.dst, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst, args.ncols_x / QK8_0, args.ntj);
+    } else {
+        mmq_dense_pipe<nwr, nwc, false, 6><<<block_nums, block_dims, nbytes_stage, stream>>>(
+            args.x, args.y, args.dst, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst, args.ncols_x / QK8_0, args.ntj);
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
+#if defined(GGML_USE_HIP)
+// hip.mmq_dense_order: column tiles per group for a dense Q8_0 product on gfx1103, 0 for the default order (see launch_mul_mat_q)
+static int mmq_dense_col_group(const ggml_tensor * src0, const ggml_tensor * src1, const int cc, const int J, const int64_t ntj,
+        const bool fallback, const ggml_prec prec_src1, const bool fusion) {
+    if (!ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_ORDER) || cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || src0->type != GGML_TYPE_Q8_0 ||
+            fallback || fusion || prec_src1 != GGML_PREC_Q8 || ggml_cuda_mmq_get_stream_k(src0->type, J, fallback, cc, prec_src1) ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return 0;
+    }
+    // The Q8_1 copy of src1 that a group reads must fit in about half of the 2 MiB L2: 4 column tiles of 128 x 2048 or 2 of 128 x 4096.
+    // No groups when the whole copy fits (shared expert down: 1024 x 512) or a group of 2 does not (K > 4096, not measured).
+    const int64_t tile_bytes  = J * (GGML_PAD(src0->ne[0], MATRIX_ROW_PADDING) / QK8_1_MMQ) * (int64_t) sizeof(block_q8_1_mmq);
+    const int64_t group_bytes = 1152 * 1024;
+    if (ntj * tile_bytes <= (1 << 20) || 2 * tile_bytes > group_bytes) {
+        return 0;
+    }
+    const int group = 4 * tile_bytes <= group_bytes ? 4 : 2;
+    return ntj > group ? group : 0;
+}
+#endif // defined(GGML_USE_HIP)
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -335,13 +389,33 @@ void ggml_cuda_mul_mat_q(
                                 ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
         const int64_t s13 = ne12*s12;
 
+        int col_group = 0;
+#if defined(GGML_USE_HIP)
+        col_group = mmq_dense_col_group(src0, src1, cc, J_best, ntj, fallback, prec_src1, fusion != nullptr);
+        if (col_group > 0 && ggml_kperf_trace(GGML_KPERF_HIP_MMQ_DENSE_ORDER)) {
+            GGML_LOG_INFO("HIP_MMQ_DENSE_ORDER_HIT %s rows=%lld k=%lld cols=%lld J=%d group=%d\n", dst->name,
+                (long long) ne01, (long long) ne00, (long long) ne11, J_best, col_group);
+        }
+#endif // defined(GGML_USE_HIP)
+
         const mmq_args args = {
             src0_d, src0->type, (const int *) src1_q8_1_d, nullptr, nullptr, dst_d,
             src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
-            ntj, J_best, fusion_device};
+            ntj, J_best, fusion_device, col_group};
+#if defined(GGML_USE_HIP)
+        if (mmq_dense_pipe_wanted(src0, src1, cc, J_best, fallback, prec_src1, fusion != nullptr)) {
+            if (ggml_kperf_trace(GGML_KPERF_HIP_MMQ_DENSE_PIPE)) {
+                GGML_LOG_INFO("HIP_MMQ_DENSE_PIPE_HIT %s rows=%lld k=%lld cols=%lld group=%d tiles=%lld\n", dst->name,
+                    (long long) ne01, (long long) ne00, (long long) ne11, col_group, (long long) (ne01/64*ntj));
+            }
+            mmq_dense_pipe_launch(args, col_group, stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+#endif // defined(GGML_USE_HIP)
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }

@@ -26,6 +26,8 @@ extern "C" {
 // X(id, name, exact, needs, variable, description); an entry that needs another one comes after it; variable: the one that turns a lossy entry on, "" for a bit-exact entry
 #define GGML_KPERF_LIST(X) \
     X(HIP_MOE_NCOLS32,       "hip.moe_ncols32",       true,  "",                    "",                             "MUL_MAT_ID on MMQ: tile width chosen for 32 columns per expert") \
+    X(HIP_MMQ_DENSE_ORDER,   "hip.mmq_dense_order",   true,  "",                    "",                             "dense Q8_0 products on MMQ: the row tiles run for groups of 2 or 4 column tiles, the Q8_1 copy of a group stays in L2") \
+    X(HIP_MMQ_DENSE_PIPE,    "hip.mmq_dense_pipe",    true,  "",                    "",                             "dense Q8_0 products of 128 or more columns on MMQ: 8 warps per 64 x 128 tile, K in register-pipelined stages of 128 (4 tiles per WGP), int32 to float by subtraction") \
     X(HIP_ROPE_FUSE_MROPE,   "hip.rope_fuse_mrope",   false, "",                    "GGML_HIP_ROPE_FUSE_MROPE",     "fused RMS_NORM + MUL + ROPE also for MROPE/IMROPE (upstream #32500), as upstream does; off in this build because it changes the values of the qwen35/qwen35moe attention blocks") \
     X(QWEN35_MVSHARE,        "qwen35.mvshare",        true,  "",                    "",                             "one-token products that share one input") \
     X(QWEN35_PREP1,          "qwen35.prep1",          true,  "",                    "",                             "one-token conv, SiLU, norm, beta and gate in one op") \
