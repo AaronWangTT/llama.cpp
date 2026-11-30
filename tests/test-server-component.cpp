@@ -3,8 +3,10 @@
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
+#include "../tools/server/server-task.h"
 
 #include <algorithm>
 #include <cmath>
@@ -295,6 +297,116 @@ static void test_sse(testing & t) {
         t.assert_equal("with event", std::string("event: message_start\ndata: {\"type\":\"message_start\"}\n\n"), format_anthropic_sse(ev));
         t.assert_equal("data only",  std::string("data: {\"type\":\"ping\"}\n\n"), format_anthropic_sse(json{{"type", "ping"}}));
     });
+}
+
+static void test_responses_created_at(testing & t) {
+    constexpr std::time_t created_at = 123456789;
+    task_result_state state({}, created_at);
+
+    const auto progress = [&]() {
+        server_task_result_cmpl_partial result{};
+        result.res_type = TASK_RESPONSE_TYPE_OAI_RESP;
+        result.is_progress = true;
+        result.update(state);
+        return result.to_json();
+    };
+    const auto check_event = [&](const std::string & type, const json & event) {
+        t.assert_equal("event", type, event.at("event").get<std::string>());
+        const auto & response = event.at("data").at("response");
+        t.assert_equal(type + " id", state.oai_resp_id, response.at("id").get<std::string>());
+        t.assert_equal(type + " created_at", created_at, response.at("created_at").get<std::time_t>());
+    };
+    const json first = progress();
+    check_event("response.created", first.at(0));
+    check_event("response.in_progress", first.at(1));
+    check_event("response.in_progress", progress().at(0));
+
+    server_task_result_cmpl_final result{};
+    result.res_type = TASK_RESPONSE_TYPE_OAI_RESP;
+    result.update(state);
+    result.stream = true;
+    check_event("response.completed", result.to_json().back());
+    result.stream = false;
+    t.assert_equal("non-streaming created_at", created_at, result.to_json().at("created_at").get<std::time_t>());
+}
+
+static void test_responses_reasoning_history(testing & t) {
+    const json history = json::parse(R"([
+        {"role": "user", "content": "Check stock."},
+        {"type": "message", "id": "msg_stock", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
+        {"type": "function_call", "name": "inventory", "arguments": "{}", "call_id": "call_stock"},
+        {"type": "function_call_output", "call_id": "call_stock", "output": "Two."},
+        {"role": "user", "content": "Reserve one."}
+    ])");
+    const json placeholder = {{"type", "reasoning"}, {"id", "rs_empty"}, {"summary", json::array()}};
+    json plaintext = placeholder;
+    plaintext["id"] = "rs_text";
+    plaintext["content"] = json::array({json{{"type", "reasoning_text"}, {"text", "Use inventory."}}});
+
+    const json content_fields[]   = {json::object(), {{"content", nullptr}}, {{"content", json::array()}}};
+    const json encrypted_fields[] = {json::object(), {{"encrypted_content", nullptr}}, {{"encrypted_content", ""}}};
+    const json invalid_fields[] = {
+        {{"summary", json::array({json{{"type", "summary_text"}, {"text", "Stock note."}}})}},
+        {{"encrypted_content", "opaque"}, {"content", json::array()}},
+        {{"extra", "saved text"}},
+        {{"content", json::object()}},
+        {{"content", json::array({json{{"type", "reasoning_text"}}})}},
+        {{"id", ""}},
+        {{"status", "unknown"}},
+    };
+
+    for (const std::string model : {"gpt-oss-20b", "gemma-4-26b-a4b"}) {
+        const auto messages = [&](const json & input) {
+            return server_chat_convert_responses_to_chatcmpl({{"model", model}, {"input", input}}).at("messages");
+        };
+        const auto replay = [&](const json & items, size_t position = 2) {
+            json input = json::array();
+            for (size_t i = 0; i < history.size(); ++i) {
+                if (i == position) {
+                    input.insert(items);
+                }
+                input.push_back(history.at(i));
+            }
+            return messages(input);
+        };
+        const auto set_fields = [](json & item, const json & fields) {
+            for (const auto & [key, value] : fields.items()) {
+                item[key] = value;
+            }
+        };
+        const json expected = messages(history);
+        t.assert_true(model + " assistant ID", expected.at(1).at("id") == "msg_stock");
+        t.assert_true(model + " call ID", expected.at(1).at("tool_calls").at(0).at("id") == "call_stock");
+        t.assert_true(model + " tool result ID", expected.at(2).at("tool_call_id") == "call_stock");
+        for (const json & content : content_fields) {
+            for (const json & encrypted : encrypted_fields) {
+                json item = placeholder;
+                set_fields(item, content);
+                set_fields(item, encrypted);
+                t.assert_true(model + " ignores " + item.dump(), replay(json::array({item})) == expected);
+            }
+        }
+
+        const json with_plaintext = replay(json::array({plaintext}));
+        t.assert_true(model + " parses plaintext", with_plaintext.at(1).at("reasoning_content") == "Use inventory.");
+        t.assert_true(model + " preserves plaintext", replay(json::array({plaintext, placeholder})) == with_plaintext);
+
+        json leading = placeholder;
+        leading["status"] = "completed";
+        t.assert_true(model + " no leading assistant", replay(json::array({leading}), 0) == expected);
+
+        for (const json & fields : invalid_fields) {
+            json item = placeholder;
+            set_fields(item, fields);
+            bool rejected = false;
+            try {
+                replay(json::array({item}));
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            }
+            t.assert_true(model + " rejects " + item.dump(), rejected);
+        }
+    }
 }
 
 static void test_json_helpers(testing & t) {
@@ -937,6 +1049,53 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_queue_cancel_order(testing & t) {
+    auto dispatch_order = [](const std::vector<int> & posted) {
+        server_queue q;
+        std::vector<int> handled;
+        std::mutex mutex;
+        std::condition_variable cv;
+        int declined = -1;
+        constexpr int cancel = 30;
+        q.on_new_task([&](server_task && task, bool yielding) {
+            if (yielding) {
+                std::lock_guard<std::mutex> lock(mutex);
+                declined = task.id;
+                cv.notify_one();
+                return false;
+            }
+            handled.push_back(task.id);
+            if (handled.size() == posted.size()) {
+                q.terminate();
+            }
+            return true;
+        });
+        q.on_update_slots([&] {
+            q.yield_to_queue([&] {
+                for (int id : posted) {
+                    server_task task(id == cancel ? SERVER_TASK_TYPE_CANCEL : SERVER_TASK_TYPE_COMPLETION);
+                    task.id = id;
+                    task.id_target = id == cancel ? 10 : -1;
+                    q.post(std::move(task), id == cancel);
+                    // Make arrival order deterministic even when cancel is posted to the front.
+                    std::unique_lock<std::mutex> lock(mutex);
+                    if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return declined == id; })) {
+                        q.terminate();
+                        return;
+                    }
+                }
+            });
+        });
+        q.start_loop();
+        return handled;
+    };
+    const std::vector<int> cancel_first = {30, 21, 22};
+    const std::vector<int> no_cancel = {21, 22};
+    t.assert_true("retry before cancel", dispatch_order({21, 22, 30}) == cancel_first);
+    t.assert_true("cancel before retry", dispatch_order(cancel_first) == cancel_first);
+    t.assert_true("normal FIFO", dispatch_order(no_cancel) == no_cancel);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -949,9 +1108,12 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
+    t.test("queue_cancel_order", test_queue_cancel_order);
     t.test("server_tokens", test_server_tokens);
     t.test("utf8",          test_utf8);
     t.test("sse",           test_sse);
+    t.test("responses_created_at", test_responses_created_at);
+    t.test("responses_reasoning_history", test_responses_reasoning_history);
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
