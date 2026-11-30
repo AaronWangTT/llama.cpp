@@ -692,11 +692,12 @@ static void q35moe_mm_ids_launch(const int32_t * ids, int32_t * ids_src1, int32_
 
 // qwen35moe.gluq8: quantize_mmq_q8_1 (no scatter, one channel) for the down product of the routed experts, where every value is the
 // SwiGLU value of unary_gated_op_kernel<op_silu>: op_silu(gate) * up of the same element. The GLU output itself is not written.
+// qwen35.gluq8: the same for a dense down product (no ids: row i01 = column blockIdx.x, as quantize_mmq_q8_1 without ids).
 static bool q35moe_gluq8_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_GLUQ8);
 }
 
-template <mmq_q8_1_ds_layout ds_layout>
+template <mmq_q8_1_ds_layout ds_layout, bool has_ids>
 static __global__ void q35moe_gluq8(const float * __restrict__ gate, const float * __restrict__ up, const int32_t * __restrict__ ids,
         void * __restrict__ vy, const int64_t ne00, const int64_t s01, const int64_t ne0, const int ne1) {
 
@@ -711,7 +712,7 @@ static __global__ void q35moe_gluq8(const float * __restrict__ gate, const float
 
     const int64_t i00 = i0;
 
-    const int64_t i01      = ids[blockIdx.x];
+    const int64_t i01      = has_ids ? ids[blockIdx.x] : blockIdx.x;
     const int64_t base_idx = i01*s01;
 
     const float4 * g4 = (const float4 *) gate;
@@ -782,7 +783,7 @@ static __global__ void q35moe_gluq8(const float * __restrict__ gate, const float
     }
 }
 
-// the call of quantize_mmq_q8_1_cuda in the MUL_MAT_ID branch of ggml_cuda_mul_mat_q for one channel, src1 = glu
+// the call of quantize_mmq_q8_1_cuda in ggml_cuda_mul_mat_q for one channel, src1 = glu: the MUL_MAT_ID branch (ids) or the dense branch (no ids)
 static void q35moe_gluq8_launch(const ggml_tensor * glu, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t ne0, const int64_t ne1, cudaStream_t stream) {
     GGML_ASSERT(ne00 % 4 == 0);
@@ -794,10 +795,18 @@ static void q35moe_gluq8_launch(const ggml_tensor * glu, const int32_t * ids, vo
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     switch (mmq_get_q8_1_ds_layout(type_src0)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
-            q35moe_gluq8<MMQ_Q8_1_DS_LAYOUT_D4><<<num_blocks, block_size, 0, stream>>>(gate, up, ids, vy, ne00, s01, ne0, ne1);
+            if (ids) {
+                q35moe_gluq8<MMQ_Q8_1_DS_LAYOUT_D4, true><<<num_blocks, block_size, 0, stream>>>(gate, up, ids, vy, ne00, s01, ne0, ne1);
+            } else {
+                q35moe_gluq8<MMQ_Q8_1_DS_LAYOUT_D4, false><<<num_blocks, block_size, 0, stream>>>(gate, up, ids, vy, ne00, s01, ne0, ne1);
+            }
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
-            q35moe_gluq8<MMQ_Q8_1_DS_LAYOUT_DS4><<<num_blocks, block_size, 0, stream>>>(gate, up, ids, vy, ne00, s01, ne0, ne1);
+            if (ids) {
+                q35moe_gluq8<MMQ_Q8_1_DS_LAYOUT_DS4, true><<<num_blocks, block_size, 0, stream>>>(gate, up, ids, vy, ne00, s01, ne0, ne1);
+            } else {
+                q35moe_gluq8<MMQ_Q8_1_DS_LAYOUT_DS4, false><<<num_blocks, block_size, 0, stream>>>(gate, up, ids, vy, ne00, s01, ne0, ne1);
+            }
             break;
         default:
             GGML_ABORT("fatal error");
@@ -834,4 +843,49 @@ static bool q35moe_gluq8_site(const ggml_cgraph * cgraph, const int i, const int
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(down, 1), cc);
     return q35moe_exptail_wanted(src0, glu, ids, down, cc, warp_size, fallback, prec_src1, false) &&
         glu->ne[1] == ids->ne[0] && (uintptr_t) gate->data % 16 == 0 && (uintptr_t) up->data % 16 == 0;
+}
+
+// qwen35.gluq8: the entry if node i is the marked SwiGLU of a dense feed-forward, its only reader is node i + 1, the down product of a weight of
+// the architecture, and ggml_cuda_mul_mat sends that product to ggml_cuda_mul_mat_q (not MMVQ, not hipBLAS: with qwen35.q6k_mmq off a Q6_K
+// down of more than 128 columns stays on hipBLAS), else GGML_KPERF_COUNT. The down product may then read gate and up directly.
+// qwen35moe.shgluq8: the same for the Q8_0 down product of the shared expert of qwen35moe.
+static ggml_kperf qwen35_gluq8_site(const ggml_cgraph * cgraph, const int i, const int cc) {
+    if ((!ggml_kperf_on(GGML_KPERF_QWEN35_GLUQ8) && !ggml_kperf_on(GGML_KPERF_QWEN35MOE_SHGLUQ8)) || cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 ||
+            i + 1 >= cgraph->n_nodes) {
+        return GGML_KPERF_COUNT;
+    }
+    const ggml_tensor * glu  = cgraph->nodes[i];
+    const ggml_tensor * down = cgraph->nodes[i + 1];
+    // the graph code marks the node only without an eval callback (ggml_q35moe_fuse_mark), which could read the SwiGLU output
+    if (glu->op != GGML_OP_GLU || !ggml_q35moe_fuse_marked(glu) || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ((const int32_t *) glu->op_params)[1] != 0 ||
+            down->op != GGML_OP_MUL_MAT || down->src[1] != glu || (down->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_node_has_n_uses(cgraph, i, 1)) {
+        return GGML_KPERF_COUNT;
+    }
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (gate == nullptr || up == nullptr || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) || !ggml_is_contiguous(glu) ||
+            !ggml_are_same_shape(gate, glu) || !ggml_are_same_shape(up, glu) || gate->data == nullptr || up->data == nullptr ||
+            (uintptr_t) gate->data % 16 != 0 || (uintptr_t) up->data % 16 != 0 || glu->ne[0] % 4 != 0 || glu->ne[2] != 1 || glu->ne[3] != 1) {
+        return GGML_KPERF_COUNT;
+    }
+    // the down weight of the qwen35 feed-forward (K-quant) or of the qwen35moe shared expert (Q8_0), a weight buffer (no padding to clear)
+    const ggml_tensor * src0 = down->src[0];
+    const bool kquant = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K;
+    const ggml_kperf entry = kquant ? GGML_KPERF_QWEN35_GLUQ8 : GGML_KPERF_QWEN35MOE_SHGLUQ8;
+    const char * suffix = kquant ? ".ffn_down.weight" : ".ffn_down_shexp.weight";
+    const size_t n = strlen(src0->name);
+    const size_t m = strlen(suffix);
+    if ((!kquant && src0->type != GGML_TYPE_Q8_0) || !ggml_kperf_on(entry) || src0->view_src != nullptr ||
+            !ggml_is_contiguous(src0) || src0->ne[2] != 1 || src0->ne[3] != 1 || src0->ne[0] != glu->ne[0] || src0->buffer == nullptr ||
+            ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            n < m || strcmp(src0->name + n - m, suffix) != 0 || down->type != GGML_TYPE_F32 || down->ne[2] != 1 || down->ne[3] != 1) {
+        return GGML_KPERF_COUNT;
+    }
+    // the dispatch of ggml_cuda_mul_mat for a quantized weight on gfx1103: MMVQ up to 8 columns, else MMQ if ggml_cuda_should_use_mmq
+    const int64_t ncols = glu->ne[1];
+    if (ncols <= MMVQ_MAX_BATCH_SIZE || ggml_cuda_should_use_mmvq(src0->type, cc, ncols) || !ggml_cuda_should_use_mmq(src0->type, cc, ncols, 0)) {
+        return GGML_KPERF_COUNT;
+    }
+    return ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(down, 1), cc) == GGML_PREC_Q8 ? entry : GGML_KPERF_COUNT;
 }

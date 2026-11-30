@@ -119,6 +119,15 @@ static bool q35moe_prompt_order(const ggml_kperf entry, const char * name, const
     return true;
 }
 
+// qwen35moe.shgluq8: in a prompt ubatch the SwiGLU of the shared expert may be computed inside its down product, which then reads gate and up
+static void q35moe_shgluq8_mark(ggml_tensor * down, const ggml_tensor * w_down, const llama_cparams & cparams, const llama_model & model,
+        const llama_adapter_loras * loras, const int il, const int64_t n_tokens) {
+    if (down->op == GGML_OP_MUL_MAT && down->src[0] == w_down && down->src[1]->op == GGML_OP_GLU &&
+            q35moe_prompt_order(GGML_KPERF_QWEN35MOE_SHGLUQ8, "qwen35moe.shgluq8", cparams, model, loras, il, n_tokens)) {
+        ggml_q35moe_fuse_mark(down->src[1]);
+    }
+}
+
 // Fewer launches in a decode batch of up to 8 tokens (q35moe-lfuse.cuh). The backend fuses a node with the nodes next to it only if it is
 // marked here, so a fused kernel that does not write an intermediate node never runs where an eval callback could read that node.
 //   qwen35moe.decq8:   the MUL of a block norm, the MUL of the attention gate, the gated norm op: they also write the Q8_1 copy of their output
@@ -344,6 +353,10 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         cb(cur, "attn_residual", il);
 #ifdef GGML_HIP_GFX1103_FAST
         q35moe_lf_mark(cur, GGML_OP_ADD, GGML_KPERF_QWEN35MOE_ADDNORM, "qwen35moe.addnorm", cparams, model, loras, il, n_tokens);
+        // qwen35moe.pfres: the add and the post-attention norm of a prompt ubatch may run as one kernel that does not write the RMS_NORM node
+        if (q35moe_prompt_order(GGML_KPERF_QWEN35MOE_PFRES, "qwen35moe.pfres", cparams, model, loras, il, n_tokens)) {
+            ggml_q35moe_fuse_mark_entry(cur, GGML_KPERF_QWEN35MOE_PFRES);
+        }
 #endif
 
         // Save the tensor before post-attention norm for residual connection
@@ -1362,6 +1375,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_shexp, "ffn_shexp", il);
+        q35moe_shgluq8_mark(ffn_shexp, model.layers[il].ffn_down_shexp, cparams, model, loras, il, cur->ne[1]);
         ggml_build_forward_expand(gf, ffn_shexp);
 
         shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
@@ -1399,6 +1413,9 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
                     NULL,
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(ffn_shexp, "ffn_shexp", il);
+#ifdef GGML_HIP_GFX1103_FAST
+            q35moe_shgluq8_mark(ffn_shexp, model.layers[il].ffn_down_shexp, cparams, model, loras, il, cur->ne[1]);
+#endif
 
             // Apply shared expert gating as in the reference implementation
             // The shared expert has its own gate that is sigmoided

@@ -10,21 +10,32 @@
 // skips its quantization (and mm_ids_helper) and reads these buffers. The product kernels and the bytes they read do not change.
 // The graph loop drops the kept data when a node may have written into the memory of the kept src1 or ids: any node that is not
 // a plain product and has that memory as its output or as a source (ggml_cuda_qshare_written in ggml-cuda.cu).
+// qwen35.qshare: the same for the dense products of qwen35 (2560 values per token, Q4_K / Q5_K): the joint projection and its gate,
+// q / k / v of an attention block (v when it is Q4_K), up and gate of the feed-forward. Other weights (the Q6_K v, the Q8_0 alpha and
+// beta of fallback MMQ) quantize their own input.
 
 static bool q35moe_qshare_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_QSHARE);
 }
 
-// the dense Q8_0 weights of the architecture that read the input of a block: [2048, n_out]
+// the dense weights that read the input of a block: [2048, n_out] Q8_0 of qwen35moe, [2560, n_out] Q4_K / Q5_K of qwen35
 static bool q35moe_qshare_weight(const ggml_tensor * w) {
-    static const char * const suffixes[] = {
+    static const char * const suffixes_moe[] = {
         ".attn_qkv.weight", ".attn_gate.weight", ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".ffn_up_shexp.weight", ".ffn_gate_shexp.weight",
     };
-    if (w->type != GGML_TYPE_Q8_0 || w->view_src || !ggml_is_contiguous(w) || w->ne[0] != 2048 || w->ne[2] != 1 || w->ne[3] != 1) {
+    static const char * const suffixes_qwen35[] = {
+        ".attn_qkv.weight", ".attn_gate.weight", ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".ffn_up.weight", ".ffn_gate.weight",
+    };
+    if (w->view_src || !ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+    const bool moe    = w->type == GGML_TYPE_Q8_0 && w->ne[0] == 2048 && q35moe_qshare_enabled();
+    const bool qwen35 = (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K) && w->ne[0] == 2560 && ggml_kperf_on(GGML_KPERF_QWEN35_QSHARE);
+    if (!moe && !qwen35) {
         return false;
     }
     const size_t n = strlen(w->name);
-    for (const char * suffix : suffixes) {
+    for (const char * suffix : moe ? suffixes_moe : suffixes_qwen35) {
         const size_t m = strlen(suffix);
         if (n >= m && strcmp(w->name + n - m, suffix) == 0) {
             return true;
@@ -36,7 +47,7 @@ static bool q35moe_qshare_weight(const ggml_tensor * w) {
 // True if the product is the node that the graph loop computes and src1 has the form of a block input.
 // A product inside a fused op or on a slice of a tensor is not that node.
 static bool q35moe_qshare_node(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
-    if (!q35moe_qshare_enabled()) {
+    if (!q35moe_qshare_enabled() && !ggml_kperf_on(GGML_KPERF_QWEN35_QSHARE)) {
         return false;
     }
     if (cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
@@ -50,7 +61,8 @@ static bool q35moe_qshare_node(const ggml_backend_cuda_context & ctx, const ggml
     if (ctx.qshare.node != dst || ctx.curr_stream_no != 0 || dst->src[1] != src1) {
         return false;
     }
-    return src1->type == GGML_TYPE_F32 && src1->data != nullptr && ggml_is_contiguous(src1) && src1->ne[0] == 2048 && src1->ne[3] == 1;
+    return src1->type == GGML_TYPE_F32 && src1->data != nullptr && ggml_is_contiguous(src1) && (src1->ne[0] == 2048 || src1->ne[0] == 2560) &&
+        src1->ne[3] == 1;
 }
 
 // the last condition of a product that passed all others
@@ -81,7 +93,7 @@ static bool q35moe_qshare_dense_wanted(const ggml_backend_cuda_context & ctx, co
 // gate and up of the routed experts (one activation per token) on the kernel of q35moe-exptail.cuh, which fixes the tile width
 static bool q35moe_qshare_experts_wanted(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_tensor * ids,
         const ggml_tensor * dst, const int cc, const bool exptail, const bool dedup_bcast) {
-    if (!dedup_bcast || !q35moe_qshare_node(ctx, src1, dst, cc)) {
+    if (!dedup_bcast || !q35moe_qshare_enabled() || !q35moe_qshare_node(ctx, src1, dst, cc)) {
         return false;
     }
     if (!exptail) {

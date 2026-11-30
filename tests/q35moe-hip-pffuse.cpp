@@ -9,7 +9,10 @@
 // products, the routed experts read it first, the norm output is changed in place before the products, too few tokens.
 // The two orders of the feed-forward must also give the same bits. Nodes are marked for the fused kernels (ggml_q35moe_fuse_mark) as the
 // graph code of qwen35moe marks them without an eval callback.
-//   [GGML_KPERF_OFF=qwen35moe.pfq8,qwen35moe.ffntail] q35moe-hip-pffuse ABS_LIBDIR
+// qwen35moe.pfres: the residual add before the post-attention norm in the pfq8 norm kernel; qwen35moe.shgluq8: the SwiGLU of the shared
+// expert writes the Q8_1 copy of its down product (marked nodes only); both counted from their trace lines. An add marked with the entry
+// of qwen35.pfaddnorm (rules of 2560 values) takes no fused add kernel.
+//   [GGML_KPERF_OFF=qwen35moe.pfq8,qwen35moe.ffntail,qwen35moe.pfres,qwen35moe.shgluq8] q35moe-hip-pffuse ABS_LIBDIR
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
@@ -69,6 +72,9 @@ static void check(bool ok, const char * what) {
 static int g_made  = 0;
 static int g_taken = 0;
 static int g_tail  = 0;
+static int g_res   = 0;
+static int g_shglu = 0;
+static int g_addnorm = 0; // qwen35.pfaddnorm kernels: none at 2048 values
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
     int nodes = 0, made = 0, taken = 0;
@@ -76,6 +82,18 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
     if (p && std::sscanf(p, "qwen35moe.pfq8: graph of %d nodes, %d producers wrote a Q8_1 copy, %d products took one", &nodes, &made, &taken) == 3) {
         g_made  += made;
         g_taken += taken;
+        return;
+    }
+    if (std::strstr(text, "Q35MOE_PFRES_HIT")) {
+        g_res++;
+        return;
+    }
+    if (std::strstr(text, "QWEN35_PFADDNORM_HIT")) {
+        g_addnorm++;
+        return;
+    }
+    if (std::strstr(text, "Q35MOE_SHGLUQ8_HIT")) {
+        g_shglu++;
         return;
     }
     if (std::strstr(text, "Q35MOE_FFNTAIL_HIT")) {
@@ -189,10 +207,13 @@ struct data {
 
 struct test_case {
     const char * name;
-    int          made;  // producers that write a copy with the entries on (from 64 tokens)
+    int          made;  // producers that write a copy with the entries on (from 64 tokens of the producer)
     int          taken; // products that take one
     int          tail;  // tail kernels
     std::function<void(graph &, const model &, const data &)> build;
+    int          res   = 0; // pfres kernels (from 64 tokens)
+    int          shglu = 0; // shgluq8 down products (from 9 tokens, MMQ)
+    int64_t      from  = 64; // fewest tokens of the case with copies: the producer has 64 tokens
 };
 
 static ggml_tensor * mm(graph & g, const model & m, int w, ggml_tensor * x) {
@@ -210,14 +231,18 @@ static ggml_tensor * norm(graph & g, const model & m, ggml_tensor * x) {
 
 // build_layer_ffn() with qwen35moe.ffntail on (shared expert first) or in the stock order, then the residual add;
 // mark: the marks of the graph code (none with an eval callback)
-static ggml_tensor * ffn(graph & g, const model & m, ggml_tensor * cur, ggml_tensor * res, bool shexp_first, bool mark = true) {
+static ggml_tensor * ffn(graph & g, const model & m, ggml_tensor * cur, ggml_tensor * res, bool shexp_first, bool mark = true, bool mark_shexp = false) {
     ggml_context * c = g.c;
     ggml_tensor * shexp = nullptr;
     ggml_tensor * sgate = nullptr;
     auto shared = [&]() {
         ggml_tensor * up   = mm(g, m, W_UP_SHEXP, cur);
         ggml_tensor * gate = mm(g, m, W_GATE_SHEXP, cur);
-        shexp = mm(g, m, W_DOWN_SHEXP, ggml_swiglu_split(c, gate, up));
+        ggml_tensor * sglu = ggml_swiglu_split(c, gate, up);
+        if (mark_shexp) {
+            ggml_q35moe_fuse_mark(sglu);
+        }
+        shexp = mm(g, m, W_DOWN_SHEXP, sglu);
         sgate = mm(g, m, W_GATE_INP_SHEXP, cur);
     };
     if (shexp_first) {
@@ -339,7 +364,7 @@ static const test_case cases[] = {
         ggml_q35moe_fuse_mark(o);
         g.out(o);
         g.out(mm(g, m, W_SSM_OUT, ggml_reshape_2d(g.c, o, 4096, d.n - 1)));
-    } },
+    }, 0, 0, 65 },
     { "gated norm of a delta net block, not marked (eval callback)", 0, 0, 0, [](graph & g, const model & m, const data & d) {
         ggml_tensor * x = ggml_reshape_4d(g.c, var(g, d.y, 4096, d.n), 128, 32, d.n, 1);
         ggml_tensor * z = ggml_reshape_4d(g.c, var(g, d.z, 4096, d.n), 128, 32, d.n, 1);
@@ -354,13 +379,44 @@ static const test_case cases[] = {
         g.out(o);
         g.out(mm(g, m, W_ATTN_OUT, o));
     } },
+    { "attention residual add, post-attention norm, feed-forward with the shared expert first (marked)", 1, 2, 1, [](graph & g, const model & m, const data & d) {
+        ggml_tensor * res = var(g, d.x, N, d.n);
+        ggml_tensor * s   = ggml_add(g.c, ggml_scale(g.c, var(g, d.x, N, d.n), -0.75f), res);
+        ggml_q35moe_fuse_mark_entry(s, GGML_KPERF_QWEN35MOE_PFRES);
+        ggml_tensor * x   = norm(g, m, s);
+        g.out(s);
+        g.out(ffn(g, m, x, s, true, true, true));
+    }, 1, 1 },
+    { "attention residual add, post-attention norm, feed-forward in the stock order (marked)", 0, 0, 0, [](graph & g, const model & m, const data & d) {
+        ggml_tensor * res = var(g, d.x, N, d.n);
+        ggml_tensor * s   = ggml_add(g.c, ggml_scale(g.c, var(g, d.x, N, d.n), -0.75f), res);
+        ggml_q35moe_fuse_mark_entry(s, GGML_KPERF_QWEN35MOE_PFRES);
+        ggml_tensor * x   = norm(g, m, s);
+        g.out(ffn(g, m, x, s, false, true, true));
+    }, 1, 1 },
+    { "attention residual add marked with qwen35.pfaddnorm (2560 values), post-attention norm, feed-forward with the shared expert first", 1, 2, 1, [](graph & g, const model & m, const data & d) {
+        ggml_tensor * res = var(g, d.x, N, d.n);
+        ggml_tensor * s   = ggml_add(g.c, ggml_scale(g.c, var(g, d.x, N, d.n), -0.75f), res);
+        ggml_q35moe_fuse_mark_entry(s, GGML_KPERF_QWEN35_PFADDNORM);
+        ggml_tensor * x   = norm(g, m, s);
+        g.out(s);
+        g.out(ffn(g, m, x, s, true, true, true));
+    }, 0, 1 },
+    { "attention residual add, post-attention norm, nodes not marked (eval callback)", 1, 2, 0, [](graph & g, const model & m, const data & d) {
+        ggml_tensor * res = var(g, d.x, N, d.n);
+        ggml_tensor * s   = ggml_add(g.c, ggml_scale(g.c, var(g, d.x, N, d.n), -0.75f), res);
+        ggml_tensor * x   = norm(g, m, s);
+        g.out(ffn(g, m, x, s, true, false, false));
+    } },
 };
 
 int main(int argc, char ** argv) {
     check(argc == 2, "usage: q35moe-hip-pffuse ABS_LIBDIR");
-    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen35moe.ffntail", 1);
-    const bool pfq8 = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8);
-    const bool tail = ggml_kperf_on(GGML_KPERF_QWEN35MOE_FFNTAIL);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen35moe.ffntail,qwen35moe.pfres,qwen35moe.shgluq8,qwen35.pfaddnorm", 1);
+    const bool pfq8  = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8);
+    const bool tail  = ggml_kperf_on(GGML_KPERF_QWEN35MOE_FFNTAIL);
+    const bool pfres = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFRES);
+    const bool shglu = ggml_kperf_on(GGML_KPERF_QWEN35MOE_SHGLUQ8);
 
     ggml_log_set(log_callback, nullptr);
     ggml_backend_load_all_from_path(argv[1]);
@@ -394,8 +450,8 @@ int main(int argc, char ** argv) {
 
     std::normal_distribution<float> nd(0.0f, 1.0f);
     // the kept buffer grows from the first size to the second and is larger than needed later
-    // 65: the gated norm has 64 tokens
-    static const int64_t sizes[] = { 300, 1024, 65, 16 };
+    // 65: the gated norm has 64 tokens; 64 / 63: the fewest tokens of pfq8 and pfres and one fewer; 9 / 8: shgluq8 on MMQ, then MMVQ
+    static const int64_t sizes[] = { 300, 1024, 65, 64, 63, 16, 9, 8 };
     uint64_t hash    = 0xcbf29ce484222325ull;
     long     n_count = 0;
     long     n_order = 0;
@@ -418,21 +474,25 @@ int main(int argc, char ** argv) {
         for (const test_case & tc : cases) {
             graph g;
             tc.build(g, m, d);
-            g_made = g_taken = g_tail = 0;
+            g_made = g_taken = g_tail = g_res = g_shglu = g_addnorm = 0;
             const std::vector<float> got = run(m, g);
             uint64_t h = 0xcbf29ce484222325ull;
             for (size_t i = 0; i < got.size()*sizeof(float); ++i) {
                 h    = (h    ^ ((const unsigned char *) got.data())[i])*0x100000001b3ull;
                 hash = (hash ^ ((const unsigned char *) got.data())[i])*0x100000001b3ull;
             }
-            const bool big     = n >= 65;
+            const bool big     = n >= tc.from;
             const int  e_made  = pfq8 && big ? tc.made  : 0;
             const int  e_taken = pfq8 && big ? tc.taken : 0;
             // the backend takes the tail in any graph with this order, the model builds it only from 64 tokens
             const int  e_tail  = tail ? tc.tail : 0;
-            const bool ok = g_made == e_made && g_taken == e_taken && g_tail == e_tail;
-            std::printf("%4lld tokens, %s: hash %016llx, copies %d taken %d tails %d (expected %d %d %d)%s\n", (long long) n, tc.name,
-                (unsigned long long) h, g_made, g_taken, g_tail, e_made, e_taken, e_tail, ok ? "" : " COUNT");
+            // pfres from 64 tokens, as pfq8; shgluq8 wherever the down product runs on MMQ (the graph code marks it from 64 tokens)
+            const int  e_res   = pfres && n >= 64 ? tc.res : 0;
+            const int  e_shglu = shglu && n > 8 ? tc.shglu : 0;
+            const bool ok = g_made == e_made && g_taken == e_taken && g_tail == e_tail && g_res == e_res && g_shglu == e_shglu && g_addnorm == 0;
+            std::printf("%4lld tokens, %s: hash %016llx, copies %d taken %d tails %d pfres %d shgluq8 %d pfaddnorm %d (expected %d %d %d %d %d 0)%s\n",
+                (long long) n, tc.name, (unsigned long long) h, g_made, g_taken, g_tail, g_res, g_shglu, g_addnorm, e_made, e_taken, e_tail, e_res, e_shglu,
+                ok ? "" : " COUNT");
             n_count += !ok;
             if (std::strncmp(tc.name, "feed-forward", 12) == 0) {
                 ffn_hash.push_back(h);
@@ -443,7 +503,7 @@ int main(int argc, char ** argv) {
     std::printf("hash %016llx\n", (unsigned long long) hash);
     check(n_order == 0, "the orders of the feed-forward (and the graph without marks) differ");
     check(n_count == 0, "unexpected number of copies, products that took one or tail kernels");
-    std::printf("PASS pfq8 %s, ffntail %s\n", pfq8 ? "on" : "off", tail ? "on" : "off");
+    std::printf("PASS pfq8 %s, ffntail %s, pfres %s, shgluq8 %s\n", pfq8 ? "on" : "off", tail ? "on" : "off", pfres ? "on" : "off", shglu ? "on" : "off");
     ggml_backend_buffer_free(wbuf);
     ggml_free(wctx);
     ggml_backend_free(m.be);

@@ -67,3 +67,16 @@ static inline void ggml_q35moe_fuse_mark(ggml_tensor * node) {
 static inline bool ggml_q35moe_fuse_marked(const ggml_tensor * node) {
     return node->op_params[ggml_q35moe_fuse_slot] == ggml_q35moe_fuse_tag;
 }
+
+// A kernel that takes the nodes of more than one model reads the entry (ggml_kperf) of the model that marked the node from the word before.
+constexpr int ggml_q35moe_fuse_entry_slot = ggml_q35moe_fuse_slot - 1;
+
+static inline void ggml_q35moe_fuse_mark_entry(ggml_tensor * node, const int32_t entry) {
+    ggml_q35moe_fuse_mark(node);
+    node->op_params[ggml_q35moe_fuse_entry_slot] = entry + 1;
+}
+
+// the entry of the mark, -1 if the node has no mark with an entry
+static inline int32_t ggml_q35moe_fuse_entry(const ggml_tensor * node) {
+    return ggml_q35moe_fuse_marked(node) ? node->op_params[ggml_q35moe_fuse_entry_slot] - 1 : -1;
+}

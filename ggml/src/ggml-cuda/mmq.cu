@@ -383,6 +383,13 @@ void ggml_cuda_mul_mat_q(
                 quantize_mmq_fp4_cuda(src1_d, nullptr, src1_q8_1_d, src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+            } else if (ctx.q35moe_glu != nullptr && ctx.q35moe_glu == src1) {
+                // qwen35.gluq8, qwen35moe.shgluq8 (ggml_cuda_q35moe_gluq8): the SwiGLU values of src1 from its gate and up
+                GGML_ASSERT(ne12 == 1 && ne13 == 1);
+                q35moe_gluq8_launch(src1, nullptr, src1_q8_1_d, src0->type, ne10, s11, ne10_padded, ne11, stream);
+                ctx.q35moe_glu = nullptr;
+#endif
             } else {
                 quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1_d, src0->type, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, stream);
@@ -568,22 +575,30 @@ void ggml_cuda_mul_mat_q(
 #if defined(GGML_USE_HIP)
 // qwen35moe.gluq8: node i is the SwiGLU of the routed experts and node i + 1 the down product that reads it (q35moe_gluq8_site).
 // The down product runs as ggml_cuda_mul_mat_id would run it, its Q8_1 copy of src1 is made from gate and up of the SwiGLU.
+// qwen35.gluq8, qwen35moe.shgluq8: the same for a dense down product (qwen35_gluq8_site), as ggml_cuda_mul_mat would run it.
 bool ggml_cuda_q35moe_gluq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
 #if defined(GGML_HIP_GFX1103_FAST)
     const int id = ggml_cuda_get_device();
-    if (ctx.curr_stream_no != 0 || !q35moe_gluq8_site(cgraph, i, ggml_cuda_info().devices[id].cc, ggml_cuda_info().devices[id].warp_size)) {
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if (ctx.curr_stream_no != 0 || ggml_cuda_info().devices[id].warp_size != WARP_SIZE) {
+        return false;
+    }
+    const bool experts = q35moe_gluq8_site(cgraph, i, cc, ggml_cuda_info().devices[id].warp_size);
+    const ggml_kperf entry = experts ? GGML_KPERF_QWEN35MOE_GLUQ8 : qwen35_gluq8_site(cgraph, i, cc);
+    if (entry == GGML_KPERF_COUNT) {
         return false;
     }
     const ggml_tensor * glu  = cgraph->nodes[i];
     ggml_tensor *       down = cgraph->nodes[i + 1];
-    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GLUQ8)) {
-        GGML_LOG_INFO("Q35MOE_GLUQ8_HIT %s -> %s type=%s tokens=%lld\n", glu->name, down->name, ggml_type_name(down->src[0]->type),
-            (long long) down->ne[2]);
+    if (ggml_kperf_trace(entry)) {
+        const char * hit = entry == GGML_KPERF_QWEN35MOE_GLUQ8 ? "Q35MOE_GLUQ8_HIT" : entry == GGML_KPERF_QWEN35_GLUQ8 ? "QWEN35_GLUQ8_HIT" : "Q35MOE_SHGLUQ8_HIT";
+        GGML_LOG_INFO("%s %s -> %s type=%s tokens=%lld\n", hit, glu->name, down->name, ggml_type_name(down->src[0]->type),
+            (long long) (experts ? down->ne[2] : down->ne[1]));
     }
     // qwen35moe.qshare / idshare: the product is the node that the graph loop computes
     ctx.qshare.node = down;
     ctx.q35moe_glu  = glu;
-    ggml_cuda_mul_mat_q(ctx, down->src[0], glu, down->src[2], down);
+    ggml_cuda_mul_mat_q(ctx, down->src[0], glu, experts ? down->src[2] : nullptr, down);
     GGML_ASSERT(ctx.q35moe_glu == nullptr && "the down product did not take the SwiGLU values");
     ctx.qshare.node = nullptr;
     return true;

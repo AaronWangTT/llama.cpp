@@ -2,6 +2,8 @@
 #include "llama-memory-recurrent.h"
 
 #ifdef GGML_HIP_GFX1103_FAST
+#include "ggml-kperf.h"
+#include "ggml-q35moe-ffn.h"
 #include "ggml-qwen35-convpf.h"
 #include "ggml-qwen35-decode.h"
 
@@ -17,6 +19,22 @@ static ggml_backend_dev_t qwen35_rocm_dev(const llama_cparams & cparams, const l
     }
     const auto dev = model.devices.front().dev;
     return std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0 ? dev : nullptr;
+}
+
+// batches of fewer tokens take MMVQ for the products, the prompt kernels below need MMQ
+constexpr int64_t qwen35_pf_min_tokens = 9;
+
+// A prompt batch of layer il on that device: the backend may fuse a node that is marked here (ggml_q35moe_fuse_mark) with the nodes next
+// to it into a kernel that does not write every intermediate node, so the mark is never set with an eval callback, which could read them.
+//   qwen35.gluq8: the SwiGLU of the feed-forward, computed inside the down product
+//   qwen35.pfaddnorm: a residual add before a block norm, the add and the norm in one kernel that does not write the RMS_NORM node
+static bool qwen35_pf_mark(const ggml_kperf entry, const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
+        const int il, const int64_t n_tokens) {
+    if (!ggml_kperf_on(entry) || n_tokens < qwen35_pf_min_tokens) {
+        return false;
+    }
+    const auto dev = qwen35_rocm_dev(cparams, model, loras);
+    return dev && model.dev_layer(il) == dev;
 }
 #endif
 
@@ -206,6 +224,11 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         // Residual connection
         cur = ggml_add(ctx0, cur, inpSA);
         cb(cur, "attn_residual", il);
+#ifdef GGML_HIP_GFX1103_FAST
+        if (qwen35_pf_mark(GGML_KPERF_QWEN35_PFADDNORM, cparams, model, loras, il, cur->ne[1])) {
+            ggml_q35moe_fuse_mark_entry(cur, GGML_KPERF_QWEN35_PFADDNORM);
+        }
+#endif
 
         // Save the tensor before post-attention norm for residual connection
         ggml_tensor * ffn_residual = cur;
@@ -221,6 +244,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm
         cur = ggml_add(ctx0, cur, ffn_residual);
         cb(cur, "post_ffn", il);
+#ifdef GGML_HIP_GFX1103_FAST
+        // the block norm of the next layer follows
+        if (il + 1 < n_layer && qwen35_pf_mark(GGML_KPERF_QWEN35_PFADDNORM, cparams, model, loras, il + 1, cur->ne[1])) {
+            ggml_q35moe_fuse_mark_entry(cur, GGML_KPERF_QWEN35_PFADDNORM);
+        }
+#endif
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
@@ -692,6 +721,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
     // Qwen3.5 does not use MoE FFN
     GGML_ASSERT(model.layers[il].ffn_gate_inp == nullptr);
 
+#ifdef GGML_HIP_GFX1103_FAST
+    const int64_t n_tokens_ffn = cur->ne[1];
+#endif
     cur = build_ffn(cur,
         model.layers[il].ffn_up, NULL, model.layers[il].ffn_up_s,
         model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
@@ -699,6 +731,14 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
         NULL,
         LLM_FFN_SILU, LLM_FFN_PAR, il);
     cb(cur, "ffn_out", il);
+
+#ifdef GGML_HIP_GFX1103_FAST
+    // qwen35.gluq8: the SwiGLU may be computed inside the down product, which then reads gate and up
+    if (cur->op == GGML_OP_MUL_MAT && cur->src[0] == model.layers[il].ffn_down && cur->src[1]->op == GGML_OP_GLU &&
+            qwen35_pf_mark(GGML_KPERF_QWEN35_GLUQ8, cparams, model, loras, il, n_tokens_ffn)) {
+        ggml_q35moe_fuse_mark(cur->src[1]);
+    }
+#endif
 
     return cur;
 }

@@ -4645,6 +4645,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (const int skip = q35moe_lf_addnorm_try(*cuda_ctx, cgraph, i)) {
             return skip;
         }
+        // qwen35.pfaddnorm: the same in prompt batches
+        if (const int skip = q35moe_pfq8_addnorm_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
     }
 #endif
 #ifdef GGML_USE_HIP
@@ -5533,6 +5537,10 @@ static void ggml_cuda_qshare_reset(ggml_backend_cuda_context & ctx, const ggml_c
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_QSHARE) && qs.n_kept_graph > 0) {
         GGML_LOG_INFO("%s: qwen35moe.qshare: graph of %d nodes, %d products quantized their input, %d took the Q8_1 input of the product before, %d down products took the column lists\n",
             __func__, cgraph->n_nodes, qs.n_kept_graph, qs.n_taken_graph, qs.n_lists_taken_graph);
+    }
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35_QSHARE) && qs.n_kept_graph > 0) {
+        GGML_LOG_INFO("%s: qwen35.qshare: graph of %d nodes, %d products quantized their input, %d took the Q8_1 input of the product before\n",
+            __func__, cgraph->n_nodes, qs.n_kept_graph, qs.n_taken_graph);
     }
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_PFQ8) && qs.n_made_graph > 0) {
         GGML_LOG_INFO("%s: qwen35moe.pfq8: graph of %d nodes, %d producers wrote a Q8_1 copy, %d products took one\n",

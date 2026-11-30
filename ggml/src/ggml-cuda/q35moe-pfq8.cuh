@@ -14,6 +14,12 @@
 // The copy sits in the buffers of qwen35moe.qshare (ggml_cuda_qshare in common.cuh) and is kept like a copy that a product made: the
 // graph loop drops it when a later node may write into the input. The F32 output is still written. The products of 2048 values share
 // the copy as with qwen35moe.qshare; the shared expert reads the norm of the routed experts only if it runs first (qwen35moe.ffntail).
+// qwen35.pfaddnorm: the residual add before a block norm of qwen35 (2560 values per token, from 9 tokens) runs in the norm kernel
+// (k_bin_bcast<op_add>: one float add per value), which writes the sum (the residual stream) and the norm; the RMS_NORM node is not written,
+// so the graph code marks the ADD with the entry (ggml_q35moe_fuse_mark_entry). At 2560 values rms_norm_f32 takes 1024 threads: threads 0..639 hold one float4,
+// the others add 0 to the block sum.
+// qwen35moe.pfres: the same for the residual add after the attention of qwen35moe prompts (2048 values, from 64 tokens); with
+// qwen35moe.pfq8 on, the kernel also writes the Q8_1 copy of the norm for the shared expert gate and up.
 
 static bool q35moe_pfq8_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8);
@@ -49,10 +55,12 @@ static __device__ __forceinline__ void q35moe_pfq8_store(const float4 xi, block_
     }
 }
 
-// block norm: the do_vec path of rms_norm_f32<512, 1, true, true> for one row of 2048 values per block and a weight row that all rows share
-static __global__ void q35moe_pfq8_norm(const float * x, float * dst, const int ncols, const int64_t stride_row, const float eps,
-        const float * mul, block_q8_1_mmq * y, const int nrows) {
-    constexpr int block_size = 512;
+// block norm: the do_vec path of rms_norm_f32<block_size, 1, true, true> for one row of ncols <= 4*block_size values per block and a
+// weight row that all rows share (512 threads for 2048 values, 1024 for 2560). add: x = x + b as k_bin_bcast<op_add>, x is written to sum.
+// y: the Q8_1 copy, nullptr for none.
+template <int block_size, bool add>
+static __global__ void q35moe_pfq8_norm(const float * x, const float * b, float * sum, const int64_t stride_b, float * dst, const int ncols,
+        const int64_t stride_row, const float eps, const float * mul, block_q8_1_mmq * y, const int nrows) {
     ggml_cuda_pdl_lc();
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -76,13 +84,27 @@ static __global__ void q35moe_pfq8_norm(const float * x, float * dst, const int 
     for (int k = 0; k < 1; k++) {
         const int i = tid + k*block_size;
         if (i < ncols4) {
-            xs[k] = x4[i];
+            if constexpr (add) {
+                const float4 u = x4[i];
+                const float4 v = ((const float4 *) (b + row*stride_b))[i];
+                xs[k].x = u.x + v.x;
+                xs[k].y = u.y + v.y;
+                xs[k].z = u.z + v.z;
+                xs[k].w = u.w + v.w;
+                ((float4 *) (sum + (int64_t) row*ncols))[i] = xs[k];
+            } else {
+                xs[k] = x4[i];
+            }
             tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
         }
     }
     tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
     const float scale = rsqrtf(tmp / ncols + eps);
 
+    // ncols4 is a multiple of 32: a warp has values in all lanes or in none
+    if (tid >= ncols4) {
+        return;
+    }
     float4 r = make_float4(scale*xs[0].x, scale*xs[0].y, scale*xs[0].z, scale*xs[0].w);
     const float4 m = mul4[tid];
     r.x *= m.x;
@@ -92,7 +114,9 @@ static __global__ void q35moe_pfq8_norm(const float * x, float * dst, const int 
     dst4[tid] = r;
 
     // a warp holds the 128 values of one block_q8_1_mmq
-    q35moe_pfq8_store(r, y, (int64_t) (tid/32)*nrows + row, (4*tid) % QK8_1_MMQ);
+    if (y != nullptr) {
+        q35moe_pfq8_store(r, y, (int64_t) (tid/32)*nrows + row, (4*tid) % QK8_1_MMQ);
+    }
 }
 
 // gated norm of the delta net blocks: the do_vec path of rms_norm_f32<32, 1, true, true> for one head of 128 values per warp, then
@@ -277,9 +301,13 @@ static bool q35moe_disjoint(const ggml_tensor * out, const ggml_tensor * src, co
     return alias && o0 == s0 && o1 == s1 && ggml_is_contiguous(out) && ggml_is_contiguous(src);
 }
 
-static bool q35moe_pfq8_device(ggml_backend_cuda_context & ctx) {
-    return q35moe_pfq8_enabled() && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 &&
+static bool q35moe_pfq8_gfx1103(ggml_backend_cuda_context & ctx) {
+    return ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 &&
         ggml_cuda_info().devices[ctx.device].warp_size == WARP_SIZE && ctx.stream_context().concurrent_events.empty();
+}
+
+static bool q35moe_pfq8_device(ggml_backend_cuda_context & ctx) {
+    return q35moe_pfq8_enabled() && q35moe_pfq8_gfx1103(ctx);
 }
 
 static void q35moe_pfq8_trace(const char * what, const ggml_tensor * src1) {
@@ -319,8 +347,8 @@ static bool q35moe_pfq8_norm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     float eps = 0.0f;
     memcpy(&eps, norm->op_params, sizeof(float));
     const int nrows = x->ne[1];
-    q35moe_pfq8_norm<<<nrows, 512, 32*sizeof(float), ctx.stream()>>>((const float *) x->data, (float *) mul->data, 2048, x->nb[1]/sizeof(float), eps,
-        (const float *) w->data, y, nrows);
+    q35moe_pfq8_norm<512, false><<<nrows, 512, 32*sizeof(float), ctx.stream()>>>((const float *) x->data, nullptr, nullptr, 0, (float *) mul->data,
+        2048, x->nb[1]/sizeof(float), eps, (const float *) w->data, y, nrows);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -418,4 +446,93 @@ static bool q35moe_pfq8_sgate_try(ggml_backend_cuda_context & ctx, const ggml_cg
     q35moe_pfq8_sgate<<<grid, 128, 0, ctx.stream()>>>((const float *) gate->data, (const float *) attn->data, (float *) mul->data, ncols, y, mul->ne[1]);
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+// the residual add before a block norm of a model: entry, row length, threads, fewest tokens
+struct q35moe_pfq8_addnorm_rules {
+    ggml_kperf entry;
+    int64_t    n_embd;
+    int        block_size;
+    int64_t    min_tokens; // fewer tokens take the decode kernels
+};
+
+static const q35moe_pfq8_addnorm_rules q35moe_pfq8_addnorm_qwen35 = { GGML_KPERF_QWEN35_PFADDNORM, 2560, 1024, 9 };
+static const q35moe_pfq8_addnorm_rules q35moe_pfq8_addnorm_moe    = { GGML_KPERF_QWEN35MOE_PFRES,  2048, 512,  q35moe_pfq8_min_tokens };
+
+// residual add and block norm: nodes i..i + 2 = ADD (marked), RMS_NORM, MUL(norm, weight row); returns the nodes to skip, 0 if not taken
+static int q35moe_pfq8_addnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    const ggml_tensor * add = cgraph->nodes[i];
+    if (!ggml_q35moe_fuse_marked(add) || i + 2 >= cgraph->n_nodes || !q35moe_pfq8_gfx1103(ctx) || ctx.curr_stream_no != 0) {
+        return 0;
+    }
+    const ggml_tensor * norm = cgraph->nodes[i + 1];
+    const ggml_tensor * mul  = cgraph->nodes[i + 2];
+    if (norm->op != GGML_OP_RMS_NORM || norm->src[0] != add || mul->op != GGML_OP_MUL || mul->src[0] != norm) {
+        return 0;
+    }
+    // the stock graph loop takes RMS_NORM, MUL, ADD and RMS_NORM, MUL, ROPE as other fused kernels
+    if (i + 3 < cgraph->n_nodes && (cgraph->nodes[i + 3]->op == GGML_OP_ADD || cgraph->nodes[i + 3]->op == GGML_OP_ROPE)) {
+        return 0;
+    }
+    // the rules of the model that marked the add
+    const int32_t entry = ggml_q35moe_fuse_entry(add);
+    const q35moe_pfq8_addnorm_rules * r = entry == q35moe_pfq8_addnorm_qwen35.entry ? &q35moe_pfq8_addnorm_qwen35 :
+                                          entry == q35moe_pfq8_addnorm_moe.entry    ? &q35moe_pfq8_addnorm_moe    : nullptr;
+    const int64_t ne0 = add->ne[0];
+    if (r == nullptr || ne0 != r->n_embd || !ggml_kperf_on(r->entry) || add->ne[1] < r->min_tokens) {
+        return 0;
+    }
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+    const ggml_tensor * w = mul->src[1];
+    if (add->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(add) || add->ne[2] != 1 || add->ne[3] != 1 || !ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) ||
+            a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) || a->nb[1] % 16 != 0 || b->nb[1] % 16 != 0 ||
+            !q35moe_pfq8_aligned(a->data) || !q35moe_pfq8_aligned(b->data) || !q35moe_pfq8_aligned(add->data) ||
+            w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || ggml_nelements(w) != ne0 || !q35moe_pfq8_aligned(w->data) ||
+            !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, add) || !q35moe_pfq8_aligned(mul->data)) {
+        return 0;
+    }
+    // the sum is an output (the residual stream), the norm is read by the MUL only
+    const int idxs[3]    = { i, i + 1, i + 2 };
+    const ggml_op ops[3] = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int outs[2]    = { i, i + 2 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 2)) {
+        return 0;
+    }
+    // the sum and the output of the norm may take the memory of a or b (an add in place, or the memory of a source that the add read last):
+    // a thread reads its 4 values of both sources before it writes those 4 values of the sum and of the output, as k_bin_bcast and rms_norm_f32
+    // do. The output may also take the rows of the sum: a thread writes its 4 values of the sum, then those of the output.
+    if (!q35moe_disjoint(add, a, true) || !q35moe_disjoint(add, b, true) || !q35moe_disjoint(mul, a, true) || !q35moe_disjoint(mul, b, true) ||
+            !q35moe_disjoint(mul, add, true) || !q35moe_disjoint(mul, w, false) || !q35moe_disjoint(add, w, false)) {
+        return 0;
+    }
+    // qwen35moe: the copy of the norm for the dense Q8_0 products after it, as q35moe_pfq8_norm_try makes it
+    static const char * const suffixes[] = {
+        ".attn_qkv.weight", ".attn_gate.weight", ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".ffn_up_shexp.weight", ".ffn_gate_shexp.weight",
+    };
+    block_q8_1_mmq * y = nullptr;
+    if (r == &q35moe_pfq8_addnorm_moe && q35moe_pfq8_enabled() &&
+            q35moe_pfq8_consumer(cgraph, i + 3, mul, suffixes, sizeof(suffixes)/sizeof(suffixes[0])) == mul) {
+        y = q35moe_pfq8_keep(ctx, mul, mul);
+        if (y != nullptr) {
+            q35moe_pfq8_trace("addnorm", mul);
+        }
+    }
+    if (ggml_kperf_trace(r->entry)) {
+        GGML_LOG_INFO("%s %s k=%lld tokens=%lld copy=%d\n", r == &q35moe_pfq8_addnorm_moe ? "Q35MOE_PFRES_HIT" : "QWEN35_PFADDNORM_HIT", mul->name,
+            (long long) ne0, (long long) add->ne[1], int(y != nullptr));
+    }
+    float eps = 0.0f;
+    memcpy(&eps, norm->op_params, sizeof(float));
+    const int nrows = add->ne[1];
+    if (r->block_size == 512) {
+        q35moe_pfq8_norm<512, true><<<nrows, 512, 32*sizeof(float), ctx.stream()>>>((const float *) a->data, (const float *) b->data,
+            (float *) add->data, b->nb[1]/sizeof(float), (float *) mul->data, ne0, a->nb[1]/sizeof(float), eps, (const float *) w->data, y, nrows);
+    } else {
+        q35moe_pfq8_norm<1024, true><<<nrows, 1024, 32*sizeof(float), ctx.stream()>>>((const float *) a->data, (const float *) b->data,
+            (float *) add->data, b->nb[1]/sizeof(float), (float *) mul->data, ne0, a->nb[1]/sizeof(float), eps, (const float *) w->data, y, nrows);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return 2;
 }
