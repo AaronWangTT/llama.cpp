@@ -1170,6 +1170,10 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // host.ckpt_reuse: free buffers of the context checkpoints of all slots, nullptr when the entry is off
+    common_state_pool_ptr ckpt_pool_tgt;
+    common_state_pool_ptr ckpt_pool_dft;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1191,6 +1195,16 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        // the checkpoints that still exist give their buffers back to a pool that is freed with the last of them
+        if (ckpt_pool_tgt) {
+            ckpt_pool_tgt->clear();
+        }
+        if (ckpt_pool_dft) {
+            ckpt_pool_dft->clear();
+        }
+        ckpt_pool_tgt.reset();
+        ckpt_pool_dft.reset();
+
         spec.reset();
         spec_init.reset();
 
@@ -1552,6 +1566,14 @@ private:
             char line[2048];
             ggml_kperf_describe(arch, line, sizeof(line));
             SRV_INF("kperf: %s\n", line);
+        }
+
+        // a request drops the checkpoints that its prompt does not share and makes up to about 6 new ones
+        ckpt_pool_tgt.reset();
+        ckpt_pool_dft.reset();
+        if (ggml_kperf_on(GGML_KPERF_HOST_CKPT_REUSE)) {
+            ckpt_pool_tgt = std::make_shared<common_state_pool>(8);
+            ckpt_pool_dft = std::make_shared<common_state_pool>(8);
         }
 
         // initialize slots
@@ -3098,7 +3120,7 @@ private:
             }
         }
 
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        auto ckpt = common_prompt_checkpoint_init(ckpt_pool_tgt, ckpt_pool_dft);
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
@@ -3111,8 +3133,15 @@ private:
         // note: the time includes the wait for the batches that are still queued on the device
         const int64_t t_start = ggml_time_us();
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        const size_t n_free_tgt = ckpt_pool_tgt ? ckpt_pool_tgt->n_free() : 0;
+
+        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, ckpt_pool_tgt.get());
+        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, ckpt_pool_dft.get());
+
+        if (ckpt_pool_tgt && ckpt_pool_tgt->n_free() < n_free_tgt && ggml_kperf_trace(GGML_KPERF_HOST_CKPT_REUSE)) {
+            SLT_INF(slot, "HOST_CKPT_REUSE_HIT n_tokens %" PRId64 " size %zu free %zu\n", cur.n_tokens, cur.data_tgt.size(), ckpt_pool_tgt->n_free());
+        }
+
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 

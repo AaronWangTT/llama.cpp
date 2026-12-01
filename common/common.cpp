@@ -2421,6 +2421,61 @@ bool common_prompt_batch_decode(
     return true;
 }
 
+common_state_data common_state_pool::get(size_t n) {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (size == 0) {
+        size = n;
+    }
+
+    if (n != size || buffers.empty()) {
+        return common_state_data(n);
+    }
+
+    common_state_data res = std::move(buffers.back());
+    buffers.pop_back();
+
+    return res;
+}
+
+void common_state_pool::put(common_state_data && data) {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (!data.empty() && data.size() == size && buffers.size() < n_max) {
+        buffers.push_back(std::move(data));
+    }
+
+    data = common_state_data();
+}
+
+void common_state_pool::clear() {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    buffers.clear();
+}
+
+size_t common_state_pool::n_free() const {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    return buffers.size();
+}
+
+std::shared_ptr<common_prompt_checkpoint> common_prompt_checkpoint_init(common_state_pool_ptr pool_tgt, common_state_pool_ptr pool_dft) {
+    if (!pool_tgt && !pool_dft) {
+        return std::make_shared<common_prompt_checkpoint>();
+    }
+
+    return std::shared_ptr<common_prompt_checkpoint>(new common_prompt_checkpoint(), [pool_tgt, pool_dft](common_prompt_checkpoint * ckpt) {
+        if (pool_tgt) {
+            pool_tgt->put(std::move(ckpt->data_tgt));
+        }
+        if (pool_dft) {
+            pool_dft->put(std::move(ckpt->data_dft));
+        }
+        delete ckpt;
+    });
+}
+
 size_t common_prompt_checkpoint::size() const {
     return data_tgt.size() + data_dft.size() + data_spec.size();
 }
@@ -2452,12 +2507,17 @@ void common_prompt_checkpoint::update_pos(
 void common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
-        llama_state_seq_flags flags) {
+        llama_state_seq_flags flags,
+        common_state_pool * pool) {
     if (ctx == nullptr) {
         return;
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+
+    if (pool != nullptr && data_tgt.empty()) {
+        data_tgt = pool->get(ckpt_size);
+    }
 
     data_tgt.resize(ckpt_size);
 
@@ -2470,12 +2530,17 @@ void common_prompt_checkpoint::update_tgt(
 void common_prompt_checkpoint::update_dft(
         llama_context * ctx,
         llama_seq_id seq_id,
-        llama_state_seq_flags flags) {
+        llama_state_seq_flags flags,
+        common_state_pool * pool) {
     if (ctx == nullptr) {
         return;
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+
+    if (pool != nullptr && data_dft.empty()) {
+        data_dft = pool->get(ckpt_size);
+    }
 
     data_dft.resize(ckpt_size);
 

@@ -519,6 +519,84 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+// host.ckpt_reuse: the checkpoint buffers of a context come from a pool
+static void test_common_state_pool(testing & t) {
+    t.test("get and put", [](testing & t) {
+        common_state_pool pool(2);
+
+        common_state_data a = pool.get(1000);
+        t.assert_equal("first buffer, size", (size_t) 1000, a.size());
+        t.assert_equal("first buffer, no free buffer", (size_t) 0, pool.n_free());
+
+        const uint8_t * ptr = a.data();
+        pool.put(std::move(a));
+        t.assert_true("put empties the buffer", a.empty());
+        t.assert_equal("one free buffer", (size_t) 1, pool.n_free());
+
+        common_state_data b = pool.get(1000);
+        t.assert_true("the free buffer is taken", b.data() == ptr);
+        t.assert_equal("the free buffer is taken, size", (size_t) 1000, b.size());
+        t.assert_equal("the free buffer is taken, no free buffer", (size_t) 0, pool.n_free());
+
+        // the size of the pool is the size of the first get()
+        pool.put(common_state_data(999));
+        t.assert_equal("other size is not kept", (size_t) 0, pool.n_free());
+
+        pool.put(std::move(b));
+        common_state_data c = pool.get(1001);
+        t.assert_equal("other size, new buffer", (size_t) 1001, c.size());
+        t.assert_true("other size, the free buffer stays", c.data() != ptr && pool.n_free() == 1);
+
+        // at most n_max free buffers
+        pool.put(common_state_data(1000));
+        pool.put(common_state_data(1000));
+        t.assert_equal("full pool", (size_t) 2, pool.n_free());
+
+        pool.clear();
+        t.assert_equal("clear frees the buffers", (size_t) 0, pool.n_free());
+
+        // a checkpoint that was cleared gives back an empty buffer
+        pool.put(common_state_data());
+        t.assert_equal("empty buffer is not kept", (size_t) 0, pool.n_free());
+    });
+
+    t.test("checkpoint gives its buffers back", [](testing & t) {
+        auto pool_tgt = std::make_shared<common_state_pool>(4);
+        auto pool_dft = std::make_shared<common_state_pool>(4);
+
+        auto ckpt = common_prompt_checkpoint_init(pool_tgt, pool_dft);
+        ckpt->data_tgt = pool_tgt->get(4096);
+        ckpt->data_dft = pool_dft->get(64);
+        const uint8_t * ptr_tgt = ckpt->data_tgt.data();
+        const uint8_t * ptr_dft = ckpt->data_dft.data();
+
+        // the prompt cache shares the checkpoint with the slot, the buffers go back when both drop it
+        server_prompt slot;
+        slot.checkpoints.push_back(std::move(ckpt));
+        server_prompt cached = slot.clone();
+
+        slot.clear();
+        t.assert_equal("cached checkpoint keeps its buffer", (size_t) 0, pool_tgt->n_free());
+
+        cached.clear();
+        t.assert_equal("target buffer back", (size_t) 1, pool_tgt->n_free());
+        t.assert_equal("draft buffer back", (size_t) 1, pool_dft->n_free());
+
+        auto next = common_prompt_checkpoint_init(pool_tgt, pool_dft);
+        next->data_tgt = pool_tgt->get(4096);
+        next->data_dft = pool_dft->get(64);
+        t.assert_true("next checkpoint, same target buffer", next->data_tgt.data() == ptr_tgt);
+        t.assert_true("next checkpoint, same draft buffer", next->data_dft.data() == ptr_dft);
+    });
+
+    t.test("checkpoint without pools", [](testing & t) {
+        auto ckpt = common_prompt_checkpoint_init(nullptr, nullptr);
+        ckpt->data_tgt.resize(16);
+        t.assert_equal("size", (size_t) 16, ckpt->size());
+        ckpt.reset();
+    });
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -1117,6 +1195,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("common_state_pool", test_common_state_pool);
     t.test("server_pipe",   test_server_pipe);
     t.test("decision_escape", test_decision_escape);
     t.test("rerank_template", test_rerank_template);

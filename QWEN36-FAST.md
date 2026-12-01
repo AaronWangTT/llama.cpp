@@ -265,7 +265,7 @@ Many changes are not specific to Qwen. They help any model on the 780M:
 | K-quant MMQ column order (`hip.mmq_kquant_order`) | Q4_K/Q5_K/Q6_K products of 289-384 or 480-512 columns | -1.8 to -2.9% (289-384 columns) and -1.4 to -2.4% (480-512) on the shapes of Qwen3.5-4B |
 | MoE tile width (`hip.moe_ncols32`) | MUL_MAT_ID on MMQ | tile width chosen for 32 columns per expert |
 | `GGML_HIP_NO_VOPD` | every GFX11.0/11.5 HIP build with a compiler that lacks the fix for LLVM #220348, such as ROCm 10.1 | VOPD dual-issue pairs can read a stale operand. On the 780M a probe reproduced the stale read in both the SRC0 and VSRC1 slots after a 16-bit half-register write. With the option the gfx1103 device code has no `v_dual_` instructions (229,478 without it). Cost: prefill 1-2% slower; decode and the MTP step within 0.3%. |
-| Host entries (`host.*`) | any backend, any architecture | Row list and KQ mask of a 1-token ubatch at 104791 cells: 207.4 -> 62.3 us. Top-k sampling from one pass: 177.5 -> 23.6 us per call (248320 logits, k 20). |
+| Host entries (`host.*`) | any backend, any architecture | Row list and KQ mask of a 1-token ubatch at 104791 cells: 207.4 -> 62.3 us. Top-k sampling from one pass: 177.5 -> 23.6 us per call (248320 logits, k 20). Context checkpoint save into a reused buffer: 18.7 -> 3.1 ms (Qwen3.6-35B-A3B), 14.2 -> 3.1 ms (Qwen3.5-4B). |
 | Recurrent memory fix | recurrent models with rollback snapshots and several sequences per batch | the snapshots of a recurrent cell move with the cell. Before, a sequence could lose its rollback and the server aborted. |
 
 The model-specific kernels (head size 256 attention with 4 or 8 query heads per KV head, the gated delta net kernels, the MoE ops) are written for gfx1103 and guarded by shapes. Other models with the same shapes would reach them.
@@ -371,6 +371,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 23. **qwen35, qwen35moe : prompt SwiGLU and add+norm kernels write the Q8_1 copy of the next product.** `qwen35.gluq8/qshare/pfaddnorm`, `qwen35moe.pfres/shgluq8`. For a 512-token Qwen3.5-4B batch, `qwen35.gluq8` saves 12-17 ms.
 24. **qwen35 : attention of 2 to 8 tokens on the fagqa4 kernel, convpf from 3 tokens.** `qwen35.fagqa4`: attention per graph at depth 8192 5.2-5.3 -> 3.9-4.0 ms (2-4 tokens). `qwen35.convpf_small`: conv kernels per graph 2.1-3.7 -> 0.14-0.56 ms.
 25. **hip : MMQ K-quant products of 289-384 or 480-512 columns in pairs of column tiles on gfx1103.** `hip.mmq_kquant_order` (section 4).
+26. **server, common : host.ckpt_reuse, a context checkpoint takes the host buffer of a dropped one.** Up to 8 free buffers per context instead of a new allocation whose pages fault in during the copy. Prompt time per request -12 to -63 ms on Qwen3.6-35B-A3B at 32k and 104.8k, -47 ms median per warm Qwen3.5-4B request.
 
 ## 7. Build and switches
 
@@ -395,7 +396,7 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfload`, `pfqk`, `pfbar` and `pfvalu`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 59`, and qwen35 shows `on 28` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 60`, and qwen35 shows `on 29` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests

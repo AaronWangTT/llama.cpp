@@ -20,6 +20,8 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <memory>
+#include <mutex>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -1351,6 +1353,33 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+// free checkpoint buffers of one context: a new checkpoint takes one of them instead of new memory, whose first write faults in every page
+// all buffers have the size of the first get(), the state size of the context; the pool keeps at most n_max of them
+struct common_state_pool {
+    explicit common_state_pool(size_t n_max) : n_max(n_max) {}
+
+    // a buffer of n bytes, its content is not defined
+    common_state_data get(size_t n);
+
+    // keep the buffer for get(), or free it if the pool is full or its size is not the size of the pool
+    void put(common_state_data && data);
+
+    // free the buffers that the pool keeps
+    void clear();
+
+    size_t n_free() const;
+
+private:
+    mutable std::mutex mutex;
+
+    const size_t n_max;
+    size_t size = 0;
+
+    std::vector<common_state_data> buffers;
+};
+
+using common_state_pool_ptr = std::shared_ptr<common_state_pool>;
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1377,15 +1406,18 @@ struct common_prompt_checkpoint {
             llama_pos pos_min,
             llama_pos pos_max);
 
+    // pool: an empty buffer is taken from it (nullptr: new memory)
     void update_tgt(
             llama_context * ctx,
             llama_seq_id seq_id,
-            llama_state_seq_flags flags);
+            llama_state_seq_flags flags,
+            common_state_pool * pool = nullptr);
 
     void update_dft(
             llama_context * ctx,
             llama_seq_id seq_id,
-            llama_state_seq_flags flags);
+            llama_state_seq_flags flags,
+            common_state_pool * pool = nullptr);
 
     // return false if the state could not be restored
     bool load_tgt(
@@ -1401,3 +1433,6 @@ struct common_prompt_checkpoint {
     void clear_tgt();
     void clear_dft();
 };
+
+// a checkpoint that gives its target and draft buffers back to the pools when its last owner drops it; the pools can be nullptr
+std::shared_ptr<common_prompt_checkpoint> common_prompt_checkpoint_init(common_state_pool_ptr pool_tgt, common_state_pool_ptr pool_dft);
