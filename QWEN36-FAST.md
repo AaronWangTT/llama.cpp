@@ -338,7 +338,7 @@ The picked rows get the same products as in the whole head. The backend samplers
 | **1. Fuse small ops, cut launches** | one token: `qwen35moe.prep1/gdn1/post1/ba1/mvshare/ffn1`, `qwen35.prep1/gdn1/post1/mvshare`; 2-5 tokens: `qwen35moe.rs1/prepn/gdnn/postn/convpfrs/mvsharen/ban/gdnn_pre/decq8/addnorm/attnpost/sumnorm/ffnm_q32` | decode | 4-token verification step: 930 -> 800 -> 619 launches. One-token graph: 1503 -> 1143. MoE FFN: 15 -> 5 launches per block. 4-token recurrent block: 27 -> 13. |
 | **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/mtpstore/ffnm/exponce`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/pfq8/qshare/idshare`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
 | **3. Change the read pattern** | `qwen35moe.pfload/pfqk/pfbar/pfoffset/exptail_pipe/exptail_ld16/fagqa_burst/fagqa4_burst`, `hip.mmq_dense_pipe`, `qwen35.pfload/pfqk/pfbar` | prefill (bursts: decode) | Prefill attention at 102.4k: 299.7 -> 228.0 ms per call (-24%). Experts: 473 -> 411 ms per ubatch (-13%). Dense: 334 -> 304 ms (-9%). |
-| **4. Use the matrix units (WMMA)** | `qwen35moe.pfattn/pfvalu`, `qwen35.pfattn/pfvalu` | prefill | Prefill attention at depth 102400: 378 -> 150 ms per call. WMMA now at 61% of peak in that kernel. |
+| **4. Use the matrix units (WMMA)** | `qwen35moe.pfattn/pfvalu/fa4valu`, `qwen35.pfattn/pfvalu` | prefill (`fa4valu`: decode) | Prefill attention at depth 102400: 378 -> 150 ms per call. WMMA now at 61% of peak in that kernel. |
 
 Each number compares the build with the entry against the build without it, the same graph before and after, at the time the entry was added. The F32 router/beta/alpha products of a prompt (`qwen35moe.pfmmn`) use FP32 FMA tiles that give the bits of rocBLAS SGEMM, not WMMA. The int8 MMQ products already used WMMA in the stock build.
 
@@ -372,6 +372,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 24. **qwen35 : attention of 2 to 8 tokens on the fagqa4 kernel, convpf from 3 tokens.** `qwen35.fagqa4`: attention per graph at depth 8192 5.2-5.3 -> 3.9-4.0 ms (2-4 tokens). `qwen35.convpf_small`: conv kernels per graph 2.1-3.7 -> 0.14-0.56 ms.
 25. **hip : MMQ K-quant products of 289-384 or 480-512 columns in pairs of column tiles on gfx1103.** `hip.mmq_kquant_order` (section 4).
 26. **server, common : host.ckpt_reuse, a context checkpoint takes the host buffer of a dropped one.** Up to 8 free buffers per context instead of a new allocation whose pages fault in during the copy. Prompt time per request -12 to -63 ms on Qwen3.6-35B-A3B at 32k and 104.8k, -47 ms median per warm Qwen3.5-4B request.
+27. **ggml-cuda : qwen35moe.fa4valu, the verification attention of 2 to 4 tokens takes the parts of pfvalu that make each kernel faster.** The exp without the overflow test for the Q8_0 kernel of 3-4 tokens at 16384 rows or more (the other two parts make that kernel slower), the exp and the KQ conversion for shorter lists, all three for 2 tokens and F16 K/V. Same bits. Attention per verification step at 32k 6.52 -> 6.40 ms, at 104.8k 19.71 -> 19.24 ms. Test: `q35moe-hip-fa4valu`.
 
 ## 7. Build and switches
 
@@ -396,10 +397,10 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfload`, `pfqk`, `pfbar` and `pfvalu`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 60`, and qwen35 shows `on 29` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 61`, and qwen35 shows `on 29` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests
 
 - **CPU:** `test-kperf`, `test-kv-cache`, `test-recurrent-rollback`, `test-speculative-shortlist` and `test-grammar-integration` run in any build.
-- **GPU fixtures (gfx1103):** standalone sources in `tests/`, built against the libraries of a gfx1103 build and run with the library directory as argument (see the header comment of each file). `qwen35-hip-decode`, `q35moe-hip-ffn`, `q35moe-hip-qshare`, `q35moe-hip-pfmmn`, `q35moe-hip-pffuse`, `q35moe-hip-lfuse`, `q35moe-hip-memops`, `qwen35-hip-pffuse` and `qwen35-hip-fagqa4` compare the fast paths with the stock ops. `test-backend-ops` has the new attention, MUL_MAT and fused-op cases.
+- **GPU fixtures (gfx1103):** standalone sources in `tests/`, built against the libraries of a gfx1103 build and run with the library directory as argument (see the header comment of each file). `qwen35-hip-decode`, `q35moe-hip-ffn`, `q35moe-hip-qshare`, `q35moe-hip-pfmmn`, `q35moe-hip-pffuse`, `q35moe-hip-lfuse`, `q35moe-hip-memops`, `qwen35-hip-pffuse`, `qwen35-hip-fagqa4` and `q35moe-hip-fa4valu` compare the fast paths with the stock ops. `test-backend-ops` has the new attention, MUL_MAT and fused-op cases.

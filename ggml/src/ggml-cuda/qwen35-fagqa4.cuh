@@ -92,9 +92,9 @@ static bool ggml_cuda_flash_attn_ext_qwen35_fagqa4(ggml_backend_cuda_context & c
         GGML_LOG_INFO("QWEN35_FAGQA4_HIT kv=%lld tokens=%lld sequences=%lld\n", (long long) rows->ne[0], (long long) Q->ne[1], (long long) Q->ne[3]);
     }
     if (ncols1 == 4) {
-        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<4, ncols2>(ctx, dst, false, "qwen35.fagqa4");
+        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<4, ncols2>(ctx, dst, false, "qwen35.fagqa4", false);
     } else {
-        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<8, ncols2>(ctx, dst, false, "qwen35.fagqa4");
+        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<8, ncols2>(ctx, dst, false, "qwen35.fagqa4", false);
     }
 
     return true;
