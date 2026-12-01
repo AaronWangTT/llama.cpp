@@ -6,6 +6,7 @@
 //   qwen35moe.prepn, gdnn, postn in addition: state caches with rollback slots. One token (the one-token ops, as with qwen35moe.rs1) and
 //   2 to 5 tokens (the ops for a few tokens) against the stock graph that writes the snapshots, also when the state row is one of the rows that the batch writes.
 //   qwen35moe.mvsharen, ban: the Q8_0 and F32 products of 2 to 5 tokens with one input against one stock MUL_MAT per matrix.
+//   qwen35moe.mv8: the Q8_0 products of 6 to 8 tokens in the same way; with the entry off the op must not take them.
 //   qwen35moe.convpf: the store of the conv state for many tokens, one copy per slot against the stock SET_ROWS store.
 //   qwen35.convpf_small: the conv op of qwen35.convpf for 3 to 33 tokens against the stock CONCAT, SSM_CONV and SILU.
 //   qwen35moe.gdnpf, qwen35.gdnpf: the delta net of a prompt batch, the node with the mark of the qwen35moe or qwen35 graph against the node without it,
@@ -413,7 +414,12 @@ constexpr int N_ROWS  = N_CELLS*N_SLOTS;
 static int gdn8_hits = 0;
 
 static void gdn8_log(ggml_log_level, const char * text, void *) {
-    gdn8_hits += std::strstr(text, "Q35MOE_GDN8_HIT") != nullptr;
+    if (std::strstr(text, "Q35MOE_GDN8_HIT") != nullptr) {
+        gdn8_hits++;
+    } else {
+        // other lines (e.g. Q35MOE_MV8_HIT of the products) go to stderr as with the default logger
+        std::fputs(text, stderr);
+    }
 }
 
 struct states_keep {
@@ -1046,7 +1052,7 @@ static long run_convl2(ggml_backend_t hip, ggml_backend_t cpu, double & worst_cp
     return n_diff;
 }
 
-// qwen35moe.mvsharen and qwen35moe.ban: the products of 2 to 5 tokens (ban: 2 to ggml_q35moe_gdn_few_max()) with one input, the fused ops against one stock MUL_MAT per matrix
+// qwen35moe.mvsharen and qwen35moe.ban: the products of 2 to 5 tokens with one input (mvsharen with qwen35moe.mv8: 2 to 8, ban: 2 to ggml_q35moe_gdn_few_max()), the fused ops against one stock MUL_MAT per matrix
 // (all bits, on the device; the CPU callbacks against the stock ops on the CPU). Q8_0 sets of the linear attention (qkv, z) and of the
 // attention (q with gate, k, v), F32 beta and alpha. Returns the number of values that differ
 static long run_products_few(ggml_backend_t hip, ggml_backend_t cpu) {
@@ -1069,10 +1075,23 @@ static long run_products_few(ggml_backend_t hip, ggml_backend_t cpu) {
             wdata[j].resize((size_t) N*ms.rows[j]);
             for (auto & val : wdata[j]) { val = 0.05f*nd(rng); }
         }
-        const int n_max = ms.fused_f32 ? ggml_q35moe_gdn_few_max() : ggml_q35moe_mvsharen_cols_max;
-        for (int n_t = 2; n_t <= n_max; ++n_t) {
+        const int n_t_max = ms.fused_f32 ? ggml_q35moe_gdn_few_max() : ggml_q35moe_mvsharen_ncols_max;
+        for (int n_t = 2; n_t <= n_t_max; ++n_t) {
             std::vector<float> x((size_t) N*n_t);
             for (auto & val : x) { val = nd(rng); }
+            if (!ms.fused_f32 && n_t > ggml_q35moe_mvsharen_ncols()) {
+                // qwen35moe.mv8 off: no op for these columns
+                ggml_context * c = ggml_init({8*ggml_tensor_overhead(), nullptr, true});
+                ggml_tensor * w[3] = {};
+                for (int j = 0; j < ms.n_w; ++j) {
+                    w[j] = ggml_new_tensor_2d(c, ms.type, N, ms.rows[j]);
+                }
+                ggml_tensor * xt = ggml_new_tensor_2d(c, GGML_TYPE_F32, N, n_t);
+                check(ggml_q35moe_try_mvsharen(c, w, ms.n_w, xt) == nullptr, "no mvsharen op above its column count");
+                ggml_free(c);
+                std::printf("products %s, %d tokens: no fused op (qwen35moe.mv8 off)\n", ms.name, n_t);
+                continue;
+            }
             std::vector<float> res[2][2];
             for (int dev = 0; dev < 2; ++dev) {
                 ggml_backend_t be = dev == 0 ? hip : cpu;

@@ -416,7 +416,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
 bool llama_model_qwen35moe::graph::build_mvsharen(ggml_tensor * const * w, const ggml_tensor * const * w_s, int n_w, ggml_tensor * cur, int il,
         ggml_tensor ** out) {
 #ifdef GGML_HIP_GFX1103_FAST
-    if (!ggml_q35moe_mvsharen_enabled() || cur->ne[1] < 2 || cur->ne[1] > ggml_q35moe_mvsharen_cols_max) {
+    if (!ggml_q35moe_mvsharen_enabled() || cur->ne[1] < 2 || cur->ne[1] > ggml_q35moe_mvsharen_ncols()) {
         return false;
     }
     const char * why = nullptr;

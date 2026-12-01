@@ -11,7 +11,8 @@
 // eval callback), a node that is not a product reads the output first, a product of one column that runs fused with the add after it,
 // a node writes into the rows between two products.
 // Nodes are marked for the fused kernels (ggml_q35moe_fuse_mark) as the graph code of qwen35moe marks them without an eval callback.
-//   [GGML_KPERF_OFF=qwen35moe.decq8,qwen35moe.addnorm,qwen35moe.sumnorm,qwen35moe.attnpost] q35moe-hip-lfuse ABS_LIBDIR
+// The joint projection of a delta net block is one mvsharen op for 2 to 5 tokens, with qwen35moe.mv8 for 2 to 8 tokens: the hash is the same with it off.
+//   [GGML_KPERF_OFF=qwen35moe.decq8,qwen35moe.addnorm,qwen35moe.sumnorm,qwen35moe.attnpost,qwen35moe.mv8] q35moe-hip-lfuse ABS_LIBDIR
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
@@ -208,6 +209,7 @@ struct test_case {
     const char * name;
     std::function<counts(int64_t n)> expect;
     std::function<void(graph &, const model &, const data &)> build;
+    bool hash2 = false; // in the second hash, so that the first one stays the hash of the cases before qwen35moe.mv8
 };
 
 static ggml_tensor * mm(graph & g, const model & m, int w, ggml_tensor * x) {
@@ -228,7 +230,7 @@ static ggml_tensor * norm(graph & g, const model & m, ggml_tensor * x, int w = W
     return t;
 }
 
-// the two products of the linear attention input: mvsharen for 2 to 5 tokens, else two MUL_MAT; returns the number of products
+// the two products of the linear attention input: mvsharen for 2 to 5 tokens (to 8 with qwen35moe.mv8), else two MUL_MAT; returns the number of products
 static int qkvz(graph & g, const model & m, ggml_tensor * x) {
     ggml_tensor * ws[2] = { m.w[W_QKV], m.w[W_GATE] };
     if (ggml_tensor * op = ggml_q35moe_try_mvsharen(g.c, ws, 2, x)) {
@@ -274,7 +276,8 @@ static ggml_tensor * attn_end(graph & g, const model & m, const data & d, bool m
     return o;
 }
 
-static bool few(int64_t n) { return n >= 2 && n <= ggml_q35moe_mvsharen_cols_max; }
+// qkvz() makes one mvsharen op
+static bool few(int64_t n) { return ggml_q35moe_mvsharen_enabled() && n >= 2 && n <= ggml_q35moe_mvsharen_ncols(); }
 static bool ffnm_n(int64_t n) { return n >= 2 && n <= ggml_q35moe_ffnm_max; }
 
 static const test_case cases[] = {
@@ -294,6 +297,20 @@ static const test_case cases[] = {
         g.out(mm(g, m, W_K, x));
         g.out(mm(g, m, W_V, x));
     } },
+    { "block norm, q / k / v in one op",
+      [](int64_t n) { return counts{ 1, few(n) ? 1 : 3, 0, 0 }; },
+      [](graph & g, const model & m, const data & d) {
+        ggml_tensor * x = norm(g, m, var(g, d.x, N, d.n));
+        g.out(x);
+        ggml_tensor * ws[3] = { m.w[W_Q], m.w[W_K], m.w[W_V] };
+        if (ggml_tensor * op = ggml_q35moe_try_mvsharen(g.c, ws, 3, x)) {
+            g.out(op);
+        } else {
+            g.out(mm(g, m, W_Q, x));
+            g.out(mm(g, m, W_K, x));
+            g.out(mm(g, m, W_V, x));
+        }
+    }, true },
     { "block norm, not marked (eval callback)",
       [](int64_t) { return counts{ 0, 0, 0, 0 }; },
       [](graph & g, const model & m, const data & d) {
@@ -362,7 +379,7 @@ static const test_case cases[] = {
         g.out(x);
     } },
     { "feed-forward op, the norm of the next block and its projections",
-      [](int64_t n) { return ffnm_n(n) ? counts{ 1, 1, 0, 1 } : counts{ 1, few(n) ? 1 : 2, 0, 0 }; },
+      [](int64_t n) { return ffnm_n(n) ? counts{ 1, few(n) ? 1 : 2, 0, 1 } : counts{ 1, few(n) ? 1 : 2, 0, 0 }; },
       [](graph & g, const model & m, const data & d) {
         ggml_tensor * res = var(g, d.r, N, d.n);
         ggml_tensor * x   = norm(g, m, var(g, d.x, N, d.n), W_NORM2, false);
@@ -503,6 +520,7 @@ int main(int argc, char ** argv) {
 
     std::normal_distribution<float> nd(0.0f, 1.0f);
     uint64_t hash    = 0xcbf29ce484222325ull;
+    uint64_t hash2   = 0xcbf29ce484222325ull;
     long     n_count = 0;
     for (int64_t n = 1; n <= 8; ++n) {
         data d;
@@ -527,9 +545,10 @@ int main(int argc, char ** argv) {
             g_made = g_taken = g_addnorm = g_sumnorm = g_attnpost = 0;
             const std::vector<float> got = run(m, g);
             uint64_t h = 0xcbf29ce484222325ull;
+            uint64_t & total = tc.hash2 ? hash2 : hash;
             for (size_t i = 0; i < got.size()*sizeof(float); ++i) {
-                h    = (h    ^ ((const unsigned char *) got.data())[i])*0x100000001b3ull;
-                hash = (hash ^ ((const unsigned char *) got.data())[i])*0x100000001b3ull;
+                h     = (h     ^ ((const unsigned char *) got.data())[i])*0x100000001b3ull;
+                total = (total ^ ((const unsigned char *) got.data())[i])*0x100000001b3ull;
             }
             // with an entry off the counts of the others are only checked to be no larger
             const counts e = tc.expect(n);
@@ -547,6 +566,7 @@ int main(int argc, char ** argv) {
         }
     }
     std::printf("hash %016llx\n", (unsigned long long) hash);
+    std::printf("hash2 %016llx\n", (unsigned long long) hash2);
     check(n_count == 0, "unexpected number of copies, products that took one, addnorm, sumnorm or attnpost kernels");
     std::printf("PASS decq8 %s, addnorm %s, sumnorm %s, attnpost %s\n", decq8 ? "on" : "off", addnorm ? "on" : "off", sumnorm ? "on" : "off",
         attnpost ? "on" : "off");

@@ -85,6 +85,9 @@ static void q35moe_mvsharen_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_MVSHAREN)) {
         GGML_LOG_INFO("Q35MOE_MVSHAREN_HIT matrices=%d rows=%lld tokens=%lld\n", n_w, (long long) (op->ne[0]/op->src[0]->ne[1]), (long long) op->src[0]->ne[1]);
     }
+    if (op->src[0]->ne[1] > 5 && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_MV8)) {
+        GGML_LOG_INFO("Q35MOE_MV8_HIT matrices=%d rows=%lld tokens=%lld\n", n_w, (long long) (op->ne[0]/op->src[0]->ne[1]), (long long) op->src[0]->ne[1]);
+    }
     ggml_cuda_mul_mat_vec_q_stack(ctx, op->src + 1, n_w, op->src[0], static_cast<float *>(op->data));
 }
 

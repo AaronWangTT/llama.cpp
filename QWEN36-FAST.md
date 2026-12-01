@@ -337,7 +337,7 @@ The picked rows get the same products as in the whole head. The backend samplers
 
 | Class | Entries | Phase | Representative number |
 |---|---|---|---|
-| **1. Fuse small ops, cut launches** | one token: `qwen35moe.prep1/gdn1/post1/ba1/mvshare/ffn1`, `qwen35.prep1/gdn1/post1/mvshare`; 2-5 tokens: `qwen35moe.rs1/prepn/gdnn/postn/convpfrs/mvsharen/ban/gdnn_pre/decq8/addnorm/attnpost/sumnorm/ffnm_q32` | decode | 4-token verification step: 930 -> 800 -> 619 launches. One-token graph: 1503 -> 1143. MoE FFN: 15 -> 5 launches per block. 4-token recurrent block: 27 -> 13. |
+| **1. Fuse small ops, cut launches** | one token: `qwen35moe.prep1/gdn1/post1/ba1/mvshare/ffn1`, `qwen35.prep1/gdn1/post1/mvshare`; 2-5 tokens: `qwen35moe.rs1/prepn/gdnn/postn/convpfrs/mvsharen/ban/gdnn_pre/decq8/addnorm/attnpost/sumnorm/ffnm_q32`, 6-8 tokens: `qwen35moe.mv8` | decode | 4-token verification step: 930 -> 800 -> 619 launches. One-token graph: 1503 -> 1143. MoE FFN: 15 -> 5 launches per block. 4-token recurrent block: 27 -> 13. |
 | **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/mtpstore/ffnm/exponce`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/pfq8/qshare/idshare`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
 | **3. Change the read pattern** | `qwen35moe.pfload/pfqk/pfbar/pfoffset/exptail_pipe/exptail_ld16/fagqa_burst/fagqa4_burst/gdnr_dpp/ban_dpp/prepn_load`, `hip.mmq_dense_pipe`, `qwen35.pfload/pfqk/pfbar` | prefill (bursts, `gdnr_dpp/ban_dpp/prepn_load`: decode) | Prefill attention at 102.4k: 299.7 -> 228.0 ms per call (-24%). Experts: 473 -> 411 ms per ubatch (-13%). Dense: 334 -> 304 ms (-9%). |
 | **4. Use the matrix units (WMMA)** | `qwen35moe.pfattn/pfvalu/fa4valu`, `qwen35.pfattn/pfvalu` | prefill (`fa4valu`: decode) | Prefill attention at depth 102400: 378 -> 150 ms per call. WMMA now at 61% of peak in that kernel. |
@@ -381,6 +381,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 31. **server : the prompt cache keeps the draft-mtp row of a prompt, a copied slot gets the row of its source.** A prompt cache entry now keeps the MTP row like a context checkpoint, a slot copy (shared prompt prefix, several completions) copies it, and a checkpoint without the row gives a zero row. A prompt loaded from the cache now drafts as if it had stayed in the slot. On Qwen3.6-35B-A3B every request order of the order gate gives the tokens of a new server; ms per MTP step at 32k within 0.2% of the build before.
 32. **ggml-cuda : qwen35moe.fa8q8, attention of 5 to 8 tokens reads the Q8_0 K/V rows.** The `pfvalu` kernel of batches with 5 to 8 tokens per sequence loads the int8 and the scale of each element it would load from the F16 copy and makes the same half in registers, so `launch_fattn` makes no F16 copy of K/V. Same bits (all other kernels instruction-identical). Attention per op at 104960 rows 6.93 -> 2.01 ms, at 33024 rows 2.21 -> 0.61 ms. Verification batch of 5 / 8 tokens at 102400: 130.0 -> 81.5 / 154.1 -> 105.9 ms. Test: `q35moe-hip-fa8q8`.
 33. **ggml-cuda, llama : qwen35moe.gdn8, the delta net block of a verification batch of 6 to 8 tokens takes the few-token ops and the replay form.** `prepn`, `gdnn`, `gdn_replay`, `postn` and `ban` up to 8 tokens; a new replay kernel loads the inputs in chunks of 4 tokens (170 VGPRs). Same bits. 8-token verification step 115.2 -> 103.6 ms at 32k, 156.0 -> 144.8 ms at 102400.
+34. **ggml-cuda, llama : qwen35moe.mv8, the shared-input Q8_0 products of 6 to 8 tokens in one launch.** `mvsharen` (Q8_1 copy once, one launch over all matrices) also for 6-8 columns, also two sequences of 4 tokens. Each row is the one-warp block of `mul_mat_vec_q` for that column count, the kernel the stock product runs on gfx1103. Same bits. 8-token verification step at 32k: -100 launches, -0.6 to -0.7 ms per step.
 
 ## 7. Build and switches
 
@@ -405,7 +406,7 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfload`, `pfqk`, `pfbar` and `pfvalu`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 68`, and qwen35 shows `on 31` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 69`, and qwen35 shows `on 31` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests

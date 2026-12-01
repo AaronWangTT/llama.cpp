@@ -1870,7 +1870,11 @@ void ggml_cuda_mul_mat_vec_q_stack(
         case 3: mul_mat_vec_q_stack_launch<3>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
         case 4: mul_mat_vec_q_stack_launch<4>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
         case 5: mul_mat_vec_q_stack_launch<5>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
-        default: GGML_ABORT("mul_mat_vec_q_stack: 2 to 5 columns");
+        // qwen35moe.mv8
+        case 6: mul_mat_vec_q_stack_launch<6>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
+        case 7: mul_mat_vec_q_stack_launch<7>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
+        case 8: mul_mat_vec_q_stack_launch<8>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
+        default: GGML_ABORT("mul_mat_vec_q_stack: 2 to 8 columns");
     }
 }
 #endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)

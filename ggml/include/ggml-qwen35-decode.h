@@ -43,10 +43,12 @@ GGML_API bool ggml_q35moe_prep1_enabled();
 GGML_API bool ggml_q35moe_gdn1_enabled();
 GGML_API bool ggml_q35moe_post1_enabled();
 
-// qwen35moe.mvsharen: several Q8_0 matrices times the same n_tokens columns (2 to ggml_q35moe_mvsharen_cols_max), the columns are quantized once and
+// qwen35moe.mvsharen: several Q8_0 matrices times the same n_tokens columns (2 to ggml_q35moe_mvsharen_ncols()), the columns are quantized once and
 // one launch takes the rows of all matrices; every row is the product of the one-warp block of mul_mat_vec_q.
 // x: [n_cols, n_tokens] F32, w[i]: [n_cols, n_rows_i] Q8_0 weight leafs; result: [w[0]*x as [n_rows_0, n_tokens], w[1]*x, ...], F32
 GGML_API bool ggml_q35moe_mvsharen_enabled();
+// most columns of the op: 8 with qwen35moe.mv8, else 5
+GGML_API int  ggml_q35moe_mvsharen_ncols();
 GGML_API ggml_tensor * ggml_q35moe_try_mvsharen(ggml_context * ctx, ggml_tensor ** w, int n_w, ggml_tensor * x);
 GGML_API bool ggml_q35moe_is_mvsharen(const ggml_tensor * op);
 
@@ -132,13 +134,13 @@ GGML_API bool ggml_q35moe_is_gdnpf(const ggml_tensor * gdn);
 constexpr int ggml_qwen35_mvshare_max = 8;
 constexpr int ggml_q35moe_mvf_max     = 4;
 constexpr int ggml_q35moe_mvsharen_max = 4;
+// columns of the mvsharen kernels (qwen35moe.mv8 allows 6 to 8)
+constexpr int ggml_q35moe_mvsharen_ncols_max = 8;
 // most tokens of a batch that PREPN and GDNN have a kernel for (checked against the stock graph); the dense products of such a batch are vector kernels.
 // The pend rows of gdn_replay hold this many tokens.
 constexpr int ggml_q35moe_few_max     = 8;
 // the limit of these ops without qwen35moe.gdn8
 constexpr int ggml_q35moe_few_max_base = 5;
-// most columns of mvsharen
-constexpr int ggml_q35moe_mvsharen_cols_max = 5;
 // the kernels replay the stock kernels of these sizes only
 constexpr int ggml_qwen35_head_dim = 128;
 constexpr int ggml_qwen35_n_conv   = 4;

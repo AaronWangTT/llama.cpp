@@ -123,7 +123,7 @@ void mvshare_cpu(ggml_tensor * dst, int ith, int, void *) {
 
 // number of stacked rows, 0 if the op can not take these tensors
 int64_t mvsharen_layout(const ggml_tensor * x, const ggml_tensor * const * w, int n_w) {
-    if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[1] < 2 || x->ne[1] > ggml_q35moe_mvsharen_cols_max ||
+    if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[1] < 2 || x->ne[1] > ggml_q35moe_mvsharen_ncols() ||
             x->ne[0] > INT32_MAX || n_w < 2 || n_w > ggml_q35moe_mvsharen_max) {
         return 0;
     }
@@ -896,6 +896,10 @@ bool ggml_q35moe_post1_enabled() {
 
 bool ggml_q35moe_mvsharen_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_MVSHAREN);
+}
+
+int ggml_q35moe_mvsharen_ncols() {
+    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_MV8) ? ggml_q35moe_mvsharen_ncols_max : 5;
 }
 
 ggml_tensor * ggml_q35moe_try_mvsharen(ggml_context * ctx, ggml_tensor ** w, int n_w, ggml_tensor * x) {
