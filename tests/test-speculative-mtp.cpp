@@ -5,11 +5,14 @@
 // The draft state of a sequence is the draft context state of the sequence, the speculative state (common_speculative_get_state) and one draft.
 //   pos0:   a prompt at position 0 gives the same draft state after another prompt in the same sequence as in a new speculative context
 //   reset:  common_speculative_reset() clears the speculative state of the sequence
+//   pcache: a prompt saved to the server prompt cache and loaded back after another prompt gives the same draft state as the prompt that stayed
 #include "arg.h"
 #include "common.h"
 #include "llama.h"
 #include "log.h"
 #include "speculative.h"
+
+#include "server-slot-sched.h"
 
 #include <cstdio>
 #include <cstring>
@@ -99,6 +102,12 @@ struct mtp_run {
     }
 };
 
+static llama_tokens concat(const llama_tokens & a, const llama_tokens & b) {
+    llama_tokens res = a;
+    res.insert(res.end(), b.begin(), b.end());
+    return res;
+}
+
 static void run(common_params & params) {
     auto llama_init = common_init_from_params(params);
     llama_model   * model   = llama_init->model();
@@ -124,6 +133,9 @@ static void run(common_params & params) {
 
     const llama_tokens A = make_tokens(40, 1, n_vocab);
     const llama_tokens B = make_tokens(24, 2, n_vocab);
+    const llama_tokens P = make_tokens(32, 3, n_vocab);
+    const llama_tokens Q = make_tokens(48, 4, n_vocab);
+    const llama_tokens S = make_tokens(8,  5, n_vocab);
     const llama_token  id_last = 777;
 
     // pos0
@@ -185,6 +197,39 @@ static void run(common_params & params) {
         }
         check(zero, "reset: the state after the reset is zero");
     }
+
+    // pcache: P stays in the sequence (stay), or goes to the prompt cache and comes back after Q (load)
+    std::vector<uint8_t> fp_stay;
+    {
+        mtp_run r(params, model, ctx_tgt, ctx_dft);
+        check(r.eval(P, 0), "pcache: P");
+        check(r.eval(S, (llama_pos) P.size()), "pcache: S after P in the sequence");
+        fp_stay = r.fingerprint(concat(P, S), id_last);
+    }
+    {
+        mtp_run r(params, model, ctx_tgt, ctx_dft);
+        check(r.eval(P, 0), "pcache: P");
+
+        server_prompt_cache cache(64, 0);
+        server_prompt prompt;
+        prompt.tokens = server_tokens(P, false);
+        check(cache.save(prompt, ctx_tgt, ctx_dft, r.spec, SEQ) != nullptr, "pcache: P saved to the prompt cache");
+        check(cache.states.size() == 1 && !cache.states.front().data.spec.empty(), "pcache: the entry holds the speculative state");
+        check(cache.states.front().size() == cache.states.front().data.main.size() + cache.states.front().data.drft.size() + cache.states.front().data.spec.size(),
+                "pcache: the size of the entry counts the speculative state");
+
+        r.clear();
+        common_speculative_reset(r.spec, SEQ);
+        check(r.eval(Q, 0), "pcache: Q");
+
+        server_prompt loaded;
+        check(cache.load_state(cache.states.front(), true, loaded, ctx_tgt, ctx_dft, r.spec, SEQ), "pcache: P loaded from the prompt cache");
+        check(loaded.tokens.size() == P.size(), "pcache: the loaded prompt is P");
+
+        check(r.eval(S, (llama_pos) P.size()), "pcache: S after the loaded P");
+        check(r.fingerprint(concat(P, S), id_last) == fp_stay, "pcache: S after the loaded P gives the draft state of S after P in the sequence");
+    }
+
 }
 
 int main(int argc, char ** argv) {

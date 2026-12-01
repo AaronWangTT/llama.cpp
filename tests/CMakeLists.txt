@@ -200,6 +200,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_link_libraries(test-server-component PRIVATE server-context)
     # needs a model with an MTP head, run it by hand: test-speculative-mtp -m MODEL
     llama_build(test-speculative-mtp.cpp)
+    target_include_directories(test-speculative-mtp PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-speculative-mtp PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)

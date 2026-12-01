@@ -3,6 +3,8 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include "speculative.h"
+
 #include <list>
 #include <memory>
 #include <vector>
@@ -65,8 +67,11 @@ struct server_prompt_data {
     common_state_data main;
     common_state_data drft;
 
+    // state of the speculative decoding of the sequence (common_speculative_get_state)
+    std::vector<uint8_t> spec;
+
     size_t size() const {
-        return main.size() + drft.size();
+        return main.size() + drft.size() + spec.size();
     }
 };
 
@@ -123,6 +128,9 @@ struct server_prompt_cache {
     // evict = false: the new prompt must not cost another one its place, nullptr when there is no room for it
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, bool evict = true);
 
+    // save the state of the slot `id_slot` with its prompt, nullptr if it is not saved
+    server_prompt_cache_state * save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool evict = true);
+
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
@@ -131,11 +139,11 @@ struct server_prompt_cache {
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // restore the result of find_better into the slot `id_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot);
 
     // restore a cached prompt into a slot; with keep the slot gets a copy, otherwise the caller removes the entry
     // the entry is complete after a failed restore
-    bool load_state(server_prompt_cache_state & state, bool keep, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    bool load_state(server_prompt_cache_state & state, bool keep, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot);
 
     void update();
 };

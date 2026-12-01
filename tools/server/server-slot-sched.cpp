@@ -188,12 +188,44 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
+            /*.spec =*/ {},
         },
     });
 
     states.back().seq = seq_next++;
 
     return &states.back();
+}
+
+server_prompt_cache_state * server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool evict) {
+    const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
+    const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+    SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
+            (int) prompt.tokens.size(), (cur_size_tgt + cur_size_dft) / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
+
+    auto * cur = alloc(prompt, cur_size_tgt, cur_size_dft, evict);
+    if (cur == nullptr) {
+        return nullptr;
+    }
+
+    const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
+    const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
+        SRV_ERR("slot %d: failed to save complete prompt state\n", id_slot);
+        states.pop_back();
+        return nullptr;
+    }
+
+    common_speculative_get_state(spec, id_slot, cur->data.spec);
+
+    cur->pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot);
+
+    if (!evict) {
+        demote(std::prev(states.end()));
+    }
+
+    return cur;
 }
 
 std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
@@ -250,7 +282,7 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot) {
     int lcp_best = 0;
 
     const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
@@ -264,7 +296,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const int    n_tokens = it_best->prompt.n_tokens();
         const size_t size     = it_best->data.size();
 
-        if (!load_state(*it_best, false, prompt, ctx_tgt, ctx_dft, id_slot)) {
+        if (!load_state(*it_best, false, prompt, ctx_tgt, ctx_dft, spec, id_slot)) {
             return false;
         }
 
@@ -282,7 +314,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     return true;
 }
 
-bool server_prompt_cache::load_state(server_prompt_cache_state & state, bool keep, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+bool server_prompt_cache::load_state(server_prompt_cache_state & state, bool keep, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot) {
     {
         const auto & data = state.data.main;
 
@@ -310,6 +342,10 @@ bool server_prompt_cache::load_state(server_prompt_cache_state & state, bool kee
             }
         }
     }
+
+    // a state without the speculative state (or with another size) clears it, the slot does not keep the one of another prompt
+    common_speculative_reset(spec, id_slot);
+    common_speculative_set_state(spec, id_slot, state.data.spec);
 
     SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
 

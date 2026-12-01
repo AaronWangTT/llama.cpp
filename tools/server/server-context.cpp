@@ -360,35 +360,13 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
-        const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-
-        const size_t cur_size = cur_size_tgt + cur_size_dft;
-
-        SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
-                (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
-
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, evict);
+        const auto * cur = prompt_cache.save(prompt, ctx_tgt, ctx_dft, spec, id, evict);
         if (cur == nullptr) {
             return false;
         }
 
-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-        if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
-            SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
-            prompt_cache.states.pop_back();
-            return false;
-        }
-
-        cur->pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id);
-
-        if (!evict) {
-            prompt_cache.demote(std::prev(prompt_cache.states.end()));
-        }
-
         SLT_INF(*this, "saved prompt to cache: %d tokens, %.3f MiB, %zu checkpoints, %.2f ms%s\n",
-                prompt.n_tokens(), cur_size / (1024.0 * 1024.0), prompt.checkpoints.size(), (ggml_time_us() - t_start) / 1000.0,
+                prompt.n_tokens(), cur->data.size() / (1024.0 * 1024.0), prompt.checkpoints.size(), (ggml_time_us() - t_start) / 1000.0,
                 evict ? "" : ", first to go");
 
         return true;
@@ -400,7 +378,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, spec, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -902,8 +880,17 @@ struct server_slot {
     void copy_prompt_to(server_slot & other) const {
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
+        copy_spec_to(other);
 
         other.prompt = prompt.clone();
+    }
+
+    void copy_spec_to(server_slot & other) const {
+        std::vector<uint8_t> data;
+        common_speculative_reset(spec, other.id);
+        if (common_speculative_get_state(spec, id, data)) {
+            common_speculative_set_state(spec, other.id, data);
+        }
     }
 
     void copy_state_to(server_slot & other) const {
@@ -911,6 +898,7 @@ struct server_slot {
 
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
+        copy_spec_to(other);
 
         other.i_batch = i_batch;
 
@@ -2131,10 +2119,10 @@ private:
 
             if (!ok) {
                 SLT_WRN(*ret, "no room for the cached prompt of %d tokens, the request starts without it\n", n_tokens);
-            } else if (!prompt_cache->load_state(state, !is_cont, ret->prompt, ctx_tgt, ctx_dft, ret->id)) {
+            } else if (!prompt_cache->load_state(state, !is_cont, ret->prompt, ctx_tgt, ctx_dft, spec.get(), ret->id)) {
                 // the count of free cells was wrong: try once more without any idle slot
                 free_idle_cells(n_ctx, *ret);
-                ok = prompt_cache->load_state(state, !is_cont, ret->prompt, ctx_tgt, ctx_dft, ret->id);
+                ok = prompt_cache->load_state(state, !is_cont, ret->prompt, ctx_tgt, ctx_dft, spec.get(), ret->id);
                 if (!ok) {
                     SLT_WRN(*ret, "%s", "failed to load prompt from cache\n");
                 }
@@ -4648,7 +4636,8 @@ private:
                                         SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
                                         reuse = {};
                                     } else {
-                                        // restore the draft's speculative state
+                                        // restore the draft's speculative state, a checkpoint without it gives a zero row
+                                        common_speculative_reset(spec.get(), slot.id);
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
                                         SLT_INF(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, n_prefix = %d, size = %.3f MiB, t = %.2f ms)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, n_prefix, (float) cur.size() / 1024 / 1024, (ggml_time_us() - t_start_restore) / 1000.0);
