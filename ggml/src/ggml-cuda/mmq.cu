@@ -169,6 +169,7 @@ static int ggml_cuda_mmq_get_J_best(
 #endif
 
 #include "mmq-dense-pipe.cuh"
+#include "mmq-kquant-xs.cuh"
 
 #if defined(GGML_USE_HIP)
 // hip.mmq_dense_pipe: the kernel of mmq-dense-pipe.cuh takes a dense Q8_0 product with 128-column tiles on gfx1103.
@@ -200,6 +201,25 @@ static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cu
     }
 }
 #endif // defined(GGML_USE_HIP)
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+// hip.mmq_kquant_xs: the kernels of mmq-kquant-xs.cuh take a dense K-quant product of 64 or more columns on gfx1103 (they do not use J,
+// col_group or the column order of hip.mmq_kquant_order). Not fallback: rows % 128 == 0. Q6_K only when qwen35.q6k_mmq sends it to MMQ.
+// x: 16-byte aligned base (the Q6_K rows are read in 2-byte units).
+static bool mmq_kquant_xs_wanted(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc, const int J,
+        const bool fallback, const ggml_prec prec_src1, const bool fusion) {
+    if (!ggml_kperf_on(GGML_KPERF_HIP_MMQ_KQUANT_XS) || cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || fallback || fusion || prec_src1 != GGML_PREC_Q8 ||
+            ggml_cuda_mmq_get_stream_k(src0->type, J, fallback, cc, prec_src1)) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_Q6_K || !ggml_kperf_on(GGML_KPERF_QWEN35_Q6K_MMQ)) {
+        return false;
+    }
+    return src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src0->ne[1] % mmq_kquant_xs_I == 0 && src0->ne[1] / mmq_kquant_xs_I <= 65535 && src0->ne[0] % QK_K == 0 && src1->ne[1] >= 64 &&
+        (uintptr_t) src0->data % 16 == 0 && ggml_nbytes(src0) <= INT_MAX && ggml_nbytes(dst) <= INT_MAX;
+}
+#endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 
 #if defined(GGML_USE_HIP)
 // hip.mmq_dense_order (Q8_0) and hip.mmq_kquant_order (Q4_K, Q5_K, Q6_K): column tiles per group for a dense product on gfx1103,
@@ -413,6 +433,19 @@ void ggml_cuda_mul_mat_q(
                                 ne11 * ne10_padded * sizeof(block_fp4_mmq) / (QK_FP4_MMQ * sizeof(int)) :
                                 ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
         const int64_t s13 = ne12*s12;
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        if (mmq_kquant_xs_wanted(src0, src1, dst, cc, J_best, fallback, prec_src1, fusion != nullptr)) {
+            if (ggml_kperf_trace(GGML_KPERF_HIP_MMQ_KQUANT_XS)) {
+                const mmq_kquant_xs_tiling t = mmq_kquant_xs_get_tiling(ne11);
+                GGML_LOG_INFO("HIP_MMQ_KQUANT_XS_HIT %s type=%s rows=%lld k=%lld cols=%lld J=%d group=%d\n", dst->name, ggml_type_name(src0->type),
+                    (long long) ne01, (long long) ne00, (long long) ne11, t.J, t.G);
+            }
+            ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, dst_d, ne01, s01, ne11, s1, ne00 / QK_K, stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+#endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 
         int col_group = 0;
 #if defined(GGML_USE_HIP)
