@@ -16,6 +16,8 @@
 //   qwen35moe.gdn_replay: chains of verification batches in replay form (gdnr, gdnm) against the stock graph with snapshots and against gdnn,
 //   every token count with every number of accepted tokens, cell moves, a stock batch in between and the state write at the end; and the rows
 //   that seq_cp, seq_rm / seq_keep and state writes after a rollback leave to the next graph (run_replay_memops).
+//   qwen35moe.ban_dpp, prepn_load, gdnr_dpp: other kernels for the products of 2 to 5 tokens, prepn and gdnr with the same values; the checks above
+//   run them when the entries are on (default) and the kernels of before with GGML_KPERF_OFF=qwen35moe.ban_dpp,qwen35moe.prepn_load,qwen35moe.gdnr_dpp.
 // GGML_KPERF_OFF=<entries or family> leaves out the parts of the entries it turns off, e.g. GGML_KPERF_OFF=qwen35 runs qwen3.6-35b only.
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
