@@ -22,6 +22,10 @@ struct common_preset {
     // options are stored as common_arg to string mapping, representing CLI arg and its value
     std::map<common_arg, std::string> options;
 
+    // options of named profiles, written "<profile>.<key> = value" in INI (e.g. "agent.spec-draft-n-max = 7")
+    // they are kept apart and only take effect through apply_profiles()
+    std::map<std::string, std::map<common_arg, std::string>> profiles;
+
     // convert preset to CLI argument list
     std::vector<std::string> to_args(const std::string & bin_path = "") const;
 
@@ -33,14 +37,25 @@ struct common_preset {
     // modify preset options where argument is identified by its env variable
     void set_option(const common_preset_context & ctx, const std::string & env, const std::string & value);
 
-    // unset option by its env variable
+    // unset option by its env variable, in the plain options and in every profile
     void unset_option(const std::string & env);
 
     // get option value by its env variable, return false if not found
     bool get_option(const std::string & env, std::string & value) const;
 
-    // merge another preset into this one, overwriting existing options
+    // merge another preset into this one, overwriting existing options (profile options per profile and key)
     void merge(const common_preset & other);
+
+    // names listed by the "profile" key, in order (a name listed twice counts at its last place); empty, "none" and "off" list nothing
+    std::vector<std::string> active_profiles() const;
+
+    // a name a profile can have: letters, digits, '_' and '-', but not "none" or "off"
+    static bool is_profile_name(const std::string & name);
+
+    // copy the options of the active profiles over the plain options, a later profile wins
+    // appends one line per option to log, and one line per active profile that has no option here
+    // later: options applied after the profiles (the router command line); an option it sets is marked in the log
+    void apply_profiles(std::vector<std::string> & log, const common_preset * later = nullptr);
 
     // apply preset options to common_params
     // optionally specify handled_keys to only apply a subset of options (identified by their env), if empty, apply all options

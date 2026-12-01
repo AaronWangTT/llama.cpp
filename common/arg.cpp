@@ -770,6 +770,9 @@ static void common_params_apply_system_config(common_params & params, llama_exam
         LOG_INF("using config file: %s\n", path.string().c_str());
         common_preset global;
         common_presets presets = ctx.load_from_ini(path, global);
+        if (!global.profiles.empty() || (presets.count(COMMON_PRESET_DEFAULT_NAME) && !presets.at(COMMON_PRESET_DEFAULT_NAME).profiles.empty())) {
+            LOG_WRN("%s: profile options ('<profile>.<key>') only apply to router presets, ignored here\n", path.string().c_str());
+        }
         global.apply_to_params(params);
         auto it = presets.find(COMMON_PRESET_DEFAULT_NAME);
         if (it != presets.end()) {
@@ -4972,6 +4975,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         "in server router mode, set environment variables of the model instance (space-separated NAME=VALUE pairs)",
         [](common_params &, const std::string &) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_ENV).set_preset_only());
+
+    args.push_back(common_arg(
+        {"profile"}, "NAME,...",
+        "in server router mode, turn on the options written '<NAME>.<key> = value' in the preset file (comma-separated names, later wins; none = off)",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_PROFILE).set_preset_only());
 
     // args.push_back(common_arg(
     //     {"pin"},

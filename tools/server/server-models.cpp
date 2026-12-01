@@ -826,6 +826,39 @@ void server_models::load_models() {
         source_map[name] = SERVER_MODEL_SOURCE_PRESET;
     }
 
+    // profiles: "profile = NAME" ([*] for all models, or per model) turns on the "NAME.<key>" options of the preset,
+    // before the router CLI overlay; a listed profile that no preset defines is an error (a typo would else go unnoticed)
+    {
+        std::set<std::string> defined;
+        for (const auto & [name, preset] : final_presets) {
+            for (const auto & [profile, opts] : preset.profiles) {
+                if (!opts.empty()) {
+                    defined.insert(profile);
+                }
+            }
+        }
+        for (auto & [name, preset] : final_presets) {
+            unset_reserved_args(preset, false); // update_args() drops them anyway, here before a profile value reaches the log
+            const auto active = preset.active_profiles();
+            for (const auto & profile : active) {
+                if (!defined.count(profile)) {
+                    throw std::invalid_argument(string_format("model '%s': profile '%s' is on, but no preset has an option '%s.<key>'",
+                        name.c_str(), profile.c_str(), profile.c_str()));
+                }
+            }
+            std::vector<std::string> log;
+            preset.apply_profiles(log, &base_preset);
+            for (const auto & line : log) {
+                SRV_INF("model %s: %s\n", name.c_str(), line.c_str());
+            }
+            for (const auto & [profile, opts] : preset.profiles) {
+                if (!opts.empty() && std::find(active.begin(), active.end(), profile) == active.end()) {
+                    SRV_INF("model %s: profile %s off (%zu options)\n", name.c_str(), profile.c_str(), opts.size());
+                }
+            }
+        }
+    }
+
     // overlay router's own CLI args on top of every model preset so that
     // e.g. `llama-server --temp 0` is honoured by all child processes
     for (auto & [name, preset] : final_presets) {
@@ -929,6 +962,9 @@ void server_models::load_models() {
         p.unset_option("LLAMA_ARG_PORT");
         p.unset_option("LLAMA_ARG_ALIAS");
         p.unset_option("LLAMA_ARG_LOG_COLORS");
+        // the profile key itself starts nothing: the options it turns on are compared (a switch in [*] keeps the
+        // models without options of the profile running)
+        p.unset_option(COMMON_ARG_PRESET_PROFILE);
         return p.options;
     };
 
@@ -1017,6 +1053,20 @@ void server_models::load_models() {
             }
             return true;
         });
+
+        // a model that keeps running (same options) still shows the new profile key and profile options in the listing
+        for (auto & [name, inst] : mapping) {
+            if (!inst.meta.is_running()) continue;
+            auto it = final_presets.find(name);
+            if (it == final_presets.end()) continue;
+            std::string val;
+            if (it->second.get_option(COMMON_ARG_PRESET_PROFILE, val)) {
+                inst.meta.preset.set_option(ctx_preset, COMMON_ARG_PRESET_PROFILE, val);
+            } else {
+                inst.meta.preset.unset_option(COMMON_ARG_PRESET_PROFILE);
+            }
+            inst.meta.preset.profiles = it->second.profiles;
+        }
 
         // erase models no longer in any source
         for (auto it = mapping.begin(); it != mapping.end(); ) {

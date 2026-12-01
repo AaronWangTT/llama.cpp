@@ -2211,6 +2211,30 @@ We also offer additional options that are exclusive to presets (these aren't tre
 - `stop-timeout` (int, seconds): After requested unload, wait for this many seconds before forcing termination (default: 10)
 - `dedup-cache-models` (boolean): When the preset uses `hf-repo` pointing to a model that is already downloaded, hide the corresponding cached model entry from `GET /models` (the preset entry remains visible). Set it in the `[*]` section to apply to all presets.
 - `env` (string): Environment variables of the model instance, as `NAME=VALUE` pairs separated by spaces, for example `env = HIP_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4`. A variable given here replaces the value the instance inherits from `llama-server`, for this model only. Like any other key, `env` in a model section replaces the whole `env` of the `[*]` section. A value cannot contain spaces, `;` or `#`. `LLAMA_SERVER_ROUTER_PORT` and `LLAMA_SERVER_CHILD_ROLE` are set by the router and cannot be set here. The log shows the names only, and `GET /models` does not show this key.
+- `profile` (string): Turns on the profile options of the preset, see below. A comma-separated list of names, applied in order (a later one wins); empty, `none` or `off` turns all of them off. Set it in `[*]` to switch every model at once; a model section can override it (for example `profile = none`).
+
+#### Profiles
+
+A key written `<profile>.<key> = value` is an option of the named profile (a profile name has letters, digits, `_` and `-`, and cannot be `none` or `off`). It has no effect until the profile is turned on with `profile = <profile>`; then it replaces the plain value of `<key>` for that model. This keeps a group of optional settings next to the normal ones, turned on and off by one line:
+
+```ini
+[*]
+; one switch for all models; remove the line or write "profile = none" to turn the profile off
+profile = agent
+
+[my-model]
+spec-draft-n-max = 3
+; used only while the profile "agent" is on
+agent.spec-draft-n-max = 7
+agent.spec-draft-p-min = 0.6
+```
+
+- To leave one option of a profile out, comment out its line; to use one option without the profile, write it as a plain key.
+- A profile option in `[*]` applies to every model that does not set the same profile option itself.
+- `<profile>.env` adds its `NAME=VALUE` pairs to the plain `env` of the model (a later variable wins) instead of replacing it. Other preset-only keys cannot be profile options.
+- The log lists every option a profile changes (`profile agent on: spec-draft-n-max = 7 (was 3)`) and the profiles that are off. A profile that is on but has no option in any preset is an error, so a misspelt name stops the router.
+- Profiles are applied before the command-line arguments of the router, so those still win (the log line of such an option says so). A change of `profile` is picked up by `GET /models?reload=1`: a model whose options changed is unloaded and starts with the new options on its next load; a model that has no option of the profile keeps running.
+- Profiles are only read from router presets; a profile option in `config.ini` is ignored with a warning.
 
 ### Routing requests
 

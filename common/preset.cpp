@@ -8,6 +8,8 @@
 #include <sstream>
 #include <filesystem>
 #include <regex>
+#include <algorithm>
+#include <cctype>
 
 static std::string rm_leading_dashes(const std::string & str) {
     size_t pos = 0;
@@ -88,6 +90,14 @@ std::string common_preset::to_ini() const {
         ss << rm_leading_dashes(opt.args.back()) << " = ";
         ss << espaced_value << "\n";
     }
+    for (const auto & [profile, opts] : profiles) {
+        for (const auto & [opt, value] : opts) {
+            auto espaced_value = value;
+            string_replace_all(espaced_value, "\n", "\\\n");
+            ss << profile << "." << rm_leading_dashes(opt.args.back()) << " = ";
+            ss << espaced_value << "\n";
+        }
+    }
     ss << "\n";
 
     return ss.str();
@@ -111,7 +121,7 @@ void common_preset::set_option(const common_preset_context & ctx, const std::str
     options[ctx.key_to_opt.at(env)] = value;
 }
 
-void common_preset::unset_option(const std::string & env) {
+static void unset_option_in(std::map<common_arg, std::string> & options, const std::string & env) {
     for (auto it = options.begin(); it != options.end(); ) {
         const common_arg & opt = it->first;
         if (opt.env && env == opt.env) {
@@ -120,6 +130,13 @@ void common_preset::unset_option(const std::string & env) {
         } else {
             ++it;
         }
+    }
+}
+
+void common_preset::unset_option(const std::string & env) {
+    unset_option_in(options, env);
+    for (auto & [profile, opts] : profiles) {
+        unset_option_in(opts, env); // a profile cannot bring back a reserved option
     }
 }
 
@@ -136,6 +153,81 @@ bool common_preset::get_option(const std::string & env, std::string & value) con
 void common_preset::merge(const common_preset & other) {
     for (const auto & [opt, val] : other.options) {
         options[opt] = val; // overwrite existing options
+    }
+    for (const auto & [profile, opts] : other.profiles) {
+        for (const auto & [opt, val] : opts) {
+            profiles[profile][opt] = val;
+        }
+    }
+}
+
+std::vector<std::string> common_preset::active_profiles() const {
+    std::vector<std::string> out;
+    std::string list;
+    if (!get_option(COMMON_ARG_PRESET_PROFILE, list)) {
+        return out;
+    }
+    for (const auto & item : string_split<std::string>(list, ',')) {
+        const std::string name = string_strip(item);
+        if (name.empty() || name == "none" || name == "off") {
+            continue;
+        }
+        // a name listed twice takes the place of its last mention, so that a later one still wins
+        out.erase(std::remove(out.begin(), out.end(), name), out.end());
+        out.push_back(name);
+    }
+    return out;
+}
+
+bool common_preset::is_profile_name(const std::string & name) {
+    if (name.empty() || name == "none" || name == "off") {
+        return false;
+    }
+    return std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-'; });
+}
+
+void common_preset::apply_profiles(std::vector<std::string> & log, const common_preset * later) {
+    for (const auto & name : active_profiles()) {
+        auto it = profiles.find(name);
+        if (it == profiles.end() || it->second.empty()) {
+            log.push_back(string_format("profile %s on, no option for this model", name.c_str()));
+            continue;
+        }
+        for (const auto & [opt, val] : it->second) {
+            std::string key = opt.args.back();
+            for (const char * a : opt.args) {
+                if (std::string(a).rfind("--", 0) == 0) {
+                    key = a; // the first long name, as a preset writes it
+                    break;
+                }
+            }
+            key = rm_leading_dashes(key);
+            auto cur = options.find(opt);
+            const std::string was = cur == options.end() ? "unset" : cur->second;
+            if (opt.env && std::string(opt.env) == COMMON_ARG_PRESET_ENV) {
+                // env of a profile adds to the plain env, a later NAME=VALUE wins; the log shows names only, a value can be a secret
+                std::string names;
+                for (const auto & item : string_split<std::string>(val, ' ')) {
+                    if (!item.empty()) {
+                        // an item without '=' is rejected when the env is parsed, it is not shown here either
+                        names += " " + (item.find('=') == std::string::npos ? std::string("<not NAME=VALUE>") : item.substr(0, item.find('=')));
+                    }
+                }
+                log.push_back(string_format("profile %s on: env adds%s", name.c_str(), names.c_str()));
+                if (cur != options.end() && !cur->second.empty()) {
+                    cur->second += " " + val;
+                } else {
+                    options[opt] = val;
+                }
+                continue;
+            }
+            // the router's own command line is applied after the profiles, its value is not shown (it can be a secret)
+            const bool overridden = later && later->options.count(opt);
+            log.push_back(string_format("profile %s on: %s = %s (was %s)%s",
+                name.c_str(), key.c_str(), val.c_str(), was.c_str(),
+                overridden ? ", but the command line of the router sets it" : ""));
+            options[opt] = val;
+        }
     }
 }
 
@@ -314,6 +406,31 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
                     key.c_str()
                 ));
             }
+            // "<profile>.<key>": an option of a profile, kept apart until the profile is turned on
+            // a dotted key that is no option of its own and whose <key> is unknown falls through to the unknown key below
+            const size_t dot = key.find('.');
+            auto it_sub = dot == std::string::npos || key_to_opt.find(key) != key_to_opt.end() ? key_to_opt.end() : key_to_opt.find(key.substr(dot + 1));
+            if (it_sub != key_to_opt.end()) {
+                const std::string profile = key.substr(0, dot);
+                const std::string sub     = key.substr(dot + 1);
+                const common_arg & opt    = it_sub->second;
+                const bool env_key        = opt.env && std::string(opt.env) == COMMON_ARG_PRESET_ENV;
+                const bool name_ok        = common_preset::is_profile_name(profile);
+                // preset-only keys (profile, load-on-startup, ...) belong to the plain options, env is the exception
+                if (!name_ok || (opt.is_preset_only && !env_key)) {
+                    const std::string err = !name_ok
+                        ? string_format("profile name '%s' of option '%s' is not valid (letters, digits, '_' and '-'; not none or off)", profile.c_str(), key.c_str())
+                        : string_format("option '%s' cannot be an option of profile '%s'", sub.c_str(), profile.c_str());
+                    if (ignore_unknown_keys) {
+                        LOG_WRN("ignoring option '%s' from %s: %s\n", key.c_str(), path.string().c_str(), err.c_str());
+                        continue;
+                    }
+                    throw std::runtime_error(string_format("%s, in preset '%s'", err.c_str(), preset.name.c_str()));
+                }
+                preset.profiles[profile][opt] = is_bool_arg(opt) ? parse_bool_arg(opt, sub, value) : value;
+                LOG_DBG("accepted option of profile %s: %s = %s\n", profile.c_str(), sub.c_str(), value.c_str());
+                continue;
+            }
             if (key_to_opt.find(key) != key_to_opt.end()) {
                 const auto & opt = key_to_opt.at(key);
                 if (is_bool_arg(opt)) {
@@ -332,7 +449,7 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
             }
         }
 
-        if (preset.name == COMMON_PRESET_DEFAULT_NAME && preset.options.empty()) {
+        if (preset.name == COMMON_PRESET_DEFAULT_NAME && preset.options.empty() && preset.profiles.empty()) {
             continue;
         }
 
