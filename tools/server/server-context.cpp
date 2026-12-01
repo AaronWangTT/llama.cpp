@@ -1183,6 +1183,27 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // host.ckpt_pinned: the host buffer type of the model, when its memory is not moved by the kernel. The pinned host memory of ROCm is GTT memory
+    // only with HSA_USERPTR_FOR_PAGED_MEM=0; otherwise it is user pages, which the kernel can move as it can move pageable pages that a copy has
+    // mapped for the device, and a move of either stops the queues of the process until the pages are mapped again
+    ggml_backend_buffer_type_t ckpt_pinned_buft() const {
+        ggml_backend_buffer_type_t buft = llama_model_host_buft(model_tgt);
+        if (buft == nullptr) {
+            return nullptr;
+        }
+
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "ROCm") == 0) {
+            const char * value = getenv("HSA_USERPTR_FOR_PAGED_MEM");
+            if (value == nullptr || strcmp(value, "0") != 0) {
+                return nullptr;
+            }
+        }
+
+        return buft;
+    }
+
     void destroy() {
         // the checkpoints that still exist give their buffers back to a pool that is freed with the last of them
         if (ckpt_pool_tgt) {
@@ -1193,6 +1214,10 @@ private:
         }
         ckpt_pool_tgt.reset();
         ckpt_pool_dft.reset();
+
+        if (prompt_cache && prompt_cache->block_pool) {
+            prompt_cache->block_pool->clear();
+        }
 
         spec.reset();
         spec_init.reset();
@@ -1561,8 +1586,19 @@ private:
         ckpt_pool_tgt.reset();
         ckpt_pool_dft.reset();
         if (ggml_kperf_on(GGML_KPERF_HOST_CKPT_REUSE)) {
-            ckpt_pool_tgt = std::make_shared<common_state_pool>(8);
+            // host.ckpt_pinned: up to 2 GiB of pinned checkpoint buffers per target context; the two production models on one gfx1103 take
+            // 33.9 GiB of GTT (limit 40 GiB) without them, the classifier needs about 32 buffers of 50.3 MiB, the main model fewer
+            ggml_backend_buffer_type_t buft_pinned = ggml_kperf_on(GGML_KPERF_HOST_CKPT_PINNED) ? ckpt_pinned_buft() : nullptr;
+            ckpt_pool_tgt = std::make_shared<common_state_pool>(8, buft_pinned, buft_pinned ? 2048ull*1024*1024 : 0);
             ckpt_pool_dft = std::make_shared<common_state_pool>(8);
+
+            const size_t ckpt_size = llama_init->warmup_state_size_partial;
+            if (ggml_kperf_on(GGML_KPERF_HOST_CKPT_PREFILL) && ckpt_size > 0 && params_base.n_ctx_checkpoints > 0) {
+                const int64_t t_start = ggml_time_us();
+                ckpt_pool_tgt->prefill(ckpt_size, 8);
+                SRV_INF("checkpoint pool: %zu free buffers of %.3f MiB, %zu pinned, %.2f ms\n", ckpt_pool_tgt->n_free(),
+                        ckpt_size / (1024.0 * 1024.0), ckpt_pool_tgt->n_pinned(), (ggml_time_us() - t_start) / 1000.0);
+            }
         }
 
         // initialize slots
@@ -1686,7 +1722,10 @@ private:
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            server_block_pool_ptr block_pool = ggml_kperf_on(GGML_KPERF_HOST_PCACHE_POOL) ? std::make_shared<server_block_pool>() : nullptr;
+            const llama_state_seq_flags io_flags = ggml_kperf_on(GGML_KPERF_HOST_STATE_BOUNCE) ? LLAMA_STATE_SEQ_FLAGS_STAGED : 0;
+
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, block_pool, io_flags);
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -3131,6 +3170,12 @@ private:
             SLT_INF(slot, "HOST_CKPT_REUSE_HIT n_tokens %" PRId64 " size %zu free %zu\n", cur.n_tokens, cur.data_tgt.size(), ckpt_pool_tgt->n_free());
         }
 
+        if (ggml_kperf_trace(GGML_KPERF_HOST_CKPT_PINNED) || ggml_kperf_trace(GGML_KPERF_HOST_CKPT_PREFILL)) {
+            SLT_INF(slot, "HOST_CKPT_HASH n_tokens %" PRId64 " size %zu pinned %d hash %016" PRIx64 " pool free %zu pinned %zu\n", cur.n_tokens,
+                    cur.data_tgt.size(), cur.data_tgt.is_pinned() ? 1 : 0, common_state_hash(cur.data_tgt.data(), cur.data_tgt.size()),
+                    ckpt_pool_tgt ? ckpt_pool_tgt->n_free() : 0, ckpt_pool_tgt ? ckpt_pool_tgt->n_pinned() : 0);
+        }
+
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -3161,6 +3206,19 @@ private:
         // check the size against the bytes left in the file before allocating, the size field may be corrupted
         if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
             return false;
+        }
+        buf.resize(n);
+        return n == 0 || ckpt_read(ifs, buf.data(), n, n_read);
+    }
+
+    // pool: an empty buffer is taken from it
+    static bool ckpt_read_buf(std::ifstream & ifs, common_state_data & buf, size_t n_avail, size_t & n_read, common_state_pool * pool) {
+        uint64_t n = 0;
+        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
+            return false;
+        }
+        if (pool != nullptr && buf.empty() && n > 0) {
+            buf = pool->get(n);
         }
         buf.resize(n);
         return n == 0 || ckpt_read(ifs, buf.data(), n, n_read);
@@ -3236,15 +3294,17 @@ private:
             SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
             return 0;
         }
+        // host.slot_io_pool: the checkpoints take buffers of the checkpoint pool and give them back to it
+        const bool use_pool = ggml_kperf_on(GGML_KPERF_HOST_SLOT_IO_POOL) && ckpt_pool_tgt;
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
         for (uint32_t i = 0; i < count; ++i) {
-            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            auto ckpt = use_pool ? common_prompt_checkpoint_init(ckpt_pool_tgt, ckpt_pool_dft) : std::make_shared<common_prompt_checkpoint>();
             auto & cur = *ckpt;
             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
             if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
                 !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
                 !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
-                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
+                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read, use_pool ? ckpt_pool_tgt.get() : nullptr) ||
                 !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
                 !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
@@ -3347,8 +3407,9 @@ private:
             return 0;
         }
         if (!data_dft.empty()) {
+            const llama_state_seq_flags flags = ggml_kperf_on(GGML_KPERF_HOST_SLOT_IO_POOL) ? LLAMA_STATE_SEQ_FLAGS_STAGED : LLAMA_STATE_SEQ_FLAGS_NONE;
             if (ctx_dft == nullptr ||
-                llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
+                llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, flags) != data_dft.size()) {
                 if (ctx_dft != nullptr) {
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                 }

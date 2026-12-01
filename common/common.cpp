@@ -1543,6 +1543,9 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+
+            // reads the cell metadata only
+            res->warmup_state_size_partial = llama_state_seq_get_size_ext(lctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
@@ -2421,6 +2424,66 @@ bool common_prompt_batch_decode(
     return true;
 }
 
+common_state_data::common_state_data(ggml_backend_buffer_t buffer) : buf(buffer), n_buf(buffer ? ggml_backend_buffer_get_size(buffer) : 0) {}
+
+common_state_data::common_state_data(const common_state_data & other) : common_state_data(other.size()) {
+    if (!other.empty()) {
+        memcpy(data(), other.data(), other.size());
+    }
+}
+
+common_state_data & common_state_data::operator=(const common_state_data & other) {
+    if (this != &other) {
+        *this = common_state_data(other);
+    }
+    return *this;
+}
+
+uint8_t * common_state_data::data() {
+    return buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : vec.data();
+}
+
+const uint8_t * common_state_data::data() const {
+    return buf ? (const uint8_t *) ggml_backend_buffer_get_base(buf.get()) : vec.data();
+}
+
+void common_state_data::resize(size_t n) {
+    if (!buf) {
+        vec.resize(n);
+        return;
+    }
+
+    if (n <= ggml_backend_buffer_get_size(buf.get())) {
+        n_buf = n;
+        return;
+    }
+
+    vec.resize(n);
+    memcpy(vec.data(), data(), n_buf);
+    buf.reset();
+    n_buf = 0;
+}
+
+common_state_data common_state_pool::new_pinned() {
+    if (buft == nullptr || size == 0 || (n_pin + 1)*size > size_pinned_max) {
+        return common_state_data();
+    }
+
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, size);
+    if (buffer == nullptr || ggml_backend_buffer_get_type(buffer) != buft) {
+        // no pinned memory (a host buffer type may fall back to CPU memory): no more attempts, the pool takes pageable memory
+        if (buffer != nullptr) {
+            ggml_backend_buffer_free(buffer);
+        }
+        buft = nullptr;
+        return common_state_data();
+    }
+
+    n_pin++;
+
+    return common_state_data(buffer);
+}
+
 common_state_data common_state_pool::get(size_t n) {
     std::lock_guard<std::mutex> lock(mutex);
 
@@ -2428,11 +2491,36 @@ common_state_data common_state_pool::get(size_t n) {
         size = n;
     }
 
-    if (n != size || buffers.empty()) {
+    if (n != size && size_prefill) {
+        // the prefill size was not the checkpoint size: start again with this one
+        buffers.clear();
+        n_pin -= pinned.size();
+        pinned.clear();
+        size = n;
+    }
+
+    size_prefill = false;
+
+    if (n != size) {
         return common_state_data(n);
     }
 
-    common_state_data res = std::move(buffers.back());
+    if (!pinned.empty()) {
+        common_state_data res = std::move(pinned.back());
+        pinned.pop_back();
+        return res;
+    }
+
+    common_state_data res = new_pinned();
+    if (!res.empty()) {
+        return res;
+    }
+
+    if (buffers.empty()) {
+        return common_state_data(n);
+    }
+
+    res = std::move(buffers.back());
     buffers.pop_back();
 
     return res;
@@ -2441,23 +2529,84 @@ common_state_data common_state_pool::get(size_t n) {
 void common_state_pool::put(common_state_data && data) {
     std::lock_guard<std::mutex> lock(mutex);
 
-    if (!data.empty() && data.size() == size && buffers.size() < n_max) {
+    if (data.is_pinned()) {
+        // the buffer has the pool size: it was made by new_pinned(), the checkpoint resizes it to the state size, which is the pool size
+        data.resize(size);
+        pinned.push_back(std::move(data));
+    } else if (!data.empty() && data.size() == size && buffers.size() < n_max) {
         buffers.push_back(std::move(data));
     }
 
     data = common_state_data();
 }
 
+void common_state_pool::prefill(size_t n, size_t count) {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (size == 0) {
+        size = n;
+        size_prefill = true;
+    }
+
+    if (n == 0 || n != size) {
+        return;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        common_state_data res = new_pinned();
+        if (!res.empty()) {
+            pinned.push_back(std::move(res));
+            continue;
+        }
+        if (buffers.size() >= n_max) {
+            break;
+        }
+        res = common_state_data(n);
+        memset(res.data(), 0, n);
+        buffers.push_back(std::move(res));
+    }
+}
+
 void common_state_pool::clear() {
     std::lock_guard<std::mutex> lock(mutex);
 
     buffers.clear();
+
+    n_pin -= pinned.size();
+    pinned.clear();
 }
 
 size_t common_state_pool::n_free() const {
     std::lock_guard<std::mutex> lock(mutex);
 
-    return buffers.size();
+    return buffers.size() + pinned.size();
+}
+
+size_t common_state_pool::n_pinned() const {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    return n_pin;
+}
+
+common_state_hasher::common_state_hasher(size_t n) : h(0x9e3779b97f4a7c15ull ^ n) {}
+
+void common_state_hasher::add(const uint8_t * p, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    for (; i < n; i++) {
+        h = (h ^ p[i]) * 0x100000001b3ull;
+    }
+}
+
+uint64_t common_state_hash(const uint8_t * data, size_t n) {
+    common_state_hasher hasher(n);
+    hasher.add(data, n);
+    return hasher.get();
 }
 
 std::shared_ptr<common_prompt_checkpoint> common_prompt_checkpoint_init(common_state_pool_ptr pool_tgt, common_state_pool_ptr pool_dft) {

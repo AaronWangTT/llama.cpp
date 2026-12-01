@@ -183,6 +183,10 @@ struct llama_context {
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
+    // the state in blocks of block_size bytes (not with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)
+    size_t state_seq_get_data_blocks(llama_seq_id seq_id,       uint8_t * const * blocks, size_t block_size, size_t size, llama_state_seq_flags flags);
+    size_t state_seq_set_data_blocks(llama_seq_id seq_id, const uint8_t * const * blocks, size_t block_size, size_t size, llama_state_seq_flags flags);
+
     bool state_load_file(
             const char * filepath,
            llama_token * tokens_out,
@@ -524,6 +528,14 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // LLAMA_STATE_SEQ_FLAGS_STAGED and host.slot_io_pool: pinned host memory for the copies of states between the device and pageable host memory,
+    // allocated at the first use; nullptr when the model has no host buffer type or the allocation failed
+    ggml_backend_buffer_ptr buf_state_staging;
+    bool state_staging_failed = false;
+    static constexpr size_t state_staging_size = 32u*1024*1024;
+
+    uint8_t * state_staging();
 
     bool has_evaluated_once = false;
 

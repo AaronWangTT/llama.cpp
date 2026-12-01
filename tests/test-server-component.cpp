@@ -595,6 +595,214 @@ static void test_common_state_pool(testing & t) {
         t.assert_equal("size", (size_t) 16, ckpt->size());
         ckpt.reset();
     });
+
+    // host.ckpt_prefill
+    t.test("prefill", [](testing & t) {
+        common_state_pool pool(4);
+
+        pool.prefill(1000, 3);
+        t.assert_equal("three free buffers", (size_t) 3, pool.n_free());
+
+        common_state_data a = pool.get(1000);
+        t.assert_equal("a prefilled buffer is taken", (size_t) 2, pool.n_free());
+        t.assert_equal("its size", (size_t) 1000, a.size());
+        t.assert_true("written once", a.data()[0] == 0 && a.data()[999] == 0);
+
+        pool.prefill(2000, 2);
+        t.assert_equal("another size does not prefill", (size_t) 2, pool.n_free());
+
+        // at most n_max pageable buffers
+        common_state_pool pool2(2);
+        pool2.prefill(1000, 5);
+        t.assert_equal("prefill stops at n_max", (size_t) 2, pool2.n_free());
+    });
+
+    t.test("prefill size that the first checkpoint does not have", [](testing & t) {
+        common_state_pool pool(4);
+
+        pool.prefill(1000, 3);
+        common_state_data a = pool.get(1200);
+        t.assert_equal("buffer of the asked size", (size_t) 1200, a.size());
+        t.assert_equal("the prefilled buffers are dropped", (size_t) 0, pool.n_free());
+
+        pool.put(std::move(a));
+        t.assert_equal("the new size is the pool size", (size_t) 1, pool.n_free());
+        common_state_data b = pool.get(1200);
+        t.assert_equal("and is reused", (size_t) 0, pool.n_free());
+    });
+
+    // host.ckpt_pinned, with the CPU buffer type in place of a pinned one
+    t.test("pinned buffers", [](testing & t) {
+        common_state_pool pool(1, ggml_backend_cpu_buffer_type(), 3*1000);
+
+        std::vector<common_state_data> used;
+        for (int i = 0; i < 5; i++) {
+            used.push_back(pool.get(1000));
+        }
+        t.assert_true("pinned while the budget allows", used[0].is_pinned() && used[1].is_pinned() && used[2].is_pinned());
+        t.assert_true("then pageable", !used[3].is_pinned() && !used[4].is_pinned());
+        t.assert_equal("three pinned buffers", (size_t) 3, pool.n_pinned());
+        t.assert_equal("sizes", (size_t) 1000, used[0].size() + used[3].size() - 1000);
+
+        const uint8_t * ptr = used[1].data();
+        for (auto & d : used) {
+            pool.put(std::move(d));
+        }
+        t.assert_equal("all pinned buffers are kept, n_max pageable ones", (size_t) 4, pool.n_free());
+
+        common_state_data a = pool.get(1000);
+        t.assert_true("a pinned buffer goes first", a.is_pinned());
+        common_state_data b = pool.get(1000);
+        common_state_data c = pool.get(1000);
+        t.assert_true("the pinned buffers come back", b.is_pinned() && c.is_pinned() && (a.data() == ptr || b.data() == ptr || c.data() == ptr));
+        common_state_data d = pool.get(1000);
+        t.assert_true("then the pageable one", !d.is_pinned() && pool.n_free() == 0);
+        common_state_data e = pool.get(1000);
+        t.assert_true("no new pinned buffer over the budget", !e.is_pinned() && pool.n_pinned() == 3);
+
+        pool.put(std::move(a));
+        pool.put(common_state_data(999));
+        t.assert_equal("other size is not kept", (size_t) 1, pool.n_free());
+
+        pool.clear();
+        t.assert_equal("clear frees the free pinned buffers, the two in use stay", (size_t) 2, pool.n_pinned());
+
+        pool.put(std::move(b));
+        t.assert_equal("a buffer in use comes back after clear", (size_t) 1, pool.n_free());
+    });
+
+    t.test("prefill with pinned buffers", [](testing & t) {
+        common_state_pool pool(8, ggml_backend_cpu_buffer_type(), 2*1000);
+
+        pool.prefill(1000, 5);
+        t.assert_equal("five free buffers", (size_t) 5, pool.n_free());
+        t.assert_equal("two of them pinned", (size_t) 2, pool.n_pinned());
+    });
+
+    t.test("state data in pinned memory", [](testing & t) {
+        common_state_data a(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 64));
+        t.assert_true("pinned", a.is_pinned() && a.size() == 64);
+        for (int i = 0; i < 64; i++) {
+            a.data()[i] = (uint8_t) i;
+        }
+
+        common_state_data b = a;
+        t.assert_true("a copy is pageable with the same bytes", !b.is_pinned() && b.size() == 64 && memcmp(a.data(), b.data(), 64) == 0);
+
+        a.resize(32);
+        t.assert_true("smaller in place", a.is_pinned() && a.size() == 32);
+        a.resize(64);
+        t.assert_true("back to the buffer size in place", a.is_pinned() && a.size() == 64 && a.data()[63] == 63);
+        a.resize(100);
+        t.assert_true("larger moves to pageable memory with the bytes", !a.is_pinned() && a.size() == 100 && a.data()[63] == 63);
+
+        a.clear();
+        t.assert_true("clear", a.empty());
+    });
+
+    t.test("hash", [](testing & t) {
+        std::vector<uint8_t> v(1000);
+        for (size_t i = 0; i < v.size(); i++) {
+            v[i] = (uint8_t) (i*7);
+        }
+        common_state_hasher h(v.size());
+        h.add(v.data(), 512);
+        h.add(v.data() + 512, 488);
+        t.assert_true("in parts the same as in one", h.get() == common_state_hash(v.data(), v.size()));
+        v[999] ^= 1;
+        t.assert_true("another byte, another hash", h.get() != common_state_hash(v.data(), v.size()));
+    });
+}
+
+// host.pcache_pool
+static void test_server_block_pool(testing & t) {
+    const size_t bs = server_block_pool::block_size;
+
+    t.test("state memory in blocks", [&](testing & t) {
+        auto pool = std::make_shared<server_block_pool>();
+
+        server_state_mem a;
+        t.assert_true("alloc", a.alloc(2*bs + 1, pool));
+        t.assert_equal("size", 2*bs + 1, a.size());
+        t.assert_equal("three new blocks", (size_t) 3, pool->n_new);
+
+        server_state_mem b = std::move(a);
+        t.assert_true("moved", a.empty() && b.size() == 2*bs + 1);
+
+        b = server_state_mem();
+        t.assert_equal("the blocks go back", 3*bs, pool->size_free());
+
+        server_state_mem c;
+        t.assert_true("alloc again", c.alloc(bs, pool));
+        t.assert_equal("one block reused", (size_t) 1, pool->n_reused);
+        t.assert_equal("no new block", (size_t) 3, pool->n_new);
+
+        pool->trim(bs);
+        t.assert_equal("trim", bs, pool->size_free());
+
+        server_state_mem d;
+        t.assert_true("without a pool", d.alloc(100, nullptr) && d.size() == 100);
+    });
+
+    t.test("the free blocks and the states stay within the limit", [&](testing & t) {
+        auto pool = std::make_shared<server_block_pool>();
+        const int32_t limit_mib = (int32_t) (4*bs/(1024*1024));
+        server_prompt_cache cache(limit_mib, 0, pool);
+
+        auto prompt = [](llama_token first, size_t n) {
+            llama_tokens toks(n);
+            for (size_t i = 0; i < n; i++) {
+                toks[i] = first + (llama_token) i;
+            }
+            server_prompt res;
+            res.tokens = server_tokens(toks, false);
+            return res;
+        };
+
+        t.assert_true("state A of 2.5 blocks", cache.alloc(prompt(100, 10), 2*bs + bs/2, 0) != nullptr);
+        t.assert_true("state B of 1 block", cache.alloc(prompt(200, 10), bs, 0) != nullptr);
+        t.assert_equal("four new blocks", (size_t) 4, pool->n_new);
+
+        cache.states.pop_front();
+        cache.update();
+        t.assert_equal("the blocks of A are free, within the limit", 3*bs, pool->size_free());
+
+        t.assert_true("state C of 2 blocks", cache.alloc(prompt(300, 10), 2*bs, 0) != nullptr);
+        t.assert_equal("C takes free blocks", (size_t) 2, pool->n_reused);
+        t.assert_equal("no new block", (size_t) 4, pool->n_new);
+        t.assert_equal("one free block left", bs, pool->size_free());
+
+        // a state that needs the room of B and C: they go, their blocks are reused, the rest is freed down to the limit
+        t.assert_true("state D of 4 blocks", cache.alloc(prompt(400, 10), 4*bs, 0) != nullptr);
+        t.assert_equal("one state", (size_t) 1, cache.states.size());
+        t.assert_equal("no new block for D", (size_t) 4, pool->n_new);
+        t.assert_equal("no free block over the limit", (size_t) 0, pool->size_free());
+    });
+
+    t.test("the limit counts whole blocks of the states", [&](testing & t) {
+        auto pool = std::make_shared<server_block_pool>();
+        const int32_t limit_mib = (int32_t) (4*bs/(1024*1024));
+        server_prompt_cache cache(limit_mib, 0, pool);
+
+        auto prompt = [](llama_token first, size_t n) {
+            llama_tokens toks(n);
+            for (size_t i = 0; i < n; i++) {
+                toks[i] = first + (llama_token) i;
+            }
+            server_prompt res;
+            res.tokens = server_tokens(toks, false);
+            return res;
+        };
+
+        t.assert_true("state X of half a block", cache.alloc(prompt(100, 10), bs/2, 0) != nullptr);
+        t.assert_true("state Y of half a block", cache.alloc(prompt(200, 10), bs/2, 0) != nullptr);
+        t.assert_true("state W of 3 blocks", cache.alloc(prompt(300, 10), 3*bs, 0) != nullptr);
+        t.assert_equal("three states", (size_t) 3, cache.states.size());
+
+        cache.states.pop_back();
+        cache.update();
+        t.assert_equal("X and Y hold 2 blocks, 2 free ones stay", 2*bs, pool->size_free());
+    });
 }
 
 static void test_lora_helpers(testing & t) {
@@ -1196,6 +1404,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("common_state_pool", test_common_state_pool);
+    t.test("server_block_pool", test_server_block_pool);
     t.test("server_pipe",   test_server_pipe);
     t.test("decision_escape", test_decision_escape);
     t.test("rerank_template", test_rerank_template);

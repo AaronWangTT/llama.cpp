@@ -3848,6 +3848,14 @@ int32_t llama_model_n_swa(const llama_model * model) {
 }
 
 
+ggml_backend_buffer_type_t llama_model_host_buft(const struct llama_model * model) {
+    if (model->devices.empty()) {
+        return nullptr;
+    }
+
+    return ggml_backend_dev_host_buffer_type(model->devices[0].dev);
+}
+
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;
 }

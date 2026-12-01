@@ -935,6 +935,11 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// The tensor data goes between the device and the host memory of the state through a pinned staging buffer of the context (32 MiB, allocated at the
+// first use), so the device never maps that host memory. With ROCm, a copy of more than 64 KiB to or from pageable memory maps its pages for the
+// device until they are unmapped, and a move of such a page by the kernel stops the queues of the process. No effect without a host buffer type.
+#define LLAMA_STATE_SEQ_FLAGS_STAGED 4
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
@@ -955,6 +960,27 @@ extern "C" {
                           size_t   size,
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
+
+    // The same with the state in blocks: block i holds the bytes [i*block_size, (i+1)*block_size) of the state, the last block may be shorter.
+    // Not with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE.
+    LLAMA_API size_t llama_state_seq_get_data_blocks(
+            struct llama_context * ctx,
+                 uint8_t * const * blocks,
+                          size_t   block_size,
+                          size_t   size,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API size_t llama_state_seq_set_data_blocks(
+            struct llama_context * ctx,
+           const uint8_t * const * blocks,
+                          size_t   block_size,
+                          size_t   size,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags);
+
+    // the host buffer type of the first device of the model (pinned host memory), NULL if there is none
+    LLAMA_API ggml_backend_buffer_type_t llama_model_host_buft(const struct llama_model * model);
 
     //
     // Decoding

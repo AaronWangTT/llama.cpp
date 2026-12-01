@@ -3,6 +3,9 @@
 #include "common.h"
 #include "llama.h"
 #include "log.h"
+#include "ggml-kperf.h"
+
+#include <cinttypes>
 
 #include <algorithm>
 
@@ -55,6 +58,136 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     res.ckpt     = *it;
 
     return res;
+}
+
+//
+// server_block_pool, server_state_mem
+//
+
+bool server_block_pool::get(size_t n, std::vector<block> & out) {
+    std::vector<block> res;
+    res.reserve(n);
+
+    while (res.size() < n && !free.empty()) {
+        res.push_back(std::move(free.back()));
+        free.pop_back();
+        n_reused++;
+    }
+
+    try {
+        while (res.size() < n) {
+            // not initialized: the state is written over it
+            res.push_back(block(new uint8_t[block_size]));
+            n_new++;
+        }
+    } catch (const std::bad_alloc &) {
+        put(std::move(res));
+        return false;
+    }
+
+    out = std::move(res);
+
+    return true;
+}
+
+void server_block_pool::put(std::vector<block> && blocks) {
+    for (auto & b : blocks) {
+        if (b) {
+            free.push_back(std::move(b));
+        }
+    }
+    blocks.clear();
+}
+
+void server_block_pool::trim(size_t max_size) {
+    while (!free.empty() && size_free() > max_size) {
+        free.pop_back();
+    }
+}
+
+server_state_mem & server_state_mem::operator=(server_state_mem && other) noexcept {
+    if (this != &other) {
+        release();
+
+        n      = other.n;
+        data   = std::move(other.data);
+        blocks = std::move(other.blocks);
+        ptrs   = std::move(other.ptrs);
+        pool   = std::move(other.pool);
+
+        other.n = 0;
+        other.blocks.clear();
+        other.ptrs.clear();
+    }
+
+    return *this;
+}
+
+void server_state_mem::release() {
+    if (pool) {
+        pool->put(std::move(blocks));
+    }
+
+    n = 0;
+    data = common_state_data();
+    blocks.clear();
+    ptrs.clear();
+    pool.reset();
+}
+
+bool server_state_mem::alloc(size_t size, server_block_pool_ptr pool_new) {
+    release();
+
+    try {
+        if (pool_new) {
+            const size_t bs = server_block_pool::block_size;
+            if (!pool_new->get((size + bs - 1)/bs, blocks)) {
+                return false;
+            }
+            for (const auto & b : blocks) {
+                ptrs.push_back(b.get());
+            }
+            pool = std::move(pool_new);
+        } else {
+            data.resize(size);
+        }
+    } catch (const std::bad_alloc &) {
+        release();
+        return false;
+    }
+
+    n = size;
+
+    return true;
+}
+
+size_t server_state_mem::save(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (pool) {
+        return llama_state_seq_get_data_blocks(ctx, ptrs.data(), server_block_pool::block_size, n, seq_id, flags);
+    }
+
+    return llama_state_seq_get_data_ext(ctx, data.data(), n, seq_id, flags);
+}
+
+size_t server_state_mem::load(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (pool) {
+        return llama_state_seq_set_data_blocks(ctx, ptrs.data(), server_block_pool::block_size, n, seq_id, flags);
+    }
+
+    return llama_state_seq_set_data_ext(ctx, data.data(), n, seq_id, flags);
+}
+
+uint64_t server_state_mem::hash() const {
+    if (!pool) {
+        return common_state_hash(data.data(), n);
+    }
+
+    common_state_hasher hasher(n);
+    for (size_t off = 0; off < n; off += server_block_pool::block_size) {
+        hasher.add(ptrs[off/server_block_pool::block_size], std::min(server_block_pool::block_size, n - off));
+    }
+
+    return hasher.get();
 }
 
 //
@@ -164,15 +297,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    common_state_data state_data_tgt;
-    common_state_data state_data_dft;
+    server_state_mem state_data_tgt;
+    server_state_mem state_data_dft;
 
     // check if we can allocate enough memory for the new state
-    try {
-        state_data_tgt.resize(state_size_tgt);
-        state_data_dft.resize(state_size_dft);
-    } catch (const std::bad_alloc & e) {
-        SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
+    if (!state_data_tgt.alloc(state_size_tgt, block_pool) || !state_data_dft.alloc(state_size_dft, block_pool)) {
+        SRV_ERR("%s", "failed to allocate memory for prompt cache state\n");
 
         limit_size = std::max<size_t>(1, 0.4*size());
 
@@ -194,6 +324,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     states.back().seq = seq_next++;
 
+    trim_pool();
+
     return &states.back();
 }
 
@@ -209,8 +341,8 @@ server_prompt_cache_state * server_prompt_cache::save(const server_prompt & prom
         return nullptr;
     }
 
-    const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
-    const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    const size_t n_tgt =           cur->data.main.save(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE | io_flags);
+    const size_t n_dft = ctx_dft ? cur->data.drft.save(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE | io_flags) : 0;
     if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
         SRV_ERR("slot %d: failed to save complete prompt state\n", id_slot);
         states.pop_back();
@@ -219,6 +351,11 @@ server_prompt_cache_state * server_prompt_cache::save(const server_prompt & prom
 
     common_speculative_get_state(spec, id_slot, cur->data.spec);
 
+    if (ggml_kperf_trace(GGML_KPERF_HOST_STATE_BOUNCE) || ggml_kperf_trace(GGML_KPERF_HOST_PCACHE_POOL)) {
+        SRV_INF("HOST_PCACHE_HASH save n_tokens %d size %zu hash %016" PRIx64 " drft %zu %016" PRIx64 "\n", prompt.n_tokens(),
+                cur->data.main.size(), cur->data.main.hash(), cur->data.drft.size(), cur->data.drft.hash());
+    }
+
     cur->pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot);
 
     if (!evict) {
@@ -226,6 +363,18 @@ server_prompt_cache_state * server_prompt_cache::save(const server_prompt & prom
     }
 
     return cur;
+}
+
+void server_prompt_cache::trim_pool() {
+    if (block_pool && limit_size > 0) {
+        // the last block of a state is not full
+        size_t used = size();
+        for (const auto & state : states) {
+            used += state.data.main.size_alloc() - state.data.main.size();
+            used += state.data.drft.size_alloc() - state.data.drft.size();
+        }
+        block_pool->trim(used < limit_size ? limit_size - used : 0);
+    }
 }
 
 std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
@@ -319,7 +468,7 @@ bool server_prompt_cache::load_state(server_prompt_cache_state & state, bool kee
         const auto & data = state.data.main;
 
         const size_t size = data.size();
-        const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+        const size_t n = data.load(ctx_tgt, id_slot, io_flags);
         if (n != size) {
             SRV_ERR("failed to restore state with size %zu\n", size);
 
@@ -334,7 +483,7 @@ bool server_prompt_cache::load_state(server_prompt_cache_state & state, bool kee
             GGML_ASSERT(ctx_dft);
 
             const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
+            const size_t n = data.load(ctx_dft, id_slot, io_flags);
             if (n != size) {
                 SRV_WRN("failed to restore state with size %zu\n", size);
 
@@ -346,6 +495,11 @@ bool server_prompt_cache::load_state(server_prompt_cache_state & state, bool kee
     // a state without the speculative state (or with another size) clears it, the slot does not keep the one of another prompt
     common_speculative_reset(spec, id_slot);
     common_speculative_set_state(spec, id_slot, state.data.spec);
+
+    if (ggml_kperf_trace(GGML_KPERF_HOST_STATE_BOUNCE) || ggml_kperf_trace(GGML_KPERF_HOST_PCACHE_POOL)) {
+        SRV_INF("HOST_PCACHE_HASH load n_tokens %d size %zu hash %016" PRIx64 " drft %zu %016" PRIx64 "\n", state.prompt.n_tokens(),
+                state.data.main.size(), state.data.main.hash(), state.data.drft.size(), state.data.drft.hash());
+    }
 
     SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
 
@@ -382,8 +536,14 @@ void server_prompt_cache::update() {
         }
     }
 
+    trim_pool();
+
     SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
             states.size(), size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
+    if (block_pool) {
+        SRV_TRC(" - free blocks: %.3f MiB, blocks reused %zu, new %zu\n",
+                block_pool->size_free() / (1024.0 * 1024.0), block_pool->n_reused, block_pool->n_new);
+    }
 
     for (const auto & state : states) {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",

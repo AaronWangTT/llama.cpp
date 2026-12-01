@@ -63,9 +63,76 @@ struct server_prompt {
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
 };
 
+// host.pcache_pool: the memory of the prompt cache in blocks; the blocks of a state that leaves the cache wait for the next state
+struct server_block_pool {
+    static constexpr size_t block_size = 8u*1024*1024;
+
+    using block = std::unique_ptr<uint8_t[]>;
+
+    // n blocks, free ones first; false when the memory for a new one cannot be allocated (out keeps what it had)
+    bool get(size_t n, std::vector<block> & out);
+
+    void put(std::vector<block> && blocks);
+
+    // free blocks until the free ones take at most max_size bytes
+    void trim(size_t max_size);
+
+    void clear() { free.clear(); }
+
+    size_t size_free() const { return free.size()*block_size; }
+
+    // blocks taken from the free ones and new ones, for the trace
+    size_t n_reused = 0;
+    size_t n_new    = 0;
+
+private:
+    std::vector<block> free;
+};
+
+using server_block_pool_ptr = std::shared_ptr<server_block_pool>;
+
+// the memory of one state in the prompt cache: one buffer, or blocks of a block pool
+struct server_state_mem {
+    server_state_mem() = default;
+    ~server_state_mem() { release(); }
+
+    server_state_mem(server_state_mem && other) noexcept { *this = std::move(other); }
+    server_state_mem & operator=(server_state_mem && other) noexcept;
+
+    server_state_mem(const server_state_mem &) = delete;
+    server_state_mem & operator=(const server_state_mem &) = delete;
+
+    // memory for n bytes, from the pool if it is not nullptr; false when it cannot be allocated
+    bool alloc(size_t n, server_block_pool_ptr pool);
+
+    size_t size() const { return n; }
+    bool  empty() const { return n == 0; }
+
+    // the memory it holds: whole blocks with a pool
+    size_t size_alloc() const { return pool ? blocks.size()*server_block_pool::block_size : n; }
+
+    // llama_state_seq_get_data_ext / set_data_ext or the block variants, the result is theirs
+    size_t save(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags);
+    size_t load(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) const;
+
+    // a hash of the bytes, the same for the same bytes in one buffer or in blocks (for the trace)
+    uint64_t hash() const;
+
+private:
+    void release();
+
+    size_t n = 0;
+
+    common_state_data data; // without a pool
+
+    std::vector<server_block_pool::block> blocks;
+    std::vector<uint8_t *> ptrs;
+    server_block_pool_ptr pool;
+};
+
 struct server_prompt_data {
-    common_state_data main;
-    common_state_data drft;
+    server_state_mem main;
+    server_state_mem drft;
 
     // state of the speculative decoding of the sequence (common_speculative_get_state)
     std::vector<uint8_t> spec;
@@ -97,10 +164,18 @@ struct server_prompt_cache_state {
 };
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    // block_pool: the memory of the states (host.pcache_pool), nullptr: one buffer per state
+    // io_flags: added to the flags of the state copies (LLAMA_STATE_SEQ_FLAGS_STAGED for host.state_bounce)
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, server_block_pool_ptr block_pool = nullptr, llama_state_seq_flags io_flags = 0) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        this->block_pool   = std::move(block_pool);
+        this->io_flags     = io_flags;
     }
+
+    server_block_pool_ptr block_pool;
+
+    llama_state_seq_flags io_flags = 0;
 
     std::list<server_prompt_cache_state> states;
 
@@ -146,6 +221,9 @@ struct server_prompt_cache {
     bool load_state(server_prompt_cache_state & state, bool keep, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot);
 
     void update();
+
+    // the free blocks of the pool and the memory of the states (whole blocks) together stay within limit_size
+    void trim_pool();
 };
 
 // what the scheduler needs to know about a slot

@@ -3584,12 +3584,118 @@ private:
     size_t size_written = 0;
 };
 
+// the host memory of a state: one range, or blocks of block_size bytes (block i holds the bytes [i*block_size, (i+1)*block_size) of the state)
+struct llama_io_host_mem {
+    uint8_t * const * blocks;
+    size_t block_size;
+
+    uint8_t * at(size_t offset) const {
+        return blocks[offset / block_size] + offset % block_size;
+    }
+
+    // calls f(offset, ptr, n) for the parts of [offset, offset + size) in each block
+    template <typename F>
+    void parts(size_t offset, size_t size, F && f) const {
+        while (size > 0) {
+            const size_t n = std::min(size, block_size - offset % block_size);
+            f(offset, at(offset), n);
+            offset += n;
+            size   -= n;
+        }
+    }
+};
+
+// the deferred tensor copies of a host state: one per tensor range and block of the host memory
+struct llama_io_host_copies {
+    std::vector<ggml_tensor *> tensors;
+    std::vector<size_t> offsets;
+    std::vector<size_t> sizes;
+    std::vector<size_t> blks;     // block of the host memory
+    std::vector<size_t> blk_offs; // offset in that block
+
+    void add(const llama_io_host_mem & mem, ggml_tensor * tensor, size_t tensor_offset, size_t data_offset, size_t size) {
+        mem.parts(data_offset, size, [&](size_t offset, uint8_t * /* ptr */, size_t n) {
+            tensors.push_back(tensor);
+            offsets.push_back(tensor_offset + (offset - data_offset));
+            sizes.push_back(n);
+            blks.push_back(offset / mem.block_size);
+            blk_offs.push_back(offset % mem.block_size);
+        });
+    }
+
+    // copies from or to tensors in device memory through the staging buffer (staging != nullptr), the others directly with one call per block
+    void run(const llama_io_host_mem & mem, bool to_host, uint8_t * staging, size_t staging_size) {
+        std::vector<size_t> idx_dev;
+        std::vector<size_t> idx_dir;
+        for (size_t i = 0; i < tensors.size(); i++) {
+            const ggml_backend_buffer_t buf = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
+            if (staging != nullptr && buf != nullptr && !ggml_backend_buffer_is_host(buf)) {
+                idx_dev.push_back(i);
+            } else {
+                idx_dir.push_back(i);
+            }
+        }
+
+        std::vector<ggml_tensor *> t;
+        std::vector<size_t> o, n, d;
+
+        for (size_t i0 = 0; i0 < idx_dir.size(); ) {
+            const size_t blk = blks[idx_dir[i0]];
+            t.clear(); o.clear(); n.clear(); d.clear();
+            size_t i1 = i0;
+            for (; i1 < idx_dir.size() && blks[idx_dir[i1]] == blk; i1++) {
+                const size_t i = idx_dir[i1];
+                t.push_back(tensors[i]);
+                o.push_back(offsets[i]);
+                n.push_back(sizes[i]);
+                d.push_back(blk_offs[i]);
+            }
+            if (to_host) {
+                std::vector<const ggml_tensor *> tc(t.begin(), t.end());
+                ggml_backend_tensor_get_n(tc.data(), mem.blocks[blk], o.data(), n.data(), d.data(), t.size());
+            } else {
+                ggml_backend_tensor_set_n(t.data(), mem.blocks[blk], o.data(), n.data(), d.data(), t.size());
+            }
+            i0 = i1;
+        }
+
+        if (!idx_dev.empty()) {
+            t.clear(); o.clear(); n.clear();
+            std::vector<uint8_t *> p;
+            for (const size_t i : idx_dev) {
+                t.push_back(tensors[i]);
+                o.push_back(offsets[i]);
+                n.push_back(sizes[i]);
+                p.push_back(mem.blocks[blks[i]] + blk_offs[i]);
+            }
+            if (to_host) {
+                std::vector<const ggml_tensor *> tc(t.begin(), t.end());
+                std::vector<void *> pv(p.begin(), p.end());
+                ggml_backend_tensor_get_n_staged(tc.data(), pv.data(), o.data(), n.data(), t.size(), staging, staging_size);
+            } else {
+                std::vector<const void *> pv(p.begin(), p.end());
+                ggml_backend_tensor_set_n_staged(t.data(), pv.data(), o.data(), n.data(), t.size(), staging, staging_size);
+            }
+        }
+    }
+};
+
 class llama_io_write_host : public llama_io_write_i {
 public:
     llama_io_write_host(
             uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 
+    // the state in blocks and/or through a staging buffer (nullptr: direct copies)
+    llama_io_write_host(
+            uint8_t * const * blocks, size_t block_size, size_t len, uint8_t * staging, size_t staging_size) :
+        base_ptr(nullptr), buf_size(len), mem{blocks, block_size}, staging(staging), staging_size(staging_size) {}
+
     ~llama_io_write_host() {
+        if (mem.blocks != nullptr) {
+            copies.run(mem, true, staging, staging_size);
+            return;
+        }
+
         if (winfos.empty()) {
             return;
         }
@@ -3618,8 +3724,14 @@ public:
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
-        memcpy(ptr, src, size);
-        ptr += size;
+        if (mem.blocks != nullptr) {
+            mem.parts(size_written, size, [&](size_t offset, uint8_t * p, size_t n) {
+                memcpy(p, (const uint8_t *) src + (offset - size_written), n);
+            });
+        } else {
+            memcpy(ptr, src, size);
+            ptr += size;
+        }
         size_written += size;
         buf_size -= size;
     }
@@ -3630,9 +3742,13 @@ public:
         }
 
         // save the write for later during destruction
-        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        if (mem.blocks != nullptr) {
+            copies.add(mem, tensor, offset, size_written, size);
+        } else {
+            winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+            ptr += size;
+        }
 
-        ptr += size;
         size_written += size;
         buf_size -= size;
     }
@@ -3642,7 +3758,7 @@ public:
     }
 
 private:
-    uint8_t * ptr;
+    uint8_t * ptr = nullptr;
     uint8_t * base_ptr;
     size_t buf_size = 0;
     size_t size_written = 0;
@@ -3654,13 +3770,28 @@ private:
         size_t offset;
     };
     std::vector<write_info> winfos;
+
+    // blocks or staging
+    llama_io_host_mem mem = {nullptr, 0};
+    uint8_t * staging = nullptr;
+    size_t staging_size = 0;
+    llama_io_host_copies copies;
 };
 
 class llama_io_read_host : public llama_io_read_i {
 public:
     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 
+    // the state in blocks and/or through a staging buffer (nullptr: direct copies)
+    llama_io_read_host(const uint8_t * const * blocks, size_t block_size, size_t len, uint8_t * staging, size_t staging_size) :
+        base_ptr(nullptr), buf_size(len), mem{const_cast<uint8_t * const *>(blocks), block_size}, staging(staging), staging_size(staging_size) {}
+
     ~llama_io_read_host() {
+        if (mem.blocks != nullptr) {
+            copies.run(mem, false, staging, staging_size);
+            return;
+        }
+
         if (rinfos.empty()) {
             return;
         }
@@ -3688,8 +3819,14 @@ public:
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
-        memcpy(dst, ptr, size);
-        ptr += size;
+        if (mem.blocks != nullptr) {
+            mem.parts(size_read, size, [&](size_t offset, const uint8_t * p, size_t n) {
+                memcpy((uint8_t *) dst + (offset - size_read), p, n);
+            });
+        } else {
+            memcpy(dst, ptr, size);
+            ptr += size;
+        }
         size_read += size;
         buf_size -= size;
     }
@@ -3700,15 +3837,20 @@ public:
         }
 
         // save for later during destruction
-        rinfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        if (mem.blocks != nullptr) {
+            copies.add(mem, tensor, offset, size_read, size);
+        } else {
+            rinfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+            ptr += size;
+        }
 
-        ptr += size;
         size_read += size;
         buf_size -= size;
     }
 
     void discard() override {
         rinfos.clear();
+        copies = {};
     }
 
     size_t n_bytes() override {
@@ -3716,7 +3858,7 @@ public:
     }
 
 private:
-    const uint8_t * ptr;
+    const uint8_t * ptr = nullptr;
     const uint8_t * base_ptr;
     size_t buf_size = 0;
     size_t size_read = 0;
@@ -3728,7 +3870,19 @@ private:
         size_t offset;
     };
     std::vector<read_info> rinfos;
+
+    // blocks or staging
+    llama_io_host_mem mem = {nullptr, 0};
+    uint8_t * staging = nullptr;
+    size_t staging_size = 0;
+    llama_io_host_copies copies;
 };
+
+// is the tensor in device memory: a copy to or from pageable host memory maps that memory for the device
+static bool llama_io_tensor_on_device(const ggml_tensor * tensor) {
+    const ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    return buf != nullptr && !ggml_backend_buffer_is_host(buf);
+}
 
 class llama_io_write_file : public llama_io_write_i {
 public:
@@ -3757,7 +3911,8 @@ private:
 
 class llama_io_read_file : public llama_io_read_i {
 public:
-    llama_io_read_file(llama_file * f) : file(f) {}
+    // staging: pinned host memory for the tensors in device memory (host.slot_io_pool), nullptr: a temporary buffer
+    llama_io_read_file(llama_file * f, uint8_t * staging = nullptr, size_t staging_size = 0) : file(f), staging(staging), staging_size(staging_size) {}
 
     void read(void * dst, size_t size) override {
         file->read_raw(dst, size);
@@ -3765,6 +3920,15 @@ public:
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (staging != nullptr && llama_io_tensor_on_device(tensor)) {
+            for (size_t done = 0; done < size; ) {
+                const size_t n = std::min(size - done, staging_size);
+                read(staging, n);
+                ggml_backend_tensor_set(tensor, staging, offset + done, n);
+                done += n;
+            }
+            return;
+        }
         temp_buffer.resize(size);
         read(temp_buffer.data(), size);
         ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
@@ -3778,6 +3942,8 @@ private:
     llama_file * file;
     size_t size_read = 0;
     std::vector<uint8_t> temp_buffer;
+    uint8_t * staging;
+    size_t staging_size;
 };
 
 class llama_io_write_device : public llama_io_write_i {
@@ -4147,7 +4313,34 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
     }
 }
 
+uint8_t * llama_context::state_staging() {
+    if (!buf_state_staging && !state_staging_failed) {
+        ggml_backend_buffer_type_t buft = llama_model_host_buft(&model);
+        if (buft != nullptr) {
+            buf_state_staging.reset(ggml_backend_buft_alloc_buffer(buft, state_staging_size));
+            if (buf_state_staging && ggml_backend_buffer_get_type(buf_state_staging.get()) != buft) {
+                // the host buffer type fell back to CPU memory
+                buf_state_staging.reset();
+            }
+        }
+        if (!buf_state_staging) {
+            state_staging_failed = true;
+            LLAMA_LOG_DEBUG("%s: no pinned staging buffer, state copies are direct\n", __func__);
+            return nullptr;
+        }
+        LLAMA_LOG_INFO("%s: allocated '%s' staging buffer for state copies, %.1f MiB\n", __func__,
+                ggml_backend_buft_name(buft), state_staging_size / (1024.0 * 1024.0));
+    }
+
+    return buf_state_staging ? (uint8_t *) ggml_backend_buffer_get_base(buf_state_staging.get()) : nullptr;
+}
+
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_STAGED) && !(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        uint8_t * const blocks[1] = { dst };
+        return state_seq_get_data_blocks(seq_id, blocks, std::max<size_t>(size, 1), size, flags);
+    }
+
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
@@ -4171,7 +4364,66 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     }
 }
 
+size_t llama_context::state_seq_get_data_blocks(llama_seq_id seq_id, uint8_t * const * blocks, size_t block_size, size_t size, llama_state_seq_flags flags) {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) || block_size == 0) {
+        LLAMA_LOG_ERROR("%s: a state in blocks needs host memory and a block size\n", __func__);
+        return 0;
+    }
+
+    uint8_t * staging = (flags & LLAMA_STATE_SEQ_FLAGS_STAGED) ? state_staging() : nullptr;
+
+    llama_io_write_host io(blocks, block_size, size, staging, state_staging_size);
+
+    try {
+        if (!rs_replay_resolve(seq_id, false)) {
+            LLAMA_LOG_ERROR("%s: error saving state: the replay of kept tokens failed\n", __func__);
+            return 0;
+        }
+
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+
+        return state_seq_write_data(io, seq_id, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_set_data_blocks(llama_seq_id seq_id, const uint8_t * const * blocks, size_t block_size, size_t size, llama_state_seq_flags flags) {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) || block_size == 0) {
+        LLAMA_LOG_ERROR("%s: a state in blocks needs host memory and a block size\n", __func__);
+        return 0;
+    }
+
+    uint8_t * staging = (flags & LLAMA_STATE_SEQ_FLAGS_STAGED) ? state_staging() : nullptr;
+
+    llama_io_read_host io(blocks, block_size, size, staging, state_staging_size);
+
+    try {
+        uint32_t magic_read;
+        io.read(&magic_read, sizeof(magic_read));
+        if (io_magic != magic_read) {
+            throw std::runtime_error("wrong sequence state magic");
+        }
+
+        llama_seq_id seq_id_read;
+        io.read(&seq_id_read, sizeof(seq_id_read));
+
+        return state_seq_read_data(io, seq_id, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
+        io.discard();
+        return 0;
+    }
+}
+
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_STAGED) && !(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        const uint8_t * const blocks[1] = { src };
+        return state_seq_set_data_blocks(seq_id, blocks, std::max<size_t>(size, 1), size, flags);
+    }
+
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
 
     try {
@@ -4317,7 +4569,8 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
     // restore the context state
     {
         const size_t state_size = file.size() - file.tell();
-        llama_io_read_file io(&file);
+        uint8_t * staging = ggml_kperf_on(GGML_KPERF_HOST_SLOT_IO_POOL) ? state_staging() : nullptr;
+        llama_io_read_file io(&file, staging, state_staging_size);
         const size_t nread = state_seq_read_data(io, seq_id, 0);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
@@ -4346,6 +4599,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
     // save the context state using stream saving
+    // (host.slot_io_pool reads slot files through the staging buffer; a save through it was slower: 0.5 GB in 383 ms instead of 264 ms)
     llama_io_write_file io(&file);
     state_seq_write_data(io, seq_id, 0);
 
@@ -5352,6 +5606,18 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+size_t llama_state_seq_get_data_blocks(llama_context * ctx, uint8_t * const * blocks, size_t block_size, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_data_blocks(seq_id, blocks, block_size, size, flags);
+}
+
+size_t llama_state_seq_set_data_blocks(llama_context * ctx, const uint8_t * const * blocks, size_t block_size, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ctx->synchronize();
+
+    return ctx->state_seq_set_data_blocks(seq_id, blocks, block_size, size, flags);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

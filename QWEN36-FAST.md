@@ -7,7 +7,7 @@ Fast paths for the AMD Radeon 780M (gfx1103) on top of upstream llama.cpp v1.1.0
 ### What this branch is
 
 Upstream llama.cpp **v1.1.0** plus 25 commits (listed in section 6):
-- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (80 entries, 4 of them `host` entries for CPU code that acts in any build).
+- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (95 entries, 11 of them `host` entries for CPU code that acts in any build).
 - **Changes for gfx1103 in general:** MMVQ parameters, WMMA flash attention over K/V row lists and other fixes, which help any model on this GPU (section 4).
 - **Speculative decoding and server:** a vocabulary shortlist for the MTP draft head, and server options for long shared prompts on recurrent models.
 
@@ -265,7 +265,7 @@ Many changes are not specific to Qwen. They help any model on the 780M:
 | K-quant MMQ column order (`hip.mmq_kquant_order`) | Q4_K/Q5_K/Q6_K products of 289-384 or 480-512 columns | -1.8 to -2.9% (289-384 columns) and -1.4 to -2.4% (480-512) on the shapes of Qwen3.5-4B |
 | MoE tile width (`hip.moe_ncols32`) | MUL_MAT_ID on MMQ | tile width chosen for 32 columns per expert |
 | `GGML_HIP_NO_VOPD` | every GFX11.0/11.5 HIP build with a compiler that lacks the fix for LLVM #220348, such as ROCm 10.1 | VOPD dual-issue pairs can read a stale operand. On the 780M a probe reproduced the stale read in both the SRC0 and VSRC1 slots after a 16-bit half-register write. With the option the gfx1103 device code has no `v_dual_` instructions (229,478 without it). Cost: prefill 1-2% slower; decode and the MTP step within 0.3%. |
-| Host entries (`host.*`) | any backend, any architecture | Row list and KQ mask of a 1-token ubatch at 104791 cells: 207.4 -> 62.3 us. Top-k sampling from one pass: 177.5 -> 23.6 us per call (248320 logits, k 20). Context checkpoint save into a reused buffer: 18.7 -> 3.1 ms (Qwen3.6-35B-A3B), 14.2 -> 3.1 ms (Qwen3.5-4B). |
+| Host entries (`host.*`) | any backend, any architecture | Row list and KQ mask of a 1-token ubatch at 104791 cells: 207.4 -> 62.3 us. Top-k sampling from one pass: 177.5 -> 23.6 us per call (248320 logits, k 20). Context checkpoint save into a reused buffer: 18.7 -> 3.1 ms (Qwen3.6-35B-A3B), 14.2 -> 3.1 ms (Qwen3.5-4B). Prompt-cache save through a pinned staging buffer into pooled blocks: 130 -> 47 ms at 32k, 338 -> 125 ms at 104.8k (Qwen3.6-35B-A3B). |
 | Recurrent memory fix | recurrent models with rollback snapshots and several sequences per batch | the snapshots of a recurrent cell move with the cell. Before, a sequence could lose its rollback and the server aborted. |
 
 The model-specific kernels (head size 256 attention with 4 or 8 query heads per KV head, the gated delta net kernels, the MoE ops) are written for gfx1103 and guarded by shapes. Other models with the same shapes would reach them.
@@ -394,6 +394,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 32. **ggml-cuda : qwen35moe.fa8q8, attention of 5 to 8 tokens reads the Q8_0 K/V rows.** The `pfvalu` kernel of batches with 5 to 8 tokens per sequence loads the int8 and the scale of each element it would load from the F16 copy and makes the same half in registers, so `launch_fattn` makes no F16 copy of K/V. Same bits (all other kernels instruction-identical). Attention per op at 104960 rows 6.93 -> 2.01 ms, at 33024 rows 2.21 -> 0.61 ms. Verification batch of 5 / 8 tokens at 102400: 130.0 -> 81.5 / 154.1 -> 105.9 ms. Test: `q35moe-hip-fa8q8`.
 33. **ggml-cuda, llama : qwen35moe.gdn8, the delta net block of a verification batch of 6 to 8 tokens takes the few-token ops and the replay form.** `prepn`, `gdnn`, `gdn_replay`, `postn` and `ban` up to 8 tokens; a new replay kernel loads the inputs in chunks of 4 tokens (170 VGPRs). Same bits. 8-token verification step 115.2 -> 103.6 ms at 32k, 156.0 -> 144.8 ms at 102400.
 34. **ggml-cuda, llama : qwen35moe.mv8, the shared-input Q8_0 products of 6 to 8 tokens in one launch.** `mvsharen` (Q8_1 copy once, one launch over all matrices) also for 6-8 columns, also two sequences of 4 tokens. Each row is the one-warp block of `mul_mat_vec_q` for that column count, the kernel the stock product runs on gfx1103. Same bits. 8-token verification step at 32k: -100 launches, -0.6 to -0.7 ms per step.
+35. **ggml, llama, common, server : host.ckpt_prefill, ckpt_pinned, state_bounce, pcache_pool, slot_io_pool, the device maps less pageable host memory.** With ROCm a copy of more than 64 KiB from or to pageable memory maps its pages for the device until they are unmapped, and the kernel stops the queues of the process each time it moves such a page. Prompt-cache states go through a pinned staging buffer into pooled 8 MiB blocks, checkpoint buffers come from a pinned pool (with `HSA_USERPTR_FOR_PAGED_MEM=0`) that is filled at load, slot files are read through the staging buffer. Same bytes. Main model with `HSA_USERPTR_FOR_PAGED_MEM=0 --no-host`: pins of pageable memory per test block 2290 -> 20, eviction time 3.0 -> 1.2 s per block; prompt-cache save 130 -> 47 ms at 32k and 338 -> 125 ms at 104.8k, load 40 -> 55 ms and 112 -> 157 ms. Classifier: pins 10032 -> 0, eviction time 2.4 -> 0.3-1.2 s per block.
 
 ## 7. Build and switches
 
@@ -418,7 +419,7 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfload`, `pfqk`, `pfbar` and `pfvalu`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 69`, and qwen35 shows `on 31` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 74`, and qwen35 shows `on 36` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests

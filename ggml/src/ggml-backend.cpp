@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#include <thread>
 #include <vector>
 
 #ifdef __APPLE__
@@ -749,6 +750,177 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_tensor_get(tensors[i], data_ptrs[i], offsets[i], sizes[i]);
+    }
+}
+
+// one round of staged copies: the parts that fit into one half of the staging buffer, each at an aligned offset of it
+struct ggml_backend_staged_round {
+    std::vector<size_t> idx;     // copy of each part
+    std::vector<size_t> offsets; // in the tensor
+    std::vector<size_t> sizes;
+    std::vector<size_t> staging_offsets;
+    std::vector<size_t> data_offsets; // in the host memory of the copy
+    size_t used = 0;
+};
+
+// the rounds of parts of the copies, each fills at most half_size bytes
+static std::vector<ggml_backend_staged_round> ggml_backend_tensor_staged_rounds(const size_t * sizes, const size_t * offsets, size_t n_tensors, size_t half_size) {
+    constexpr size_t align = 64;
+    GGML_ASSERT(half_size >= align);
+
+    std::vector<ggml_backend_staged_round> rounds(1);
+
+    for (size_t i = 0; i < n_tensors; i++) {
+        for (size_t done = 0; done < sizes[i]; ) {
+            if (rounds.back().used + align > half_size) {
+                rounds.emplace_back();
+            }
+            auto & round = rounds.back();
+
+            const size_t n = std::min(sizes[i] - done, half_size - round.used);
+
+            round.idx.push_back(i);
+            round.offsets.push_back(offsets[i] + done);
+            round.sizes.push_back(n);
+            round.staging_offsets.push_back(round.used);
+            round.data_offsets.push_back(done);
+
+            round.used = GGML_PAD(round.used + n, align);
+            done += n;
+        }
+    }
+
+    if (rounds.back().idx.empty()) {
+        rounds.pop_back();
+    }
+
+    return rounds;
+}
+
+// the two halves of the staging buffer take turns: the device copies of one round run while a thread copies the other half on the host
+static size_t ggml_backend_staged_half(size_t staging_size) {
+    return staging_size >= 2*4096 ? staging_size/2/64*64 : staging_size;
+}
+
+// the host copies of one round: up to 4 threads take equal byte ranges of the parts (one thread copies about 10 GB/s, and the pages of new
+// host memory fault in during the copy)
+// src != nullptr: host memory to staging, otherwise staging to dst
+static void ggml_backend_staged_copy(const ggml_backend_staged_round & round, char * staging_base, const void * const * src, void * const * dst) {
+    size_t total = 0;
+    for (const size_t n : round.sizes) {
+        total += n;
+    }
+
+    // bytes [lo, hi) of the parts in their order
+    auto copy_range = [&](size_t lo, size_t hi) {
+        size_t pos = 0;
+        for (size_t k = 0; k < round.idx.size() && pos < hi; k++) {
+            const size_t n = round.sizes[k];
+            const size_t a = std::max(lo, pos);
+            const size_t b = std::min(hi, pos + n);
+            if (a < b) {
+                char * st = staging_base + round.staging_offsets[k] + (a - pos);
+                const size_t off = round.data_offsets[k] + (a - pos);
+                if (src != nullptr) {
+                    memcpy(st, (const char *) src[round.idx[k]] + off, b - a);
+                } else {
+                    memcpy((char *) dst[round.idx[k]] + off, st, b - a);
+                }
+            }
+            pos += n;
+        }
+    };
+
+    const size_t nt = std::max<size_t>(1, std::min<size_t>(4, total / (1024*1024)));
+    std::vector<std::thread> workers;
+    for (size_t t = 1; t < nt; t++) {
+        workers.emplace_back(copy_range, total*t/nt, total*(t + 1)/nt);
+    }
+    copy_range(0, total/nt);
+    for (auto & w : workers) {
+        w.join();
+    }
+}
+
+void ggml_backend_tensor_set_n_staged(struct ggml_tensor * const * tensors, const void * const * data,
+        const size_t * offsets, const size_t * sizes, size_t n_tensors, void * staging, size_t staging_size) {
+    const size_t half = ggml_backend_staged_half(staging_size);
+    const auto rounds = ggml_backend_tensor_staged_rounds(sizes, offsets, n_tensors, half);
+
+    auto fill = [&](size_t r) {
+        char * base = (char *) staging + (half < staging_size ? (r % 2)*half : 0);
+        ggml_backend_staged_copy(rounds[r], base, data, nullptr);
+    };
+
+    std::vector<ggml_tensor *> round_tensors;
+    std::thread next;
+
+    if (!rounds.empty()) {
+        fill(0);
+    }
+
+    for (size_t r = 0; r < rounds.size(); r++) {
+        if (next.joinable()) {
+            next.join();
+        }
+        // the host copies of the next round go into the other half while the device reads this one
+        if (half < staging_size && r + 1 < rounds.size()) {
+            next = std::thread(fill, r + 1);
+        }
+
+        const auto & round = rounds[r];
+        char * base = (char *) staging + (half < staging_size ? (r % 2)*half : 0);
+        round_tensors.clear();
+        for (size_t k = 0; k < round.idx.size(); k++) {
+            round_tensors.push_back(tensors[round.idx[k]]);
+        }
+        ggml_backend_tensor_set_n(round_tensors.data(), base, round.offsets.data(), round.sizes.data(), round.staging_offsets.data(), round_tensors.size());
+
+        if (half == staging_size && r + 1 < rounds.size()) {
+            fill(r + 1);
+        }
+    }
+
+    if (next.joinable()) {
+        next.join();
+    }
+}
+
+void ggml_backend_tensor_get_n_staged(const struct ggml_tensor * const * tensors, void * const * data,
+        const size_t * offsets, const size_t * sizes, size_t n_tensors, void * staging, size_t staging_size) {
+    const size_t half = ggml_backend_staged_half(staging_size);
+    const auto rounds = ggml_backend_tensor_staged_rounds(sizes, offsets, n_tensors, half);
+
+    auto drain = [&](size_t r) {
+        char * base = (char *) staging + (half < staging_size ? (r % 2)*half : 0);
+        ggml_backend_staged_copy(rounds[r], base, nullptr, data);
+    };
+
+    std::vector<const ggml_tensor *> round_tensors;
+    std::thread prev;
+
+    for (size_t r = 0; r < rounds.size(); r++) {
+        const auto & round = rounds[r];
+        char * base = (char *) staging + (half < staging_size ? (r % 2)*half : 0);
+        round_tensors.clear();
+        for (size_t k = 0; k < round.idx.size(); k++) {
+            round_tensors.push_back(tensors[round.idx[k]]);
+        }
+        // the device writes this half while a thread copies the other half (round r - 1) out
+        ggml_backend_tensor_get_n(round_tensors.data(), base, round.offsets.data(), round.sizes.data(), round.staging_offsets.data(), round_tensors.size());
+
+        if (prev.joinable()) {
+            prev.join();
+        }
+        if (half < staging_size) {
+            prev = std::thread(drain, r);
+        } else {
+            drain(r);
+        }
+    }
+
+    if (prev.joinable()) {
+        prev.join();
     }
 }
 

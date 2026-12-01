@@ -3,6 +3,7 @@
 #pragma once
 
 #include "llama-cpp.h"
+#include "ggml-cpp.h"
 
 #include "ggml-opt.h"
 #include "ggml.h"
@@ -1046,6 +1047,10 @@ struct common_init_result {
 
     std::vector<llama_adapter_lora_ptr> & lora();
 
+    // the size of the partial state (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) of sequence 0 after the warmup decode, 0 without a warmup:
+    // for a recurrent or hybrid model without SWA the size of every context checkpoint of a sequence (host.ckpt_prefill)
+    size_t warmup_state_size_partial = 0;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
@@ -1351,12 +1356,48 @@ struct common_no_init_allocator : std::allocator<T> {
 };
 
 // sequence state data, filled by llama_state_seq_get_data_ext()
-using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
+// pageable memory whose new bytes are not initialized, or a buffer of pinned host memory that it owns (host.ckpt_pinned)
+struct common_state_data {
+    common_state_data() = default;
+    explicit common_state_data(size_t n) { resize(n); }
+
+    // takes the buffer, the size is the size of the buffer
+    explicit common_state_data(ggml_backend_buffer_t buf);
+
+    common_state_data(common_state_data &&) = default;
+    common_state_data & operator=(common_state_data &&) = default;
+
+    // a copy is pageable memory
+    common_state_data(const common_state_data & other);
+    common_state_data & operator=(const common_state_data & other);
+
+    uint8_t       * data();
+    const uint8_t * data() const;
+
+    size_t size() const { return buf ? n_buf : vec.size(); }
+    bool  empty() const { return size() == 0; }
+
+    bool is_pinned() const { return buf != nullptr; }
+
+    // pinned memory: up to the size of the buffer in place, a larger size moves the data to pageable memory
+    void resize(size_t n);
+    void clear() { resize(0); }
+
+private:
+    std::vector<uint8_t, common_no_init_allocator<uint8_t>> vec;
+
+    ggml_backend_buffer_ptr buf;
+    size_t n_buf = 0;
+};
 
 // free checkpoint buffers of one context: a new checkpoint takes one of them instead of new memory, whose first write faults in every page
-// all buffers have the size of the first get(), the state size of the context; the pool keeps at most n_max of them
+// all buffers have the size of the first get() or prefill(), the state size of the context
+// pageable buffers: the pool keeps at most n_max free ones
+// pinned buffers (buft != nullptr, host.ckpt_pinned): a new checkpoint gets one while their total size stays within size_pinned_max, the pool keeps
+// them all and frees them in clear(); the copies of the state to and from pinned memory do not map pages for the device
 struct common_state_pool {
-    explicit common_state_pool(size_t n_max) : n_max(n_max) {}
+    explicit common_state_pool(size_t n_max, ggml_backend_buffer_type_t buft = nullptr, size_t size_pinned_max = 0) :
+        n_max(n_max), buft(buft), size_pinned_max(size_pinned_max) {}
 
     // a buffer of n bytes, its content is not defined
     common_state_data get(size_t n);
@@ -1364,21 +1405,53 @@ struct common_state_pool {
     // keep the buffer for get(), or free it if the pool is full or its size is not the size of the pool
     void put(common_state_data && data);
 
+    // host.ckpt_prefill: the size of the pool is n, and it gets `count` free buffers (pinned ones while the budget allows, pageable ones written once
+    // so that their pages are in place); nothing if the size of the pool is already another one
+    void prefill(size_t n, size_t count);
+
     // free the buffers that the pool keeps
     void clear();
 
     size_t n_free() const;
 
+    // pinned buffers that exist (free or in use)
+    size_t n_pinned() const;
+
 private:
+    // a new pinned buffer of the pool size, an empty one when the budget is used or the allocation fails; the mutex is held
+    common_state_data new_pinned();
+
     mutable std::mutex mutex;
 
     const size_t n_max;
-    size_t size = 0;
+    ggml_backend_buffer_type_t buft;
+    const size_t size_pinned_max;
 
-    std::vector<common_state_data> buffers;
+    size_t size = 0;
+    size_t n_pin = 0;
+
+    // the size was set by prefill() and no get() has used it yet
+    bool size_prefill = false;
+
+    std::vector<common_state_data> buffers; // free pageable buffers
+    std::vector<common_state_data> pinned;  // free pinned buffers
 };
 
 using common_state_pool_ptr = std::shared_ptr<common_state_pool>;
+
+// a hash of state bytes for the traces of the kperf entries: n is the total size, the parts of all but the last add() are multiples of 8 bytes
+struct common_state_hasher {
+    explicit common_state_hasher(size_t n);
+
+    void add(const uint8_t * p, size_t n);
+
+    uint64_t get() const { return h; }
+
+private:
+    uint64_t h;
+};
+
+uint64_t common_state_hash(const uint8_t * data, size_t n);
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;
