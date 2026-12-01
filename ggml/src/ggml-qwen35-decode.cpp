@@ -123,7 +123,7 @@ void mvshare_cpu(ggml_tensor * dst, int ith, int, void *) {
 
 // number of stacked rows, 0 if the op can not take these tensors
 int64_t mvsharen_layout(const ggml_tensor * x, const ggml_tensor * const * w, int n_w) {
-    if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[1] < 2 || x->ne[1] > ggml_q35moe_few_max ||
+    if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[1] < 2 || x->ne[1] > ggml_q35moe_mvsharen_cols_max ||
             x->ne[0] > INT32_MAX || n_w < 2 || n_w > ggml_q35moe_mvsharen_max) {
         return 0;
     }
@@ -172,7 +172,7 @@ void mvsharen_cpu(ggml_tensor * dst, int ith, int, void *) {
 
 // number of stacked rows, 0 if the op can not take these tensors
 int64_t mvfn_layout(const ggml_tensor * x, const ggml_tensor * const * w, int n_w) {
-    if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[1] < 2 || x->ne[1] > ggml_q35moe_few_max ||
+    if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[1] < 2 || x->ne[1] > ggml_q35moe_gdn_few_max() ||
             x->ne[0] % 2 != 0 || x->ne[0] > INT32_MAX || n_w < 2 || n_w > ggml_q35moe_mvf_max) {
         return 0;
     }
@@ -430,7 +430,7 @@ void mvf_cpu(ggml_tensor * dst, int ith, int, void *) {
 
 // tokens of a batch that the ops for a few tokens take
 bool few_tokens(int64_t n_t) {
-    return n_t >= 2 && n_t <= ggml_q35moe_few_max;
+    return n_t >= 2 && n_t <= ggml_q35moe_gdn_few_max();
 }
 
 // [n0, n1, n_t] F32 with dense rows, the tokens may have a stride
@@ -1075,6 +1075,11 @@ bool ggml_q35moe_is_gdnm(const ggml_tensor * op) {
 
 bool ggml_q35moe_postn_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_POSTN);
+}
+
+int ggml_q35moe_gdn_few_max() {
+    static_assert(ggml_q35moe_few_max_base < ggml_q35moe_few_max, "qwen35moe.gdn8 raises the limit");
+    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDN8) ? ggml_q35moe_few_max : ggml_q35moe_few_max_base;
 }
 
 bool ggml_q35moe_gdnpf_enabled() {

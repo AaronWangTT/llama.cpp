@@ -355,6 +355,13 @@ static __device__ __forceinline__ float q35moe_dec_reduce(float x) {
     }
 }
 
+// qwen35moe.gdn8: one log line per launch of an op for 6 to 8 tokens
+static void q35moe_gdn8_trace(const char * op, const int64_t n_tokens) {
+    if (n_tokens > ggml_q35moe_few_max_base && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDN8)) {
+        GGML_LOG_INFO("Q35MOE_GDN8_HIT %s tokens=%lld\n", op, (long long) n_tokens);
+    }
+}
+
 //
 // prepn
 //
@@ -574,17 +581,21 @@ static bool q35moe_prepn_load_ok(const ggml_tensor * op) {
 
 template <bool X>
 static void q35moe_prepn_launch_x(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
-    static_assert(ggml_q35moe_few_max == 5, "one kernel per token count");
+    static_assert(ggml_q35moe_few_max == 8, "one kernel per token count");
     switch (op->src[0]->ne[1]) {
         case 2: q35moe_prepn_launch_n<2, X>(ctx, op); break;
         case 3: q35moe_prepn_launch_n<3, X>(ctx, op); break;
         case 4: q35moe_prepn_launch_n<4, X>(ctx, op); break;
         case 5: q35moe_prepn_launch_n<5, X>(ctx, op); break;
+        case 6: q35moe_prepn_launch_n<6, X>(ctx, op); break;
+        case 7: q35moe_prepn_launch_n<7, X>(ctx, op); break;
+        case 8: q35moe_prepn_launch_n<8, X>(ctx, op); break;
         default: GGML_ABORT("fatal error");
     }
 }
 
 static void q35moe_prepn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
+    q35moe_gdn8_trace("prepn", op->src[0]->ne[1]);
     if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PREPN_LOAD) && q35moe_prepn_load_ok(op)) {
         if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_PREPN_LOAD)) {
             GGML_LOG_INFO("Q35MOE_PREPN_LOAD_HIT tokens=%lld channels=%lld\n", (long long) op->src[0]->ne[1], (long long) op->src[0]->ne[0]);
@@ -816,8 +827,10 @@ static void q35moe_gdnn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     const dim3 block_dims(warp_size, num_warps, 1);
 
     const int64_t n_tokens = op->src[2]->ne[2];
-    if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNN_PRE) && n_tokens >= 2 && n_tokens <= ggml_q35moe_few_max) {
-        static_assert(ggml_q35moe_few_max == 5, "one kernel per token count");
+    q35moe_gdn8_trace("gdnn", n_tokens);
+    // 6 to 8 tokens (qwen35moe.gdn8) take q35moe_gdnn: the same statements, without the registers for the inputs of all tokens
+    if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNN_PRE) && n_tokens >= 2 && n_tokens <= ggml_q35moe_few_max_base) {
+        static_assert(ggml_q35moe_few_max_base == 5, "one kernel per token count");
         decltype(&q35moe_gdnn_pre<S_v, cols_per_warp, 2>) kernel = nullptr;
         switch (n_tokens) {
             case 2: kernel = q35moe_gdnn_pre<S_v, cols_per_warp, 2>; break;
@@ -1173,6 +1186,161 @@ static __global__ void q35moe_gdnrx(
     }
 }
 
+// qwen35moe.gdn8: q35moe_gdnrx for N = 6 to 8 tokens. The inputs of the batch are loaded in chunks of up to 4 tokens: k, v, gate and beta of a
+// chunk, the replay (first chunk), q of the chunk, the state before the batch (first chunk), the kept inputs of the chunk, the token loop of
+// the chunk. The statements of a token and their order are those of q35moe_gdnrx (dpp) or q35moe_gdnr (no dpp); only the loads and stores move.
+template <int S_v, int cols_per_warp, int N, bool dpp>
+__launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+static __global__ void q35moe_gdnr8(
+        const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const float * states, const int32_t * ids, const int32_t * rep, float * pend, float * dst, float * state,
+        const int64_t state_stride, const int64_t slot_rows, const int64_t pend_stride, const int64_t n_half, const int64_t c_dst,
+        const int64_t H, const int64_t nqk, const int64_t sq2, const int64_t sv2, const uint3 neqk1_magic, const float scale) {
+    const uint32_t h_idx = blockIdx.x;
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
+    static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
+    constexpr int lanes_per_col = warp_size / cols_per_warp;
+    constexpr int rows_per_lane = S_v / lanes_per_col;
+    static_assert(S_v % lanes_per_col == 0, "S_v must be a multiple of lanes_per_col");
+    constexpr int CH = 4;
+    static_assert(N > CH && N <= 2*CH, "two chunks");
+
+    const int lane        = threadIdx.x;
+    const int col_in_warp = lane / lanes_per_col;
+    const int lane_in_col = lane - col_in_warp * lanes_per_col;
+    const int col = (blockIdx.z * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+
+    const q35moe_pend_offs po = q35moe_pend_offsets(H, nqk);
+
+    const int     n_keep = q35moe_rep_count(rep);
+    const int     half   = rep[1] == 1 ? 1 : 0;
+    const int64_t row    = ids[0];
+    const int64_t c_src  = row % slot_rows;
+
+    float * attn_data = dst;
+
+    const float * curr_state = states + (n_keep > 0 ? c_src : row) * state_stride + h_idx * S_v * S_v + col * S_v;
+    state += h_idx * S_v * S_v;
+    attn_data += h_idx * S_v;
+
+    float s_shard[rows_per_lane];
+
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; r++) {
+        const int i = r * lanes_per_col + lane_in_col;
+        s_shard[r]  = curr_state[i];
+    }
+
+    float * p_dst = pend + c_dst * pend_stride + (1 - half) * n_half;
+
+#pragma unroll
+    for (int t0 = 0; t0 < N; t0 += CH) {
+        float k_reg[CH][rows_per_lane];
+        float q_reg[CH][rows_per_lane];
+        float v_val[CH];
+        float g_in[CH];
+        float beta_in[CH];
+#pragma unroll
+        for (int j = 0; j < CH; j++) {
+            const int t = t0 + j;
+            if (t < N) {
+                const float * k_t = k + t * sq2 + iq1 * S_v;
+                const float * v_t = v + t * sv2 + h_idx * S_v;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    k_reg[j][r] = k_t[r * lanes_per_col + lane_in_col];
+                }
+                v_val[j]   = v_t[col];
+                g_in[j]    = g[t * H + h_idx];
+                beta_in[j] = beta[t * H + h_idx];
+            }
+        }
+
+        if (t0 == 0) {
+            q35moe_gdn_replay<S_v, lanes_per_col, rows_per_lane, dpp>(s_shard, pend + c_src * pend_stride + half * n_half, n_keep, po, H, nqk,
+                    h_idx, iq1, col, lane_in_col);
+        }
+
+#pragma unroll
+        for (int j = 0; j < CH; j++) {
+            const int t = t0 + j;
+            if (t < N) {
+                const float * q_t = q + t * sq2 + iq1 * S_v;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    q_reg[j][r] = q_t[r * lanes_per_col + lane_in_col];
+                }
+            }
+        }
+
+        // the state before the batch; a thread writes the values that it read
+        if (t0 == 0) {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = r * lanes_per_col + lane_in_col;
+                state[col * S_v + i] = s_shard[r];
+            }
+        }
+
+        // the inputs of the tokens of the chunk, as in q35moe_gdnrx
+#pragma unroll
+        for (int j = 0; j < CH; j++) {
+            const int t = t0 + j;
+            if (t < N) {
+                if (h_idx < nqk && blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0) {
+#pragma unroll
+                    for (int r = 0; r < rows_per_lane; r++) {
+                        p_dst[(t * nqk + iq1) * S_v + r * lanes_per_col + lane_in_col] = k_reg[j][r];
+                    }
+                }
+                if (lane_in_col == 0) {
+                    p_dst[po.v + (t * H + h_idx) * S_v + col] = v_val[j];
+                }
+                if (blockIdx.z == 0 && threadIdx.y == 0 && lane == 0) {
+                    p_dst[po.g + t * H + h_idx] = g_in[j];
+                    p_dst[po.b + t * H + h_idx] = beta_in[j];
+                }
+            }
+        }
+
+#pragma unroll
+        for (int j = 0; j < CH; j++) {
+            if (t0 + j < N) {
+                const float beta_val = beta_in[j];
+
+                const float g_val = expf(g_in[j]);
+
+                float kv_shard = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    kv_shard += s_shard[r] * k_reg[j][r];
+                }
+                float kv_col = q35moe_dec_reduce<lanes_per_col, dpp>(kv_shard);
+
+                float delta_col = (v_val[j] - g_val * kv_col) * beta_val;
+
+                float attn_partial = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    s_shard[r]  = g_val * s_shard[r] + k_reg[j][r] * delta_col;
+                    attn_partial += s_shard[r] * q_reg[j][r];
+                }
+
+                float attn_col = q35moe_dec_reduce<lanes_per_col, dpp>(attn_partial);
+
+                if (lane_in_col == 0) {
+                    attn_data[col] = attn_col * scale;
+                }
+
+                attn_data += S_v * H;
+            }
+        }
+    }
+}
+
 // the replay alone, block row y is sequence y: the kept tokens of the cell c = ids[y] % slot_rows on its row of slot 0, written to row ids[y]
 template <int S_v, int cols_per_warp>
 __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
@@ -1265,15 +1433,19 @@ static void q35moe_gdnr_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     q35moe_gdn_blocks(ctx, H, 1, grid_dims, block_dims);
 
     const bool x = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNR_DPP);
-    static_assert(ggml_q35moe_few_max == 5, "one kernel per token count");
+    static_assert(ggml_q35moe_few_max == 8, "one kernel per token count");
     decltype(&q35moe_gdnr<S_v, cols_per_warp, 2>) kernel = nullptr;
     switch (n_tokens) {
         case 2: kernel = x ? q35moe_gdnrx<S_v, cols_per_warp, 2> : q35moe_gdnr<S_v, cols_per_warp, 2>; break;
         case 3: kernel = x ? q35moe_gdnrx<S_v, cols_per_warp, 3> : q35moe_gdnr<S_v, cols_per_warp, 3>; break;
         case 4: kernel = x ? q35moe_gdnrx<S_v, cols_per_warp, 4> : q35moe_gdnr<S_v, cols_per_warp, 4>; break;
         case 5: kernel = x ? q35moe_gdnrx<S_v, cols_per_warp, 5> : q35moe_gdnr<S_v, cols_per_warp, 5>; break;
+        case 6: kernel = x ? q35moe_gdnr8<S_v, cols_per_warp, 6, true> : q35moe_gdnr8<S_v, cols_per_warp, 6, false>; break;
+        case 7: kernel = x ? q35moe_gdnr8<S_v, cols_per_warp, 7, true> : q35moe_gdnr8<S_v, cols_per_warp, 7, false>; break;
+        case 8: kernel = x ? q35moe_gdnr8<S_v, cols_per_warp, 8, true> : q35moe_gdnr8<S_v, cols_per_warp, 8, false>; break;
         default: GGML_ABORT("fatal error");
     }
+    q35moe_gdn8_trace("gdnr", n_tokens);
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDN_REPLAY)) {
         GGML_LOG_INFO("Q35MOE_GDNR_HIT tokens=%lld heads=%lld\n", (long long) n_tokens, (long long) H);
     }
@@ -1628,12 +1800,15 @@ static void q35moe_mvfn_launch_x(ggml_backend_cuda_context & ctx, const q35moe_m
         const int n_rows, const int ncols2, const int stride_col_y2) {
     const float * y = static_cast<const float *>(x->data);
     decltype(&q35moe_mvfn<2>) kernel = nullptr;
-    static_assert(ggml_q35moe_few_max == 5, "one kernel per column count");
+    static_assert(ggml_q35moe_few_max == 8, "one kernel per column count");
     switch (x->ne[1]) {
         case 2: kernel = X ? q35moe_mvfnx<2> : q35moe_mvfn<2>; break;
         case 3: kernel = X ? q35moe_mvfnx<3> : q35moe_mvfn<3>; break;
         case 4: kernel = X ? q35moe_mvfnx<4> : q35moe_mvfn<4>; break;
         case 5: kernel = X ? q35moe_mvfnx<5> : q35moe_mvfn<5>; break;
+        case 6: kernel = X ? q35moe_mvfnx<6> : q35moe_mvfn<6>; break;
+        case 7: kernel = X ? q35moe_mvfnx<7> : q35moe_mvfn<7>; break;
+        case 8: kernel = X ? q35moe_mvfnx<8> : q35moe_mvfn<8>; break;
         default: GGML_ABORT("fatal error");
     }
     kernel<<<n_rows, q35moe_mvf_block_size, 0, ctx.stream()>>>(weights, y, dst, ncols2, (int) x->ne[0], stride_col_y2);
@@ -1652,6 +1827,7 @@ static void q35moe_mvfn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_BAN)) {
         GGML_LOG_INFO("Q35MOE_BAN_HIT rows=%d tokens=%lld\n", n_rows, (long long) x->ne[1]);
     }
+    q35moe_gdn8_trace("ban", x->ne[1]);
     const int ncols2 = (int) (x->ne[0]/2);
     const int stride_col_y2 = (int) (x->nb[1]/sizeof(float2));
     float * dst = static_cast<float *>(op->data);

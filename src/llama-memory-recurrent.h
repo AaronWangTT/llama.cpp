@@ -90,7 +90,7 @@ public:
     // (rs_replay above is the replay of upstream #31669, which the gfx1103 build keeps off for qwen35moe)
     bool gdn_replay = false;
 
-    // true for a ubatch that the graph gives to the replay op: 2 to ggml_q35moe_few_max tokens, at most n_rs_seq + 1, of one sequence
+    // true for a ubatch that the graph gives to the replay op: 2 to ggml_q35moe_gdn_few_max() tokens, at most n_rs_seq + 1, of one sequence
     bool rs_replay_ubatch(const llama_ubatch & ubatch) const;
 
     // seq_cp() shared a cell with kept tokens (mem_cell::rs_fix): the kept count belongs to one sequence, the rollback index of each sequence

@@ -416,7 +416,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
 bool llama_model_qwen35moe::graph::build_mvsharen(ggml_tensor * const * w, const ggml_tensor * const * w_s, int n_w, ggml_tensor * cur, int il,
         ggml_tensor ** out) {
 #ifdef GGML_HIP_GFX1103_FAST
-    if (!ggml_q35moe_mvsharen_enabled() || cur->ne[1] < 2 || cur->ne[1] > ggml_q35moe_few_max) {
+    if (!ggml_q35moe_mvsharen_enabled() || cur->ne[1] < 2 || cur->ne[1] > ggml_q35moe_mvsharen_cols_max) {
         return false;
     }
     const char * why = nullptr;
@@ -1151,8 +1151,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_few(
         q35moe_log_off("qwen35moe.prepn, gdnn", "the recurrent state is not in device memory (--no-kv-offload)");
     }
     // up to n_rs_seq + 1 tokens every token writes a slot and the stock delta net is the plain kernel
-    // 2 to ggml_q35moe_few_max tokens are checked against the stock graph (fixture, spec-ab.sh)
-    if (n_t < 2 || n_t > (int64_t) cparams.n_rs_seq + 1 || n_t > ggml_q35moe_few_max || ubatch.n_seqs != 1 ||
+    // 2 to ggml_q35moe_gdn_few_max() tokens are checked against the stock graph (fixture, spec-ab.sh); rs_replay_ubatch() takes the same limit
+    if (n_t < 2 || n_t > (int64_t) cparams.n_rs_seq + 1 || n_t > ggml_q35moe_gdn_few_max() || ubatch.n_seqs != 1 ||
             mctx_cur->get_n_rs() != 1) {
         GGML_ASSERT(!replay_ub);
         return nullptr;

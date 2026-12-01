@@ -274,7 +274,7 @@ static ggml_tensor * attn_end(graph & g, const model & m, const data & d, bool m
     return o;
 }
 
-static bool few(int64_t n) { return n >= 2 && n <= ggml_q35moe_few_max; }
+static bool few(int64_t n) { return n >= 2 && n <= ggml_q35moe_mvsharen_cols_max; }
 static bool ffnm_n(int64_t n) { return n >= 2 && n <= ggml_q35moe_ffnm_max; }
 
 static const test_case cases[] = {

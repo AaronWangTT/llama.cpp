@@ -53,19 +53,20 @@ extern "C" {
     X(QWEN35MOE_MVSHARE,     "qwen35moe.mvshare",     true,  "",                    "",                             "one-token products that share one input") \
     X(QWEN35MOE_MVSHAREN,    "qwen35moe.mvsharen",    true,  "",                    "",                             "Q8_0 products of 2 to 5 tokens that share one input: one Q8_1 copy and one launch for the rows of all matrices") \
     X(QWEN35MOE_BA1,         "qwen35moe.ba1",         true,  "",                    "",                             "one-token F32 beta/alpha products in one launch") \
-    X(QWEN35MOE_BAN,         "qwen35moe.ban",         true,  "",                    "",                             "F32 beta/alpha products of 2 to 5 tokens in one launch") \
+    X(QWEN35MOE_BAN,         "qwen35moe.ban",         true,  "",                    "",                             "F32 beta/alpha products of 2 to 5 tokens in one launch (6 to 8: qwen35moe.gdn8)") \
     X(QWEN35MOE_BAN_DPP,     "qwen35moe.ban_dpp",     true,  "qwen35moe.ban",       "",                             "inside ban: the warp sums with DPP moves instead of ds_bpermute, the sums of all columns through shared memory with one barrier") \
     X(QWEN35MOE_PREP1,       "qwen35moe.prep1",       true,  "",                    "",                             "one-token conv, SiLU, norm, beta and gate in one op") \
     X(QWEN35MOE_GDN1,        "qwen35moe.gdn1",        true,  "",                    "",                             "one-token delta net in one op") \
     X(QWEN35MOE_POST1,       "qwen35moe.post1",       true,  "",                    "",                             "one-token gated norm in one op") \
     X(QWEN35MOE_RS1,         "qwen35moe.rs1",         true,  "",                    "",                             "the one-token ops also with rollback snapshots") \
-    X(QWEN35MOE_PREPN,       "qwen35moe.prepn",       true,  "",                    "",                             "prep op for 2 to 5 tokens with snapshots") \
+    X(QWEN35MOE_PREPN,       "qwen35moe.prepn",       true,  "",                    "",                             "prep op for 2 to 5 tokens with snapshots (6 to 8: qwen35moe.gdn8)") \
     X(QWEN35MOE_PREPN_LOAD,  "qwen35moe.prepn_load",  true,  "qwen35moe.prepn",     "",                             "inside prepn: the weights, the past conv state and the inputs of all tokens in 16-byte loads before the first sum, the beta and gate inputs loaded at the start, the norm sum with DPP moves") \
-    X(QWEN35MOE_GDNN,        "qwen35moe.gdnn",        true,  "",                    "",                             "delta net op for 2 to 5 tokens with snapshots") \
+    X(QWEN35MOE_GDNN,        "qwen35moe.gdnn",        true,  "",                    "",                             "delta net op for 2 to 5 tokens with snapshots (6 to 8: qwen35moe.gdn8)") \
     X(QWEN35MOE_GDNN_PRE,    "qwen35moe.gdnn_pre",    true,  "qwen35moe.gdnn",      "",                             "inside gdnn: q, k, v, gate and beta of all tokens are loaded before the token loop, the loads of a token do not wait for the snapshot stores of the one before") \
     X(QWEN35MOE_GDN_REPLAY,  "qwen35moe.gdn_replay",  true,  "qwen35moe.gdnn_pre",  "",                             "verification batches keep the delta net state before the batch and the k, v, gate and beta of its tokens instead of one state snapshot per token; the next batch replays the kept tokens with the statements of gdnn_pre") \
     X(QWEN35MOE_GDNR_DPP,    "qwen35moe.gdnr_dpp",    true,  "qwen35moe.gdn_replay", "",                            "inside gdn_replay: gdnr sums with DPP moves instead of ds_bpermute, loads q after the replay (fewer registers) and writes the kept inputs before the token loop") \
-    X(QWEN35MOE_POSTN,       "qwen35moe.postn",       true,  "",                    "",                             "gated norm op for 2 to 5 tokens") \
+    X(QWEN35MOE_POSTN,       "qwen35moe.postn",       true,  "",                    "",                             "gated norm op for 2 to 5 tokens (6 to 8: qwen35moe.gdn8)") \
+    X(QWEN35MOE_GDN8,        "qwen35moe.gdn8",        true,  "",                    "",                             "the ops of prepn, gdnn, gdn_replay, postn and ban also for verification batches of 6 to 8 tokens (a context with n_rs_seq 5 to 7); with it off these batches take the stock nodes") \
     X(QWEN35MOE_CONVPF,      "qwen35moe.convpf",      true,  "",                    "",                             "prefill conv without the concat tensor") \
     X(QWEN35MOE_CONVPFRS,    "qwen35moe.convpfrs",    true,  "qwen35moe.convpf",    "",                             "prefill conv also with rollback snapshots") \
     X(QWEN35MOE_CONVL2,      "qwen35moe.convl2",      true,  "qwen35moe.convpf",    "",                             "the convpf op also runs the L2 norms of q and k, the graph has no norm nodes for them (not with an eval callback)") \

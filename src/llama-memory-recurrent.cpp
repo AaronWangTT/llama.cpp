@@ -1068,7 +1068,8 @@ bool llama_memory_recurrent::rs_replay_ubatch(const llama_ubatch & ubatch) const
         return false;
     }
 #ifdef GGML_HIP_GFX1103_FAST
-    if (ubatch.n_seq_tokens > (uint32_t) ggml_q35moe_few_max) {
+    // the limit of the graph (build_layer_attn_linear_few)
+    if (ubatch.n_seq_tokens > (uint32_t) ggml_q35moe_gdn_few_max()) {
         return false;
     }
 #endif

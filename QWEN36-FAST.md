@@ -310,6 +310,7 @@ With MTP the server drafts 3 tokens with the MTP head and verifies them in one 4
 - **Delta net replay (`qwen35moe.gdn_replay`):** to roll back rejected drafts, the stock path writes one recurrent-state snapshot per token. Instead, a verification batch now keeps the state before the batch and the k, v, gate and beta of its tokens. The next batch first replays the accepted tokens.
   - The replay runs graphs made at context creation, with persistent inputs.
   - Delta net per call: 148.1 -> 81.0 us. 4-token MTP step: 74.5 -> 72.3 ms at depth 32768, 94.2 -> 91.7 ms at 104.8k.
+  - With 5 to 7 drafts (`n_rs_seq` 5 to 7), `qwen35moe.gdn8` gives the batches of 6 to 8 tokens the same ops and the replay form. Verification step of 8 tokens at depth 32768: 115.2 -> 103.6 ms (2035 -> 1514 launches), at 102400: 156.0 -> 144.8 ms; 6 tokens at 32768: 104.7 -> 94.7 ms. Same bits.
   - Upstream #31669 rolls back by its own replay at graph level. The fused ops of a gfx1103 build work on snapshot rows, so such a build keeps the snapshots for qwen35/qwen35moe, and `gdn_replay` does the replay inside the fused kernels. A state save/restore after a verification batch works with both.
 
 ### Launch fusion
@@ -379,6 +380,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 30. **common, server : draft-mtp, a sequence that starts at position 0 pairs its first token with a zero row, a cleared slot clears its MTP row.** The MTP input of position 0 was the last hidden row of the request that ran in the slot before, so with probabilistic drafting a request with a fixed seed gave another text after another request. Position 0 now gets a zero row in both the device-row and the host path, as on a new server, and `common_speculative_reset()` clears the row when a slot is cleared. The drafts at position 0 (and with probabilistic drafting the text) change to those of a new server; the target and the speed do not change. Upstream PR #28333 has the same zero row for the older code. Test: `test-speculative-mtp` (needs a model with an MTP head).
 31. **server : the prompt cache keeps the draft-mtp row of a prompt, a copied slot gets the row of its source.** A prompt cache entry now keeps the MTP row like a context checkpoint, a slot copy (shared prompt prefix, several completions) copies it, and a checkpoint without the row gives a zero row. A prompt loaded from the cache now drafts as if it had stayed in the slot. On Qwen3.6-35B-A3B every request order of the order gate gives the tokens of a new server; ms per MTP step at 32k within 0.2% of the build before.
 32. **ggml-cuda : qwen35moe.fa8q8, attention of 5 to 8 tokens reads the Q8_0 K/V rows.** The `pfvalu` kernel of batches with 5 to 8 tokens per sequence loads the int8 and the scale of each element it would load from the F16 copy and makes the same half in registers, so `launch_fattn` makes no F16 copy of K/V. Same bits (all other kernels instruction-identical). Attention per op at 104960 rows 6.93 -> 2.01 ms, at 33024 rows 2.21 -> 0.61 ms. Verification batch of 5 / 8 tokens at 102400: 130.0 -> 81.5 / 154.1 -> 105.9 ms. Test: `q35moe-hip-fa8q8`.
+33. **ggml-cuda, llama : qwen35moe.gdn8, the delta net block of a verification batch of 6 to 8 tokens takes the few-token ops and the replay form.** `prepn`, `gdnn`, `gdn_replay`, `postn` and `ban` up to 8 tokens; a new replay kernel loads the inputs in chunks of 4 tokens (170 VGPRs). Same bits. 8-token verification step 115.2 -> 103.6 ms at 32k, 156.0 -> 144.8 ms at 102400.
 
 ## 7. Build and switches
 
@@ -403,7 +405,7 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfload`, `pfqk`, `pfbar` and `pfvalu`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 67`, and qwen35 shows `on 31` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 68`, and qwen35 shows `on 31` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests

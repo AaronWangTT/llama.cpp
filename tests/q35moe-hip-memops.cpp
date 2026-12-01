@@ -1,6 +1,6 @@
 // Memory operations after MTP verification batches through the llama API, for the bit-exactness of qwen35moe.gdn_replay against the
 // snapshot form (a build without the entry, or GGML_KPERF_OFF=qwen35moe.gdn_replay). Needs the qwen3.6 35B-A3B model and a text corpus.
-//   q35moe-hip-memops LIBDIR MODEL CORPUS.txt [N_SOAK]
+//   q35moe-hip-memops LIBDIR MODEL CORPUS.txt [N_SOAK [N_RS_SEQ]]
 // Build: c++ -O2 -std=c++17 tests/q35moe-hip-memops.cpp -I include -I ggml/include -L <build>/bin -lllama -lggml -lggml-base
 // A context as the server makes it for the main model (n_rs_seq 3, ubatch 1024, Q8_0 K/V, unified, 4 sequences, 8192 cells). One prompt
 // of 512 corpus tokens is decoded once and its state kept (llama_state_seq_get_data); every scenario clears the memory, restores that state
@@ -22,8 +22,14 @@
 //                checkpoint (partial state bytes, as the server makes it), an n_cmpl-like copy with a step of the copy and its state bytes,
 //                a copy and one token of both (the fix before a graph), a restore of the last checkpoint, the state bytes of the sequence,
 //                the whole state
+//   With N_RS_SEQ (5 to 7, default 3) the context keeps that many snapshots and these scenarios run after the ones above (qwen35moe.gdn8:
+//   GGML_KPERF_OFF=qwen35moe.gdn8 gives the same hashes):
+//   long-n       steps of n = 5 to N_RS_SEQ + 1 tokens with every rollback, then one token
+//   cross        every number of kept tokens k (1 to N_RS_SEQ + 1) before every step size m (2 to N_RS_SEQ + 1)
+//   two-seq      seq_cp(0, 1), ubatches of 4 tokens of both sequences (2x4) with rollbacks, then steps of 8 and 6 tokens of one sequence
+//   cp8, write8  seq_cp and a state write after a step of N_RS_SEQ + 1 tokens with a partial accept
 // Output: per scenario "scen <name> <hash of all logits> <hash of state bytes> rets <return values of seq_rm>", "hash_all" (all scenarios
-// but soak) and with N_SOAK "hash_soak".
+// but soak and the N_RS_SEQ ones), with N_SOAK "hash_soak" and with N_RS_SEQ "hash_rs".
 #include <llama.h>
 #include <ggml-backend.h>
 #include <algorithm>
@@ -117,8 +123,10 @@ static void get_all() {
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 4 && argc != 5) { die("usage: q35moe-hip-memops LIBDIR MODEL CORPUS.txt [N_SOAK]"); }
-    const int n_soak = argc == 5 ? std::atoi(argv[4]) : 0;
+    if (argc < 4 || argc > 6) { die("usage: q35moe-hip-memops LIBDIR MODEL CORPUS.txt [N_SOAK [N_RS_SEQ]]"); }
+    const int n_soak = argc >= 5 ? std::atoi(argv[4]) : 0;
+    const int n_rs   = argc == 6 ? std::atoi(argv[5]) : 3;
+    if (n_rs < 3 || n_rs > 7) { die("N_RS_SEQ 3 to 7"); }
     ggml_backend_load_all_from_path(argv[1]);
     llama_backend_init();
     auto mp = llama_model_default_params();
@@ -128,10 +136,10 @@ int main(int argc, char ** argv) {
     auto cp = llama_context_default_params();
     cp.n_ctx = 8192; cp.n_batch = 2048; cp.n_ubatch = 1024; cp.n_seq_max = 4; cp.swa_full = false; cp.kv_unified = true;
     cp.n_threads = cp.n_threads_batch = 8; cp.type_k = cp.type_v = GGML_TYPE_Q8_0; cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-    cp.n_rs_seq = 3;
+    cp.n_rs_seq = n_rs;
     ctx = llama_init_from_model(model, cp);
     if (!ctx) { die("context"); }
-    if ((int) llama_n_rs_seq(ctx) != 3) { die("the context did not take n_rs_seq"); }
+    if ((int) llama_n_rs_seq(ctx) != n_rs) { die("the context did not take n_rs_seq"); }
     const llama_vocab * vocab = llama_model_get_vocab(model);
     n_vocab = llama_vocab_n_tokens(vocab);
     mem = llama_get_memory(ctx);
@@ -308,6 +316,57 @@ int main(int argc, char ** argv) {
             }
         });
         std::printf("hash_soak %016llx\n", (unsigned long long) h_all);
+    }
+    if (n_rs > 3) {
+        const int n_max = n_rs + 1;
+        h_all = 1469598103934665603ull;
+        for (int n = 5; n <= n_max; ++n) {
+            run("long-" + std::to_string(n), [&] {
+                for (int r = 0; r < n; ++r) {
+                    step(0, r, n);
+                }
+                decode({ { 0, next(0), 1 } });
+            });
+        }
+        run("cross", [&] {
+            for (int k = 1; k <= n_max; ++k) {
+                for (int m = 2; m <= n_max; ++m) {
+                    const int n = std::max(k, 2);
+                    step(0, n - k, n);
+                    step(0, (k + m) % m, m);
+                }
+            }
+        });
+        run("two-seq", [&] {
+            step(0, 1, n_max);
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            for (int i = 0; i < 4; ++i) {
+                const int p0 = next(0), p1 = next(1);
+                decode({ { 0, p0, 4 }, { 1, p1, 4 } });
+                if (i % 2 == 0) { rm(0, p0 + 2, -1); }
+                if (i % 4 == 1) { rm(1, p1 + 1, -1); }
+            }
+            step(0, 3, std::min(8, n_max));
+            step(1, 0, std::min(6, n_max));
+            decode({ { 0, next(0), 1 }, { 1, next(1), 1 } });
+        });
+        run("cp8", [&] {
+            step(0, 2, n_max);
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            step(1, 1, n_max);
+            step(0, n_max - 2, n_max - 1);
+            decode({ { 0, next(0), 1 }, { 1, next(1), 1 } });
+        });
+        run("write8", [&] {
+            step(0, 3, n_max);
+            const auto buf = get_seq(0);
+            step(0, 0, n_max);
+            set_seq(buf, 2);
+            step(2, 1, n_max);
+            decode({ { 2, next(2), 1 }, { 0, next(0), 1 } });
+        });
+        std::printf("hash_rs %016llx\n", (unsigned long long) h_all);
+        std::fflush(stdout);
     }
     llama_free(ctx);
     llama_model_free(model);
