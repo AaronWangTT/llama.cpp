@@ -2181,6 +2181,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     // qwen35.pfqk, qwen35moe.pfqk: their pfload variant with fewer shared memory reads in the QK products.
     // qwen35.pfbar, qwen35moe.pfbar: their pfqk variant whose loop barriers only order shared memory.
     // qwen35.pfvalu, qwen35moe.pfvalu: their pfbar variant with fewer instructions per K/V tile.
+    // qwen35moe.fa8q8: the pfvalu kernel that reads Q8_0 K/V, for one tile of up to 8 tokens.
     if constexpr (DKQ == 256 && DV == 256 && ((ncols1 == 16 && ncols2 == 4) || (ncols1 == 8 && ncols2 == 8)) && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
         constexpr ggml_kperf pf_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN;
         if (ggml_kperf_on(pf_switch) && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && logit_softcap == 0.0f && !use_sparse &&
@@ -2202,6 +2203,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             }
             if (same_split[id] > 0) {
                 fattn_kernel_t run_kernel = pf_kernel;
+                bool f16_KV = true; // launch_fattn makes F16 copies of quantized K/V
                 // qwen35.pfload and qwen35moe.pfload load the 4 row numbers of a warp at once: the row list of each sequence must start 16-byte aligned
                 constexpr ggml_kperf load_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFLOAD : GGML_KPERF_QWEN35MOE_PFLOAD;
                 const ggml_tensor * kv_rows = KQV->src[5];
@@ -2291,6 +2293,35 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                                                     GGML_LOG_INFO("%s_HIT %s kv=%lld q=%lld s=%lld\n", ncols2 == 4 ? "QWEN35_PFVALU" : "Q35MOE_PFVALU", KQV->name,
                                                         (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
                                                 }
+                                                // qwen35moe.fa8q8: one tile of 5 to 8 tokens with Q8_0 K/V, the pfvalu kernel reads the Q8_0 rows and launch_fattn makes no F16 copy
+                                                if constexpr (ncols2 == 8) {
+                                                    const ggml_tensor * K = KQV->src[1];
+                                                    const ggml_tensor * V = KQV->src[2];
+                                                    if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8) && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && KQV->src[0]->ne[1] <= ncols1 &&
+                                                            K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && K->nb[3] % 4 == 0 && V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 && V->nb[3] % 4 == 0) {
+                                                        const fattn_kernel_t q8_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU | QWEN35_PFX_Q8>;
+                                                        static int q8_same_split[GGML_CUDA_MAX_DEVICES] = {0};
+                                                        if (q8_same_split[id] == 0) {
+                                                            int occupancy_ref = 0;
+                                                            int occupancy_q8  = 0;
+                                                            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref, fattn_kernel, nthreads, nbytes_shared_total));
+                                                            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_q8,  q8_kernel,    nthreads, QWEN35_PF_NBYTES_SHARED));
+                                                            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(q8_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
+                                                            q8_same_split[id] = occupancy_ref == occupancy_q8 ? 1 : -1;
+                                                            if (q8_same_split[id] < 0) {
+                                                                GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(GGML_KPERF_QWEN35MOE_FA8Q8), occupancy_q8, occupancy_ref);
+                                                            }
+                                                        }
+                                                        if (q8_same_split[id] > 0) {
+                                                            run_kernel = q8_kernel;
+                                                            f16_KV     = false;
+                                                            if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FA8Q8)) {
+                                                                GGML_LOG_INFO("Q35MOE_FA8Q8_HIT %s kv=%lld q=%lld s=%lld\n", KQV->name,
+                                                                    (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2300,7 +2331,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                     }
                 }
                 launch_fattn<DV, ncols1, ncols2, T_K, T_V>
-                    (ctx, dst, run_kernel, nwarps, QWEN35_PF_NBYTES_SHARED, nbatch_fa, true, true, true, false, warp_size_host, false);
+                    (ctx, dst, run_kernel, nwarps, QWEN35_PF_NBYTES_SHARED, nbatch_fa, f16_KV, f16_KV, true, false, warp_size_host, false);
                 return;
             }
         }

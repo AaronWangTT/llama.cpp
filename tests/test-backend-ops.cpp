@@ -14798,6 +14798,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    // qwen35moe attention for 5 to 8 query tokens per slice (the batches that verify 4 to 7 drafts, qwen35moe.fa8q8): head size 256, GQA 8, Q8_0 K/V
+    for (int64_t nb = 5; nb <= 8; ++nb) {
+        for (int64_t n_slices : {1, 2, 3}) {
+            for (int64_t kv : {256, 1024}) {
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4*kv, kv, nb, n_slices, GGML_TYPE_Q8_0));
+            }
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 4096, nb, n_slices, GGML_TYPE_Q8_0, false, true));
+        }
+        // other numbers of K/V heads: Stream-K with the general fixup, and one block per head
+        for (int64_t nh : {1, 4}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, nh, 8, 4096, 1024, nb, 2, GGML_TYPE_Q8_0));
+        }
+    }
+    for (int64_t nb : {5, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 131072, 102400, nb, 1, GGML_TYPE_Q8_0));
+    }
     // 3 and 4 tokens with Q8_0 K/V from a list of 16384 rows (the shortest one of qwen35moe.fagqa4_burst), slices that end early
     for (int64_t nb : {3, 4}) {
         for (int64_t n_slices : {1, 3}) {

@@ -115,6 +115,7 @@ static __device__ __forceinline__ void qwen35_pf_sync() {
 #define QWEN35_PFX_CVT   4 // KQ to the B tiles of the PV products: pairs converted to half, swapped across the half warps with permlanex16 instead of shared memory
 #define QWEN35_PFX_ADDR  8 // K/V rows at 32-bit offsets from the base of the head: one 24-bit multiply-add per row instead of 64-bit arithmetic
 #define QWEN35_PFX_VALU (QWEN35_PFX_EXP | QWEN35_PFX_MASK | QWEN35_PFX_CVT | QWEN35_PFX_ADDR)
+#define QWEN35_PFX_Q8   16 // qwen35moe.fa8q8, with ADDR: K/V are Q8_0 rows, each lane makes in registers the halves of the F16 copy that it would load
 
 // expf as the compiler expands it for gfx1103 (llvm.exp.f32 without fast-math flags: x*log2(e) as a sum of two parts, v_exp_f32 of the fraction, ldexp, 0 below the underflow limit),
 // without the test for the overflow limit: the softmax only takes arguments that are not above 0 (or NaN). The same operations on the same values otherwise.
@@ -156,6 +157,61 @@ static __device__ __forceinline__ void qwen35_pf_load_rows_ks_off(
         const int i1 = idx[1][q];
         const uint32_t off = uint32_t(__umul24(max(threadIdx.x < 16 ? i0 : i1, 0), stride_b)) + uint32_t(s*256) + (threadIdx.x % 16)*16;
         ggml_cuda_memcpy_1<16>(R[q], K + off);
+    }
+}
+
+// pfx Q8: the K/V data of a lane as Q8_0 for the 4 rows of a load: the 8 int8 of its elements and the scale of their block.
+// The lanes, rows and elements are the ones of R in the F16 kernel. A Q8_0 block has 34 bytes (half d, 32 int8), so these loads are only 2-byte aligned.
+struct qwen35_pf_q8 {
+    uint32_t qs[4][2];
+    uint32_t d[4];
+};
+
+// pfx Q8: load q of a lane, the elements 8*e .. 8*e + 7 of the row at byte off_row: the scale of block e/4 and the int8 8*(e%4) .. 8*(e%4) + 7 of that block.
+static __device__ __forceinline__ void qwen35_pf_q8_load(qwen35_pf_q8 & Rq, const int q, const char * __restrict__ KV, const uint32_t off_row, const int e) {
+    const uint32_t off = off_row + uint32_t((e/4)*int(sizeof(block_q8_0)));
+    uint16_t d;
+    __builtin_memcpy(&d, KV + off, sizeof(d));
+    Rq.d[q] = d;
+    __builtin_memcpy(Rq.qs[q], KV + (off + uint32_t(sizeof(half) + (e%4)*8)), sizeof(Rq.qs[q]));
+}
+
+// pfx Q8: as qwen35_pf_load_rows_ks_off, stage s of K.
+static __device__ __forceinline__ void qwen35_pf_q8_load_ks(
+        qwen35_pf_q8 & Rq, const char * const __restrict__ K, const uint32_t stride_b, const int32_t (* __restrict__ idx)[4], const int s) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int i0 = idx[0][q];
+        const int i1 = idx[1][q];
+        qwen35_pf_q8_load(Rq, q, K, uint32_t(__umul24(max(threadIdx.x < 16 ? i0 : i1, 0), stride_b)), 16*s + threadIdx.x % 16);
+    }
+}
+
+// pfx Q8: as qwen35_pf_load_rows_off, 4 rows of a V half tile.
+static __device__ __forceinline__ void qwen35_pf_q8_load_rows(
+        qwen35_pf_q8 & Rq, const char * const __restrict__ V, const uint32_t stride_b, const int32_t * const __restrict__ idx) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        qwen35_pf_q8_load(Rq, q, V, uint32_t(__umul24(max(idx[q], 0), stride_b)), threadIdx.x);
+    }
+}
+
+// pfx Q8: R gets the halves that dequantize_block_q8_0_f16 writes to the F16 copy, __hmul2(half(q), d). The bits 0x6400 | (q ^ 0x80) are the half 1152 + q,
+// the sum with -1152 is exact and gives half(q), then the same product with d (one rounding: the exact product of an int8 and a half has at most 19 bits).
+// Only these halves go to shared memory and to the WMMA products, as in the F16 kernel: d must not be applied in float or after the products.
+static __device__ __forceinline__ void qwen35_pf_q8_to_h2(half2 (* __restrict__ R)[4], const qwen35_pf_q8 & Rq) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint32_t dd = ggml_hip_perm(Rq.d[q], Rq.d[q], 0x01000100u);
+        half2 d;
+        __builtin_memcpy(&d, &dd, sizeof(d));
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t p = ggml_hip_perm(0x64646464u, Rq.qs[q][c/2] ^ 0x80808080u, c % 2 == 0 ? 0x04010400u : 0x04030402u);
+            half2 h;
+            __builtin_memcpy(&h, &p, sizeof(h));
+            R[q][c] = (h + make_half2(-1152.0f, -1152.0f)) * d;
+        }
     }
 }
 
@@ -221,6 +277,8 @@ static __device__ __forceinline__ void qwen35_pf_store_rows_ks(half2 * const __r
 // products of both row slices of a warp (rows r0 and nrows + r0). Each KQ_C[h] still sums its 16 k steps in the same order, the same results.
 // pfbar (qwen35.pfbar, qwen35moe.pfbar, needs pfqk): the barriers of the K/V loop only order shared memory (qwen35_pf_sync), the same operations on the same values.
 // pfx (qwen35.pfvalu, qwen35moe.pfvalu, needs pfbar): bits QWEN35_PFX_*, fewer instructions for the same operations on the same values.
+// pfx Q8 (qwen35moe.fa8q8, needs ADDR): K_h2 and V_h2 point to Q8_0 rows, stride_K and stride_V are still in units of 4 bytes. Each lane loads the int8 and the scales
+// of the elements that it would load from the F16 copy and makes the same halves before the stores to shared memory, the rest is the same.
 template<int ncols1, int ncols2, bool needs_fixup, bool is_fixup, bool pfload, bool pfqk, bool pfbar, int pfx>
 static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         const float2 * const __restrict__ Q_f2,
@@ -280,6 +338,8 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
     constexpr bool x_mask  = pfx & QWEN35_PFX_MASK;
     constexpr bool x_cvt   = pfx & QWEN35_PFX_CVT;
     constexpr bool x_addr  = pfx & QWEN35_PFX_ADDR;
+    constexpr bool x_q8    = pfx & QWEN35_PFX_Q8;
+    static_assert(!x_q8 || x_addr, "pfx Q8: needs the 32-bit row offsets");
     static_assert(!x_mask || (np*T_C_KQ::J == nbatch_fa/2 && T_C_KQ::ne == 8), "pfx MASK: a lane reads 8 keys of one parity per KQ tile");
     // pfx ADDR: byte strides of the K/V rows
     const uint32_t stride_K_b = stride_K*sizeof(half2);
@@ -332,11 +392,14 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
 
     // Rows and mask values on their way from global to shared memory, and the row numbers of the two half tiles.
     __align__(16) half2 R[4][4];
+    [[maybe_unused]] qwen35_pf_q8 Rq; // pfx Q8: the rows on their way, R only gets their halves before the stores
     uint32_t M[ncols1/nwarps];
     int32_t idx[2][4];
     qwen35_pf_load_index<pfload>(idx[0], kb0*nbatch_fa,         indices);
     qwen35_pf_load_index<pfload>(idx[1], kb0*nbatch_fa + nrows, indices);
-    if constexpr (x_addr) {
+    if constexpr (x_q8) {
+        qwen35_pf_q8_load_ks(Rq, (const char *) K_h2, stride_K_b, idx, 0);
+    } else if constexpr (x_addr) {
         qwen35_pf_load_rows_ks_off(R, (const char *) K_h2, stride_K_b, idx, 0);
     } else if constexpr (pfqk) {
         qwen35_pf_load_rows_ks(R, K_h2, stride_K, idx, 0);
@@ -364,11 +427,16 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
             // Stage s holds the k steps 8*s .. 8*s + 7 of both row slices: one Q fragment for two products, each KQ_C[h] gets its k steps in order.
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
+                if constexpr (x_q8) {
+                    qwen35_pf_q8_to_h2(R, Rq);
+                }
                 qwen35_pf_store_rows_ks(tile_KV, R);
                 qwen35_pf_sync<pfbar>();
 
                 if (s == 0) {
-                    if constexpr (x_addr) {
+                    if constexpr (x_q8) {
+                        qwen35_pf_q8_load_ks(Rq, (const char *) K_h2, stride_K_b, idx, 1);
+                    } else if constexpr (x_addr) {
                         qwen35_pf_load_rows_ks_off(R, (const char *) K_h2, stride_K_b, idx, 1);
                     } else {
                         qwen35_pf_load_rows_ks(R, K_h2, stride_K, idx, 1);
@@ -376,7 +444,9 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
                     // otherwise the compiler moves these loads behind the QK products
                     __builtin_amdgcn_sched_barrier(0);
                 } else {
-                    if constexpr (x_addr) {
+                    if constexpr (x_q8) {
+                        qwen35_pf_q8_load_rows(Rq, (const char *) V_h2, stride_V_b, idx[0]);
+                    } else if constexpr (x_addr) {
                         qwen35_pf_load_rows_off(R, (const char *) V_h2, stride_V_b, idx[0]);
                     } else {
                         qwen35_pf_load_rows<pfload>(R, V_h2, stride_V, idx[0]);
@@ -551,11 +621,16 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         // Calculate VKQ tile:
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
+            if constexpr (x_q8) {
+                qwen35_pf_q8_to_h2(R, Rq);
+            }
             qwen35_pf_store_rows_t(tile_KV, R);
             qwen35_pf_sync<pfbar>();
 
             if (h == 0) {
-                if constexpr (x_addr) {
+                if constexpr (x_q8) {
+                    qwen35_pf_q8_load_rows(Rq, (const char *) V_h2, stride_V_b, idx[1]);
+                } else if constexpr (x_addr) {
                     qwen35_pf_load_rows_off(R, (const char *) V_h2, stride_V_b, idx[1]);
                 } else {
                 qwen35_pf_load_rows<pfload>(R, V_h2, stride_V, idx[1]);
@@ -564,7 +639,9 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
                     qwen35_pf_load_index<pfload>(idx[1], k_VKQ_0 + nbatch_fa + nrows, indices);
                 }
             } else if (has_next) {
-                if constexpr (x_addr) {
+                if constexpr (x_q8) {
+                    qwen35_pf_q8_load_ks(Rq, (const char *) K_h2, stride_K_b, idx, 0);
+                } else if constexpr (x_addr) {
                     qwen35_pf_load_rows_ks_off(R, (const char *) K_h2, stride_K_b, idx, 0);
                 } else if constexpr (pfqk) {
                     qwen35_pf_load_rows_ks(R, K_h2, stride_K, idx, 0);
@@ -765,7 +842,7 @@ static bool qwen35_pf_offsets_fit(const ggml_tensor * t) {
 
 // Same work split over the blocks as flash_attn_ext_f16<256, 256, ncols1, ncols2, false, false, false>. The caller makes sure that there is a mask, no sinks and no logit softcap.
 // With pfload the caller makes sure that KV_rows is set, 16-byte aligned, and that ne11 is a multiple of 4. pfqk needs pfload, pfbar needs pfqk, pfx needs pfbar.
-// With pfx ADDR the caller makes sure that qwen35_pf_offsets_fit holds for K and V.
+// With pfx ADDR the caller makes sure that qwen35_pf_offsets_fit holds for K and V. With pfx Q8 K and V are Q8_0, their strides are multiples of 4 bytes.
 template<int DKQ, int DV, int ncols1, int ncols2, bool pfload = false, bool pfqk = false, bool pfbar = false, int pfx = 0>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void qwen35_pfattn_f16(
