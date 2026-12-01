@@ -312,6 +312,18 @@ With MTP the server drafts 3 tokens with the MTP head and verifies them in one 4
   - Delta net per call: 148.1 -> 81.0 us. 4-token MTP step: 74.5 -> 72.3 ms at depth 32768, 94.2 -> 91.7 ms at 104.8k.
   - With 5 to 7 drafts (`n_rs_seq` 5 to 7), `qwen35moe.gdn8` gives the batches of 6 to 8 tokens the same ops and the replay form. Verification step of 8 tokens at depth 32768: 115.2 -> 103.6 ms (2035 -> 1514 launches), at 102400: 156.0 -> 144.8 ms; 6 tokens at 32768: 104.7 -> 94.7 ms. Same bits.
   - Upstream #31669 rolls back by its own replay at graph level. The fused ops of a gfx1103 build work on snapshot rows, so such a build keeps the snapshots for qwen35/qwen35moe, and `gdn_replay` does the replay inside the fused kernels. A state save/restore after a verification batch works with both.
+- **Verification batches of 5-8 tokens (`fa8q8`, `gdn8`, `mv8` together):** batches that verify 4 to 7 drafts now stay on fused paths; MoE experts stay on the stock MMQ path from 5 tokens (`get_mmvq_mmid_max_batch` is 4 for the K-quants on RDNA3, so a fused MMVQ form would change the bits). Same bits as the stock path. Step time of the target batch (Q8_0 K/V, rollback-capable, median of 48 steps), before -> after:
+
+  | Tokens | depth 32768 | depth 102400 |
+  |---|---|---|
+  | 4 | 62.7 -> 63.0 ms | 71.5 -> 71.6 ms |
+  | 5 | 88.1 -> 72.2 ms | 129.9 -> 81.6 ms |
+  | 6 | 104.3 -> 78.4 ms | 144.1 -> 85.7 ms |
+  | 7 | 110.1 -> 82.5 ms | 149.0 -> 89.7 ms |
+  | 8 | 114.8 -> 86.7 ms | 154.4 -> 94.4 ms |
+  | 9 | 131.3 -> 131.5 ms | 174.6 -> 174.9 ms |
+
+  An 8-token batch takes 1375 kernels instead of 2035. Production uses 3 drafts (4-token batches), so this only matters for more drafts, two slots verifying at once (`mv8`) and prompt tails of 5-8 tokens (`fa8q8`, `mv8`).
 
 ### Launch fusion
 
@@ -337,8 +349,8 @@ The picked rows get the same products as in the whole head. The backend samplers
 
 | Class | Entries | Phase | Representative number |
 |---|---|---|---|
-| **1. Fuse small ops, cut launches** | one token: `qwen35moe.prep1/gdn1/post1/ba1/mvshare/ffn1`, `qwen35.prep1/gdn1/post1/mvshare`; 2-5 tokens: `qwen35moe.rs1/prepn/gdnn/postn/convpfrs/mvsharen/ban/gdnn_pre/decq8/addnorm/attnpost/sumnorm/ffnm_q32`, 6-8 tokens: `qwen35moe.mv8` | decode | 4-token verification step: 930 -> 800 -> 619 launches. One-token graph: 1503 -> 1143. MoE FFN: 15 -> 5 launches per block. 4-token recurrent block: 27 -> 13. |
-| **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/mtpstore/ffnm/exponce`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/pfq8/qshare/idshare`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
+| **1. Fuse small ops, cut launches** | one token: `qwen35moe.prep1/gdn1/post1/ba1/mvshare/ffn1`, `qwen35.prep1/gdn1/post1/mvshare`; 2-5 tokens: `qwen35moe.rs1/prepn/gdnn/postn/convpfrs/mvsharen/ban/gdnn_pre/decq8/addnorm/attnpost/sumnorm/ffnm_q32`, 6-8 tokens: `qwen35moe.gdn8/mv8` | decode | 4-token verification step: 930 -> 800 -> 619 launches. One-token graph: 1503 -> 1143. MoE FFN: 15 -> 5 launches per block. 4-token recurrent block: 27 -> 13. |
+| **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/fa8q8/mtpstore/ffnm/exponce`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/pfq8/qshare/idshare`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
 | **3. Change the read pattern** | `qwen35moe.pfload/pfqk/pfbar/pfoffset/exptail_pipe/exptail_ld16/fagqa_burst/fagqa4_burst/gdnr_dpp/ban_dpp/prepn_load`, `hip.mmq_dense_pipe`, `qwen35.pfload/pfqk/pfbar` | prefill (bursts, `gdnr_dpp/ban_dpp/prepn_load`: decode) | Prefill attention at 102.4k: 299.7 -> 228.0 ms per call (-24%). Experts: 473 -> 411 ms per ubatch (-13%). Dense: 334 -> 304 ms (-9%). |
 | **4. Use the matrix units (WMMA)** | `qwen35moe.pfattn/pfvalu/fa4valu`, `qwen35.pfattn/pfvalu` | prefill (`fa4valu`: decode) | Prefill attention at depth 102400: 378 -> 150 ms per call. WMMA now at 61% of peak in that kernel. |
 
