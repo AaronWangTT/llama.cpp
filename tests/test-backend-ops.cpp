@@ -13514,9 +13514,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             {1024, 300, 640}, {128, 256, 128}}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mnk[0], mnk[1], mnk[2], {1, 1}, {1, 1}));
     }
-    // hip.mmq_kquant_xs on gfx1103 (dense K-quant products of 64 or more columns, rows % 128 == 0; Q6_K needs qwen35.q6k_mmq): tiles of 64 columns
-    // (n <= 64, n % 128 in 1..64) and of 128 (pairs from 3 tiles), last tiles of 1 to 63 columns; K 2304 (9 blocks: odd Q6_K rows start at
-    // 2-byte offsets) and K 256 (2 stages); 9 and 63 columns, 64 and 1000 rows take mul_mat_q.
+    // hip.mmq_kquant_xs on gfx1103 (dense K-quant products of 64 or more columns, rows % 128 == 0; Q4_K not for 65 to 99 columns; Q6_K needs
+    // qwen35.q6k_mmq): tiles of 64 columns (n <= 64, n % 128 in 1..64) and of 128 (pairs from 3 tiles), last tiles of 1 to 63 columns; K 2304
+    // (9 blocks: odd Q6_K rows start at 2-byte offsets) and K 256 (2 stages); 9 and 63 columns, 64 and 1000 rows take mul_mat_q.
     for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (const int64_t n : {9, 63, 64, 65, 100, 127, 128, 129, 160, 191, 192, 193, 255, 256, 257, 300, 320, 321, 383, 384, 385, 400, 448, 449, 511, 512}) {
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, n, 2304, {1, 1}, {1, 1}));

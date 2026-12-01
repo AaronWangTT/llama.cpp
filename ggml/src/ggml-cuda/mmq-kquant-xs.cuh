@@ -10,6 +10,8 @@
 //   - y never goes to LDS: each warp loads the B fragments and scales of its columns from the Q8_1 copy into registers, one stage
 //     ahead (a fragment is loaded for the next stage right after its last use);
 //   - the row and stage parts of the x addresses are scalar.
+// Q4_K: dm*(sc, m) is made in the unpack with the half2 expressions of mul_mat_q, the epilogue is its source expression
+// sum += dmA.x*dsB.x*C; sum += dmA.y*dsB.y.
 // Q6_K: s = float(sc)*d is made in the unpack (exact: 8 x 11 significant bits), the product is (float(C)*s)*dB, the same value as
 // (float(C*sc)*d)*dB of mul_mat_q (float(C*sc) is exact, |C*sc| < 2^23). With e2, C starts at the bits of M = 1.5*2^23 in the WMMA,
 // so as_float(C) = M + C (|C| < 2^16), and float(C)*s = fma(as_float(C), s, -M*s): -M*s is exact (at most 21 significant bits) and the
@@ -43,13 +45,17 @@ void ggml_cuda_mmq_kquant_xs(ggml_type type, const char * x, const int * y, floa
         int64_t ncols, int64_t stride_col_dst, int64_t nkb, cudaStream_t stream);
 
 template <ggml_type type> struct mmq_kquant_xs_traits;
+template <> struct mmq_kquant_xs_traits<GGML_TYPE_Q4_K> {
+    static constexpr int nsb = 4; // scales per row and stage
+    typedef block_q4_K block;
+};
 template <> struct mmq_kquant_xs_traits<GGML_TYPE_Q6_K> {
     static constexpr int nsb = 8; // scales per row and stage
     typedef block_q6_K block;
 };
 
 // LDS ints of one stage: the quants (64 rows x 36), then the scales in the lane order of the C tile: [sb][row tile 4][row % 2][8]
-// (row = 16*row tile + 2*l + row % 2 for l = 0..7). Q6_K: s as float; with e2 also -M*s in the same layout.
+// (row = 16*row tile + 2*l + row % 2 for l = 0..7). Q4_K: dm*(sc, m) as half2; Q6_K: s as float; with e2 also -M*s in the same layout.
 template <ggml_type type, bool e2>
 static constexpr int mmq_kquant_xs_stage_ints() {
     return mmq_kquant_xs_I*mmq_kquant_xs_qs + (e2 ? 2 : 1)*mmq_kquant_xs_traits<type>::nsb*mmq_kquant_xs_I + 4;
@@ -61,6 +67,11 @@ static __device__ __forceinline__ int mmq_kquant_xs_sc_index(const int sb, const
 
 // raw x of one stage in registers
 template <ggml_type type, int nt> struct mmq_kquant_xs_raw;
+template <int nt> struct mmq_kquant_xs_raw<GGML_TYPE_Q4_K, nt> {
+    static constexpr int nq = mmq_kquant_xs_I*4/nt; // units (row, c): 16 quant bytes, c = 0..3
+    int4 q[nq];
+    int4 h; // dm and scales of row t % 64
+};
 template <int nt> struct mmq_kquant_xs_raw<GGML_TYPE_Q6_K, nt> {
     static constexpr int nq = mmq_kquant_xs_I*16/nt; // units (row, txi): one ql int and one qh int
     int  ql[nq];
@@ -77,71 +88,129 @@ static __device__ __forceinline__ void mmq_kquant_xs_load_x(mmq_kquant_xs_raw<ty
     const int t  = threadIdx.y*32 + threadIdx.x;
     const int hh = s % 2;
     const char * xb = x + (size_t) row0*stride_row_bytes + (size_t) (s/2)*sizeof(block);
-    static_assert(type == GGML_TYPE_Q6_K, "type");
-    const uint32_t ol = (uint32_t) ((t/16)*stride_row_bytes) + offsetof(block_q6_K, ql) + 4*(t%16);
-    const uint32_t oh = (uint32_t) ((t/16)*stride_row_bytes) + offsetof(block_q6_K, qh) + 4*(t%8);
+    if constexpr (type == GGML_TYPE_Q4_K) {
+        const uint32_t oq = (uint32_t) ((t/4)*stride_row_bytes) + offsetof(block, qs) + 16*(t%4);
 #pragma unroll
-    for (int p = 0; p < r.nq; ++p) {
-        const char * xp = xb + (size_t) (p*(nt/16))*stride_row_bytes;
-        r.ql[p] = get_int_b2(xp + 64*hh + ol, 0);
-        r.qh[p] = get_int_b2(xp + 32*hh + oh, 0);
+        for (int p = 0; p < r.nq; ++p) {
+            const char * xp = xb + (size_t) (p*(nt/4))*stride_row_bytes;
+            r.q[p] = *(const int4 *) (xp + 64*hh + oq);
+        }
+        r.h = *(const int4 *) (xb + (uint32_t) ((t % mmq_kquant_xs_I)*stride_row_bytes));
+    } else {
+        static_assert(type == GGML_TYPE_Q6_K, "type");
+        const uint32_t ol = (uint32_t) ((t/16)*stride_row_bytes) + offsetof(block_q6_K, ql) + 4*(t%16);
+        const uint32_t oh = (uint32_t) ((t/16)*stride_row_bytes) + offsetof(block_q6_K, qh) + 4*(t%8);
+#pragma unroll
+        for (int p = 0; p < r.nq; ++p) {
+            const char * xp = xb + (size_t) (p*(nt/16))*stride_row_bytes;
+            r.ql[p] = get_int_b2(xp + 64*hh + ol, 0);
+            r.qh[p] = get_int_b2(xp + 32*hh + oh, 0);
+        }
+        const uint32_t os = (uint32_t) ((t % mmq_kquant_xs_I)*stride_row_bytes);
+        r.sc[0] = get_int_b2(xb + os + offsetof(block_q6_K, scales) + 8*hh + 0, 0);
+        r.sc[1] = get_int_b2(xb + os + offsetof(block_q6_K, scales) + 8*hh + 4, 0);
+        r.d     = *(const half *) (xb + os + offsetof(block_q6_K, d));
     }
-    const uint32_t os = (uint32_t) ((t % mmq_kquant_xs_I)*stride_row_bytes);
-    r.sc[0] = get_int_b2(xb + os + offsetof(block_q6_K, scales) + 8*hh + 0, 0);
-    r.sc[1] = get_int_b2(xb + os + offsetof(block_q6_K, scales) + 8*hh + 4, 0);
-    r.d     = *(const half *) (xb + os + offsetof(block_q6_K, d));
 }
 
-// the integer expressions of ggml_cuda_mmq_load_tiles_q6_K
+// the expressions of ggml_cuda_mmq_load_tiles_q4_K / q6_K for stage s
 template <ggml_type type, int nt, bool e2>
-static __device__ __forceinline__ void mmq_kquant_xs_store_x(const mmq_kquant_xs_raw<type, nt> & r, int * __restrict__ buf) {
+static __device__ __forceinline__ void mmq_kquant_xs_store_x(const mmq_kquant_xs_raw<type, nt> & r, int * __restrict__ buf, const int s) {
     const int t = threadIdx.y*32 + threadIdx.x;
-    static_assert(type == GGML_TYPE_Q6_K, "type");
+    if constexpr (type == GGML_TYPE_Q4_K) {
+        const int hh = s % 2;
 #pragma unroll
-    for (int p = 0; p < r.nq; ++p) {
-        const int u = p*nt + t, row = u/16, txi = u%16;
-        const int ql0 = (r.ql[p] >> 0) & 0x0F0F0F0F;
-        const int ql1 = (r.ql[p] >> 4) & 0x0F0F0F0F;
-        const int qh0 = ((r.qh[p] >> ((txi & 0x08) >> 2)) << 4) & 0x30303030;
-        const int qh1 =  (r.qh[p] >> ((txi & 0x08) >> 2))       & 0x30303030;
-        buf[row*mmq_kquant_xs_qs + txi +  0] = __vsub4(ql0 | qh0, 0x20202020);
-        buf[row*mmq_kquant_xs_qs + txi + 16] = __vsub4(ql1 | qh1, 0x20202020);
-    }
-    float * xsf = (float *) (buf + mmq_kquant_xs_I*mmq_kquant_xs_qs);
-    constexpr int L = 8*mmq_kquant_xs_I/nt;
-    const int row = t % mmq_kquant_xs_I, l0 = (t / mmq_kquant_xs_I)*L;
-    const uint64_t sc64 = ((uint64_t) (uint32_t) r.sc[1] << 32 | (uint32_t) r.sc[0]) >> (8*l0);
-    const float d = r.d;
+        for (int p = 0; p < r.nq; ++p) {
+            const int u = p*nt + t, row = u/4, c = u%4;
+            const int4 v = r.q[p];
+            const int4 lo = make_int4((v.x >> 0) & 0x0F0F0F0F, (v.y >> 0) & 0x0F0F0F0F, (v.z >> 0) & 0x0F0F0F0F, (v.w >> 0) & 0x0F0F0F0F);
+            const int4 hi = make_int4((v.x >> 4) & 0x0F0F0F0F, (v.y >> 4) & 0x0F0F0F0F, (v.z >> 4) & 0x0F0F0F0F, (v.w >> 4) & 0x0F0F0F0F);
+            // sub-blocks 2*(c/2) (low nibbles) and 2*(c/2) + 1 (high nibbles) of the stage
+            *(int4 *) (buf + row*mmq_kquant_xs_qs + 16*(c/2) + 4*(c%2) + 0) = lo;
+            *(int4 *) (buf + row*mmq_kquant_xs_qs + 16*(c/2) + 4*(c%2) + 8) = hi;
+        }
+        constexpr int L = 4*mmq_kquant_xs_I/nt;
+        const int row = t % mmq_kquant_xs_I, l0 = (t / mmq_kquant_xs_I)*L;
+        const int scales[3] = { r.h.y, r.h.z, r.h.w };
+        const int sc32 = unpack_scales_q45_K(scales, hh + 0) >> (8*l0);
+        const int  m32 = unpack_scales_q45_K(scales, hh + 2) >> (8*l0);
+        const uint8_t * sc8 = (const uint8_t *) &sc32;
+        const uint8_t *  m8 = (const uint8_t *)  &m32;
+        half2 dm0;
+        memcpy(&dm0, &r.h.x, sizeof(half2));
+        const half2 dm = dm0 * make_half2(1.0f, -1.0f);
+        half2 * xdm = (half2 *) (buf + mmq_kquant_xs_I*mmq_kquant_xs_qs);
 #pragma unroll
-    for (int l = 0; l < L; ++l) {
-        const float sv = (float) (int8_t) (sc64 >> (8*l)) * d;
-        xsf[mmq_kquant_xs_sc_index(l0 + l, row)] = sv;
-        if constexpr (e2) {
-            xsf[8*mmq_kquant_xs_I + mmq_kquant_xs_sc_index(l0 + l, row)] = -mmq_kquant_xs_magic_f*sv;
+        for (int l = 0; l < L; ++l) {
+            xdm[mmq_kquant_xs_sc_index(l0 + l, row)] = dm*make_half2(sc8[l], m8[l]);
+        }
+    } else {
+        static_assert(type == GGML_TYPE_Q6_K, "type");
+        GGML_UNUSED(s); // the raw x holds the half of the stage
+#pragma unroll
+        for (int p = 0; p < r.nq; ++p) {
+            const int u = p*nt + t, row = u/16, txi = u%16;
+            const int ql0 = (r.ql[p] >> 0) & 0x0F0F0F0F;
+            const int ql1 = (r.ql[p] >> 4) & 0x0F0F0F0F;
+            const int qh0 = ((r.qh[p] >> ((txi & 0x08) >> 2)) << 4) & 0x30303030;
+            const int qh1 =  (r.qh[p] >> ((txi & 0x08) >> 2))       & 0x30303030;
+            buf[row*mmq_kquant_xs_qs + txi +  0] = __vsub4(ql0 | qh0, 0x20202020);
+            buf[row*mmq_kquant_xs_qs + txi + 16] = __vsub4(ql1 | qh1, 0x20202020);
+        }
+        float * xsf = (float *) (buf + mmq_kquant_xs_I*mmq_kquant_xs_qs);
+        constexpr int L = 8*mmq_kquant_xs_I/nt;
+        const int row = t % mmq_kquant_xs_I, l0 = (t / mmq_kquant_xs_I)*L;
+        const uint64_t sc64 = ((uint64_t) (uint32_t) r.sc[1] << 32 | (uint32_t) r.sc[0]) >> (8*l0);
+        const float d = r.d;
+#pragma unroll
+        for (int l = 0; l < L; ++l) {
+            const float sv = (float) (int8_t) (sc64 >> (8*l)) * d;
+            xsf[mmq_kquant_xs_sc_index(l0 + l, row)] = sv;
+            if constexpr (e2) {
+                xsf[8*mmq_kquant_xs_I + mmq_kquant_xs_sc_index(l0 + l, row)] = -mmq_kquant_xs_magic_f*sv;
+            }
         }
     }
 }
 
 // B fragments and scales of the nct column tiles of a warp for one stage
-template <ggml_type type, int nct> struct mmq_kquant_xs_regs_y;
+template <ggml_type type, int nct> struct mmq_kquant_xs_regs_y {
+    tile<16, 8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> q[4][nct];
+    int ds[4][nct]; // half2
+};
 template <int nct> struct mmq_kquant_xs_regs_y<GGML_TYPE_Q6_K, nct> {
     tile<16, 4, int, DATA_LAYOUT_I_MAJOR_MIRRORED> q[8][nct];
     float d[4][nct];
 };
 
-// unit u of column tile ct for stage s: the 16 values of scale u (Q6_K) and, after the second unit of a block of 32, its d
+// unit u of column tile ct for stage s: Q4_K the 32 values of scale u and their ds; Q6_K the 16 values of scale u and, after the
+// second unit of a block of 32, its d
 template <ggml_type type, int nct>
 static __device__ __forceinline__ void mmq_kquant_xs_load_y(mmq_kquant_xs_regs_y<type, nct> & b, const int * __restrict__ y,
         const uint32_t (&yoff)[nct], const int ncols_y, const int s, const int u, const int ct) {
     const char * p = (const char *) (y + (size_t) s*ncols_y*MMQ_TILE_Y_K) + yoff[ct];
-    static_assert(type == GGML_TYPE_Q6_K, "type");
-    const int4 v = *(const int4 *) (p + 4*(4 + 4*u));
-    b.q[u][ct].x[0] = v.x;
-    b.q[u][ct].x[1] = v.y;
-    b.q[u][ct].x[2] = v.z;
-    b.q[u][ct].x[3] = v.w;
-    if (u % 2 == 1) {
-        b.d[u/2][ct] = *(const float *) (p + 4*(u/2));
+    if constexpr (type == GGML_TYPE_Q4_K) {
+        const int4 v0 = *(const int4 *) (p + 4*(4 + 8*u + 0));
+        const int4 v1 = *(const int4 *) (p + 4*(4 + 8*u + 4));
+        b.q[u][ct].x[0] = v0.x;
+        b.q[u][ct].x[1] = v0.y;
+        b.q[u][ct].x[2] = v0.z;
+        b.q[u][ct].x[3] = v0.w;
+        b.q[u][ct].x[4] = v1.x;
+        b.q[u][ct].x[5] = v1.y;
+        b.q[u][ct].x[6] = v1.z;
+        b.q[u][ct].x[7] = v1.w;
+        b.ds[u][ct] = *(const int *) (p + 4*u);
+    } else {
+        static_assert(type == GGML_TYPE_Q6_K, "type");
+        const int4 v = *(const int4 *) (p + 4*(4 + 4*u));
+        b.q[u][ct].x[0] = v.x;
+        b.q[u][ct].x[1] = v.y;
+        b.q[u][ct].x[2] = v.z;
+        b.q[u][ct].x[3] = v.w;
+        if (u % 2 == 1) {
+            b.d[u/2][ct] = *(const float *) (p + 4*(u/2));
+        }
     }
 }
 
@@ -150,62 +219,98 @@ template <ggml_type type, int nct, bool e2>
 static __device__ __forceinline__ void mmq_kquant_xs_compute(const int * __restrict__ buf, mmq_kquant_xs_regs_y<type, nct> & b,
         float * __restrict__ sum, const int * __restrict__ y, const uint32_t (&yoff)[nct], const int ncols_y, const int s_next) {
     typedef tile<16,  4, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_A;
+    typedef tile<16,  8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_A8;
     typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR>          tile_C;
-    static_assert(type == GGML_TYPE_Q6_K, "type");
     const int h = threadIdx.x / 16;
-    const float * xsf = (const float *) (buf + mmq_kquant_xs_I*mmq_kquant_xs_qs);
+    if constexpr (type == GGML_TYPE_Q4_K) {
+        const half2 * xdm = (const half2 *) (buf + mmq_kquant_xs_I*mmq_kquant_xs_qs);
 #pragma unroll
-    for (int u = 0; u < 8; ++u) {
+        for (int u = 0; u < 4; ++u) {
 #pragma unroll
-        for (int rt = 0; rt < 4; ++rt) {
-            tile_A A;
-            load_ldmatrix(A, buf + rt*16*mmq_kquant_xs_qs + 4*u, mmq_kquant_xs_qs);
-            float sr[8];
-            *(float4 *) (sr + 0) = *(const float4 *) (xsf + ((u*4 + rt)*2 + h)*8 + 0);
-            *(float4 *) (sr + 4) = *(const float4 *) (xsf + ((u*4 + rt)*2 + h)*8 + 4);
-            float nm[8];
-            if constexpr (e2) {
-                *(float4 *) (nm + 0) = *(const float4 *) (xsf + 8*mmq_kquant_xs_I + ((u*4 + rt)*2 + h)*8 + 0);
-                *(float4 *) (nm + 4) = *(const float4 *) (xsf + 8*mmq_kquant_xs_I + ((u*4 + rt)*2 + h)*8 + 4);
+            for (int rt = 0; rt < 4; ++rt) {
+                tile_A8 A;
+                load_ldmatrix(A, buf + rt*16*mmq_kquant_xs_qs + 8*u, mmq_kquant_xs_qs);
+                half2 dmr[8];
+                *(int4 *) (dmr + 0) = *(const int4 *) (xdm + ((u*4 + rt)*2 + h)*8 + 0);
+                *(int4 *) (dmr + 4) = *(const int4 *) (xdm + ((u*4 + rt)*2 + h)*8 + 4);
+#pragma unroll
+                for (int ct = 0; ct < nct; ++ct) {
+                    tile_C C;
+                    mma(C, A, b.q[u][ct]);
+                    half2 ds;
+                    memcpy(&ds, &b.ds[u][ct], sizeof(half2));
+                    const float2 dsB = __half22float2(ds);
+#pragma unroll
+                    for (int l = 0; l < tile_C::ne; ++l) {
+                        const float2 dmA = __half22float2(dmr[l]);
+                        sum[(rt*nct + ct)*tile_C::ne + l] += dmA.x*dsB.x*C.x[l];
+                        sum[(rt*nct + ct)*tile_C::ne + l] += dmA.y*dsB.y;
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
             }
 #pragma unroll
             for (int ct = 0; ct < nct; ++ct) {
-                tile_C C;
+                mmq_kquant_xs_load_y<type, nct>(b, y, yoff, ncols_y, s_next, u, ct);
+            }
+        }
+    } else {
+        static_assert(type == GGML_TYPE_Q6_K, "type");
+        const float * xsf = (const float *) (buf + mmq_kquant_xs_I*mmq_kquant_xs_qs);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+#pragma unroll
+            for (int rt = 0; rt < 4; ++rt) {
+                tile_A A;
+                load_ldmatrix(A, buf + rt*16*mmq_kquant_xs_qs + 4*u, mmq_kquant_xs_qs);
+                float sr[8];
+                *(float4 *) (sr + 0) = *(const float4 *) (xsf + ((u*4 + rt)*2 + h)*8 + 0);
+                *(float4 *) (sr + 4) = *(const float4 *) (xsf + ((u*4 + rt)*2 + h)*8 + 4);
+                float nm[8];
                 if constexpr (e2) {
+                    *(float4 *) (nm + 0) = *(const float4 *) (xsf + 8*mmq_kquant_xs_I + ((u*4 + rt)*2 + h)*8 + 0);
+                    *(float4 *) (nm + 4) = *(const float4 *) (xsf + 8*mmq_kquant_xs_I + ((u*4 + rt)*2 + h)*8 + 4);
+                }
+#pragma unroll
+                for (int ct = 0; ct < nct; ++ct) {
+                    tile_C C;
+                    if constexpr (e2) {
+#pragma unroll
+                        for (int l = 0; l < tile_C::ne; ++l) {
+                            C.x[l] = mmq_kquant_xs_magic_i;
+                        }
+                    }
+                    mma(C, A, b.q[u][ct]);
+                    const float dB = b.d[u/2][ct];
 #pragma unroll
                     for (int l = 0; l < tile_C::ne; ++l) {
-                        C.x[l] = mmq_kquant_xs_magic_i;
+                        float & acc = sum[(rt*nct + ct)*tile_C::ne + l];
+                        if constexpr (e2) {
+                            const float c = __builtin_fmaf(__int_as_float(C.x[l]), sr[l], nm[l]);
+                            acc = __builtin_fmaf(c, dB, acc);
+                        } else {
+                            acc += ((float) C.x[l] * sr[l]) * dB;
+                        }
+                    }
+                    // keep the accumulators in place, the scheduler would otherwise move the epilogue across the next WMMAs
+#pragma unroll
+                    for (int l = 0; l < tile_C::ne; ++l) {
+                        asm volatile("" : "+v"(sum[(rt*nct + ct)*tile_C::ne + l]));
                     }
                 }
-                mma(C, A, b.q[u][ct]);
-                const float dB = b.d[u/2][ct];
-#pragma unroll
-                for (int l = 0; l < tile_C::ne; ++l) {
-                    float & acc = sum[(rt*nct + ct)*tile_C::ne + l];
-                    if constexpr (e2) {
-                        const float c = __builtin_fmaf(__int_as_float(C.x[l]), sr[l], nm[l]);
-                        acc = __builtin_fmaf(c, dB, acc);
-                    } else {
-                        acc += ((float) C.x[l] * sr[l]) * dB;
-                    }
-                }
-                // keep the accumulators in place, the scheduler would otherwise move the epilogue across the next WMMAs
-#pragma unroll
-                for (int l = 0; l < tile_C::ne; ++l) {
-                    asm volatile("" : "+v"(sum[(rt*nct + ct)*tile_C::ne + l]));
-                }
+                __builtin_amdgcn_sched_barrier(0);
             }
-            __builtin_amdgcn_sched_barrier(0);
-        }
 #pragma unroll
-        for (int ct = 0; ct < nct; ++ct) {
-            mmq_kquant_xs_load_y<type, nct>(b, y, yoff, ncols_y, s_next, u, ct);
+            for (int ct = 0; ct < nct; ++ct) {
+                mmq_kquant_xs_load_y<type, nct>(b, y, yoff, ncols_y, s_next, u, ct);
+            }
         }
     }
 }
 
 // grid (G, row tiles, column groups): block (x, y, z) takes column tile z*G + x and row tile y (G = number of column tiles: no groups)
-template <ggml_type type, int nw, int jw, bool e2>
+// sk: a warp whose columns all lie past the end skips its products (it still loads and unpacks x)
+template <ggml_type type, int nw, int jw, bool e2, bool sk>
 __launch_bounds__(32*nw) __attribute__((amdgpu_waves_per_eu(4)))
 static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __restrict__ y, float * __restrict__ dst,
         const int stride_row_x, const int ncols_y, const int stride_col_dst, const int nkb, const int ntj) {
@@ -226,6 +331,7 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
     const int jl   = threadIdx.x % 16;
     const int stride_row_bytes = stride_row_x*sizeof(typename mmq_kquant_xs_traits<type>::block);
     const int ns = 2*nkb;
+    const bool active = !sk || colw < ncols_y;
     // columns past the end read the last column, their outputs are not written
     uint32_t yoff[nct];
 #pragma unroll
@@ -245,7 +351,7 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
             mmq_kquant_xs_load_y<type, nct>(b, y, yoff, ncols_y, 0, u, ct);
         }
     }
-    mmq_kquant_xs_store_x<type, nt, e2>(r, mmq_kquant_xs_smem);
+    mmq_kquant_xs_store_x<type, nt, e2>(r, mmq_kquant_xs_smem, 0);
     __syncthreads();
 
     // the last stage loads its own x and y again instead of a branch
@@ -253,8 +359,10 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
     for (int s = 0; s < ns; ++s) {
         const int sn = min(s + 1, ns - 1);
         mmq_kquant_xs_load_x<type, nt>(r, x, row0, stride_row_bytes, sn);
-        mmq_kquant_xs_compute<type, nct, e2>(mmq_kquant_xs_smem + (s % 2)*si, b, sum, y, yoff, ncols_y, sn);
-        mmq_kquant_xs_store_x<type, nt, e2>(r, mmq_kquant_xs_smem + ((s + 1) % 2)*si);
+        if (active) {
+            mmq_kquant_xs_compute<type, nct, e2>(mmq_kquant_xs_smem + (s % 2)*si, b, sum, y, yoff, ncols_y, sn);
+        }
+        mmq_kquant_xs_store_x<type, nt, e2>(r, mmq_kquant_xs_smem + ((s + 1) % 2)*si, sn);
         __syncthreads();
     }
 

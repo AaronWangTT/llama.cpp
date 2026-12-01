@@ -203,17 +203,29 @@ static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cu
 #endif // defined(GGML_USE_HIP)
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
-// hip.mmq_kquant_xs: the kernels of mmq-kquant-xs.cuh take a dense K-quant product of 64 or more columns on gfx1103 (they do not use J,
-// col_group or the column order of hip.mmq_kquant_order). Not fallback: rows % 128 == 0. Q6_K only when qwen35.q6k_mmq sends it to MMQ.
-// x: 16-byte aligned base (the Q6_K rows are read in 2-byte units).
+// hip.mmq_kquant_xs: the kernels of mmq-kquant-xs.cuh take a dense Q4_K or Q6_K product of 64 or more columns on gfx1103 (they do
+// not use J, col_group or the column order of hip.mmq_kquant_order). Not fallback: rows % 128 == 0. Q4_K not for 65 to 99 columns.
+// Q6_K only when qwen35.q6k_mmq sends it to MMQ. x: 16-byte aligned base (Q4_K rows are read in 16-byte units, Q6_K rows in 2-byte units).
 static bool mmq_kquant_xs_wanted(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc, const int J,
         const bool fallback, const ggml_prec prec_src1, const bool fusion) {
     if (!ggml_kperf_on(GGML_KPERF_HIP_MMQ_KQUANT_XS) || cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || fallback || fusion || prec_src1 != GGML_PREC_Q8 ||
             ggml_cuda_mmq_get_stream_k(src0->type, J, fallback, cc, prec_src1)) {
         return false;
     }
-    if (src0->type != GGML_TYPE_Q6_K || !ggml_kperf_on(GGML_KPERF_QWEN35_Q6K_MMQ)) {
-        return false;
+    switch (src0->type) {
+        case GGML_TYPE_Q4_K:
+            // 65 to 99 columns: mul_mat_q takes one tile of 72 to 104 columns and is faster than one tile of 128
+            if (src1->ne[1] > 64 && src1->ne[1] < 100) {
+                return false;
+            }
+            break;
+        case GGML_TYPE_Q6_K:
+            if (!ggml_kperf_on(GGML_KPERF_QWEN35_Q6K_MMQ)) {
+                return false;
+            }
+            break;
+        default:
+            return false;
     }
     return src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src0->ne[1] % mmq_kquant_xs_I == 0 && src0->ne[1] / mmq_kquant_xs_I <= 65535 && src0->ne[0] % QK_K == 0 && src1->ne[1] >= 64 &&
