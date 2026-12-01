@@ -242,6 +242,9 @@ extern "C" {
         const char * value;
     };
     typedef struct ggml_backend_feature * (*ggml_backend_get_features_t)(ggml_backend_reg_t reg);
+    // Copy the host tensors src[i] to the tensors dst[i] of the backend in as few calls as it can, asynchronously as set_tensor_async ("ggml_backend_set_inputs_n_async")
+    // returns false if it did nothing, then the caller copies each tensor
+    typedef bool                         (*ggml_backend_set_inputs_n_async_t)(ggml_backend_t backend, const struct ggml_tensor * const * src, struct ggml_tensor * const * dst, int n);
 
     //
     // Backend registry
@@ -380,6 +383,12 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
+
+    // With defer set, the scheduler does not wait for the asynchronous copies of the host inputs of the last split before it computes that split.
+    // The caller then must call ggml_backend_sched_wait_inputs before it writes the input tensors again; the scheduler waits by itself before it
+    // computes, allocates or resets, and a synchronization also covers the copies. Only for inputs in the compute buffers of the scheduler.
+    GGML_API void                 ggml_backend_sched_set_defer_input_wait(ggml_backend_sched_t sched, bool defer);
+    GGML_API void                 ggml_backend_sched_wait_inputs(ggml_backend_sched_t sched);
 
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.

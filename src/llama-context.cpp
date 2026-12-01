@@ -19,6 +19,7 @@
 
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include "ggml-kperf.h"
 
 #ifdef GGML_HIP_GFX1103_FAST
 #include "ggml-qwen35-decode.h"
@@ -809,6 +810,9 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+
+    // host.input_defer: the inputs of a graph are written only by set_inputs, which waits for the copies of the previous graph
+    ggml_backend_sched_set_defer_input_wait(sched.get(), ggml_kperf_on(GGML_KPERF_HOST_INPUT_DEFER));
 
     sched_params_cur = params;
 }
@@ -2158,6 +2162,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        ggml_backend_sched_wait_inputs(sched.get());
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
@@ -4642,6 +4647,7 @@ void llama_context::opt_epoch_iter(
             ggml_opt_prepare_alloc(opt_ctx, ctx_compute_opt, gf, res->get_inp_tokens(), res->get_logits());
             ggml_opt_alloc(opt_ctx, train);
 
+            ggml_backend_sched_wait_inputs(sched.get());
             res->set_inputs(&ubatch);
             {
                 struct ggml_tensor * labels = ggml_opt_labels(opt_ctx);

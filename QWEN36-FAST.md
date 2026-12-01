@@ -374,6 +374,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 26. **server, common : host.ckpt_reuse, a context checkpoint takes the host buffer of a dropped one.** Up to 8 free buffers per context instead of a new allocation whose pages fault in during the copy. Prompt time per request -12 to -63 ms on Qwen3.6-35B-A3B at 32k and 104.8k, -47 ms median per warm Qwen3.5-4B request.
 27. **ggml-cuda : qwen35moe.fa4valu, the verification attention of 2 to 4 tokens takes the parts of pfvalu that make each kernel faster.** The exp without the overflow test for the Q8_0 kernel of 3-4 tokens at 16384 rows or more (the other two parts make that kernel slower), the exp and the KQ conversion for shorter lists, all three for 2 tokens and F16 K/V. Same bits. Attention per verification step at 32k 6.52 -> 6.40 ms, at 104.8k 19.71 -> 19.24 ms. Test: `q35moe-hip-fa4valu`.
 28. **ggml-cuda : qwen35moe.gdnr_dpp, ban_dpp, prepn_load, faster kernels for the delta net state, the beta/alpha products and the prep op of a verification batch.** Lane sums with DPP moves instead of `ds_bpermute`, q loaded after the replay (219 -> 160 VGPRs), one barrier for the column sums, all prep inputs loaded at the start. Same bits. The three kernels per verification step: 3.07 -> 2.60 ms at 32k, 3.02 -> 2.57 ms at 104.8k (gdnr 80.1 -> 67.6 us per call).
+29. **ggml, ggml-cuda, llama : hip.inputs_n and host.input_defer, the inputs of a graph go to the device in one kernel and the graph does not wait for them.** The host inputs of a split are copied by one kernel that reads the pinned host buffer (one copy call each before), and the scheduler launches the last split without waiting for these copies; libllama waits before it writes the next inputs. Same bytes, same graphs. MTP step of the main model: -0.18 / -0.20 ms per step at 32k / 104.8k (medians), copy kernels 40.6 -> 10 per step.
 
 ## 7. Build and switches
 
@@ -398,7 +399,7 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfload`, `pfqk`, `pfbar` and `pfvalu`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 64`, and qwen35 shows `on 29` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 66`, and qwen35 shows `on 31` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests

@@ -3287,6 +3287,22 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
+// hip.inputs_n: the host inputs of a split in one kernel, see ggml_backend_sched_compute_splits
+static bool ggml_backend_cuda_set_inputs_n_async(ggml_backend_t backend, const ggml_tensor * const * src, ggml_tensor * const * dst, int n) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    for (int i = 0; i < n; ++i) {
+        ggml_backend_buffer_t buf = dst[i]->view_src ? dst[i]->view_src->buffer : dst[i]->buffer;
+        if (buf == nullptr || buf->buft != ggml_backend_cuda_buffer_type(cuda_ctx->device)) {
+            return false;
+        }
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    return ggml_cuda_set_inputs_n(cuda_ctx->device, cuda_ctx->stream(), src, dst, n);
+}
+
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
@@ -7364,6 +7380,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_set_inputs_n_async") == 0) {
+        return (void *)ggml_backend_cuda_set_inputs_n_async;
     }
     return nullptr;
 }

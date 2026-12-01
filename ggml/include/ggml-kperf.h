@@ -109,7 +109,9 @@ extern "C" {
     X(HOST_MASK_ROWS,        "host.mask_rows",        true,  "",                    "",                             "KV cache: K/V row lists write full words of 64 cells as runs; the causal KQ mask over the rows of one sequence per slice only compares positions") \
     X(HOST_MASK_SEQPOS,      "host.mask_seqpos",      true,  "host.mask_rows",      "",                             "KV cache: that mask is written as two runs per row and the few cells at or after the first query position are found through the position index of the sequence") \
     X(HOST_TOPK_FIRST,       "host.topk_first",       true,  "",                    "",                             "sampling: a chain whose first sampler that acts is top-k gets the k largest logits of one pass, not the whole vocabulary (the whole one when values tie at or inside the boundary)") \
-    X(HOST_CKPT_REUSE,       "host.ckpt_reuse",       true,  "",                    "",                             "server: a context checkpoint takes the host buffer of a dropped one (up to 8 free buffers per context) instead of new memory, whose pages fault in during the copy")
+    X(HOST_CKPT_REUSE,       "host.ckpt_reuse",       true,  "",                    "",                             "server: a context checkpoint takes the host buffer of a dropped one (up to 8 free buffers per context) instead of new memory, whose pages fault in during the copy") \
+    X(HIP_INPUTS_N,          "hip.inputs_n",          true,  "",                    "",                             "the host inputs of a graph split go to the device in one kernel that reads the pinned host memory, not in one copy each") \
+    X(HOST_INPUT_DEFER,      "host.input_defer",      true,  "",                    "",                             "libllama: the scheduler does not wait for the input copies of the last split of a graph before it launches the split; libllama waits before it writes the inputs of the next graph")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, desc) GGML_KPERF_##id,

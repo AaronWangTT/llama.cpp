@@ -1,6 +1,8 @@
 #include "batch-copy.cuh"
 #include "common.cuh"
 #include "ggml-cpp.h"
+#include "ggml-backend-impl.h"
+#include "ggml-cuda.h"
 
 #include <climits>
 
@@ -216,4 +218,76 @@ bool ggml_cuda_set_tensor_n(int device,
         ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
         const size_t * sizes, size_t n_tensors) {
     return ggml_cuda_copy_tensor_n(device, cudaMemcpyHostToDevice, tensors, data, offsets, sizes, n_tensors);
+}
+
+// hip.inputs_n: the descriptors go in the kernel arguments
+struct ggml_cuda_inputs_n_args {
+    static constexpr int max_n = 16;
+    const char * src [max_n];
+    char       * dst [max_n];
+    uint32_t     size[max_n];
+};
+
+// blockIdx.y: input; 16-byte words when source and destination allow it, the rest in bytes
+static __global__ void ggml_cuda_inputs_n_kernel(const ggml_cuda_inputs_n_args args) {
+    const char * src  = args.src [blockIdx.y];
+    char       * dst  = args.dst [blockIdx.y];
+    const uint32_t size = args.size[blockIdx.y];
+
+    const uint32_t first  = blockIdx.x*blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x*blockDim.x;
+
+    uint32_t tail = 0;
+    if ((((uintptr_t) src | (uintptr_t) dst) & 15) == 0) {
+        for (uint32_t i = first; i < size/16; i += stride) {
+            ggml_cuda_memcpy_1<16>(dst + 16*i, src + 16*i);
+        }
+        tail = size/16*16;
+    }
+    for (uint32_t i = tail + first; i < size; i += stride) {
+        dst[i] = src[i];
+    }
+}
+
+bool ggml_cuda_set_inputs_n(int device, cudaStream_t stream, const ggml_tensor * const * src, ggml_tensor * const * dst, int n) {
+#if defined(GGML_USE_HIP)
+    if (n < 2 || !ggml_kperf_on(GGML_KPERF_HIP_INPUTS_N) || ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
+        return false;
+    }
+    // the kernel reads the sources where they are: pinned host memory (the host buffer of this backend), which the device of an APU reads directly
+    size_t nb = 0;
+    for (int i = 0; i < n; ++i) {
+        const ggml_backend_buffer_t buf = src[i]->view_src ? src[i]->view_src->buffer : src[i]->buffer;
+        const size_t size = ggml_nbytes(src[i]);
+        if (buf == nullptr || buf->buft != ggml_backend_cuda_host_buffer_type() || src[i]->data == nullptr || size == 0 || size > UINT32_MAX ||
+                ggml_nbytes(dst[i]) != size) {
+            return false;
+        }
+        nb += size;
+    }
+    if (ggml_kperf_trace(GGML_KPERF_HIP_INPUTS_N)) {
+        GGML_LOG_INFO("HIP_INPUTS_N_HIT n %d bytes %zu\n", n, nb);
+    }
+
+    for (int i0 = 0; i0 < n; i0 += ggml_cuda_inputs_n_args::max_n) {
+        const int m = std::min(n - i0, ggml_cuda_inputs_n_args::max_n);
+        ggml_cuda_inputs_n_args args = {};
+        uint32_t size_max = 0;
+        for (int j = 0; j < m; ++j) {
+            args.src [j] = (const char *) src[i0 + j]->data;
+            args.dst [j] = (char *) dst[i0 + j]->data;
+            args.size[j] = (uint32_t) ggml_nbytes(src[i0 + j]);
+            size_max = std::max(size_max, args.size[j]);
+        }
+        // one 16-byte word per thread for the largest input, up to 64 blocks per input
+        constexpr int threads = 256;
+        const uint32_t blocks = std::min<uint32_t>(64, (size_max + 16*threads - 1) / (16*threads));
+        ggml_cuda_inputs_n_kernel<<<dim3(blocks, m), threads, 0, stream>>>(args);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED_VARS(device, stream, src, dst, n);
+    return false;
+#endif
 }
