@@ -10,7 +10,7 @@
 //   - y never goes to LDS: each warp loads the B fragments and scales of its columns from the Q8_1 copy into registers, one stage
 //     ahead (a fragment is loaded for the next stage right after its last use);
 //   - the row and stage parts of the x addresses are scalar.
-// Q4_K: dm*(sc, m) is made in the unpack with the half2 expressions of mul_mat_q, the epilogue is its source expression
+// Q4_K/Q5_K: dm*(sc, m) is made in the unpack with the half2 expressions of mul_mat_q, the epilogue is its source expression
 // sum += dmA.x*dsB.x*C; sum += dmA.y*dsB.y.
 // Q6_K: s = float(sc)*d is made in the unpack (exact: 8 x 11 significant bits), the product is (float(C)*s)*dB, the same value as
 // (float(C*sc)*d)*dB of mul_mat_q (float(C*sc) is exact, |C*sc| < 2^23). With e2, C starts at the bits of M = 1.5*2^23 in the WMMA,
@@ -28,6 +28,7 @@ static constexpr float mmq_kquant_xs_magic_f = 12582912.0f;
 
 // Columns per tile and column tiles per group (0: no groups). 64 columns up to 64 columns and where 128-column tiles leave more
 // columns empty (n % 128 in 1..64), else 128; the row tiles run for pairs of column tiles from 3 tiles of 128.
+// Warps per tile: 4. Q5_K at 128 columns: 8 warps of 16 columns (4 warps of 32 spill).
 struct mmq_kquant_xs_tiling {
     int J;
     int G;
@@ -49,13 +50,17 @@ template <> struct mmq_kquant_xs_traits<GGML_TYPE_Q4_K> {
     static constexpr int nsb = 4; // scales per row and stage
     typedef block_q4_K block;
 };
+template <> struct mmq_kquant_xs_traits<GGML_TYPE_Q5_K> {
+    static constexpr int nsb = 4;
+    typedef block_q5_K block;
+};
 template <> struct mmq_kquant_xs_traits<GGML_TYPE_Q6_K> {
     static constexpr int nsb = 8; // scales per row and stage
     typedef block_q6_K block;
 };
 
 // LDS ints of one stage: the quants (64 rows x 36), then the scales in the lane order of the C tile: [sb][row tile 4][row % 2][8]
-// (row = 16*row tile + 2*l + row % 2 for l = 0..7). Q4_K: dm*(sc, m) as half2; Q6_K: s as float; with e2 also -M*s in the same layout.
+// (row = 16*row tile + 2*l + row % 2 for l = 0..7). Q4_K/Q5_K: dm*(sc, m) as half2; Q6_K: s as float; with e2 also -M*s in the same layout.
 template <ggml_type type, bool e2>
 static constexpr int mmq_kquant_xs_stage_ints() {
     return mmq_kquant_xs_I*mmq_kquant_xs_qs + (e2 ? 2 : 1)*mmq_kquant_xs_traits<type>::nsb*mmq_kquant_xs_I + 4;
@@ -71,6 +76,12 @@ template <int nt> struct mmq_kquant_xs_raw<GGML_TYPE_Q4_K, nt> {
     static constexpr int nq = mmq_kquant_xs_I*4/nt; // units (row, c): 16 quant bytes, c = 0..3
     int4 q[nq];
     int4 h; // dm and scales of row t % 64
+};
+template <int nt> struct mmq_kquant_xs_raw<GGML_TYPE_Q5_K, nt> {
+    static constexpr int nq = mmq_kquant_xs_I*4/nt;
+    int4 q[nq];
+    int4 qh[nq]; // the 16 qh bytes of the same value positions
+    int4 h;
 };
 template <int nt> struct mmq_kquant_xs_raw<GGML_TYPE_Q6_K, nt> {
     static constexpr int nq = mmq_kquant_xs_I*16/nt; // units (row, txi): one ql int and one qh int
@@ -88,12 +99,20 @@ static __device__ __forceinline__ void mmq_kquant_xs_load_x(mmq_kquant_xs_raw<ty
     const int t  = threadIdx.y*32 + threadIdx.x;
     const int hh = s % 2;
     const char * xb = x + (size_t) row0*stride_row_bytes + (size_t) (s/2)*sizeof(block);
-    if constexpr (type == GGML_TYPE_Q4_K) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         const uint32_t oq = (uint32_t) ((t/4)*stride_row_bytes) + offsetof(block, qs) + 16*(t%4);
 #pragma unroll
         for (int p = 0; p < r.nq; ++p) {
             const char * xp = xb + (size_t) (p*(nt/4))*stride_row_bytes;
             r.q[p] = *(const int4 *) (xp + 64*hh + oq);
+        }
+        if constexpr (type == GGML_TYPE_Q5_K) {
+            const uint32_t ohq = (uint32_t) ((t/4)*stride_row_bytes) + offsetof(block_q5_K, qh) + 16*(t%2);
+#pragma unroll
+            for (int p = 0; p < r.nq; ++p) {
+                const char * xp = xb + (size_t) (p*(nt/4))*stride_row_bytes;
+                r.qh[p] = *(const int4 *) (xp + ohq);
+            }
         }
         r.h = *(const int4 *) (xb + (uint32_t) ((t % mmq_kquant_xs_I)*stride_row_bytes));
     } else {
@@ -113,18 +132,31 @@ static __device__ __forceinline__ void mmq_kquant_xs_load_x(mmq_kquant_xs_raw<ty
     }
 }
 
-// the expressions of ggml_cuda_mmq_load_tiles_q4_K / q6_K for stage s
+// the expressions of ggml_cuda_mmq_load_tiles_q4_K / q5_K / q6_K for stage s
 template <ggml_type type, int nt, bool e2>
 static __device__ __forceinline__ void mmq_kquant_xs_store_x(const mmq_kquant_xs_raw<type, nt> & r, int * __restrict__ buf, const int s) {
     const int t = threadIdx.y*32 + threadIdx.x;
-    if constexpr (type == GGML_TYPE_Q4_K) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         const int hh = s % 2;
 #pragma unroll
         for (int p = 0; p < r.nq; ++p) {
             const int u = p*nt + t, row = u/4, c = u%4;
             const int4 v = r.q[p];
-            const int4 lo = make_int4((v.x >> 0) & 0x0F0F0F0F, (v.y >> 0) & 0x0F0F0F0F, (v.z >> 0) & 0x0F0F0F0F, (v.w >> 0) & 0x0F0F0F0F);
-            const int4 hi = make_int4((v.x >> 4) & 0x0F0F0F0F, (v.y >> 4) & 0x0F0F0F0F, (v.z >> 4) & 0x0F0F0F0F, (v.w >> 4) & 0x0F0F0F0F);
+            int4 lo = make_int4((v.x >> 0) & 0x0F0F0F0F, (v.y >> 0) & 0x0F0F0F0F, (v.z >> 0) & 0x0F0F0F0F, (v.w >> 0) & 0x0F0F0F0F);
+            int4 hi = make_int4((v.x >> 4) & 0x0F0F0F0F, (v.y >> 4) & 0x0F0F0F0F, (v.z >> 4) & 0x0F0F0F0F, (v.w >> 4) & 0x0F0F0F0F);
+            if constexpr (type == GGML_TYPE_Q5_K) {
+                // group g = 2*hh + c/2 of the block takes qh bit 2*g (low nibbles) and 2*g + 1 (high nibbles)
+                const int4 q  = r.qh[p];
+                const int  sh = 2*(2*hh + c/2);
+                lo.x |= ((q.x >> (sh + 0)) << 4) & 0x10101010;
+                lo.y |= ((q.y >> (sh + 0)) << 4) & 0x10101010;
+                lo.z |= ((q.z >> (sh + 0)) << 4) & 0x10101010;
+                lo.w |= ((q.w >> (sh + 0)) << 4) & 0x10101010;
+                hi.x |= ((q.x >> (sh + 1)) << 4) & 0x10101010;
+                hi.y |= ((q.y >> (sh + 1)) << 4) & 0x10101010;
+                hi.z |= ((q.z >> (sh + 1)) << 4) & 0x10101010;
+                hi.w |= ((q.w >> (sh + 1)) << 4) & 0x10101010;
+            }
             // sub-blocks 2*(c/2) (low nibbles) and 2*(c/2) + 1 (high nibbles) of the stage
             *(int4 *) (buf + row*mmq_kquant_xs_qs + 16*(c/2) + 4*(c%2) + 0) = lo;
             *(int4 *) (buf + row*mmq_kquant_xs_qs + 16*(c/2) + 4*(c%2) + 8) = hi;
@@ -183,13 +215,13 @@ template <int nct> struct mmq_kquant_xs_regs_y<GGML_TYPE_Q6_K, nct> {
     float d[4][nct];
 };
 
-// unit u of column tile ct for stage s: Q4_K the 32 values of scale u and their ds; Q6_K the 16 values of scale u and, after the
+// unit u of column tile ct for stage s: Q4_K/Q5_K the 32 values of scale u and their ds; Q6_K the 16 values of scale u and, after the
 // second unit of a block of 32, its d
 template <ggml_type type, int nct>
 static __device__ __forceinline__ void mmq_kquant_xs_load_y(mmq_kquant_xs_regs_y<type, nct> & b, const int * __restrict__ y,
         const uint32_t (&yoff)[nct], const int ncols_y, const int s, const int u, const int ct) {
     const char * p = (const char *) (y + (size_t) s*ncols_y*MMQ_TILE_Y_K) + yoff[ct];
-    if constexpr (type == GGML_TYPE_Q4_K) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         const int4 v0 = *(const int4 *) (p + 4*(4 + 8*u + 0));
         const int4 v1 = *(const int4 *) (p + 4*(4 + 8*u + 4));
         b.q[u][ct].x[0] = v0.x;
@@ -222,7 +254,7 @@ static __device__ __forceinline__ void mmq_kquant_xs_compute(const int * __restr
     typedef tile<16,  8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_A8;
     typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR>          tile_C;
     const int h = threadIdx.x / 16;
-    if constexpr (type == GGML_TYPE_Q4_K) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         const half2 * xdm = (const half2 *) (buf + mmq_kquant_xs_I*mmq_kquant_xs_qs);
 #pragma unroll
         for (int u = 0; u < 4; ++u) {

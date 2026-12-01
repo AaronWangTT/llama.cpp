@@ -28,6 +28,14 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
                 mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 4, 32, false, false>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream);
             }
             break;
+        case GGML_TYPE_Q5_K:
+            // as Q4_K, but 128 columns with 8 warps of 16 (4 warps of 32 spill)
+            if (t.J == 64) {
+                mmq_kquant_xs_launch<GGML_TYPE_Q5_K, 4, 16, false, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream);
+            } else {
+                mmq_kquant_xs_launch<GGML_TYPE_Q5_K, 8, 16, false, false>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream);
+            }
+            break;
         case GGML_TYPE_Q6_K:
             // 128 columns: 4 warps of 32 with the biased accumulator; 64 columns: 4 warps of 16 with float(C)*s
             if (t.J == 64) {
