@@ -21,6 +21,7 @@
 #include "llama-cpp.h"
 
 #include "ggml.h"
+#include "ggml-cpp.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -50,15 +51,6 @@ typedef void ( * fusion_set_enabled_t) (ggml_backend_fusion_t, bool);
 static bool silent_model_load_progress(float, void *) {
     return true;
 }
-
-struct gguf_context_ptr {
-    gguf_context * ctx;
-    gguf_context_ptr(gguf_context * c) : ctx(c) {}
-    ~gguf_context_ptr() { if (ctx) { gguf_free(ctx); } }
-    gguf_context * get() const { return ctx; }
-    gguf_context_ptr(const gguf_context_ptr &) = delete;
-    gguf_context_ptr & operator=(const gguf_context_ptr &) = delete;
-};
 
 // NMSE between two vectors (same as tests/test-llama-archs.cpp)
 static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
