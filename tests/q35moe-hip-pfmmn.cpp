@@ -1,19 +1,22 @@
-// Fixture for qwen35moe.pfmmn: the F32 products of qwen35moe (router with 256 rows, beta and alpha with 32 rows, k = 2048) for
-// every token count from 1 to 2048. Each product is computed twice in one graph: on a float4 aligned x (the kernel, when the entry
-// is on and the batch has 128 tokens or more) and on an x that starts one float into its buffer (always the stock path).
+// Fixture for qwen35moe.pfmmn, qwen35moe.pfmmn_tile and qwen35moe.pfmmn_ba: the F32 products of qwen35moe (router with 256 rows, beta
+// and alpha with 32 rows, k = 2048) for every token count from 1 to 2048. Each product is computed twice in one graph: on a float4
+// aligned x (the kernel, when the entry is on and the batch has 128 tokens or more) and on an x that starts one float into its buffer
+// (always the stock path). The aligned beta and alpha products are next to each other and the beta product has the mark of the
+// graph code, so that with qwen35moe.pfmmn_ba they run in one launch; the shifted pair is next to each other without the mark.
 //   GGML_KPERF_OFF=qwen35moe.pfmmn q35moe-hip-pfmmn ABS_LIBDIR [rep1]     stock path only, prints the hashes (rep1: only the second data set)
-//   q35moe-hip-pfmmn ABS_LIBDIR                                           kernel against SGEMM, counts the kernel calls
+//   q35moe-hip-pfmmn ABS_LIBDIR                                           kernel against SGEMM, counts the kernel calls of each kind
 //   [GGML_KPERF_OFF=qwen35moe.pfmmn] q35moe-hip-pfmmn ABS_LIBDIR bench    time of the 99 products of a prompt ubatch, aligned and shifted x in turn
 // Checks, from 9 tokens on (up to 8 the stock path is the vector kernel): aligned = shifted for every value; a token column of
 // SGEMM has the same bits whatever the token count (against the product with 2048 tokens); the product with 2048 tokens against a
 // fused multiply-add chain on the CPU in the order of the rocBLAS kernel. The switch must take the aligned products from T_MIN
 // tokens on and no other: below it SGEMM is faster. The bench with the switch on and off shows from which token count the kernel
 // wins; run against a library without the lower bound (q35moe_pfmmn_min_tokens) it times the kernel for the small batches too.
-// The hash_aligned of a data set must be the same with and without the switch.
+// The hash_aligned of a data set must be the same with and without the switches.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
+#include "ggml-q35moe-ffn.h"
 
 #include <algorithm>
 #include <chrono>
@@ -38,11 +41,14 @@ static void check(bool ok, const char * what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::printf("FAIL: %s\n", what); std::exit(1); }
 }
 
-static long n_hit = 0;
+// hits of the kernel kinds: base (q35moe_pfmmn), tile (q35moe_pfmmn_tile), ba (beta and alpha in one launch: one line each)
+enum { HIT_BASE, HIT_TILE, HIT_BA, N_HIT };
+static long n_hit[N_HIT] = {};
 
 static void log_cb(enum ggml_log_level, const char * text, void *) {
     if (std::strstr(text, "Q35MOE_PFMMN_HIT")) {
-        n_hit++;
+        const int kind = std::strstr(text, "kernel=ba") ? HIT_BA : std::strstr(text, "kernel=tile") ? HIT_TILE : HIT_BASE;
+        n_hit[kind]++;
     } else {
         std::fputs(text, stderr);
     }
@@ -108,10 +114,17 @@ static void bench(ggml_backend_t hip, bool on) {
         for (int v = 0; v < 2; ++v) {
             ggml_tensor * x = v == 0 ? ggml_view_2d(c, pool_a, K, n, K*sizeof(float), 0) : ggml_view_2d(c, pool_s, K, n, K*sizeof(float), sizeof(float));
             g[v] = ggml_new_graph(c);
-            for (ggml_tensor * t : w) {
-                ggml_tensor * out = ggml_mul_mat(c, t, x);
-                ggml_set_output(out);
-                ggml_build_forward_expand(g[v], out);
+            // routers, then beta and alpha of each block next to each other, the beta product marked as by the graph code
+            for (int q = 0; q < n_router + n_rec; ++q) {
+                const int idx[2] = { q, q + n_rec };
+                for (int r = 0; r < (q < n_router ? 1 : 2); ++r) {
+                    ggml_tensor * out = ggml_mul_mat(c, w[idx[r]], x);
+                    ggml_set_output(out);
+                    ggml_build_forward_expand(g[v], out);
+                    if (q >= n_router && r == 0 && v == 0) {
+                        ggml_q35moe_fuse_mark_entry(out, GGML_KPERF_QWEN35MOE_PFMMN_BA);
+                    }
+                }
             }
             ga[v] = ggml_gallocr_new(ggml_backend_get_default_buffer_type(hip));
             check(ggml_gallocr_alloc_graph(ga[v], g[v]), "alloc");
@@ -127,7 +140,7 @@ static void bench(ggml_backend_t hip, bool on) {
             }
         }
         for (int v = 0; v < 2; ++v) { std::sort(ms[v].begin(), ms[v].end()); }
-        std::printf("bench tokens %4d: %d products, aligned x (switch %s) median %.2f ms (min %.2f, max %.2f), shifted x (SGEMM) median %.2f ms (min %.2f, max %.2f), %zu runs each\n",
+        std::printf("bench tokens %4d: %d products, aligned x (switches %s) median %.2f ms (min %.2f, max %.2f), shifted x (SGEMM) median %.2f ms (min %.2f, max %.2f), %zu runs each\n",
             n, n_w, on ? "on" : "off", ms[0][ms[0].size()/2], ms[0].front(), ms[0].back(), ms[1][ms[1].size()/2], ms[1].front(), ms[1].back(), ms[0].size());
         ggml_gallocr_free(ga[0]);
         ggml_gallocr_free(ga[1]);
@@ -144,13 +157,16 @@ int main(int argc, char ** argv) {
     if (!do_bench) {
         setenv("GGML_KPERF_TRACE", "qwen35moe.pfmmn", 1);
     }
-    const bool on = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFMMN);
+    const bool on   = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFMMN);
+    const bool tile = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFMMN_TILE);
+    const bool ba   = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFMMN_BA);
     ggml_log_set(log_cb, nullptr);
     ggml_backend_load_all_from_path(argv[1]);
     ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
     check(hip, "backend");
     if (do_bench) {
         bench(hip, on);
+        std::printf("switches: pfmmn %d pfmmn_tile %d pfmmn_ba %d\n", on, tile, ba);
         ggml_backend_free(hip);
         return 0;
     }
@@ -169,7 +185,7 @@ int main(int argc, char ** argv) {
     ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    long n_val = 0, d_as = 0, d_col = 0, d_cpu = 0, n_kernel = 0, n_graphs = 0, n_lines = 0;
+    long n_val = 0, d_as = 0, d_col = 0, d_cpu = 0, n_kernel[N_HIT] = {}, n_graphs = 0, n_lines = 0;
     for (int rep = rep1 ? 1 : 0; rep < 2; ++rep) {
         uint64_t h_a = 1469598103934665603ull, h_s = h_a;
         // rep 0: every token count; rep 1: other magnitudes (each token has its own scale), a part of the counts
@@ -198,25 +214,50 @@ int main(int argc, char ** argv) {
             ggml_cgraph * gf = ggml_new_graph(c);
             // up to 8 tokens the stock path is the vector kernel: only the aligned product, the switch must leave it alone
             const bool sgemm = n > 8;
+            // nodes, rep 0: router a, router s, beta a (marked), alpha a, beta s, alpha s; rep 1: router a, router s, beta a (marked), beta s,
+            // alpha a, alpha s: the node after the marked one is not the alpha product of its x, the pair must not run in one launch
+            const bool pair = rep == 0;
             ggml_tensor * out_a[N_W], * out_s[N_W];
-            for (int i = 0; i < N_W; ++i) {
-                out_a[i] = ggml_mul_mat(c, w[i], x_a); ggml_set_output(out_a[i]); ggml_build_forward_expand(gf, out_a[i]);
-                if (sgemm) {
-                    out_s[i] = ggml_mul_mat(c, w[i], x_s); ggml_set_output(out_s[i]); ggml_build_forward_expand(gf, out_s[i]);
+            const auto product = [&](ggml_tensor ** out, const int i, ggml_tensor * x) {
+                out[i] = ggml_mul_mat(c, w[i], x);
+                ggml_set_output(out[i]);
+                ggml_build_forward_expand(gf, out[i]);
+            };
+            product(out_a, 0, x_a);
+            if (sgemm) {
+                product(out_s, 0, x_s);
+            }
+            product(out_a, 1, x_a);
+            ggml_q35moe_fuse_mark_entry(out_a[1], GGML_KPERF_QWEN35MOE_PFMMN_BA);
+            if (!pair && sgemm) {
+                product(out_s, 1, x_s);
+            }
+            product(out_a, 2, x_a);
+            if (sgemm) {
+                if (pair) {
+                    product(out_s, 1, x_s);
                 }
+                product(out_s, 2, x_s);
             }
             ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(hip));
             check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
-            const long hit0 = n_hit;
+            long hit0[N_HIT];
+            std::memcpy(hit0, n_hit, sizeof(n_hit));
             check(ggml_backend_graph_compute(hip, gf) == GGML_STATUS_SUCCESS, "compute");
             n_graphs++;
-            // the kernel takes the aligned products of T_MIN tokens and more
-            const long want = on && n >= T_MIN ? N_W : 0;
-            if (n_hit - hit0 != want) {
-                std::printf("tokens %d: %ld kernel calls, expected %ld\n", n, n_hit - hit0, want);
-                check(false, "kernel call count");
+            // the kernels take the aligned products of T_MIN tokens and more: the router with tile or base, beta and alpha with ba, tile or base
+            long want[N_HIT] = {};
+            if (on && n >= T_MIN) {
+                want[tile ? HIT_TILE : HIT_BASE] += 1;
+                want[ba && pair ? HIT_BA : tile ? HIT_TILE : HIT_BASE] += 2;
             }
-            n_kernel += n_hit - hit0;
+            for (int h = 0; h < N_HIT; ++h) {
+                if (n_hit[h] - hit0[h] != want[h]) {
+                    std::printf("tokens %d: %ld calls of kind %d, expected %ld\n", n, n_hit[h] - hit0[h], h, want[h]);
+                    check(false, "kernel call count");
+                }
+                n_kernel[h] += n_hit[h] - hit0[h];
+            }
             for (int i = 0; i < N_W; ++i) {
                 std::vector<float> ra((size_t) w_rows[i]*n), rs(ra.size());
                 ggml_backend_tensor_get(out_a[i], ra.data(), 0, ra.size()*sizeof(float));
@@ -255,10 +296,11 @@ int main(int argc, char ** argv) {
         }
         std::printf("rep %d hash_aligned %016llx hash_shifted %016llx\n", rep, (unsigned long long) h_a, (unsigned long long) h_s);
     }
-    std::printf("switch %s: %ld graphs, %ld values, %ld kernel calls\n", on ? "on" : "off", n_graphs, n_val, n_kernel);
+    std::printf("switches pfmmn %d pfmmn_tile %d pfmmn_ba %d: %ld graphs, %ld values, kernel calls: base %ld, tile %ld, ba %ld\n", on, tile, ba, n_graphs, n_val,
+        n_kernel[HIT_BASE], n_kernel[HIT_TILE], n_kernel[HIT_BA]);
     std::printf("differences: aligned against shifted %ld, SGEMM column against the 2048 token product %ld, SGEMM against the CPU chain %ld\n", d_as, d_col, d_cpu);
     check(d_as == 0 && d_col == 0 && d_cpu == 0, "not bit-exact");
-    check(!on || n_kernel > 0, "the kernel was never used");
+    check(!on || n_kernel[ba ? HIT_BA : tile ? HIT_TILE : HIT_BASE] > 0, "the kernel was never used");
     std::printf("PASS bit-exact\n");
     ggml_backend_buffer_free(buf);
     ggml_free(cs);

@@ -4658,8 +4658,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
     // qwen35moe.attnpost: the rotation back of the attention output, the gate and the product
+    // qwen35moe.pfmmn_ba: the beta and alpha products of a prompt ubatch
     if (node->op == GGML_OP_MUL_MAT) {
         if (const int skip = q35moe_lf_attnpost_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+        if (const int skip = q35moe_pfmmn_ba_try(*cuda_ctx, cgraph, i)) {
             return skip;
         }
     }

@@ -651,14 +651,28 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     }
 #endif
 
-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    ggml_tensor * beta  = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    ggml_tensor * alpha = nullptr;
+#ifdef GGML_HIP_GFX1103_FAST
+    // qwen35moe.pfmmn_ba: the alpha product right after the beta product of the same input, the backend runs both in one launch
+    if (q35moe_prompt_order(GGML_KPERF_QWEN35MOE_PFMMN_BA, "qwen35moe.pfmmn_ba", cparams, model, loras, il, cur->ne[1])) {
+        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+        if (beta->op == GGML_OP_MUL_MAT && alpha->op == GGML_OP_MUL_MAT && beta->src[1] == alpha->src[1]) {
+            ggml_build_forward_expand(gf, beta);
+            ggml_build_forward_expand(gf, alpha);
+            ggml_q35moe_fuse_mark_entry(beta, GGML_KPERF_QWEN35MOE_PFMMN_BA);
+        }
+    }
+#endif
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
 
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    if (alpha == nullptr) {
+        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    }
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     cb(alpha, "alpha", il);
 
