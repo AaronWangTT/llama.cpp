@@ -129,6 +129,16 @@ static void q35moe_shgluq8_mark(ggml_tensor * down, const ggml_tensor * w_down, 
     }
 }
 
+// qwen35moe.attnpre: the RMS_NORM of the attention q or k of a prompt ubatch, for the kernel that also runs the MUL, the RoPE and the Hadamard
+// product after it (q35moe-attnpre.cuh); normed is the MUL by the norm weight
+static void q35moe_attnpre_mark(ggml_tensor * normed, const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
+        const int il, const int64_t n_tokens) {
+    if (normed->op == GGML_OP_MUL && normed->src[0]->op == GGML_OP_RMS_NORM &&
+            q35moe_prompt_order(GGML_KPERF_QWEN35MOE_ATTNPRE, "qwen35moe.attnpre", cparams, model, loras, il, n_tokens)) {
+        ggml_q35moe_fuse_mark_entry(normed->src[0], GGML_KPERF_QWEN35MOE_ATTNPRE);
+    }
+}
+
 // Fewer launches in a decode batch of up to 8 tokens (q35moe-lfuse.cuh). The backend fuses a node with the nodes next to it only if it is
 // marked here, so a fused kernel that does not write an intermediate node never runs where an eval callback could read that node.
 //   qwen35moe.decq8:   the MUL of a block norm, the MUL of the attention gate, the gated norm op: they also write the Q8_1 copy of their output
@@ -551,6 +561,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(Kcur, "Kcur_normed", il);
+#ifdef GGML_HIP_GFX1103_FAST
+    q35moe_attnpre_mark(Qcur, cparams, model, loras, il, n_tokens);
+    q35moe_attnpre_mark(Kcur, cparams, model, loras, il, n_tokens);
+#endif
 
     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,

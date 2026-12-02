@@ -86,6 +86,7 @@
 #include "ggml-cuda/q35moe-pfq8.cuh"
 #include "ggml-cuda/q35moe-ffntail.cuh"
 #include "ggml-cuda/q35moe-lfuse.cuh"
+#include "ggml-cuda/q35moe-attnpre.cuh"
 #endif
 #include "ggml.h"
 #include "ggml-kperf.h"
@@ -4647,6 +4648,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // qwen35moe.sumnorm: the end of the feed-forward op and the norm of the next block
     if (node->op == GGML_OP_CUSTOM) {
         if (const int skip = q35moe_lf_sumnorm_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
+    // qwen35moe.attnpre: the norm, the RoPE and the Hadamard product of q or k in a prompt ubatch
+    if (node->op == GGML_OP_RMS_NORM) {
+        if (const int skip = q35moe_attnpre_try(*cuda_ctx, cgraph, i)) {
             return skip;
         }
     }
