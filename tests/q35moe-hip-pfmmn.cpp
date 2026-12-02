@@ -47,7 +47,8 @@ static long n_hit[N_HIT] = {};
 
 static void log_cb(enum ggml_log_level, const char * text, void *) {
     if (std::strstr(text, "Q35MOE_PFMMN_HIT")) {
-        const int kind = std::strstr(text, "kernel=ba") ? HIT_BA : std::strstr(text, "kernel=tile") ? HIT_TILE : HIT_BASE;
+        // "kernel=ba" is also the start of "kernel=base"
+        const int kind = std::strstr(text, "kernel=base") ? HIT_BASE : std::strstr(text, "kernel=tile") ? HIT_TILE : HIT_BA;
         n_hit[kind]++;
     } else {
         std::fputs(text, stderr);
