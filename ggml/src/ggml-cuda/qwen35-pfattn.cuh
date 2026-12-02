@@ -116,6 +116,7 @@ static __device__ __forceinline__ void qwen35_pf_sync() {
 #define QWEN35_PFX_ADDR  8 // K/V rows at 32-bit offsets from the base of the head: one 24-bit multiply-add per row instead of 64-bit arithmetic
 #define QWEN35_PFX_VALU (QWEN35_PFX_EXP | QWEN35_PFX_MASK | QWEN35_PFX_CVT | QWEN35_PFX_ADDR)
 #define QWEN35_PFX_Q8   16 // qwen35moe.fa8q8, with ADDR: K/V are Q8_0 rows, each lane makes in registers the halves of the F16 copy that it would load
+#define QWEN35_PFX_QPRE 32 // qwen35.pfqpre, qwen35moe.pfqpre: the Q fragment of the first k step of a K stage is read before the barrier of the stage
 
 // expf as the compiler expands it for gfx1103 (llvm.exp.f32 without fast-math flags: x*log2(e) as a sum of two parts, v_exp_f32 of the fraction, ldexp, 0 below the underflow limit),
 // without the test for the overflow limit: the softmax only takes arguments that are not above 0 (or NaN). The same operations on the same values otherwise.
@@ -279,6 +280,7 @@ static __device__ __forceinline__ void qwen35_pf_store_rows_ks(half2 * const __r
 // pfx (qwen35.pfvalu, qwen35moe.pfvalu, needs pfbar): bits QWEN35_PFX_*, fewer instructions for the same operations on the same values.
 // pfx Q8 (qwen35moe.fa8q8, needs ADDR): K_h2 and V_h2 point to Q8_0 rows, stride_K and stride_V are still in units of 4 bytes. Each lane loads the int8 and the scales
 // of the elements that it would load from the F16 copy and makes the same halves before the stores to shared memory, the rest is the same.
+// pfx QPRE (qwen35.pfqpre, qwen35moe.pfqpre): one shared memory read of Q is issued earlier, the same operations in the same order.
 template<int ncols1, int ncols2, bool needs_fixup, bool is_fixup, bool pfload, bool pfqk, bool pfbar, int pfx>
 static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         const float2 * const __restrict__ Q_f2,
@@ -339,6 +341,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
     constexpr bool x_cvt   = pfx & QWEN35_PFX_CVT;
     constexpr bool x_addr  = pfx & QWEN35_PFX_ADDR;
     constexpr bool x_q8    = pfx & QWEN35_PFX_Q8;
+    constexpr bool x_qpre  = pfx & QWEN35_PFX_QPRE;
     static_assert(!x_q8 || x_addr, "pfx Q8: needs the 32-bit row offsets");
     static_assert(!x_mask || (np*T_C_KQ::J == nbatch_fa/2 && T_C_KQ::ne == 8), "pfx MASK: a lane reads 8 keys of one parity per KQ tile");
     // pfx ADDR: byte strides of the K/V rows
@@ -427,6 +430,11 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
             // Stage s holds the k steps 8*s .. 8*s + 7 of both row slices: one Q fragment for two products, each KQ_C[h] gets its k steps in order.
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
+                // pfx QPRE: tile_Q does not change in the loop, so its first fragment of the stage can be read before the barrier
+                [[maybe_unused]] T_B_KQ Q_B0;
+                if constexpr (x_qpre) {
+                    load_ldmatrix(Q_B0, tile_Q + j0*stride_tile_Q + s*(DKQ/4), stride_tile_Q);
+                }
                 if constexpr (x_q8) {
                     qwen35_pf_q8_to_h2(R, Rq);
                 }
@@ -459,7 +467,11 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
 #pragma unroll
                 for (int k_KQ_0 = 0; k_KQ_0 < DKQ/4; k_KQ_0 += T_A_KQ::J) {
                     T_B_KQ Q_B;
-                    load_ldmatrix(Q_B, tile_Q + j0*stride_tile_Q + s*(DKQ/4) + k_KQ_0, stride_tile_Q);
+                    if (x_qpre && k_KQ_0 == 0) {
+                        Q_B = Q_B0;
+                    } else {
+                        load_ldmatrix(Q_B, tile_Q + j0*stride_tile_Q + s*(DKQ/4) + k_KQ_0, stride_tile_Q);
+                    }
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
                         T_A_KQ K_A;
