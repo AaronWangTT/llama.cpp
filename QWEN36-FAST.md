@@ -339,7 +339,7 @@ The small ops of a decode step are launch-bound: they move 18.6 GB/s, and a laun
 
 The MTP head ends in a 248320 x 2048 Q8_0 output matrix of about 540 MB, which every draft token reads. `--spec-draft-shortlist FILE --spec-draft-shortlist-n N` makes the head compute only N rows:
 - the control and user-defined tokens;
-- the tokens the sequences have seen;
+- the tokens the sequence of the draft has seen (each sequence has its own list, so the drafts of one slot do not depend on the other slots);
 - the most frequent tokens of the file.
 
 The picked rows get the same products as in the whole head. The backend samplers see the list as candidates, so probabilistic acceptance still compares against the distribution the draft was sampled from. Drafting with 16384 rows at depth 4096: 24.6 -> 5.9 ms per step, and each further 16384 rows cost about 1.3 ms.
@@ -399,6 +399,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 36. **ggml-cuda : hip.mmq_kquant_xs, dense Q6_K products on MMQ take a kernel that unpacks x once per tile and reads y into registers.** Same bits; classifier prefill at depth 8192 -4% (section 4).
 37. **ggml-cuda : hip.mmq_kquant_xs takes dense Q4_K products.** Same bits; Q4_K products -10 to -28% (section 4).
 38. **ggml-cuda : hip.mmq_kquant_xs takes dense Q5_K products.** Same bits; Q5_K products -4 to -25%; with the Q4_K and Q6_K steps, classifier prefill at depth 8192 -11%, prompt batches of 64 to 512 tokens -10 to -23% (65 tokens -3 to -4%), classifier request -49 ms warm (-6.5%) and -0.54 s cold (section 4).
+39. **common, llama : draft-mtp shortlist per sequence, the drafts of a slot do not depend on the other slots.** The shortlist gave a row to every token that any slot had seen, so with several slots the drafts of one slot (and with probabilistic drafting its text for a fixed seed) depended on the other conversations, also after they had ended. Each sequence now has its own list (`llama_set_logits_rows_seq()`), and the MTP head and the samplers of an output use the list of its sequence. With one busy slot the list is the same as before: on Qwen3.6-35B-A3B the 32k / 104.8k cells give the same tokens and drafts, ms per step within 0.3%. The order gate (a d0 request after another slot ran another conversation) now gives the tokens of a fresh server. Four busy slots with two shared prompts: acceptance 0.678 -> 0.660, 64.5 -> 64.0 t/s. Test: `test-speculative-shortlist`.
 
 ## 7. Build and switches
 

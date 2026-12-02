@@ -4382,7 +4382,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-shortlist"}, "FNAME",
         "draft-mtp: file with token ids, most frequent first, one per line; with --spec-draft-shortlist-n the draft head "
-        "computes logits only for the control tokens, the tokens of the sequences (the most recent ones when they do not all fit) "
+        "computes logits only for the control tokens, the tokens of the sequence of the draft (the most recent ones when they do not all fit) "
         "and the first tokens of this file (default: unused)",
         [](common_params & params, const std::string & value) {
             params.speculative.draft.shortlist = value;

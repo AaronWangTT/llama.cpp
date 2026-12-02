@@ -1859,7 +1859,7 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     return true;
 }
 
-bool llama_context::set_logits_rows(const llama_token * rows, int32_t n_rows) {
+bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * rows, int32_t n_rows) {
     // the graphs in flight read the list
     synchronize();
 
@@ -1872,7 +1872,7 @@ bool llama_context::set_logits_rows(const llama_token * rows, int32_t n_rows) {
         ctx_logits_rows.reset();
     };
 
-    if (rows == nullptr || n_rows <= 0) {
+    if (seq_id < 0 && (rows == nullptr || n_rows <= 0)) {
         reset();
         return n_rows == 0;
     }
@@ -1898,7 +1898,9 @@ bool llama_context::set_logits_rows(const llama_token * rows, int32_t n_rows) {
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0 ? "the device is not a ROCm device" :
         backend_from_dev(dev) == nullptr                                     ? "the context has no backend for the device" :
         head == nullptr || head->type != GGML_TYPE_Q8_0                      ? "the output head is not a Q8_0 tensor" :
-        n_rows < 256 || n_rows > n_vocab                                     ? "the list must have 256 to n_vocab rows" : nullptr;
+        rows == nullptr || n_rows < 256 || n_rows > n_vocab                  ? "the list must have 256 to n_vocab rows" :
+        seq_id >= (llama_seq_id) cparams.n_seq_max                           ? "the sequence id is out of range" :
+        seq_id >= 0 && (logits_rows == nullptr || logits_rows->ne[0] != n_rows) ? "no list of all sequences with this number of rows is set" : nullptr;
 
     if (why == nullptr) {
         std::vector<bool> seen(n_vocab, false);
@@ -1917,7 +1919,7 @@ bool llama_context::set_logits_rows(const llama_token * rows, int32_t n_rows) {
         return false;
     }
 
-    if (logits_rows == nullptr || logits_rows->ne[0] != n_rows) {
+    if (seq_id < 0 && (logits_rows == nullptr || logits_rows->ne[0] != n_rows)) {
         reset();
 
         ggml_init_params params = {
@@ -1927,7 +1929,7 @@ bool llama_context::set_logits_rows(const llama_token * rows, int32_t n_rows) {
         };
         ctx_logits_rows.reset(ggml_init(params));
 
-        logits_rows = ggml_new_tensor_1d(ctx_logits_rows.get(), GGML_TYPE_I32, n_rows);
+        logits_rows = ggml_new_tensor_2d(ctx_logits_rows.get(), GGML_TYPE_I32, n_rows, cparams.n_seq_max);
         ggml_set_name(logits_rows, "logits_rows");
 
         buf_logits_rows.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_logits_rows.get(), ggml_backend_dev_buffer_type(dev)));
@@ -1943,7 +1945,11 @@ bool llama_context::set_logits_rows(const llama_token * rows, int32_t n_rows) {
     }
 
     static_assert(sizeof(llama_token) == sizeof(int32_t), "the row list is a tensor of token ids");
-    ggml_backend_tensor_set(logits_rows, rows, 0, ggml_nbytes(logits_rows));
+    for (int64_t s = 0; s < logits_rows->ne[1]; ++s) {
+        if (seq_id < 0 || s == seq_id) {
+            ggml_backend_tensor_set(logits_rows, rows, s*logits_rows->nb[1], logits_rows->nb[1]);
+        }
+    }
 
     return true;
 }
@@ -5305,7 +5311,11 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 }
 
 bool llama_set_logits_rows(llama_context * ctx, const llama_token * rows, int32_t n_rows) {
-    return ctx->set_logits_rows(rows, n_rows);
+    return ctx->set_logits_rows(-1, rows, n_rows);
+}
+
+bool llama_set_logits_rows_seq(llama_context * ctx, llama_seq_id seq_id, const llama_token * rows, int32_t n_rows) {
+    return ctx->set_logits_rows(seq_id, rows, n_rows);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {

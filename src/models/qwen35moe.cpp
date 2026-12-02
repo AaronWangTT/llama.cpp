@@ -4,6 +4,7 @@
 
 #include "ggml-kperf.h"
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -1842,22 +1843,29 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
 
-    // row list (llama_set_logits_rows()): the head as one 1-row matrix per token id, the list picks the rows
+    // row list (llama_set_logits_rows()): the head as one 1-row matrix per token id, the list of the output's sequence picks the rows
     // the products of the picked rows are the ones of the whole head; the samplers map the list entries back to token ids
     const int64_t n_out = cur->ne[1];
     const bool head_plain = head_s == nullptr && loras->empty() && hdmd == nullptr &&
         (prec_policy.prec_acc.count(head_w) == 0 && prec_policy.prec_src1.count(head_w) == 0);
     // the raw logits of an output without a backend sampler go to the host with one value per token id
     bool all_sampled = !samplers.empty();
+    std::vector<llama_seq_id> seq_out; // sequence of each output
     for (uint32_t i = 0; i < ubatch.n_tokens && all_sampled; ++i) {
         all_sampled = !ubatch.output[i] || (ubatch.n_seq_id[i] == 1 && samplers.count(ubatch.seq_id[i][0]) > 0);
+        if (all_sampled && ubatch.output[i]) {
+            seq_out.push_back(ubatch.seq_id[i][0]);
+        }
     }
+    const bool seq_ok = logits_rows != nullptr && (int64_t) seq_out.size() == n_out &&
+        std::all_of(seq_out.begin(), seq_out.end(), [&](llama_seq_id s) { return s >= 0 && s < logits_rows->ne[1]; });
     // a graph with outputs that keeps the whole head although a list is set goes to the log, once per reason
     const char * rows_off = logits_rows == nullptr || n_out < 1 ? nullptr :
         !loras->empty()                                         ? "a LoRA adapter is in use" :
         !head_plain                                             ? "the output head has a scale, a rotation or a precision policy" :
         ggml_n_dims(head_w) != 2 || !ggml_is_contiguous(head_w) ? "the output head is not a plain matrix" :
         !all_sampled                                            ? "an output has no backend sampler" :
+        !seq_ok                                                 ? "an output has no list of its sequence" :
         n_out > 8                                               ? "more than 8 outputs" :
         n_out*logits_rows->ne[0] > head_w->ne[1]                ? "outputs x rows is above the vocabulary size" : nullptr;
     if (rows_off != nullptr) {
@@ -1868,11 +1876,11 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
         const int64_t n_rows = logits_rows->ne[0];
 
         ggml_tensor * head_rows = ggml_reshape_3d(ctx0, head_w, head_w->ne[0], 1, head_w->ne[1]);
-        ggml_tensor * ids       = ggml_reshape_2d(ctx0, logits_rows, n_rows, 1);
 
         ggml_tensor * h_out = cur;
         cur = nullptr;
         for (int64_t i = 0; i < n_out; ++i) {
+            ggml_tensor * ids = ggml_view_2d(ctx0, logits_rows, n_rows, 1, logits_rows->nb[1], seq_out[i]*logits_rows->nb[1]);
             ggml_tensor * h_i = n_out == 1 ? h_out : ggml_view_1d(ctx0, h_out, h_out->ne[0], i*h_out->nb[1]);
             ggml_tensor * l_i = ggml_mul_mat_id(ctx0, head_rows, ggml_reshape_3d(ctx0, h_i, h_out->ne[0], 1, 1), ids);
             l_i = ggml_reshape_2d(ctx0, l_i, n_rows, 1);

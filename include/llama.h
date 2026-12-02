@@ -1258,6 +1258,10 @@ extern "C" {
     // Supported: the MTP draft context of qwen35moe with a Q8_0 output head on a single ROCm device.
     LLAMA_API bool llama_set_logits_rows(struct llama_context * ctx, const llama_token * rows, int32_t n_rows);
 
+    // The same for one sequence: an output of seq_id gets the rows of its own list. Needs a list of n_rows rows set with llama_set_logits_rows() first.
+    // Returns false and logs the reason if the list is not valid; the whole vocabulary is used then for all sequences.
+    LLAMA_API bool llama_set_logits_rows_seq(struct llama_context * ctx, llama_seq_id seq_id, const llama_token * rows, int32_t n_rows);
+
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
 

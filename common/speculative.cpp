@@ -1970,29 +1970,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
-    // shortlist of the draft head (llama_set_logits_rows()): the markers, the tokens the sequences have seen, then the file order
-    common_speculative_shortlist sl;
+    // shortlist of the draft head, one per sequence (llama_set_logits_rows_seq()): the markers, the tokens the sequence has seen, then the file order
+    std::vector<common_speculative_shortlist> sl;  // [n_seq]
+    int32_t sl_n = 0;                  // rows of each list, 0 - unused
     std::vector<llama_token> sl_rows;  // the list as it was sent to the context
     bool sl_cut_logged = false;
 
-    void sl_push() {
-        if (sl.n == 0 || !sl.dirty) {
+    void sl_push(llama_seq_id seq_id) {
+        if (sl_n == 0 || !sl[seq_id].dirty) {
             return;
         }
 
-        sl.rows(sl_rows);
-        GGML_ASSERT((int32_t) sl_rows.size() == sl.n);
+        auto & s = sl[seq_id];
+        s.rows(sl_rows);
+        GGML_ASSERT((int32_t) sl_rows.size() == sl_n);
 
-        if (sl.cut && !sl_cut_logged) {
+        if (s.cut && !sl_cut_logged) {
             sl_cut_logged = true;
-            SPC_WRN("draft shortlist: the sequences have seen %d tokens, only the most recent ones keep a row (%d of %d rows); --spec-draft-shortlist-n is small for this load\n",
-                    sl.n_seen_all, sl.n_seen, sl.n);
+            SPC_WRN("draft shortlist: seq %d has seen %d tokens, only the most recent ones keep a row (%d of %d rows); --spec-draft-shortlist-n is small for this load\n",
+                    (int) seq_id, s.n_seen_all, s.n_seen, sl_n);
         }
 
-        if (!llama_set_logits_rows(params.ctx_dft, sl_rows.data(), sl.n)) {
+        if (!llama_set_logits_rows_seq(params.ctx_dft, seq_id, sl_rows.data(), sl_n)) {
             SPC_WRN("%s", "the draft context does not take the shortlist, drafting with the whole output head\n");
             llama_set_logits_rows(params.ctx_dft, nullptr, 0);
-            sl.n = 0;
+            sl_n = 0;
         }
     }
 
@@ -2052,28 +2054,37 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        sl.init(n_rows, n_vocab, (int32_t) n_seq, file_ids, marks);
-        if (sl.n_mark == 0 && !marks.empty()) {
-            SPC_WRN("the %zu control and user defined tokens do not fit in a draft shortlist of %d rows, they get a row when a sequence has seen them\n", marks.size(), sl.n);
+        // every sequence starts with the same list
+        common_speculative_shortlist sl0;
+        sl0.init(n_rows, n_vocab, file_ids, marks);
+        if (sl0.n_mark == 0 && !marks.empty()) {
+            SPC_WRN("the %zu control and user defined tokens do not fit in a draft shortlist of %d rows, they get a row when a sequence has seen them\n", marks.size(), sl0.n);
         }
 
-        sl_push();
-
-        if (sl.n > 0) {
-            SPC_INF("draft shortlist: logits for %d of %d rows of the output head (%d control and user defined tokens, %zu token ids in '%s')\n",
-                    sl.n, n_vocab, sl.n_mark, file_ids.size(), p.shortlist.c_str());
+        sl0.rows(sl_rows);
+        if (!llama_set_logits_rows(params.ctx_dft, sl_rows.data(), sl0.n)) {
+            SPC_WRN("%s", "the draft context does not take the shortlist, drafting with the whole output head\n");
+            llama_set_logits_rows(params.ctx_dft, nullptr, 0);
+            return;
         }
+
+        sl_n = sl0.n;
+        sl.assign(n_seq, sl0);
+
+        SPC_INF("draft shortlist: logits for %d of %d rows of the output head (%d control and user defined tokens, %zu token ids in '%s')\n",
+                sl_n, n_vocab, sl0.n_mark, file_ids.size(), p.shortlist.c_str());
     }
 
     // the tokens of seq_id start over with the prompt
     void sl_begin(llama_seq_id seq_id, const llama_tokens & prompt) {
-        if (sl.n == 0) {
+        if (sl_n == 0) {
             return;
         }
-        sl.begin(seq_id, prompt.data(), prompt.size());
+        auto & s = sl[seq_id];
+        s.begin(prompt.data(), prompt.size());
 
         SPC_TRC("draft shortlist: seq %d, %d rows = %d control and user defined tokens + %d of %d seen tokens + %d of the file\n",
-                (int) seq_id, sl.n, sl.n_mark, sl.n_seen, sl.n_seen_all, sl.n - sl.n_mark - sl.n_seen);
+                (int) seq_id, s.n, s.n_mark, s.n_seen, s.n_seen_all, s.n - s.n_mark - s.n_seen);
     }
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
@@ -2169,7 +2180,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     ~common_speculative_impl_draft_mtp() override {
         auto * ctx_dft = this->params.ctx_dft;
-        if (sl.n > 0 && ctx_dft) {
+        if (sl_n > 0 && ctx_dft) {
             llama_set_logits_rows(ctx_dft, nullptr, 0);
         }
         if (dev_rows) {
@@ -2233,7 +2244,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     if (i_batch_beg[seq_id] < 0) {
                         i_batch_beg[seq_id] = k;
                     }
-                    sl.add(seq_id, batch_in.tokens[k].id);
+                    if (sl_n > 0) {
+                        sl[seq_id].add(batch_in.tokens[k].id);
+                    }
                 }
             }
         }
@@ -2408,10 +2421,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
             }
 
-            sl.add(seq_id, dp.id_last);
+            if (sl_n > 0) {
+                sl[seq_id].add(dp.id_last);
+                sl_push(seq_id);
+            }
         }
-
-        sl_push();
 
         int i = 0;
 

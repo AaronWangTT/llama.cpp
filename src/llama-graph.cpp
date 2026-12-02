@@ -4744,12 +4744,18 @@ void llm_graph_context::build_sampling() const {
             ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
             ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
 
-            // with a row list the logits are indexed by list entry, the samplers map the entries to token ids
+            // with a row list the logits are indexed by list entry, the samplers map the entries to token ids with the list of the sequence
+            ggml_tensor * rows_seq = nullptr;
+            if (res->t_logits_rows != nullptr) {
+                GGML_ASSERT(seq_id >= 0 && seq_id < res->t_logits_rows->ne[1]);
+                rows_seq = ggml_view_1d(ctx0, res->t_logits_rows, res->t_logits_rows->ne[0], seq_id*res->t_logits_rows->nb[1]);
+            }
+
             struct llama_sampler_data data = {
                 /*.logits       =*/ logits_seq,
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
-                /*.candidates   =*/ res->t_logits_rows,
+                /*.candidates   =*/ rows_seq,
             };
 
             assert(sampler->iface->backend_apply);
