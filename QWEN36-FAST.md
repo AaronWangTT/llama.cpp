@@ -288,7 +288,7 @@ The stock flash-attention kernel already uses WMMA. At long context it was neith
 | `pfvalu` | exp without an overflow test that cannot fire (checked for all 3,274,797,592 inputs), the mask in 2 loads, KQ to half with `permlanex16`, 32-bit offsets: 1166 -> 960 instructions per tile | 203 -> 193 ms; server prefill at 105k 311.7 -> 324.2 t/s |
 | `pfqpre` | the first Q fragment of each K stage read from LDS before the barrier of the stage, not after it; same operations in the same order | 183.6 -> 181.2 ms at 104.8k (-1.3%), 62.4 -> 61.9 ms at 32k; `qwen35` (16x4) 31.1 -> 30.6 ms at 32k |
 
-The kernel now runs at 193 ms against a floor of 165-174 ms, with WMMA at 61% of peak. Server prefill at 104.8k depth is now 328.6 t/s.
+After `pfvalu` the kernel ran at 193 ms against a floor of 165-174 ms, with WMMA at 61% of peak; `pfqpre` takes a little more off (row above). Server prefill at 104.8k depth is now 328.6 t/s.
 
 ### MoE expert kernels
 
