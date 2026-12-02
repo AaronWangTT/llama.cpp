@@ -6,8 +6,8 @@ Fast paths for the AMD Radeon 780M (gfx1103) on top of upstream llama.cpp v1.1.0
 
 ### What this branch is
 
-Upstream llama.cpp **v1.1.0** plus 41 commits (listed in section 6):
-- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (96 entries, 11 of them `host` entries for CPU code that acts in any build).
+Upstream llama.cpp **v1.1.0** plus 42 commits (listed in section 6):
+- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (97 entries, 11 of them `host` entries for CPU code that acts in any build).
 - **Changes for gfx1103 in general:** MMVQ parameters, WMMA flash attention over K/V row lists and other fixes, which help any model on this GPU (section 4).
 - **Speculative decoding and server:** a vocabulary shortlist for the MTP draft head, and server options for long shared prompts on recurrent models.
 
@@ -333,7 +333,7 @@ The small ops of a decode step are launch-bound: they move 18.6 GB/s, and a laun
 - **4-token verification step at depth 32768:**
   - `mvsharen` (the Q8_0 products of one input in one launch over all matrices), `ban` and `gdnn_pre`: 930 -> 800 launches.
   - `decq8` (norms that write the Q8_1 copy of the next product), `addnorm`, `attnpost` and `sumnorm` (residual adds and block ends in the kernel next to them): 800 -> 619 launches, 0.67 ms per step.
-- **Prefill:** `qwen35moe.pfq8` cuts quantize launches per 1024 tokens from 161 (23.6 ms) to 42 (2.3 ms), and `ffntail` fuses the MoE tail. Server prefill at depth 0: 808 -> 834 t/s.
+- **Prefill:** `qwen35moe.pfq8` cuts quantize launches per 1024 tokens from 161 (23.6 ms) to 42 (2.3 ms), and `ffntail` fuses the MoE tail. Server prefill at depth 0: 808 -> 834 t/s. `attnpre` runs the norm, the RoPE and the Hadamard product of q and of k in one kernel: 0.68 -> 0.20 ms per call.
 
 ### Draft vocabulary shortlist
 
@@ -351,7 +351,7 @@ The picked rows get the same products as in the whole head. The backend samplers
 | Class | Entries | Phase | Representative number |
 |---|---|---|---|
 | **1. Fuse small ops, cut launches** | one token: `qwen35moe.prep1/gdn1/post1/ba1/mvshare/ffn1`, `qwen35.prep1/gdn1/post1/mvshare`; 2-5 tokens: `qwen35moe.rs1/prepn/gdnn/postn/convpfrs/mvsharen/ban/gdnn_pre/decq8/addnorm/attnpost/sumnorm/ffnm_q32`, 6-8 tokens: `qwen35moe.gdn8/mv8` | decode | 4-token verification step: 930 -> 800 -> 619 launches. One-token graph: 1503 -> 1143. MoE FFN: 15 -> 5 launches per block. 4-token recurrent block: 27 -> 13. |
-| **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/fa8q8/mtpstore/ffnm/exponce`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/pfq8/qshare/idshare`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
+| **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/fa8q8/mtpstore/ffnm/exponce`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/pfq8/qshare/idshare/attnpre`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
 | **3. Change the read pattern** | `qwen35moe.pfload/pfqk/pfbar/pfoffset/exptail_pipe/exptail_ld16/fagqa_burst/fagqa4_burst/gdnr_dpp/ban_dpp/prepn_load`, `hip.mmq_dense_pipe`, `qwen35.pfload/pfqk/pfbar` | prefill (bursts, `gdnr_dpp/ban_dpp/prepn_load`: decode) | Prefill attention at 102.4k: 299.7 -> 228.0 ms per call (-24%). Experts: 473 -> 411 ms per ubatch (-13%). Dense: 334 -> 304 ms (-9%). |
 | **4. Use the matrix units (WMMA)** | `qwen35moe.pfattn/pfvalu/fa4valu`, `qwen35.pfattn/pfvalu` | prefill (`fa4valu`: decode) | Prefill attention at depth 102400: 378 -> 150 ms per call. WMMA now at 61% of peak in that kernel. |
 
@@ -402,6 +402,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 39. **tests : test-fusion takes gguf_context_ptr from ggml-cpp.h.** Since entry 35, `common.h` brings in `ggml-cpp.h`, whose `gguf_context_ptr` clashed with the struct of the same name in the test, so `test-fusion` did not compile. The test now uses the one of `ggml-cpp.h`.
 40. **common, llama : draft-mtp shortlist per sequence, the drafts of a slot do not depend on the other slots.** The shortlist gave a row to every token that any slot had seen, so with several slots the drafts of one slot (and with probabilistic drafting its text for a fixed seed) depended on the other conversations, also after they had ended. Each sequence now has its own list (`llama_set_logits_rows_seq()`), and the MTP head and the samplers of an output use the list of its sequence. With one busy slot the list is the same as before: on Qwen3.6-35B-A3B the 32k / 104.8k cells give the same tokens and drafts, ms per step within 0.3%. The order gate (a d0 request after another slot ran another conversation) now gives the tokens of a fresh server. Four busy slots with two shared prompts: acceptance 0.678 -> 0.660, 64.5 -> 64.0 t/s. Test: `test-speculative-shortlist`.
 41. **common, server : preset profiles, one key turns a group of router preset options on or off.** A preset key `<profile>.<key> = value` is an option of the named profile and acts only while `profile = <profile>` is set, in `[*]` for all models or in a model section (`profile = none` turns it off for one model). The router logs each option a profile changes and each profile that is off, and its own command line still wins. A preset without profile options gives the same child arguments and env as before. Meant for the optional settings of Qwen3.6-35B-A3B for coding agents, default off. Test: `test-preset-profile`.
+42. **ggml-cuda, llama : qwen35moe.attnpre, the norm, the RoPE and the Hadamard product of q and k of a prompt ubatch in one kernel.** In ubatches of 64 or more tokens, RMS_NORM with the weight, the M-RoPE and the Hadamard product of 256 of q and of k run in one kernel that reads the input once, with the statements of `rms_norm_f32`, `rope_multi` and `fwht_cuda` in their order. Same bits. 0.68 -> 0.20 ms per call, about -9.7 ms per 1024-token ubatch; 4096-token prompts -1.1% (d0), -0.45% (32k), -0.24% (104.8k). Test: `q35moe-hip-attnpre`.
 
 ## 7. Build and switches
 
@@ -426,10 +427,10 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfload`, `pfqk`, `pfbar` and `pfvalu`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 75`, and qwen35 shows `on 37` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 76`, and qwen35 shows `on 37` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests
 
 - **CPU:** `test-kperf`, `test-kv-cache`, `test-recurrent-rollback`, `test-speculative-shortlist` and `test-grammar-integration` run in any build.
-- **GPU fixtures (gfx1103):** standalone sources in `tests/`, built against the libraries of a gfx1103 build and run with the library directory as argument (see the header comment of each file). `qwen35-hip-decode`, `q35moe-hip-ffn`, `q35moe-hip-qshare`, `q35moe-hip-pfmmn`, `q35moe-hip-pffuse`, `q35moe-hip-lfuse`, `q35moe-hip-memops`, `qwen35-hip-pffuse`, `qwen35-hip-fagqa4`, `q35moe-hip-fa4valu` and `q35moe-hip-fa8q8` compare the fast paths with the stock ops. `test-backend-ops` has the new attention, MUL_MAT and fused-op cases.
+- **GPU fixtures (gfx1103):** standalone sources in `tests/`, built against the libraries of a gfx1103 build and run with the library directory as argument (see the header comment of each file). `qwen35-hip-decode`, `q35moe-hip-ffn`, `q35moe-hip-qshare`, `q35moe-hip-pfmmn`, `q35moe-hip-pffuse`, `q35moe-hip-lfuse`, `q35moe-hip-memops`, `qwen35-hip-pffuse`, `qwen35-hip-fagqa4`, `q35moe-hip-fa4valu`, `q35moe-hip-fa8q8` and `q35moe-hip-attnpre` compare the fast paths with the stock ops. `test-backend-ops` has the new attention, MUL_MAT and fused-op cases.
