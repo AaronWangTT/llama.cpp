@@ -6,8 +6,8 @@ Fast paths for the AMD Radeon 780M (gfx1103) on top of upstream llama.cpp v1.1.0
 
 ### What this branch is
 
-Upstream llama.cpp **v1.1.0** plus 58 commits (listed in section 6):
-- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (86 entries, 11 of them `host` entries for CPU code that acts in any build).
+Upstream llama.cpp **v1.1.0** plus 59 commits (listed in section 6):
+- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (85 entries, 11 of them `host` entries for CPU code that acts in any build).
 - **Changes for gfx1103 in general:** MMVQ parameters, WMMA flash attention over K/V row lists and other fixes, which help any model on this GPU (section 4).
 - **Speculative decoding and server:** a vocabulary shortlist for the MTP draft head, and server options for long shared prompts on recurrent models.
 
@@ -352,7 +352,7 @@ The picked rows get the same products as in the whole head. The backend samplers
 |---|---|---|---|
 | **1. Fuse small ops, cut launches** | one token: `qwen35moe.prep1/gdn1/post1/ba1/mvshare/ffn1`, `qwen35.prep1/gdn1/post1/mvshare`; 2-5 tokens: `qwen35moe.rs1/prepn/gdnn/postn/convpfrs/mvsharen/ban/gdnn_pre/decq8/addnorm/attnpost/sumnorm/ffnm_q32`, 6-8 tokens: `qwen35moe.gdn8/mv8` | decode | 4-token verification step: 930 -> 800 -> 619 launches. One-token graph: 1503 -> 1143. MoE FFN: 15 -> 5 launches per block. 4-token recurrent block: 27 -> 13. |
 | **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/fa8q8/mtpstore/ffnm`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/pfq8/qshare/idshare/attnpre`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
-| **3. Change the read pattern** | `qwen35moe.pfvalu` (loads, stages, barriers), `qwen35moe.pfoffset/exptail/fagqa_burst/fagqa4_burst/gdn_replay/ban/prepn_load/pfmmn/pfmmn_ba`, `hip.mmq_dense_pipe`, `qwen35.pfvalu` (loads, stages, barriers) | prefill (bursts, `gdn_replay/ban/prepn_load`: decode) | Prefill attention at 102.4k: 299.7 -> 228.0 ms per call (-24%). Experts: 473 -> 411 ms per ubatch (-13%). Dense: 334 -> 304 ms (-9%). |
+| **3. Change the read pattern** | `qwen35moe.pfvalu` (loads, stages, barriers), `qwen35moe.pfoffset/exptail/fagqa/fagqa4_burst/gdn_replay/ban/prepn_load/pfmmn/pfmmn_ba`, `hip.mmq_dense_pipe`, `qwen35.pfvalu` (loads, stages, barriers) | prefill (bursts, `gdn_replay/ban/prepn_load`: decode) | Prefill attention at 102.4k: 299.7 -> 228.0 ms per call (-24%). Experts: 473 -> 411 ms per ubatch (-13%). Dense: 334 -> 304 ms (-9%). |
 | **4. Use the matrix units (WMMA)** | `qwen35moe.pfattn/pfvalu/pfqpre/fa4valu`, `qwen35.pfattn/pfvalu/pfqpre` | prefill (`fa4valu`: decode) | Prefill attention at depth 102400: 378 -> 150 ms per call. WMMA now at 61% of peak in that kernel. |
 
 Each number compares the build with the entry against the build without it, the same graph before and after, at the time the entry was added. The F32 router/beta/alpha products of a prompt (`qwen35moe.pfmmn`) use FP32 FMA tiles that give the bits of rocBLAS SGEMM, not WMMA. The int8 MMQ products already used WMMA in the stock build.
@@ -419,6 +419,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 56. **ggml-cuda : qwen35moe.gdn_replay takes in gdnr_dpp.** The replay kernel of 2 to 5 tokens without DPP moves and the 6 to 8 token form without them only ran with gdnr_dpp off. gdn_replay now runs the DPP kernels (lane sums with DPP moves, q loaded after the replay, the kept inputs written before the token loop). The replay kernel without a batch (`gdnm`) is unchanged. One entry less; the kernels that run are instruction-identical.
 57. **ggml-cuda : qwen35moe.ban takes in ban_dpp.** The beta/alpha kernel with `ds_bpermute` warp sums and two barriers per column only ran with ban_dpp off. ban now runs the kernel with DPP warp sums and one barrier for all columns, with the same sums in the same order. One entry less; the kernels that run are instruction-identical.
 58. **ggml-cuda, llama : qwen35moe.ffnm takes in exponce, ffnm_topk and ffnm_list.** The kernels of ffnm without shared expert rows, with the top-k in the last block and with 4 warps per block of which only the owners work only ran with these entries off. ffnm now always shares the rows of an expert between the tokens that picked it, runs the top-k first and takes the list kernels; those stay the path of a shared expert down that is not Q8_0, and `ffnm_q32` stays its own entry. The trace line is `Q35MOE_FFNM_HIT`, `ggml_q35moe_exponce_enabled()` is gone. Three entries less. The kernels of a Q8_0 shared expert down (the verified file) are instruction-identical; the list kernel of the expert gate/up, which runs for other types of the shared expert down, has the same statements, but the compiler now makes other instructions for the slot numbers, because it no longer shares a helper with the removed kernel (`q35moe-hip-ffn` checks its bits).
+59. **ggml-cuda : qwen35moe.fagqa takes in fagqa_burst.** The F16 form of the one-token attention without the burst loads only ran with fagqa_burst off. fagqa now loads F16 K/V in bursts (the list entries and the mask of the next tile during the current one); the Q8_0 form is unchanged. One entry less; the kernels that run are instruction-identical.
 
 ## 7. Build and switches
 
@@ -441,7 +442,7 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfvalu`, `fa8q8` and `pfqpre`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 68`, and qwen35 shows `on 35` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 67`, and qwen35 shows `on 35` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests

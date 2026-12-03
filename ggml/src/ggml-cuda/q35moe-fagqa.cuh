@@ -135,7 +135,7 @@ static __device__ __forceinline__ void q35moe_q8_store_A(half2 * __restrict__ ds
 // Q8 == K and V are Q8_0 rows, stride_K and stride_V are still in units of 4 bytes. The kernel that this one replaces then gets K and V as F16 from dequantize_block_q8_0_f16.
 // Here each thread makes the same halves in registers from the int8 that it loads.
 // The caller gives a tile of q35moe_fagqa_tile_ne() half2.
-template<bool needs_fixup, bool is_fixup, bool Q8, bool BURST>
+template<bool needs_fixup, bool is_fixup, bool Q8>
 static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
         const float2  * const __restrict__ Q_f2,
         const half2   * const __restrict__ K_h2,
@@ -156,7 +156,7 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
     constexpr int ncols2 = 8;
     constexpr int ncols  = 16;
     constexpr int NB     = 4; // WMMA steps of K whose loads go out together
-    constexpr bool PIPE  = !Q8 && BURST; // qwen35moe.fagqa_burst, see below
+    constexpr bool PIPE  = !Q8; // F16 K and V: the loads go out in bursts, see below
     using     T_A_KQ     = typename mma_tile_sizes<DKQ, ncols>::T_A_KQ;
     using     T_B_KQ     = typename mma_tile_sizes<DKQ, ncols>::T_B_KQ;
     using     T_C_KQ     = typename mma_tile_sizes<DKQ, ncols>::T_C_KQ;
@@ -250,10 +250,10 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
         load_entries(kb0_start*nbatch_fa + i_warp, row_K_raw, mask_w, row_V);
     }
 
-    // PIPE (qwen35moe.fagqa_burst, F16 K and V): the bursts of NB WMMA steps of K and NB/2 rows of the first half of V run as one stream over the tiles,
-    // the next burst goes out before the wait for the current one, so two bursts are in flight. The loads of the second half of V go out with the last
-    // burst of a tile, then the first burst of the next tile (its list entries were loaded with the first burst). The WMMA and float operations,
-    // their order and the shared tile stores are the ones of the path without PIPE, only the loads go out earlier.
+    // PIPE (F16 K and V): the bursts of NB WMMA steps of K and NB/2 rows of the first half of V run as one stream over the tiles, the next burst goes out
+    // before the wait for the current one, so two bursts are in flight. The loads of the second half of V go out with the last burst of a tile, then the
+    // first burst of the next tile (its list entries were loaded with the first burst). Each WMMA step takes its K tile and stores its V rows to the
+    // shared tile as when the loads of a step go out right before it; only the loads go out earlier.
     struct burst_t {
         T_A_KQ K_A[4];
         __align__(16) half2 V[2][4];
@@ -327,44 +327,6 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
                     ggml_cuda_memcpy_1<16>(Q_B.x + 0, Q_lane + (i0 + b)*T_B_KQ::J + 0);
                     ggml_cuda_memcpy_1<16>(Q_B.x + 4, Q_lane + (i0 + b)*T_B_KQ::J + 4);
                     mma(KQ_C, cur.K_A[b], Q_B);
-                }
-            }
-        } else if constexpr (!Q8) {
-            const half2 * K_row = K_h2 + int64_t(row_K)*stride_K;
-#pragma unroll
-            for (int i0 = 0; i0 < T_A_KQ::I; i0 += NB) {
-                T_A_KQ K_A[NB];
-                __align__(16) half2 V_tmp[NB/2][4];
-#pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    ggml_cuda_memcpy_1<16>(K_A[b].x + 0, K_row + (i0 + b)*T_A_KQ::J + 0);
-                    ggml_cuda_memcpy_1<16>(K_A[b].x + 4, K_row + (i0 + b)*T_A_KQ::J + 4);
-                }
-#pragma unroll
-                for (int b = 0; b < NB/2; ++b) {
-                    ggml_cuda_memcpy_1<16>(V_tmp[b], V_h2 + int64_t(max(row_V[i0/2 + b], 0))*stride_V + c_Vh);
-                }
-
-                // No code, only a use of each load: all loads above go out before the first wait.
-#pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    asm volatile("" : : "v"(K_A[b].x[0]), "v"(K_A[b].x[4]));
-                }
-#pragma unroll
-                for (int b = 0; b < NB/2; ++b) {
-                    asm volatile("" : : "v"(V_tmp[b][0]));
-                }
-
-#pragma unroll
-                for (int b = 0; b < NB/2; b += 2) {
-                    q35moe_store_A(tile_A + c_Vh*T_A_VKQ::ne + (i_Vh + i0/2 + b)/2, V_tmp[b], V_tmp[b + 1]);
-                }
-#pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    T_B_KQ Q_B;
-                    ggml_cuda_memcpy_1<16>(Q_B.x + 0, Q_lane + (i0 + b)*T_B_KQ::J + 0);
-                    ggml_cuda_memcpy_1<16>(Q_B.x + 4, Q_lane + (i0 + b)*T_B_KQ::J + 4);
-                    mma(KQ_C, K_A[b], Q_B);
                 }
             }
         } else {
@@ -466,15 +428,10 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
         // Convert KQ C tile into B tile for VKQ calculation:
         const T_B_VKQ B = get_half2(KQ_C);
 
-        // The loads of the second half of the values of the V rows go out here (F16 without PIPE). Their data goes to the shared tile when the first half is done.
+        // Q8: the loads of the second half of the values of the V rows go out here. Their data goes to the shared tile when the first half is done.
         if constexpr (Q8) {
             V_b[0].load(V_row[0] + (DV/(2*QK8_0))*sizeof(block_q8_0));
             V_b[1].load(V_row[1] + (DV/(2*QK8_0))*sizeof(block_q8_0));
-        } else if constexpr (!PIPE) {
-#pragma unroll
-            for (int i = 0; i < T_A_KQ::I/2; ++i) {
-                ggml_cuda_memcpy_1<16>(V_tmp2[i], V_h2 + int64_t(max(row_V[i], 0))*stride_V + DV/4 + c_Vh);
-            }
         }
 
         // Calculate VKQ tile, need to use logical rather than physical elements for i0 due to transposition of V:
@@ -623,7 +580,7 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
 }
 
 // The K/V row tiles kb0_start to kb0_stop of the KV head that has the tile kbc.
-template<bool needs_fixup, bool is_fixup, bool Q8, bool BURST>
+template<bool needs_fixup, bool is_fixup, bool Q8>
 static __device__ __forceinline__ void q35moe_fagqa_wmma_part(
         const char * const __restrict__ Q,
         const char * const __restrict__ K,
@@ -658,7 +615,7 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_part(
     const int32_t * rows   = KV_rows + int64_t(sequence)*ne11;
     float2        * dstk   = ((float2 *) dst) + (sequence*ne02 + zt_Q) * (DV/2);
 
-    q35moe_fagqa_wmma_tile<needs_fixup, is_fixup, Q8, BURST>
+    q35moe_fagqa_wmma_tile<needs_fixup, is_fixup, Q8>
         (Q_f2, K_h2, V_h2, mask_h, rows, dstk, dst_meta, tile, scale, nb02 / sizeof(float2), nb11 / sizeof(half2), nb21 / sizeof(half2),
          kb0_start, min(kb0_stop, KV_max[sequence] / nbatch_fa));
 }
@@ -668,8 +625,7 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_part(
 // It takes the place of flash_attn_ext_f16<256, 256, 2, 8, false, false, false> with the Stream-K plan of launch_fattn: same grid, same KV rows per block.
 // A block can have the end of one KV head and then the start of the next one, as in that kernel. The caller makes sure that a block has less than one KV head.
 // The result has the same bits after the fixup kernel of that plan, see q35moe_fagqa_wmma_tile.
-// BURST: the loads of qwen35moe.fagqa_burst (F16 only).
-template<bool Q8, bool BURST>
+template<bool Q8>
 __launch_bounds__(64, 2)
 static __global__ void q35moe_fagqa_wmma(
         const char * Q_ptr,
@@ -704,7 +660,7 @@ static __global__ void q35moe_fagqa_wmma(
 
     if (kb0_stop == iter_k) {
         // This block finishes a KV head, that part goes to dst.
-        q35moe_fagqa_wmma_part<true, false, Q8, BURST>
+        q35moe_fagqa_wmma_part<true, false, Q8>
             (Q_ptr, K_ptr, V_ptr, mask_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, tile, scale,
              ne02, nb02, nb03, ne11, ne12, nb11, nb12, nb21, nb22, ne33, nb33, kbc, kb0_start, kb0_stop);
 
@@ -721,7 +677,7 @@ static __global__ void q35moe_fagqa_wmma(
         __syncthreads();
     }
 
-    q35moe_fagqa_wmma_part<false, true, Q8, BURST>
+    q35moe_fagqa_wmma_part<false, true, Q8>
         (Q_ptr, K_ptr, V_ptr, mask_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, tile, scale,
          ne02, nb02, nb03, ne11, ne12, nb11, nb12, nb21, nb22, ne33, nb33, kbc, kb0_start, kb0_stop);
 #else
@@ -870,15 +826,9 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa(ggml_backend_cuda_context & ct
 
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool, size_t(nblocks) * ncols * (2 + DV/2));
 
-    // qwen35moe.fagqa_burst: F16 K and V only (the draft attention of the MTP block). The Q8_0 path is unchanged.
-    const bool burst = !q8 && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FAGQA_BURST);
-    if (burst && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FAGQA_BURST)) {
-        GGML_LOG_INFO("Q35MOE_FAGQA_BURST_HIT kv=%lld sequences=%lld\n", (long long) n_kv, (long long) Q->ne[3]);
-    }
-
     const dim3 blocks_num(nblocks, 1, 1);
     const dim3 block_dim(warp_size, nwarps, 1);
-    ggml_cuda_kernel_launch(q8 ? q35moe_fagqa_wmma<true, false> : burst ? q35moe_fagqa_wmma<false, true> : q35moe_fagqa_wmma<false, false>,
+    ggml_cuda_kernel_launch(q8 ? q35moe_fagqa_wmma<true> : q35moe_fagqa_wmma<false>,
         ggml_cuda_kernel_launch_params(blocks_num, block_dim, 0, stream),
         (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data,
         (const int *) KV_max.ptr, (const int *) rows->data, (float *) dst->data, dst_tmp_meta.ptr, ggml_get_op_params_f32(dst, 0),
