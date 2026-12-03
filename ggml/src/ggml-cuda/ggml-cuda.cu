@@ -3687,8 +3687,8 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
     // gfx1103 build: the fused kernel for MROPE/IMROPE (upstream #32500) does not give the bits of rms_norm, mul and rope_multi run one
     // after the other. With it the q/k of every attention block of qwen35/qwen35moe (IMROPE) change, so the logits no longer match the
     // separate kernels that the fast paths of this build were checked against. It saves well below 1% of a decode step or a prompt ubatch
-    // of Qwen3.6-35B-A3B here, so it stays off; the lossy entry hip.rope_fuse_mrope (GGML_HIP_ROPE_FUSE_MROPE=1) turns it on.
-    if ((mode & GGML_ROPE_TYPE_MROPE) && !ggml_kperf_on(GGML_KPERF_HIP_ROPE_FUSE_MROPE)) {
+    // of Qwen3.6-35B-A3B here, so it stays off for every MROPE/IMROPE model.
+    if (mode & GGML_ROPE_TYPE_MROPE) {
         return false;
     }
 #endif

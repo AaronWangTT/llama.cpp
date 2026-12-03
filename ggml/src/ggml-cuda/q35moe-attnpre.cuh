@@ -217,9 +217,8 @@ static int q35moe_attnpre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph
     const int n_dims = ggml_get_op_params_i32(rope, 1);
     const int mode   = ggml_get_op_params_i32(rope, 2);
     const int n_offs = ggml_get_op_params_i32(rope, 15);
-    // stock takes rope_neox first when the NEOX bit is set; the lossy hip.rope_fuse_mrope keeps its own fused norm and rope
-    if (!(mode & GGML_ROPE_TYPE_MROPE) || (mode & GGML_ROPE_TYPE_NEOX) || mode == GGML_ROPE_TYPE_VISION || n_offs != 0 || n_dims <= 0 || n_dims % 2 != 0 || n_dims > N ||
-            ggml_kperf_on(GGML_KPERF_HIP_ROPE_FUSE_MROPE)) {
+    // stock takes rope_neox first when the NEOX bit is set
+    if (!(mode & GGML_ROPE_TYPE_MROPE) || (mode & GGML_ROPE_TYPE_NEOX) || mode == GGML_ROPE_TYPE_VISION || n_offs != 0 || n_dims <= 0 || n_dims % 2 != 0 || n_dims > N) {
         return 0;
     }
     int sections[4];
