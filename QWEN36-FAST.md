@@ -6,7 +6,7 @@ Fast paths for the AMD Radeon 780M (gfx1103) on top of upstream llama.cpp v1.1.0
 
 ### What this branch is
 
-Upstream llama.cpp **v1.1.0** plus 51 commits (listed in section 6):
+Upstream llama.cpp **v1.1.0** plus 52 commits (listed in section 6):
 - **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (100 entries, 11 of them `host` entries for CPU code that acts in any build).
 - **Changes for gfx1103 in general:** MMVQ parameters, WMMA flash attention over K/V row lists and other fixes, which help any model on this GPU (section 4).
 - **Speculative decoding and server:** a vocabulary shortlist for the MTP draft head, and server options for long shared prompts on recurrent models.
@@ -412,6 +412,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 49. **ggml-cuda : q35moe_disjoint in q35moe-common.cuh, pfmmn_ba uses it instead of its own lambda.** One overlap test for the fused ops; host code only, the device code does not change.
 50. **server : host.ckpt_pinned, the comment names the models instead of one machine setup.** Comment only.
 51. **server : README, a neutral example for preset profiles.** A profile that turns on a longer context with a Q8_0 K/V cache.
+52. **ggml-cuda : the prefill attention takes its kernel from one list of candidates with one occupancy check.** The same kernels in the same cases: each candidate has its entry, its base kernel, its guard and its trace line, and one helper checks once per kernel and device that it splits the work like the generic kernel. Host code only.
 
 ## 7. Build and switches
 

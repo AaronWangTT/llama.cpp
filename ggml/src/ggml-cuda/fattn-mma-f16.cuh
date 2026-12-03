@@ -2176,187 +2176,63 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     }
 
 #if defined(GGML_USE_HIP)
-    // Prefill kernel for head size 256 on gfx1103 (qwen35-pfattn.cuh), same results.
-    // qwen35.pfattn: 4 query heads per KV head. qwen35moe.pfattn: 8 query heads per KV head. qwen35.pfload, qwen35moe.pfload: their variant with the faster loads.
-    // qwen35.pfqk, qwen35moe.pfqk: their pfload variant with fewer shared memory reads in the QK products.
-    // qwen35.pfbar, qwen35moe.pfbar: their pfqk variant whose loop barriers only order shared memory.
-    // qwen35.pfvalu, qwen35moe.pfvalu: their pfbar variant with fewer instructions per K/V tile.
-    // qwen35moe.fa8q8: the pfvalu kernel that reads Q8_0 K/V, for one tile of up to 8 tokens.
-    // qwen35.pfqpre, qwen35moe.pfqpre: their pfvalu kernel with one read of Q issued before a barrier.
+    // Prefill kernels for head size 256 on gfx1103 (qwen35-pfattn.cuh), same results: the qwen35 entries for 4 query heads per KV head, the qwen35moe ones for 8.
+    // Each candidate is a variant of the kernel of its base candidate, and its entry needs the entry of the base. A candidate is taken if its base is
+    // the one taken so far, its entry is on, its guard holds and it splits the work like the generic kernel; the last one taken runs.
     if constexpr (DKQ == 256 && DV == 256 && ((ncols1 == 16 && ncols2 == 4) || (ncols1 == 8 && ncols2 == 8)) && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
-        constexpr ggml_kperf pf_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN;
-        if (ggml_kperf_on(pf_switch) && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && logit_softcap == 0.0f && !use_sparse &&
-                KQV->src[3] != nullptr && KQV->src[4] == nullptr) {
-            const fattn_kernel_t pf_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2>;
-
-            // The work split of launch_fattn depends on the occupancy: take the kernel only if it splits like the generic one.
-            static int same_split[GGML_CUDA_MAX_DEVICES] = {0};
-            if (same_split[id] == 0) {
-                int occupancy_ref = 0;
-                int occupancy_pf  = 0;
-                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref, fattn_kernel, nthreads, nbytes_shared_total));
-                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_pf,  pf_kernel,    nthreads, QWEN35_PF_NBYTES_SHARED));
-                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(pf_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
-                same_split[id] = occupancy_ref == occupancy_pf ? 1 : -1;
-                if (same_split[id] < 0) {
-                    GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(pf_switch), occupancy_pf, occupancy_ref);
+        if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && logit_softcap == 0.0f && !use_sparse && KQV->src[3] != nullptr && KQV->src[4] == nullptr) {
+            constexpr bool q35 = ncols2 == 4;
+            const ggml_tensor * K       = KQV->src[1];
+            const ggml_tensor * V       = KQV->src[2];
+            const ggml_tensor * kv_rows = KQV->src[5];
+            // pfload loads the 4 row numbers of a warp at once: the row list of each sequence must start 16-byte aligned
+            const bool rows_ok = kv_rows != nullptr && uintptr_t(kv_rows->data) % 16 == 0 && kv_rows->ne[0] % 4 == 0;
+            // pfvalu: the K/V row offsets must fit into 31 bits
+            const bool offs_ok = qwen35_pf_offsets_fit(K) && qwen35_pf_offsets_fit(V);
+            // fa8q8: one tile of up to 8 tokens with Q8_0 K/V, the kernel reads the Q8_0 rows and launch_fattn makes no F16 copy
+            const bool q8_ok = ncols2 == 8 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && KQV->src[0]->ne[1] <= ncols1 &&
+                K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && K->nb[3] % 4 == 0 && V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 && V->nb[3] % 4 == 0;
+            fattn_kernel_t q8_kernel = nullptr; // no instance for 4 query heads
+            if constexpr (ncols2 == 8) {
+                q8_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU | QWEN35_PFX_Q8>;
+            }
+            constexpr int n_cand = 7;
+            const qwen35_pf_candidate cand[n_cand] = {
+                // pfattn: the base kernel
+                { q35 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN, -1, true,    false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2>,                    nullptr  },
+                // pfload: the faster loads
+                { q35 ? GGML_KPERF_QWEN35_PFLOAD : GGML_KPERF_QWEN35MOE_PFLOAD,  0, rows_ok, false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true>,              "PFLOAD" },
+                // pfqk: K in two stages of 128 elements, one Q fragment for the QK products of both row slices of a warp
+                { q35 ? GGML_KPERF_QWEN35_PFQK   : GGML_KPERF_QWEN35MOE_PFQK,    1, true,    false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true>,        "PFQK"   },
+                // pfbar: barriers that do not wait for the global loads of the next half tile
+                { q35 ? GGML_KPERF_QWEN35_PFBAR  : GGML_KPERF_QWEN35MOE_PFBAR,   2, true,    false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true>,  "PFBAR"  },
+                // pfvalu: fewer instructions per K/V tile
+                { q35 ? GGML_KPERF_QWEN35_PFVALU : GGML_KPERF_QWEN35MOE_PFVALU,  3, offs_ok, false,
+                    qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU>,                                                                "PFVALU" },
+                // fa8q8: the pfvalu kernel that reads Q8_0 K/V
+                { GGML_KPERF_QWEN35MOE_FA8Q8,                                     4, q8_ok,   true,  q8_kernel,                                                    "FA8Q8"  },
+                // pfqpre: the pfvalu kernel with one read of Q issued before a barrier (not with fa8q8)
+                { q35 ? GGML_KPERF_QWEN35_PFQPRE : GGML_KPERF_QWEN35MOE_PFQPRE,  4, true,    false,
+                    qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU | QWEN35_PFX_QPRE>,                                              "PFQPRE" },
+            };
+            static int split[GGML_CUDA_MAX_DEVICES][n_cand] = {};
+            int run = -1;
+            for (int i = 0; i < n_cand; ++i) {
+                const qwen35_pf_candidate & c = cand[i];
+                if (c.base != run || !c.guard || !ggml_kperf_on(c.entry) ||
+                        !qwen35_pf_same_split(split[id][i], fattn_kernel, nthreads, nbytes_shared_total, c.kernel, c.entry)) {
+                    continue;
+                }
+                run = i;
+                if (c.hit != nullptr && ggml_kperf_trace(c.entry)) {
+                    GGML_LOG_INFO("%s_%s_HIT %s kv=%lld q=%lld s=%lld\n", q35 ? "QWEN35" : "Q35MOE", c.hit, KQV->name,
+                        (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
                 }
             }
-            if (same_split[id] > 0) {
-                fattn_kernel_t run_kernel = pf_kernel;
-                bool f16_KV = true; // launch_fattn makes F16 copies of quantized K/V
-                // qwen35.pfload and qwen35moe.pfload load the 4 row numbers of a warp at once: the row list of each sequence must start 16-byte aligned
-                constexpr ggml_kperf load_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFLOAD : GGML_KPERF_QWEN35MOE_PFLOAD;
-                const ggml_tensor * kv_rows = KQV->src[5];
-                if (ggml_kperf_on(load_switch) && kv_rows != nullptr && uintptr_t(kv_rows->data) % 16 == 0 && kv_rows->ne[0] % 4 == 0) {
-                    const fattn_kernel_t load_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true>;
-                    static int load_same_split[GGML_CUDA_MAX_DEVICES] = {0};
-                    if (load_same_split[id] == 0) {
-                        int occupancy_ref  = 0;
-                        int occupancy_load = 0;
-                        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref,  fattn_kernel, nthreads, nbytes_shared_total));
-                        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_load, load_kernel,  nthreads, QWEN35_PF_NBYTES_SHARED));
-                        CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(load_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
-                        load_same_split[id] = occupancy_ref == occupancy_load ? 1 : -1;
-                        if (load_same_split[id] < 0) {
-                            GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(load_switch), occupancy_load, occupancy_ref);
-                        }
-                    }
-                    if (load_same_split[id] > 0) {
-                        run_kernel = load_kernel;
-                        if (ggml_kperf_trace(load_switch)) {
-                            GGML_LOG_INFO("%s_HIT %s kv=%lld q=%lld s=%lld\n", ncols2 == 4 ? "QWEN35_PFLOAD" : "Q35MOE_PFLOAD", KQV->name,
-                                (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
-                        }
-                        // qwen35.pfqk and qwen35moe.pfqk: the pfload kernel with K in two stages of 128 elements, one Q fragment for the QK products of both row slices of a warp
-                        constexpr ggml_kperf qk_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFQK : GGML_KPERF_QWEN35MOE_PFQK;
-                        if (ggml_kperf_on(qk_switch)) {
-                            const fattn_kernel_t qk_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true>;
-                            static int qk_same_split[GGML_CUDA_MAX_DEVICES] = {0};
-                            if (qk_same_split[id] == 0) {
-                                int occupancy_ref = 0;
-                                int occupancy_qk  = 0;
-                                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref, fattn_kernel, nthreads, nbytes_shared_total));
-                                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_qk,  qk_kernel,    nthreads, QWEN35_PF_NBYTES_SHARED));
-                                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(qk_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
-                                qk_same_split[id] = occupancy_ref == occupancy_qk ? 1 : -1;
-                                if (qk_same_split[id] < 0) {
-                                    GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(qk_switch), occupancy_qk, occupancy_ref);
-                                }
-                            }
-                            if (qk_same_split[id] > 0) {
-                                run_kernel = qk_kernel;
-                                if (ggml_kperf_trace(qk_switch)) {
-                                    GGML_LOG_INFO("%s_HIT %s kv=%lld q=%lld s=%lld\n", ncols2 == 4 ? "QWEN35_PFQK" : "Q35MOE_PFQK", KQV->name,
-                                        (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
-                                }
-                                // qwen35.pfbar and qwen35moe.pfbar: the pfqk kernel with barriers that do not wait for the global loads of the next half tile
-                                constexpr ggml_kperf bar_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFBAR : GGML_KPERF_QWEN35MOE_PFBAR;
-                                if (ggml_kperf_on(bar_switch)) {
-                                    const fattn_kernel_t bar_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true>;
-                                    static int bar_same_split[GGML_CUDA_MAX_DEVICES] = {0};
-                                    if (bar_same_split[id] == 0) {
-                                        int occupancy_ref = 0;
-                                        int occupancy_bar = 0;
-                                        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref, fattn_kernel, nthreads, nbytes_shared_total));
-                                        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_bar, bar_kernel,   nthreads, QWEN35_PF_NBYTES_SHARED));
-                                        CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(bar_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
-                                        bar_same_split[id] = occupancy_ref == occupancy_bar ? 1 : -1;
-                                        if (bar_same_split[id] < 0) {
-                                            GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(bar_switch), occupancy_bar, occupancy_ref);
-                                        }
-                                    }
-                                    if (bar_same_split[id] > 0) {
-                                        run_kernel = bar_kernel;
-                                        if (ggml_kperf_trace(bar_switch)) {
-                                            GGML_LOG_INFO("%s_HIT %s kv=%lld q=%lld s=%lld\n", ncols2 == 4 ? "QWEN35_PFBAR" : "Q35MOE_PFBAR", KQV->name,
-                                                (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
-                                        }
-                                        // qwen35.pfvalu and qwen35moe.pfvalu: the pfbar kernel with fewer instructions per K/V tile, its K/V row offsets must fit into 31 bits
-                                        constexpr ggml_kperf valu_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFVALU : GGML_KPERF_QWEN35MOE_PFVALU;
-                                        if (ggml_kperf_on(valu_switch) && qwen35_pf_offsets_fit(KQV->src[1]) && qwen35_pf_offsets_fit(KQV->src[2])) {
-                                            const fattn_kernel_t valu_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU>;
-                                            static int valu_same_split[GGML_CUDA_MAX_DEVICES] = {0};
-                                            if (valu_same_split[id] == 0) {
-                                                int occupancy_ref  = 0;
-                                                int occupancy_valu = 0;
-                                                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref,  fattn_kernel, nthreads, nbytes_shared_total));
-                                                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_valu, valu_kernel,  nthreads, QWEN35_PF_NBYTES_SHARED));
-                                                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(valu_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
-                                                valu_same_split[id] = occupancy_ref == occupancy_valu ? 1 : -1;
-                                                if (valu_same_split[id] < 0) {
-                                                    GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(valu_switch), occupancy_valu, occupancy_ref);
-                                                }
-                                            }
-                                            if (valu_same_split[id] > 0) {
-                                                run_kernel = valu_kernel;
-                                                if (ggml_kperf_trace(valu_switch)) {
-                                                    GGML_LOG_INFO("%s_HIT %s kv=%lld q=%lld s=%lld\n", ncols2 == 4 ? "QWEN35_PFVALU" : "Q35MOE_PFVALU", KQV->name,
-                                                        (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
-                                                }
-                                                // qwen35moe.fa8q8: one tile of 5 to 8 tokens with Q8_0 K/V, the pfvalu kernel reads the Q8_0 rows and launch_fattn makes no F16 copy
-                                                if constexpr (ncols2 == 8) {
-                                                    const ggml_tensor * K = KQV->src[1];
-                                                    const ggml_tensor * V = KQV->src[2];
-                                                    if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8) && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && KQV->src[0]->ne[1] <= ncols1 &&
-                                                            K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && K->nb[3] % 4 == 0 && V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 && V->nb[3] % 4 == 0) {
-                                                        const fattn_kernel_t q8_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU | QWEN35_PFX_Q8>;
-                                                        static int q8_same_split[GGML_CUDA_MAX_DEVICES] = {0};
-                                                        if (q8_same_split[id] == 0) {
-                                                            int occupancy_ref = 0;
-                                                            int occupancy_q8  = 0;
-                                                            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref, fattn_kernel, nthreads, nbytes_shared_total));
-                                                            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_q8,  q8_kernel,    nthreads, QWEN35_PF_NBYTES_SHARED));
-                                                            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(q8_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
-                                                            q8_same_split[id] = occupancy_ref == occupancy_q8 ? 1 : -1;
-                                                            if (q8_same_split[id] < 0) {
-                                                                GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(GGML_KPERF_QWEN35MOE_FA8Q8), occupancy_q8, occupancy_ref);
-                                                            }
-                                                        }
-                                                        if (q8_same_split[id] > 0) {
-                                                            run_kernel = q8_kernel;
-                                                            f16_KV     = false;
-                                                            if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FA8Q8)) {
-                                                                GGML_LOG_INFO("Q35MOE_FA8Q8_HIT %s kv=%lld q=%lld s=%lld\n", KQV->name,
-                                                                    (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                // qwen35.pfqpre and qwen35moe.pfqpre: the pfvalu kernel that reads the first Q fragment of a K stage before the barrier (not with fa8q8)
-                                                constexpr ggml_kperf qpre_switch = ncols2 == 4 ? GGML_KPERF_QWEN35_PFQPRE : GGML_KPERF_QWEN35MOE_PFQPRE;
-                                                if (f16_KV && ggml_kperf_on(qpre_switch)) {
-                                                    const fattn_kernel_t qpre_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU | QWEN35_PFX_QPRE>;
-                                                    static int qpre_same_split[GGML_CUDA_MAX_DEVICES] = {0};
-                                                    if (qpre_same_split[id] == 0) {
-                                                        int occupancy_ref  = 0;
-                                                        int occupancy_qpre = 0;
-                                                        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref,  fattn_kernel, nthreads, nbytes_shared_total));
-                                                        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_qpre, qpre_kernel,  nthreads, QWEN35_PF_NBYTES_SHARED));
-                                                        CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(qpre_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
-                                                        qpre_same_split[id] = occupancy_ref == occupancy_qpre ? 1 : -1;
-                                                        if (qpre_same_split[id] < 0) {
-                                                            GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(qpre_switch), occupancy_qpre, occupancy_ref);
-                                                        }
-                                                    }
-                                                    if (qpre_same_split[id] > 0) {
-                                                        run_kernel = qpre_kernel;
-                                                        if (ggml_kperf_trace(qpre_switch)) {
-                                                            GGML_LOG_INFO("%s_HIT %s kv=%lld q=%lld s=%lld\n", ncols2 == 4 ? "QWEN35_PFQPRE" : "Q35MOE_PFQPRE", KQV->name,
-                                                                (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if (run >= 0) {
+                const bool f16_KV = !cand[run].q8; // launch_fattn makes F16 copies of quantized K/V
                 launch_fattn<DV, ncols1, ncols2, T_K, T_V>
-                    (ctx, dst, run_kernel, nwarps, QWEN35_PF_NBYTES_SHARED, nbatch_fa, f16_KV, f16_KV, true, false, warp_size_host, false);
+                    (ctx, dst, cand[run].kernel, nwarps, QWEN35_PF_NBYTES_SHARED, nbatch_fa, f16_KV, f16_KV, true, false, warp_size_host, false);
                 return;
             }
         }

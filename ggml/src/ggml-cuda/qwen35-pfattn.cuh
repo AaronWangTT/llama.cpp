@@ -1008,4 +1008,32 @@ static __global__ void qwen35_pfattn_f16(
 #endif // defined(FLASH_ATTN_AVAILABLE) && defined(AMD_WMMA_256B_AVAILABLE)
 }
 
+// A kernel of this file for one call of ggml_cuda_flash_attn_ext_mma_f16_case.
+struct qwen35_pf_candidate {
+    ggml_kperf     entry;
+    int            base;   // the candidate that this kernel is a variant of, -1 for none
+    bool           guard;  // the shapes, types and strides that the kernel needs
+    bool           q8;     // the kernel reads Q8_0 K/V: launch_fattn makes no F16 copy
+    fattn_kernel_t kernel;
+    const char *   hit;    // name in the trace line, nullptr for no line
+};
+
+// The work split of launch_fattn depends on the occupancy: a kernel of this file is taken only if it splits like the generic kernel ref.
+// split: per kernel and device, 0 (not checked yet), 1 (same split) or -1 (not used, logged once).
+static bool qwen35_pf_same_split(int & split, const fattn_kernel_t ref, const int nthreads, const size_t nbytes_ref, const fattn_kernel_t kernel,
+        const ggml_kperf entry) {
+    if (split == 0) {
+        int occupancy_ref = 0;
+        int occupancy     = 0;
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref, ref,    nthreads, nbytes_ref));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy,     kernel, nthreads, QWEN35_PF_NBYTES_SHARED));
+        CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void *>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
+        split = occupancy_ref == occupancy ? 1 : -1;
+        if (split < 0) {
+            GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(entry), occupancy, occupancy_ref);
+        }
+    }
+    return split > 0;
+}
+
 #endif // defined(GGML_USE_HIP)
