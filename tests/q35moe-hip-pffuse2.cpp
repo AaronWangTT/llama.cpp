@@ -1,0 +1,495 @@
+// Fixture for the prompt entries qwen35moe.pfattnpost and qwen35moe.pfq8_nof32.
+// pfattnpost (ggml/src/ggml-cuda/q35moe-pfq8.cuh, matched in q35moe-lfuse.cuh): the Hadamard product of 64 of the attention output, the copy
+//   of the gate (a strided view of the joint q / gate product), its sigmoid and the product in one kernel that also writes the Q8_1 copy.
+// pfq8_nof32: the gated norm of a delta net block and that gate kernel do not write their F32 output when the product that takes the
+//   copy is the only reader, and run that product. Cases where it must be written: the output is a graph output, another node reads it,
+//   or a MUL follows the product.
+// Every case builds its graph with the marks of the graph code of qwen35moe and without them (the stock nodes: fwht_cuda<64>, cpy_scalar,
+// the stock norm and gate kernels) and compares all bits of the outputs. The graphs run through the
+// scheduler as llama.cpp runs them. Before a graph runs, the memory of all its nodes is filled with NaN, so a node that reads an output
+// that was not written gives other bits. With GGML_KPERF_TRACE (the fixture sets it) the backend logs each fused kernel; the fixture checks the
+// counts: the expected number with the entries on, none of an entry that is off. The hash of all outputs is the same with any entry off.
+//   [GGML_KPERF_OFF=qwen35moe.pfattnpost,qwen35moe.pfq8_nof32] q35moe-hip-pffuse2 ABS_LIBDIR
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-kperf.h"
+#include "ggml-q35moe-ffn.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+constexpr int N      = 2048;
+constexpr int N_FF   = 512;
+constexpr int N_EXP  = 256;
+constexpr int N_USED = 8;
+
+enum { W_QKV, W_GATE, W_Q, W_K, W_V, W_SSM_OUT, W_ATTN_OUT, W_ROUTER, W_GATE_INP_SHEXP, W_UP_EXPS, W_GATE_EXPS, W_DOWN_EXPS,
+       W_UP_SHEXP, W_GATE_SHEXP, W_DOWN_SHEXP, W_NORM, W_SSM_NORM, N_W };
+
+struct weight_def {
+    const char * name;
+    ggml_type    type;
+    int64_t      ne[3];
+};
+
+// names and types of Qwen3.6-35B-A3B-UD-Q4_K_XL, fewer rows
+static const weight_def defs[N_W] = {
+    { "blk.0.attn_qkv.weight",          GGML_TYPE_Q8_0, { N,    1024,  1     } },
+    { "blk.0.attn_gate.weight",         GGML_TYPE_Q8_0, { N,    512,   1     } },
+    { "blk.3.attn_q.weight",            GGML_TYPE_Q8_0, { N,    1024,  1     } },
+    { "blk.3.attn_k.weight",            GGML_TYPE_Q8_0, { N,    256,   1     } },
+    { "blk.3.attn_v.weight",            GGML_TYPE_Q8_0, { N,    256,   1     } },
+    { "blk.0.ssm_out.weight",           GGML_TYPE_Q8_0, { 4096, N,     1     } },
+    { "blk.3.attn_output.weight",       GGML_TYPE_Q8_0, { 4096, N,     1     } },
+    { "blk.0.ffn_gate_inp.weight",      GGML_TYPE_F32,  { N,    N_EXP, 1     } },
+    { "blk.0.ffn_gate_inp_shexp.weight", GGML_TYPE_F32, { N,    1,     1     } },
+    { "blk.0.ffn_up_exps.weight",       GGML_TYPE_Q4_K, { N,    N_FF,  N_EXP } },
+    { "blk.0.ffn_gate_exps.weight",     GGML_TYPE_Q4_K, { N,    N_FF,  N_EXP } },
+    { "blk.0.ffn_down_exps.weight",     GGML_TYPE_Q5_K, { N_FF, N,     N_EXP } },
+    { "blk.0.ffn_up_shexp.weight",      GGML_TYPE_Q8_0, { N,    N_FF,  1     } },
+    { "blk.0.ffn_gate_shexp.weight",    GGML_TYPE_Q8_0, { N,    N_FF,  1     } },
+    { "blk.0.ffn_down_shexp.weight",    GGML_TYPE_Q8_0, { N_FF, N,     1     } },
+    { "blk.0.attn_norm.weight",         GGML_TYPE_F32,  { N,    1,     1     } },
+    { "blk.0.ssm_norm.weight",          GGML_TYPE_F32,  { 128,  1,     1     } },
+};
+
+static void check(bool ok, const char * what) {
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
+}
+
+// counts of the log lines of the backend since the last reset
+static int g_made  = 0; // producers that wrote a Q8_1 copy
+static int g_taken = 0; // products that took one
+static int g_post  = 0; // pfattnpost kernels
+static int g_nof32 = 0; // producers that wrote no F32 output
+
+static void log_callback(ggml_log_level level, const char * text, void *) {
+    int nodes = 0, made = 0, taken = 0;
+    const char * p = std::strstr(text, "qwen35moe.pfq8: graph of ");
+    if (p && std::sscanf(p, "qwen35moe.pfq8: graph of %d nodes, %d producers wrote a Q8_1 copy, %d products took one", &nodes, &made, &taken) == 3) {
+        g_made  += made;
+        g_taken += taken;
+        return;
+    }
+    g_post  += std::strstr(text, "Q35MOE_PFATTNPOST_HIT") != nullptr;
+    g_nof32 += std::strstr(text, "Q35MOE_PFQ8_NOF32_HIT") != nullptr;
+    if (std::strstr(text, "_HIT") == nullptr && level != GGML_LOG_LEVEL_DEBUG) {
+        std::fputs(text, stderr);
+    }
+}
+
+// random blocks of a quantized type: random bytes with scales of a sane size
+static std::vector<char> random_weight(ggml_type type, size_t nbytes, std::mt19937_64 & rng, float f32_scale) {
+    std::vector<char> buf(nbytes);
+    if (type == GGML_TYPE_F32) {
+        std::normal_distribution<float> nd(0.0f, f32_scale);
+        for (size_t i = 0; i + sizeof(float) <= nbytes; i += sizeof(float)) {
+            const float v = nd(rng);
+            std::memcpy(buf.data() + i, &v, sizeof(v));
+        }
+        return buf;
+    }
+    for (size_t i = 0; i + 8 <= nbytes; i += 8) {
+        const uint64_t v = rng();
+        std::memcpy(buf.data() + i, &v, 8);
+    }
+    std::uniform_real_distribution<float> ud(0.5f, 1.5f);
+    const size_t bs = ggml_type_size(type);
+    auto put = [&](size_t offs, float v) {
+        const ggml_fp16_t h = ggml_fp32_to_fp16((rng() & 1) ? v : -v);
+        std::memcpy(buf.data() + offs, &h, sizeof(h));
+    };
+    for (size_t b = 0; b + bs <= nbytes; b += bs) {
+        switch (type) {
+            case GGML_TYPE_Q8_0: put(b, 2e-4f*ud(rng)); break;
+            case GGML_TYPE_Q4_K: put(b, 1.5e-4f*ud(rng)); put(b + 2, 1e-3f*ud(rng)); break;
+            case GGML_TYPE_Q5_K: put(b, 1e-4f*ud(rng));   put(b + 2, 1e-3f*ud(rng)); break;
+            default: check(false, "weight type");
+        }
+    }
+    return buf;
+}
+
+struct model {
+    ggml_backend_t be;
+    ggml_backend_t cpu;
+    ggml_tensor *  w[N_W];
+};
+
+// a graph with its inputs and outputs
+struct graph {
+    ggml_context * c;
+    ggml_cgraph *  gf;
+    std::vector<std::pair<ggml_tensor *, std::vector<float>>> in_f32;
+    std::vector<ggml_tensor *> outputs;
+
+    graph() {
+        c  = ggml_init({512*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+        gf = ggml_new_graph(c);
+    }
+    ~graph() { ggml_free(c); }
+
+    ggml_tensor * in(const std::vector<float> & data, int64_t ne0, int64_t ne1) {
+        check((int64_t) data.size() == ne0*ne1, "input size");
+        ggml_tensor * t = ggml_new_tensor_2d(c, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_input(t);
+        in_f32.emplace_back(t, data);
+        return t;
+    }
+    // a node whose value is read back
+    void out(ggml_tensor * t) {
+        ggml_set_output(t);
+        ggml_build_forward_expand(gf, t);
+        outputs.push_back(t);
+    }
+    void step(ggml_tensor * t) {
+        ggml_build_forward_expand(gf, t);
+    }
+};
+
+static std::vector<float> run(const model & m, graph & g) {
+    ggml_backend_t backends[2] = { m.be, m.cpu };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 1024, false, true);
+    check(sched && ggml_backend_sched_alloc_graph(sched, g.gf), "alloc");
+    // no node may read values that an earlier graph left in the compute buffer
+    for (int i = 0; i < ggml_graph_n_nodes(g.gf); ++i) {
+        ggml_tensor * t = ggml_graph_node(g.gf, i);
+        if (t->view_src == nullptr && t->data != nullptr && t->buffer != nullptr) {
+            ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t));
+        }
+    }
+    for (auto & [t, data] : g.in_f32) {
+        ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+    }
+    check(ggml_backend_sched_graph_compute(sched, g.gf) == GGML_STATUS_SUCCESS, "compute");
+    std::vector<float> res;
+    for (ggml_tensor * t : g.outputs) {
+        std::vector<float> v(ggml_nelements(t));
+        if (ggml_is_contiguous(t)) {
+            ggml_backend_tensor_get(t, v.data(), 0, v.size()*sizeof(float));
+        } else {
+            check(false, "output layout");
+        }
+        res.insert(res.end(), v.begin(), v.end());
+    }
+    ggml_backend_sched_free(sched);
+    return res;
+}
+
+// the values of one case
+struct data {
+    int64_t n; // tokens
+    std::vector<float> x, y, z; // [N, n], [4096, n] for the attention and delta net inputs
+    std::vector<float> q;       // [8192, n]: the joint q / gate product
+    std::vector<float> rot;     // [64, 64]: the Hadamard matrix of the value rotation
+};
+
+// A case builds its graph twice: with the marks of the graph code (the fused kernels may run) and without them (the stock nodes).
+// All outputs must have the same bits. The counts are for the marked graph with all entries on, from 64 tokens.
+struct test_case {
+    const char * name;
+    int          post;  // pfattnpost kernels
+    int          nof32; // producers without an F32 output
+    int          made;  // Q8_1 copies; every one must be taken by products, taken = the products that took one
+    int          taken;
+    std::function<void(graph &, const model &, const data &, bool)> build;
+};
+
+static ggml_tensor * mm(graph & g, const model & m, int w, ggml_tensor * x) {
+    return ggml_mul_mat(g.c, m.w[w], x);
+}
+
+// a computed tensor with the values of an input, so that the graph input is not the tensor the nodes read
+static ggml_tensor * var(graph & g, const std::vector<float> & data, int64_t ne0, int64_t ne1) {
+    return ggml_dup(g.c, g.in(data, ne0, ne1));
+}
+
+static ggml_tensor * norm(graph & g, const model & m, ggml_tensor * x) {
+    return ggml_mul(g.c, ggml_rms_norm(g.c, x, 1e-6f), m.w[W_NORM]);
+}
+
+// build_layer_ffn() with qwen35moe.ffntail on (shared expert first) or in the stock order, then the residual add;
+// mark: the marks of the graph code (none with an eval callback)
+static ggml_tensor * ffn(graph & g, const model & m, ggml_tensor * cur, ggml_tensor * res, bool shexp_first, bool mark = true, bool mark_shexp = false) {
+    ggml_context * c = g.c;
+    ggml_tensor * shexp = nullptr;
+    ggml_tensor * sgate = nullptr;
+    auto shared = [&]() {
+        ggml_tensor * up   = mm(g, m, W_UP_SHEXP, cur);
+        ggml_tensor * gate = mm(g, m, W_GATE_SHEXP, cur);
+        ggml_tensor * sglu = ggml_swiglu_split(c, gate, up);
+        if (mark_shexp) {
+            ggml_q35moe_fuse_mark(sglu);
+        }
+        shexp = mm(g, m, W_DOWN_SHEXP, sglu);
+        sgate = mm(g, m, W_GATE_INP_SHEXP, cur);
+    };
+    if (shexp_first) {
+        shared();
+        g.step(shexp);
+        g.step(sgate);
+    }
+    // build_moe_ffn() with the settings of qwen35moe
+    ggml_tensor * probs    = ggml_soft_max(c, mm(g, m, W_ROUTER, cur));
+    ggml_tensor * selected = ggml_argsort_top_k(c, probs, N_USED);
+    probs = ggml_reshape_3d(c, probs, 1, N_EXP, cur->ne[1]);
+    ggml_tensor * weights = ggml_reshape_2d(c, ggml_get_rows(c, probs, selected), N_USED, cur->ne[1]);
+    weights = ggml_div(c, weights, ggml_clamp(c, ggml_sum_rows(c, weights), 6.103515625e-5, INFINITY));
+    weights = ggml_reshape_3d(c, weights, 1, N_USED, cur->ne[1]);
+    g.step(weights);
+    ggml_tensor * x3      = ggml_reshape_3d(c, cur, N, 1, cur->ne[1]);
+    ggml_tensor * up      = ggml_mul_mat_id(c, m.w[W_UP_EXPS], x3, selected);
+    ggml_tensor * gate    = ggml_mul_mat_id(c, m.w[W_GATE_EXPS], x3, selected);
+    ggml_tensor * glu     = ggml_swiglu_split(c, gate, up);
+    if (mark) {
+        ggml_q35moe_fuse_mark(glu);
+    }
+    ggml_tensor * experts = ggml_mul_mat_id(c, m.w[W_DOWN_EXPS], glu, selected);
+    experts = ggml_mul(c, experts, weights);
+    g.step(experts);
+    ggml_tensor * views[N_USED];
+    for (int i = 0; i < N_USED; ++i) {
+        views[i] = ggml_view_2d(c, experts, N, cur->ne[1], experts->nb[2], i*experts->nb[1]);
+        g.step(views[i]);
+    }
+    ggml_tensor * moe = views[0];
+    for (int i = 1; i < N_USED; ++i) {
+        moe = ggml_add(c, moe, views[i]);
+        g.step(moe);
+    }
+    if (!shexp_first) {
+        shared();
+    }
+    ggml_tensor * sig = ggml_sigmoid(c, sgate);
+    if (shexp_first && mark) {
+        ggml_q35moe_fuse_mark(sig);
+    }
+    shexp = ggml_mul(c, shexp, sig);
+    return ggml_add(c, ggml_add(c, moe, shexp), res);
+}
+
+// the end of an attention block as build_layer_attn() and build_attn() make it: the rotation back of the attention output, the gate
+// view of the joint q / gate product made contiguous, sigmoid, product; head: values per head of the gate view, mark: the mark of the graph code
+static ggml_tensor * attn_end(graph & g, const data & d, const int64_t head, const bool mark, ggml_tensor ** had_out = nullptr) {
+    ggml_context * c = g.c;
+    const int64_t n_head = 4096/head;
+    ggml_tensor * qfull = var(g, d.q, 8192, d.n);
+    ggml_tensor * attn  = var(g, d.y, 4096, d.n);
+    g.step(qfull);
+    ggml_tensor * gate = ggml_view_3d(c, qfull, head, n_head, d.n, 2*head*sizeof(float), 8192*sizeof(float), head*sizeof(float));
+    gate = ggml_cont_2d(c, gate, 4096, d.n);
+    // llama_mul_mat_hadamard()
+    ggml_tensor * had = ggml_mul_mat(c, g.in(d.rot, 64, 64), ggml_reshape_2d(c, attn, 64, 4096*d.n/64));
+    ggml_mul_mat_set_hint(had, GGML_HINT_SRC0_IS_HADAMARD);
+    if (had_out) {
+        *had_out = had;
+    }
+    ggml_tensor * cur = ggml_reshape_4d(c, had, 4096, d.n, 1, 1);
+    cur = ggml_mul(c, cur, ggml_sigmoid(c, gate));
+    if (mark) {
+        ggml_q35moe_fuse_mark_entry(cur, GGML_KPERF_QWEN35MOE_PFATTNPOST);
+    }
+    return cur;
+}
+
+// the gated norm of a delta net block and its reshape for the output product; the delta net output and z are computed before the chain, as in the model
+static ggml_tensor * gnorm(graph & g, const model & m, const data & d, const bool mark, ggml_tensor ** norm_out = nullptr) {
+    ggml_tensor * xv = var(g, d.y, 4096, d.n);
+    ggml_tensor * zv = var(g, d.z, 4096, d.n);
+    g.step(xv);
+    g.step(zv);
+    ggml_tensor * x = ggml_reshape_4d(g.c, xv, 128, 32, d.n, 1);
+    ggml_tensor * z = ggml_reshape_4d(g.c, zv, 128, 32, d.n, 1);
+    ggml_tensor * o = ggml_mul(g.c, ggml_mul(g.c, ggml_rms_norm(g.c, x, 1e-6f), m.w[W_SSM_NORM]), ggml_silu(g.c, z));
+    if (mark) {
+        ggml_q35moe_fuse_mark(o);
+    }
+    if (norm_out) {
+        *norm_out = o;
+    }
+    return ggml_reshape_2d(g.c, o, 4096, d.n);
+}
+
+static const test_case cases[] = {
+    { "attention end", 1, 1, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_ATTN_OUT, attn_end(g, d, 256, mark)));
+    } },
+    { "attention end, gate view of 32 heads of 128", 1, 1, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_ATTN_OUT, attn_end(g, d, 128, mark)));
+    } },
+    { "attention end, the gated output is a graph output", 1, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        ggml_tensor * o = attn_end(g, d, 256, mark);
+        g.out(o);
+        g.out(mm(g, m, W_ATTN_OUT, o));
+    } },
+    { "attention end, a second node reads the gated output after the product", 1, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        ggml_tensor * o = attn_end(g, d, 256, mark);
+        g.out(mm(g, m, W_ATTN_OUT, o));
+        g.out(ggml_sqr(g.c, o));
+    } },
+    { "attention end, the rotated attention output is a graph output", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        ggml_tensor * had = nullptr;
+        ggml_tensor * o   = attn_end(g, d, 256, mark, &had);
+        g.out(mm(g, m, W_ATTN_OUT, o));
+        g.out(had);
+    } },
+    { "attention end without a product that takes the copy", 0, 0, 0, 0, [](graph & g, const model &, const data & d, bool mark) {
+        g.out(ggml_sqr(g.c, attn_end(g, d, 256, mark)));
+    } },
+    { "gated norm of a delta net block", 0, 1, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_SSM_OUT, gnorm(g, m, d, mark)));
+    } },
+    { "gated norm, its output is a graph output", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        ggml_tensor * o = nullptr;
+        ggml_tensor * r = gnorm(g, m, d, mark, &o);
+        g.out(o);
+        g.out(mm(g, m, W_SSM_OUT, r));
+    } },
+    { "gated norm, a second node reads its output after the product", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        ggml_tensor * o = nullptr;
+        ggml_tensor * r = gnorm(g, m, d, mark, &o);
+        g.out(mm(g, m, W_SSM_OUT, r));
+        g.out(ggml_sqr(g.c, o));
+    } },
+    { "gated norm, a MUL follows the product", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(ggml_mul(g.c, mm(g, m, W_SSM_OUT, gnorm(g, m, d, mark)), g.in(d.x, N, d.n)));
+    } },
+    { "gated norm, a second product reads the reshaped output", 0, 0, 1, 2, [](graph & g, const model & m, const data & d, bool mark) {
+        ggml_tensor * r = gnorm(g, m, d, mark);
+        g.out(mm(g, m, W_SSM_OUT, r));
+        g.out(mm(g, m, W_ATTN_OUT, r));
+    } },
+    { "a delta net block and an attention block end, then the feed-forward and the next norm", 1, 2, 4, 6, [](graph & g, const model & m, const data & d, bool mark) {
+        ggml_tensor * res = var(g, d.x, N, d.n);
+        ggml_tensor * a   = ggml_add(g.c, mm(g, m, W_SSM_OUT, gnorm(g, m, d, mark)), res);
+        ggml_tensor * b   = ggml_add(g.c, mm(g, m, W_ATTN_OUT, attn_end(g, d, 256, mark)), a);
+        ggml_tensor * x   = norm(g, m, b);
+        ggml_tensor * out = ffn(g, m, x, b, true, mark);
+        ggml_tensor * x2  = norm(g, m, out);
+        g.out(out);
+        g.out(mm(g, m, W_QKV, x2));
+        g.out(mm(g, m, W_GATE, x2));
+    } },
+};
+
+int main(int argc, char ** argv) {
+    check(argc == 2, "usage: q35moe-hip-pffuse2 ABS_LIBDIR");
+    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen35moe.pfattnpost,qwen35moe.pfq8_nof32", 1);
+    const bool pfq8  = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8);
+    const bool post  = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFATTNPOST);
+    const bool nof32 = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8_NOF32);
+
+    ggml_log_set(log_callback, nullptr);
+    ggml_backend_load_all_from_path(argv[1]);
+    model m;
+    m.cpu = ggml_backend_init_by_name("CPU", nullptr);
+    m.be  = ggml_backend_init_by_name("ROCm0", nullptr);
+    check(m.be && m.cpu, "backends");
+
+    std::mt19937_64 rng(8192);
+    ggml_context * wctx = ggml_init({(N_W + 1)*ggml_tensor_overhead(), nullptr, true});
+    for (int j = 0; j < N_W; ++j) {
+        m.w[j] = ggml_new_tensor_3d(wctx, defs[j].type, defs[j].ne[0], defs[j].ne[1], defs[j].ne[2]);
+        ggml_set_name(m.w[j], defs[j].name);
+    }
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, m.be);
+    check(wbuf != nullptr, "allocation");
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (int j = 0; j < N_W; ++j) {
+        // norm weights near 1, router and shared expert gate rows small
+        std::vector<char> bytes = random_weight(defs[j].type, ggml_nbytes(m.w[j]), rng, j == W_GATE_INP_SHEXP ? 0.1f : 0.05f);
+        if (j == W_NORM || j == W_SSM_NORM) {
+            for (size_t i = 0; i < bytes.size(); i += sizeof(float)) {
+                float v;
+                std::memcpy(&v, bytes.data() + i, sizeof(v));
+                v = 1.0f + 4.0f*v;
+                std::memcpy(bytes.data() + i, &v, sizeof(v));
+            }
+        }
+        ggml_backend_tensor_set(m.w[j], bytes.data(), 0, bytes.size());
+    }
+
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    // 1024: a production ubatch; 64 / 63: the fewest tokens of the entries and one fewer; the others do not fill the last blocks
+    static const int64_t sizes[] = { 300, 1024, 65, 64, 63, 16 };
+    uint64_t hash    = 0xcbf29ce484222325ull;
+    long     n_count = 0;
+    long     n_diff  = 0;
+    for (const int64_t n : sizes) {
+        data d;
+        d.n = n;
+        auto fill = [&](std::vector<float> & v, size_t count, size_t row, float size) {
+            v.resize(count);
+            for (size_t i = 0; i < count; ++i) {
+                // every token has its own size, some values are 0 (a block of 32 zeros quantizes as in the stock kernel)
+                const size_t tok = i/row;
+                v[i] = (i/32) % 97 == 5 ? 0.0f : size*(0.2f + 0.1f*(tok % 7))*nd(rng);
+            }
+        };
+        fill(d.x, N*n, N, 1.0f);
+        fill(d.y, 4096*n, 4096, 1.0f);
+        fill(d.z, 4096*n, 4096, 1.0f);
+        fill(d.q, 8192*n, 8192, 4.0f);
+        d.rot.resize(64*64);
+        for (int i = 0; i < 64; ++i) {
+            for (int j = 0; j < 64; ++j) {
+                d.rot[i*64 + j] = (__builtin_popcount(i & j) & 1 ? -1.0f : 1.0f) / 8.0f;
+            }
+        }
+
+        for (const test_case & tc : cases) {
+            std::vector<float> res[2];
+            int counts[4] = {};
+            for (const bool mark : { false, true }) {
+                graph g;
+                tc.build(g, m, d, mark);
+                g_made = g_taken = g_post = g_nof32 = 0;
+                res[mark] = run(m, g);
+                if (mark) {
+                    counts[0] = g_post; counts[1] = g_nof32; counts[2] = g_made; counts[3] = g_taken;
+                } else {
+                    // without the marks no kernel of the two entries may run
+                    n_count += g_post != 0 || g_nof32 != 0;
+                }
+            }
+            long diff = res[0].size() == res[1].size() ? 0 : 1;
+            for (size_t i = 0; i < res[0].size() && i < res[1].size(); ++i) {
+                diff += std::memcmp(&res[0][i], &res[1][i], sizeof(float)) != 0;
+            }
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (size_t i = 0; i < res[1].size()*sizeof(float); ++i) {
+                h    = (h    ^ ((const unsigned char *) res[1].data())[i])*0x100000001b3ull;
+                hash = (hash ^ ((const unsigned char *) res[1].data())[i])*0x100000001b3ull;
+            }
+            const bool big     = n >= 64;
+            const int  e_post  = pfq8 && post && big ? tc.post : 0;
+            // the gate kernel without an F32 output is the kernel of pfattnpost
+            const int  e_nof32 = pfq8 && nof32 && big ? tc.nof32 - (!post && tc.post > 0 && tc.nof32 > 0 ? 1 : 0) : 0;
+            const int  e_made  = pfq8 && big ? tc.made  : 0;
+            const int  e_taken = pfq8 && big ? tc.taken : 0;
+            const bool ok = counts[0] == e_post && counts[1] == e_nof32 && counts[2] == e_made && counts[3] == e_taken;
+            std::printf("%4lld tokens, %s: %ld/%zu values differ from the stock nodes, hash %016llx, pfattnpost %d nof32 %d copies %d taken %d (expected %d %d %d %d)%s\n",
+                (long long) n, tc.name, diff, res[0].size(), (unsigned long long) h, counts[0], counts[1], counts[2], counts[3],
+                e_post, e_nof32, e_made, e_taken, ok ? "" : " COUNT");
+            n_count += !ok;
+            n_diff  += diff != 0;
+        }
+    }
+    std::printf("hash %016llx\n", (unsigned long long) hash);
+    check(n_diff == 0, "outputs differ from the stock nodes");
+    check(n_count == 0, "unexpected number of fused kernels, copies or products that took one");
+    std::printf("PASS pfq8 %s, pfattnpost %s, pfq8_nof32 %s\n", pfq8 ? "on" : "off", post ? "on" : "off", nof32 ? "on" : "off");
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(m.be);
+    ggml_backend_free(m.cpu);
+    return 0;
+}
