@@ -1,4 +1,4 @@
-// Fixture for qwen35moe.pfmmn, qwen35moe.pfmmn_tile and qwen35moe.pfmmn_ba: the F32 products of qwen35moe (router with 256 rows, beta
+// Fixture for qwen35moe.pfmmn and qwen35moe.pfmmn_ba: the F32 products of qwen35moe (router with 256 rows, beta
 // and alpha with 32 rows, k = 2048) for every token count from 1 to 2048. Each product is computed twice in one graph: on a float4
 // aligned x (the kernel, when the entry is on and the batch has 128 tokens or more) and on an x that starts one float into its buffer
 // (always the stock path). The aligned beta and alpha products are next to each other and the beta product has the mark of the
@@ -41,14 +41,13 @@ static void check(bool ok, const char * what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::printf("FAIL: %s\n", what); std::exit(1); }
 }
 
-// hits of the kernel kinds: base (q35moe_pfmmn), tile (q35moe_pfmmn_tile), ba (beta and alpha in one launch: one line each)
-enum { HIT_BASE, HIT_TILE, HIT_BA, N_HIT };
+// hits of the kernel kinds: tile (one product per launch), ba (beta and alpha in one launch: one line each)
+enum { HIT_TILE, HIT_BA, N_HIT };
 static long n_hit[N_HIT] = {};
 
 static void log_cb(enum ggml_log_level, const char * text, void *) {
     if (std::strstr(text, "Q35MOE_PFMMN_HIT")) {
-        // "kernel=ba" is also the start of "kernel=base"
-        const int kind = std::strstr(text, "kernel=base") ? HIT_BASE : std::strstr(text, "kernel=tile") ? HIT_TILE : HIT_BA;
+        const int kind = std::strstr(text, "kernel=tile") ? HIT_TILE : HIT_BA;
         n_hit[kind]++;
     } else {
         std::fputs(text, stderr);
@@ -159,7 +158,6 @@ int main(int argc, char ** argv) {
         setenv("GGML_KPERF_TRACE", "qwen35moe.pfmmn", 1);
     }
     const bool on   = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFMMN);
-    const bool tile = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFMMN_TILE);
     const bool ba   = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFMMN_BA);
     ggml_log_set(log_cb, nullptr);
     ggml_backend_load_all_from_path(argv[1]);
@@ -167,7 +165,7 @@ int main(int argc, char ** argv) {
     check(hip, "backend");
     if (do_bench) {
         bench(hip, on);
-        std::printf("switches: pfmmn %d pfmmn_tile %d pfmmn_ba %d\n", on, tile, ba);
+        std::printf("switches: pfmmn %d pfmmn_ba %d\n", on, ba);
         ggml_backend_free(hip);
         return 0;
     }
@@ -246,11 +244,11 @@ int main(int argc, char ** argv) {
             std::memcpy(hit0, n_hit, sizeof(n_hit));
             check(ggml_backend_graph_compute(hip, gf) == GGML_STATUS_SUCCESS, "compute");
             n_graphs++;
-            // the kernels take the aligned products of T_MIN tokens and more: the router with tile or base, beta and alpha with ba, tile or base
+            // the kernels take the aligned products of T_MIN tokens and more: the router with tile, beta and alpha with ba or tile
             long want[N_HIT] = {};
             if (on && n >= T_MIN) {
-                want[tile ? HIT_TILE : HIT_BASE] += 1;
-                want[ba && pair ? HIT_BA : tile ? HIT_TILE : HIT_BASE] += 2;
+                want[HIT_TILE] += 1;
+                want[ba && pair ? HIT_BA : HIT_TILE] += 2;
             }
             for (int h = 0; h < N_HIT; ++h) {
                 if (n_hit[h] - hit0[h] != want[h]) {
@@ -297,11 +295,11 @@ int main(int argc, char ** argv) {
         }
         std::printf("rep %d hash_aligned %016llx hash_shifted %016llx\n", rep, (unsigned long long) h_a, (unsigned long long) h_s);
     }
-    std::printf("switches pfmmn %d pfmmn_tile %d pfmmn_ba %d: %ld graphs, %ld values, kernel calls: base %ld, tile %ld, ba %ld\n", on, tile, ba, n_graphs, n_val,
-        n_kernel[HIT_BASE], n_kernel[HIT_TILE], n_kernel[HIT_BA]);
+    std::printf("switches pfmmn %d pfmmn_ba %d: %ld graphs, %ld values, kernel calls: tile %ld, ba %ld\n", on, ba, n_graphs, n_val,
+        n_kernel[HIT_TILE], n_kernel[HIT_BA]);
     std::printf("differences: aligned against shifted %ld, SGEMM column against the 2048 token product %ld, SGEMM against the CPU chain %ld\n", d_as, d_col, d_cpu);
     check(d_as == 0 && d_col == 0 && d_cpu == 0, "not bit-exact");
-    check(!on || n_kernel[ba ? HIT_BA : tile ? HIT_TILE : HIT_BASE] > 0, "the kernel was never used");
+    check(!on || n_kernel[ba ? HIT_BA : HIT_TILE] > 0, "the kernel was never used");
     std::printf("PASS bit-exact\n");
     ggml_backend_buffer_free(buf);
     ggml_free(cs);

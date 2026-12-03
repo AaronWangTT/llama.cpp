@@ -6,8 +6,8 @@ Fast paths for the AMD Radeon 780M (gfx1103) on top of upstream llama.cpp v1.1.0
 
 ### What this branch is
 
-Upstream llama.cpp **v1.1.0** plus 54 commits (listed in section 6):
-- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (92 entries, 11 of them `host` entries for CPU code that acts in any build).
+Upstream llama.cpp **v1.1.0** plus 55 commits (listed in section 6):
+- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (91 entries, 11 of them `host` entries for CPU code that acts in any build).
 - **Changes for gfx1103 in general:** MMVQ parameters, WMMA flash attention over K/V row lists and other fixes, which help any model on this GPU (section 4).
 - **Speculative decoding and server:** a vocabulary shortlist for the MTP draft head, and server options for long shared prompts on recurrent models.
 
@@ -333,7 +333,7 @@ The small ops of a decode step are launch-bound: they move 18.6 GB/s, and a laun
 - **4-token verification step at depth 32768:**
   - `mvsharen` (the Q8_0 products of one input in one launch over all matrices), `ban` and `gdnn_pre`: 930 -> 800 launches.
   - `decq8` (norms that write the Q8_1 copy of the next product), `addnorm`, `attnpost` and `sumnorm` (residual adds and block ends in the kernel next to them): 800 -> 619 launches, 0.67 ms per step.
-- **Prefill:** `qwen35moe.pfq8` cuts quantize launches per 1024 tokens from 161 (23.6 ms) to 42 (2.3 ms), and `ffntail` fuses the MoE tail. Server prefill at depth 0: 808 -> 834 t/s. `attnpre` runs the norm, the RoPE and the Hadamard product of q and of k in one kernel: 0.68 -> 0.20 ms per call. `pfmmn_tile` and `pfmmn_ba` (larger FMA tiles, beta and alpha in one launch): F32 products 44.3 -> 32.3 ms per 1024-token ubatch.
+- **Prefill:** `qwen35moe.pfq8` cuts quantize launches per 1024 tokens from 161 (23.6 ms) to 42 (2.3 ms), and `ffntail` fuses the MoE tail. Server prefill at depth 0: 808 -> 834 t/s. `attnpre` runs the norm, the RoPE and the Hadamard product of q and of k in one kernel: 0.68 -> 0.20 ms per call. Larger FMA tiles in `pfmmn` and beta and alpha in one launch (`pfmmn_ba`): F32 products 44.3 -> 32.3 ms per 1024-token ubatch.
 
 ### Draft vocabulary shortlist
 
@@ -352,7 +352,7 @@ The picked rows get the same products as in the whole head. The backend samplers
 |---|---|---|---|
 | **1. Fuse small ops, cut launches** | one token: `qwen35moe.prep1/gdn1/post1/ba1/mvshare/ffn1`, `qwen35.prep1/gdn1/post1/mvshare`; 2-5 tokens: `qwen35moe.rs1/prepn/gdnn/postn/convpfrs/mvsharen/ban/gdnn_pre/decq8/addnorm/attnpost/sumnorm/ffnm_q32`, 6-8 tokens: `qwen35moe.gdn8/mv8` | decode | 4-token verification step: 930 -> 800 -> 619 launches. One-token graph: 1503 -> 1143. MoE FFN: 15 -> 5 launches per block. 4-token recurrent block: 27 -> 13. |
 | **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/fa8q8/mtpstore/ffnm/exponce`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/pfq8/qshare/idshare/attnpre`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
-| **3. Change the read pattern** | `qwen35moe.pfvalu` (loads, stages, barriers), `qwen35moe.pfoffset/exptail/fagqa_burst/fagqa4_burst/gdnr_dpp/ban_dpp/prepn_load/pfmmn_tile/pfmmn_ba`, `hip.mmq_dense_pipe`, `qwen35.pfvalu` (loads, stages, barriers) | prefill (bursts, `gdnr_dpp/ban_dpp/prepn_load`: decode) | Prefill attention at 102.4k: 299.7 -> 228.0 ms per call (-24%). Experts: 473 -> 411 ms per ubatch (-13%). Dense: 334 -> 304 ms (-9%). |
+| **3. Change the read pattern** | `qwen35moe.pfvalu` (loads, stages, barriers), `qwen35moe.pfoffset/exptail/fagqa_burst/fagqa4_burst/gdnr_dpp/ban_dpp/prepn_load/pfmmn/pfmmn_ba`, `hip.mmq_dense_pipe`, `qwen35.pfvalu` (loads, stages, barriers) | prefill (bursts, `gdnr_dpp/ban_dpp/prepn_load`: decode) | Prefill attention at 102.4k: 299.7 -> 228.0 ms per call (-24%). Experts: 473 -> 411 ms per ubatch (-13%). Dense: 334 -> 304 ms (-9%). |
 | **4. Use the matrix units (WMMA)** | `qwen35moe.pfattn/pfvalu/pfqpre/fa4valu`, `qwen35.pfattn/pfvalu/pfqpre` | prefill (`fa4valu`: decode) | Prefill attention at depth 102400: 378 -> 150 ms per call. WMMA now at 61% of peak in that kernel. |
 
 Each number compares the build with the entry against the build without it, the same graph before and after, at the time the entry was added. The F32 router/beta/alpha products of a prompt (`qwen35moe.pfmmn`) use FP32 FMA tiles that give the bits of rocBLAS SGEMM, not WMMA. The int8 MMQ products already used WMMA in the stock build.
@@ -415,6 +415,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 52. **ggml-cuda : the prefill attention takes its kernel from one list of candidates with one occupancy check.** The same kernels in the same cases: each candidate has its entry, its base kernel, its guard and its trace line, and one helper checks once per kernel and device that it splits the work like the generic kernel. Host code only.
 53. **ggml-cuda : qwen35.pfvalu and qwen35moe.pfvalu take in pfload, pfqk and pfbar.** Each of those entries only extended the kernel of the one before, and with the defaults the pfvalu kernel ran unless its 31-bit offset check failed (from about 2M K/V cells). The pfattn kernel now has two forms, the base kernel and the pfvalu kernel; pfvalu checks the row list alignment that pfload checked, and when it cannot run the base kernel runs. Six entries less; the kernels that run with the defaults are instruction-identical.
 54. **ggml-cuda : qwen35moe.exptail takes in exptail_pipe and exptail_ld16.** The weights of the architecture have 512 or 2048 rows, so the base kernel only ran with exptail_pipe off. exptail now runs the pipelined kernel with 2 row tiles per block and the 16-byte loads of the Q4_K and Q5_K words; it checks the row count and the 16-byte alignment of Q4_K/Q5_K weights when it picks a product, and such products that do not match stay on the stock MMQ path. The trace line is `Q35MOE_EXPTAIL_HIT`. Two entries less; the three kernels that run are instruction-identical.
+55. **ggml-cuda : qwen35moe.pfmmn takes in pfmmn_tile.** The 4x4 kernel only ran with pfmmn_tile off; pfmmn now runs the 8x8 kernel, which gives each value the same fused multiply-add chain. The trace lines say `kernel=tile` or `kernel=ba`, and the fixture `q35moe-hip-pfmmn` counts these two kinds. One entry less; the kernel that runs is instruction-identical.
 
 ## 7. Build and switches
 
@@ -437,7 +438,7 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfvalu`, `fa8q8` and `pfqpre`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 74`, and qwen35 shows `on 35` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 73`, and qwen35 shows `on 35` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests

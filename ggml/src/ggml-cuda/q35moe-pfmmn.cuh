@@ -58,116 +58,22 @@ static bool q35moe_pfmmn_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFMMN);
 }
 
-// dst[i, j] = sum_k w[k, i]*x[k, j]; the last block of 128 tokens may be partial. 256 threads, each owns 4 rows x 4 tokens.
-static __global__ void q35moe_pfmmn(const float * w_ptr, const float * x_ptr, float * dst_ptr,
-        const int n_k, const int n_rows, const int n_tokens, const int stagger_mask) {
-    constexpr int depth = q35moe_pfmm_depth;
-    constexpr int rows  = q35moe_pfmm_rows;
-    constexpr int cols  = q35moe_pfmm_cols;
-    constexpr int nw    = depth*rows/256; // values of w and of x that one thread loads
-    constexpr int nx    = depth*cols/256;
-    const float * GGML_CUDA_RESTRICT w   = w_ptr;
-    const float * GGML_CUDA_RESTRICT x   = x_ptr;
-    float       * GGML_CUDA_RESTRICT dst = dst_ptr;
-
-    const int tid  = threadIdx.x;
-    const int row0 = blockIdx.x*rows;
-    const int col0 = blockIdx.y*cols;
-
-    // k major, so that a thread reads its 4 rows or 4 tokens of one k as one float4
-    __shared__ float4 s_w[depth*rows/4];
-    __shared__ float4 s_x[depth*cols/4];
-    float * s_w1 = (float *) s_w;
-    float * s_x1 = (float *) s_x;
-
-    // loads: nw k of one row of w, nx k of one token of x; past the last token the last one is read again, its products are not stored
-    const int     lw_row = tid % rows;
-    const int     lw_k   = nw*(tid / rows);
-    const int     lx_col = tid % cols;
-    const int     lx_k   = nx*(tid / cols);
-    const float * lw     = w + (int64_t) (row0 + lw_row)*n_k + lw_k;
-    const float * lx     = x + (int64_t) min(col0 + lx_col, n_tokens - 1)*n_k + lx_k;
-
-    // products: rows 4*pi .. 4*pi + 3, tokens 4*pj .. 4*pj + 3
-    const int pi = tid % (rows/4);
-    const int pj = tid / (rows/4);
-
-    float acc[4][4] = {};
-
-    // the rocBLAS kernel starts tile t at iteration 8*(t & mask) of 8 k each
-    const int k_start = (blockIdx.x & stagger_mask)*64;
-    for (int kb = 0; kb < n_k; kb += depth) {
-        int k = k_start + kb;
-        if (k >= n_k) {
-            k -= n_k;
-        }
-        float tw[nw];
-        float tx[nx];
-#pragma unroll
-        for (int q = 0; q < nw; q += 2) {
-            const float2 v = *(const float2 *) (lw + k + q);
-            tw[q + 0] = v.x;
-            tw[q + 1] = v.y;
-        }
-#pragma unroll
-        for (int q = 0; q < nx; q += 4) {
-            const float4 v = *(const float4 *) (lx + k + q);
-            tx[q + 0] = v.x;
-            tx[q + 1] = v.y;
-            tx[q + 2] = v.z;
-            tx[q + 3] = v.w;
-        }
-        __syncthreads();
-#pragma unroll
-        for (int q = 0; q < nw; ++q) {
-            s_w1[(lw_k + q)*rows + lw_row] = tw[q];
-        }
-#pragma unroll
-        for (int q = 0; q < nx; ++q) {
-            s_x1[(lx_k + q)*cols + lx_col] = tx[q];
-        }
-        __syncthreads();
-#pragma unroll
-        for (int d = 0; d < depth; ++d) {
-            const float4 a4 = s_w[d*(rows/4) + pi];
-            const float4 b4 = s_x[d*(cols/4) + pj];
-            const float  a[4] = { a4.x, a4.y, a4.z, a4.w };
-            const float  b[4] = { b4.x, b4.y, b4.z, b4.w };
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    acc[j][i] = fmaf(a[i], b[j], acc[j][i]);
-                }
-            }
-        }
-    }
-
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int col = col0 + 4*pj + j;
-        if (col < n_tokens) {
-            float4 * out = (float4 *) (dst + (int64_t) col*n_rows + row0 + 4*pi);
-            *out = make_float4(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
-        }
-    }
-}
-
-// qwen35moe.pfmmn_tile: the same products with the same chain per value, 8 rows x 8 tokens per thread, 64 threads per block of 32 rows x 128 tokens.
-// The loads of the next 16 k go to registers during the products of the current ones; two shared buffers, one barrier per step.
+// dst[i, j] = sum_k w[k, i]*x[k, j], one fused multiply-add chain per value; the last block of 128 tokens may be partial.
+// 8 rows x 8 tokens per thread, 64 threads per block of 32 rows x 128 tokens. The loads of the next 16 k go to registers during the products of the
+// current ones; two shared buffers, one barrier per step.
 // blockIdx.z 1 takes w1 and dst1 (qwen35moe.pfmmn_ba: beta and alpha of one x in one launch, both with one row tile).
-constexpr int q35moe_pfmm_tile_tm      = 8; // rows per thread
-constexpr int q35moe_pfmm_tile_tn      = 8; // tokens per thread
-constexpr int q35moe_pfmm_tile_threads = (q35moe_pfmm_rows/q35moe_pfmm_tile_tm)*(q35moe_pfmm_cols/q35moe_pfmm_tile_tn);
+constexpr int q35moe_pfmm_tm      = 8; // rows per thread
+constexpr int q35moe_pfmm_tn      = 8; // tokens per thread
+constexpr int q35moe_pfmm_threads = (q35moe_pfmm_rows/q35moe_pfmm_tm)*(q35moe_pfmm_cols/q35moe_pfmm_tn);
 
-static __global__ void __launch_bounds__(q35moe_pfmm_tile_threads) q35moe_pfmmn_tile(const float * w0_ptr, const float * w1_ptr, const float * x_ptr,
+static __global__ void __launch_bounds__(q35moe_pfmm_threads) q35moe_pfmmn(const float * w0_ptr, const float * w1_ptr, const float * x_ptr,
         float * dst0_ptr, float * dst1_ptr, const int n_k, const int n_rows, const int n_tokens, const int stagger_mask) {
     constexpr int depth = q35moe_pfmm_depth;
     constexpr int rows  = q35moe_pfmm_rows;
     constexpr int cols  = q35moe_pfmm_cols;
-    constexpr int tm    = q35moe_pfmm_tile_tm;
-    constexpr int tn    = q35moe_pfmm_tile_tn;
-    constexpr int nt    = q35moe_pfmm_tile_threads;
+    constexpr int tm    = q35moe_pfmm_tm;
+    constexpr int tn    = q35moe_pfmm_tn;
+    constexpr int nt    = q35moe_pfmm_threads;
     constexpr int nuw   = rows*depth/4/nt; // float4 loads of w and of x per thread and step
     constexpr int nux   = cols*depth/4/nt;
     static_assert(nuw >= 1 && nuw*4*nt == rows*depth && nux >= 1 && nux*4*nt == cols*depth, "load map");
@@ -340,7 +246,7 @@ static bool q35moe_pfmmn_supported(int device, const ggml_tensor * w, const ggml
     return q35moe_pfmm_stock_sgemm("qwen35moe.pfmmn");
 }
 
-// w1, dst1: a second product of x with the same shape in the same launch (qwen35moe.pfmmn_ba), needs qwen35moe.pfmmn_tile
+// w1, dst1: a second product of x with the same shape in the same launch (qwen35moe.pfmmn_ba)
 static void q35moe_pfmmn_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, ggml_tensor * dst,
         const ggml_tensor * w1 = nullptr, ggml_tensor * dst1 = nullptr) {
     const int n_k = w->ne[0], n_rows = w->ne[1], n_tokens = x->ne[1];
@@ -349,22 +255,14 @@ static void q35moe_pfmmn_launch(ggml_backend_cuda_context & ctx, const ggml_tens
     while (stagger > 1 && n_k/64 < stagger) {
         stagger /= 2;
     }
-    const bool tile = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFMMN_TILE);
-    GGML_ASSERT(w1 == nullptr || tile);
-    if (tile) {
-        const dim3 grid(n_rows/q35moe_pfmm_rows, (n_tokens + q35moe_pfmm_cols - 1)/q35moe_pfmm_cols, w1 ? 2 : 1);
-        q35moe_pfmmn_tile<<<grid, q35moe_pfmm_tile_threads, 0, ctx.stream()>>>(static_cast<const float *>(w->data),
-            static_cast<const float *>(w1 ? w1->data : w->data), static_cast<const float *>(x->data), static_cast<float *>(dst->data),
-            static_cast<float *>(dst1 ? dst1->data : dst->data), n_k, n_rows, n_tokens, stagger - 1);
-    } else {
-        const dim3 grid(n_rows/q35moe_pfmm_rows, (n_tokens + q35moe_pfmm_cols - 1)/q35moe_pfmm_cols);
-        q35moe_pfmmn<<<grid, 256, 0, ctx.stream()>>>(static_cast<const float *>(w->data), static_cast<const float *>(x->data),
-            static_cast<float *>(dst->data), n_k, n_rows, n_tokens, stagger - 1);
-    }
+    const dim3 grid(n_rows/q35moe_pfmm_rows, (n_tokens + q35moe_pfmm_cols - 1)/q35moe_pfmm_cols, w1 ? 2 : 1);
+    q35moe_pfmmn<<<grid, q35moe_pfmm_threads, 0, ctx.stream()>>>(static_cast<const float *>(w->data),
+        static_cast<const float *>(w1 ? w1->data : w->data), static_cast<const float *>(x->data), static_cast<float *>(dst->data),
+        static_cast<float *>(dst1 ? dst1->data : dst->data), n_k, n_rows, n_tokens, stagger - 1);
     CUDA_CHECK(cudaGetLastError());
     // for the fixture: one line per product
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_PFMMN)) {
-        const char * kernel = w1 ? "ba" : tile ? "tile" : "base";
+        const char * kernel = w1 ? "ba" : "tile";
         GGML_LOG_INFO("Q35MOE_PFMMN_HIT %s rows=%d tokens=%d kernel=%s\n", w->name, n_rows, n_tokens, kernel);
         if (w1) {
             GGML_LOG_INFO("Q35MOE_PFMMN_HIT %s rows=%d tokens=%d kernel=%s\n", w1->name, n_rows, n_tokens, kernel);
