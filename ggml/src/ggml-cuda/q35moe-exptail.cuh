@@ -371,6 +371,8 @@ static bool q35moe_exptail_wanted(const ggml_tensor * src0, const ggml_tensor * 
 // args are the ones of mul_mat_q for tile specs of q35moe_exptail_width columns
 static void q35moe_exptail_launch(const mmq_args & args, const int cc, const ggml_prec prec_src1, cudaStream_t stream) {
     GGML_ASSERT(args.J_best == q35moe_exptail_width && args.nchannels_y == 1 && args.nsamples_y == 1 && args.nrows_x % (64*q35moe_exptail_rows) == 0);
+    // q35moe_exptail_wanted checked it: the Q4_K and Q5_K kernels read the weights in 16-byte words
+    GGML_ASSERT((args.type_x != GGML_TYPE_Q4_K && args.type_x != GGML_TYPE_Q5_K) || (uintptr_t) args.x % 16 == 0);
     const dim3   grid(args.nrows_x/(64*q35moe_exptail_rows), args.ntj);
     const dim3   block(32, 4);
     const size_t bytes = mmq_get_nbytes_shared(ggml_cuda_mmq_get_config(args.type_x, args.J_best, false, cc, prec_src1), cc);

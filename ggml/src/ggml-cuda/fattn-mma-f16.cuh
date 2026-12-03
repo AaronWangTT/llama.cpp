@@ -2211,7 +2211,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             for (int i = 0; i < n_cand; ++i) {
                 const qwen35_pf_candidate & c = cand[i];
                 if (c.base != run || !c.guard || !ggml_kperf_on(c.entry) ||
-                        !qwen35_pf_same_split(split[id][i], fattn_kernel, nthreads, nbytes_shared_total, c.kernel, c.entry)) {
+                        !qwen35_pf_same_split(split[id][i], fattn_kernel, nthreads, nbytes_shared_total, c.kernel, c.entry, __func__)) {
                     continue;
                 }
                 run = i;

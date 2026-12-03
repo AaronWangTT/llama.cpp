@@ -556,7 +556,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
                 if constexpr (x_cvt) {
                     KQ_max_new[col] = fmaxf(KQ_max_new[col], qwen35_pf_swap16(KQ_max_new[col]));
                 } else {
-                KQ_max_new[col] = fmaxf(KQ_max_new[col], __shfl_xor(KQ_max_new[col], offset, warp_size));
+                    KQ_max_new[col] = fmaxf(KQ_max_new[col], __shfl_xor(KQ_max_new[col], offset, warp_size));
                 }
             }
         }
@@ -569,7 +569,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
                 if constexpr (x_exp) {
                     KQ_C[(k0/(np*T_C_KQ::J))].x[l] = qwen35_pf_expf_nonpos(KQ_C[(k0/(np*T_C_KQ::J))].x[l] - KQ_max_new[KQ_idx]);
                 } else {
-                KQ_C[(k0/(np*T_C_KQ::J))].x[l] = expf(KQ_C[(k0/(np*T_C_KQ::J))].x[l] - KQ_max_new[KQ_idx]);
+                    KQ_C[(k0/(np*T_C_KQ::J))].x[l] = expf(KQ_C[(k0/(np*T_C_KQ::J))].x[l] - KQ_max_new[KQ_idx]);
                 }
                 KQ_rowsum_add[KQ_idx] += KQ_C[(k0/(np*T_C_KQ::J))].x[l];
             }
@@ -606,7 +606,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
             if constexpr (x_cvt) {
                 B[k] = qwen35_pf_get_half2<T_B_VKQ>(KQ_C[k]);
             } else {
-            B[k] = get_half2(KQ_C[k]);
+                B[k] = get_half2(KQ_C[k]);
             }
         }
 
@@ -627,7 +627,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
                 } else if constexpr (x_addr) {
                     qwen35_pf_load_rows_off(R, (const char *) V_h2, stride_V_b, idx[1]);
                 } else {
-                qwen35_pf_load_rows(R, V_h2, stride_V, idx[1]);
+                    qwen35_pf_load_rows(R, V_h2, stride_V, idx[1]);
                 }
                 if (has_next) {
                     qwen35_pf_load_index<valu>(idx[1], k_VKQ_0 + nbatch_fa + nrows, indices);
@@ -999,9 +999,9 @@ struct qwen35_pf_candidate {
 };
 
 // The work split of launch_fattn depends on the occupancy: a kernel of this file is taken only if it splits like the generic kernel ref.
-// split: per kernel and device, 0 (not checked yet), 1 (same split) or -1 (not used, logged once).
+// split: per kernel and device, 0 (not checked yet), 1 (same split) or -1 (not used, logged once with the name of the caller).
 static bool qwen35_pf_same_split(int & split, const fattn_kernel_t ref, const int nthreads, const size_t nbytes_ref, const fattn_kernel_t kernel,
-        const ggml_kperf entry) {
+        const ggml_kperf entry, const char * caller) {
     if (split == 0) {
         int occupancy_ref = 0;
         int occupancy     = 0;
@@ -1010,7 +1010,7 @@ static bool qwen35_pf_same_split(int & split, const fattn_kernel_t ref, const in
         CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void *>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
         split = occupancy_ref == occupancy ? 1 : -1;
         if (split < 0) {
-            GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", __func__, ggml_kperf_name(entry), occupancy, occupancy_ref);
+            GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", caller, ggml_kperf_name(entry), occupancy, occupancy_ref);
         }
     }
     return split > 0;
