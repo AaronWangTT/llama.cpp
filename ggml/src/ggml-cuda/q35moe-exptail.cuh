@@ -11,73 +11,17 @@
 // qwen35moe.exptail: expert products of qwen35moe (256 experts, 8 used) with K-quant weights.
 // The tile specs are 64 columns wide. A tile takes the narrowest body that holds its valid columns, so the weights of an expert are
 // unpacked once for up to 64 columns and the products and the y loads follow the columns in steps of 16. Same results as mul_mat_q.
-constexpr int q35moe_exptail_width = 64;
-
-static bool q35moe_exptail_enabled() {
-    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL);
-}
-
-template <ggml_type type, int W>
-static __device__ __forceinline__ void q35moe_exptail_body(const char * x, const int * y, const int * ids,
-        float * dst, int xoff, int sx, int sy, int sd, int imax, int useful, int nbk) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    constexpr auto c = ggml_cuda_mmq_get_config(type, W, false, GGML_PREC_Q8);
-    static_assert(c.type == type && c.J == W && W % 16 == 0 && W <= q35moe_exptail_width && !c.fallback && !c.stream_k, "bad config");
-    static_assert(c.I == 64 && c.nthreads == 128 && ggml_cuda_get_physical_warp_size() == 32 && c.rows_per_warp() == 16 && c.use_mma_data_layout(), "bad tile");
-    // a narrow body runs in the shared memory of the launch for 64 columns
-    static_assert(ggml_cuda_mmq_get_sram_stride(c.sram_layout) == 76 && MMQ_TILE_Y_K == 36 && sizeof(block_q8_1_mmq) == 144, "bad tile sizes");
-#endif
-    mul_mat_q_process_tile<type, W, false, false, GGML_PREC_Q8, false>(
-        x, nullptr, xoff, y, ids, dst, nullptr, nullptr, GGML_GLU_OP_SWIGLU, 0.0f, nullptr, nullptr,
-        sx, sy, sd, imax, useful, 0, nbk);
-}
-
-// Grid: 64 row tiles of x times the tile specs of mm_ids_helper for a tile width of 64, like mul_mat_q for MoE on HIP.
-template <ggml_type type>
-__launch_bounds__(128, 1)
-static __global__ void q35moe_exptail(const char * __restrict__ x, const int * __restrict__ y,
-        const int * __restrict__ ids, const ggml_cuda_mm_id_tile_spec * __restrict__ specs, float * __restrict__ dst,
-        int sx, int sex, int sy, int sd, int nrow, int nbk) {
-    const ggml_cuda_mm_id_tile_spec spec = specs[blockIdx.y];
-    const int useful = spec.col_high - spec.col_low;
-    if (useful == 0) {
-        return;
-    }
-    const int row  = int(blockIdx.x)*64;
-    const int xoff = spec.expert*sex + row*sx;
-    const int imax = nrow - row - 1;
-    y   += spec.col_low*(sizeof(block_q8_1_mmq)/sizeof(int));
-    dst += row;
-
-    extern __shared__ int data_mul_mat_q[];
-    const int j = threadIdx.y*32 + threadIdx.x;
-    if (j < useful) {
-        data_mul_mat_q[j] = ids[spec.col_low + j];
-    }
-    __syncthreads();
-
-    if (useful <= 16) {
-        q35moe_exptail_body<type, 16>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
-    } else if (useful <= 32) {
-        q35moe_exptail_body<type, 32>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
-    } else if (useful <= 48) {
-        q35moe_exptail_body<type, 48>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
-    } else {
-        q35moe_exptail_body<type, 64>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
-    }
-}
-
-// qwen35moe.exptail_pipe: the same tiles with the loads of the next k step in flight during the dot products of the current one.
 // A block takes 2 row tiles of 64 rows (the k steps of both tiles run as one sequence of steps). At the start of a step the registers of the
 // step are stored into shared memory and the weights and the first activation half of the next step are loaded into registers; the second
 // activation half of the next step is loaded after the second half of the current one is stored. The barriers only wait for shared memory,
 // so these loads stay in flight across them (__syncthreads also waits for every global load and invalidates L0).
 // The weight words are unpacked with the expressions of ggml_cuda_mmq_load_tiles_q4_K / q5_K / q6_K (MMA layout, 64 rows, 4 warps of 32)
-// and every output keeps its k order, dot products and write-back, so the results are those of q35moe_exptail.
-constexpr int q35moe_exptail_pipe_rows = 2;
+// and every output keeps its k order, dot products and write-back, so the results are those of mul_mat_q.
+constexpr int q35moe_exptail_width = 64;
+constexpr int q35moe_exptail_rows  = 2; // row tiles per block
 
-static bool q35moe_exptail_pipe_enabled() {
-    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL_PIPE);
+static bool q35moe_exptail_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL);
 }
 
 static __device__ __forceinline__ void q35moe_lds_barrier() {
@@ -89,103 +33,8 @@ static __device__ __forceinline__ void q35moe_lds_barrier() {
 // the weight words of one k step (one super block of 64 rows) in registers
 template <ggml_type type> struct q35moe_xraw;
 
-template <> struct q35moe_xraw<GGML_TYPE_Q4_K> {
-    int   qs[16];
-    int   sc[4]; // the words that unpack_scales_q45_K reads for ksc and ksc + 2, no register array indexed at run time
-    half2 dm;
-    __device__ __forceinline__ void fetch(const char * __restrict__ x, const int kbx0, const int stride) {
-#pragma unroll
-        for (int it = 0; it < 16; ++it) {
-            const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + (it*4 + threadIdx.y)*stride;
-            qs[it] = get_int_b4(bxi->qs, threadIdx.x);
-        }
-        const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + (threadIdx.y*16 + threadIdx.x/2)*stride;
-        const int * scales = (const int *) bxi->scales;
-        const int ksc = threadIdx.x % 2;
-        sc[0] = scales[((ksc + 0)%2) + ((ksc + 0) != 0)];
-        sc[1] = scales[(ksc + 0)/2];
-        sc[2] = scales[((ksc + 2)%2) + ((ksc + 2) != 0)];
-        sc[3] = scales[(ksc + 2)/2];
-        dm = bxi->dm;
-    }
-    __device__ __forceinline__ void store(int * __restrict__ x_tile) const {
-        constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1);
-        int   * x_qs = (int   *)  x_tile;
-        half2 * x_dm = (half2 *) (x_qs + 2*MMQ_TILE_NE_K);
-        const int txi = threadIdx.x;
-#pragma unroll
-        for (int it = 0; it < 16; ++it) {
-            const int i = it*4 + threadIdx.y;
-            x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 0] = (qs[it] >> 0) & 0x0F0F0F0F;
-            x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 8] = (qs[it] >> 4) & 0x0F0F0F0F;
-        }
-        const int i   = threadIdx.y*16 + threadIdx.x/2;
-        const int ksc = threadIdx.x % 2;
-        const int sc32 = ((sc[0] >> (4 * ((ksc + 0) & ((ksc + 0)/2)))) & 0x0F0F0F0F) | ((sc[1] >> (2 * ((ksc + 0) % 2))) & 0x30303030);
-        const int  m32 = ((sc[2] >> (4 * ((ksc + 2) & ((ksc + 2)/2)))) & 0x0F0F0F0F) | ((sc[3] >> (2 * ((ksc + 2) % 2))) & 0x30303030);
-        const uint8_t * sc8 = (const uint8_t *) &sc32;
-        const uint8_t *  m8 = (const uint8_t *)  &m32;
-        const half2 dmx = dm * make_half2(1.0f, -1.0f);
-#pragma unroll
-        for (int l = 0; l < int(sizeof(int)); ++l) {
-            x_dm[i*sram_stride + sizeof(int)*ksc + l] = dmx*make_half2(sc8[l], m8[l]);
-        }
-    }
-};
-
-template <> struct q35moe_xraw<GGML_TYPE_Q5_K> {
-    int   ql[16];
-    int   qh[16];
-    int   sc[4];
-    half2 dm;
-    __device__ __forceinline__ void fetch(const char * __restrict__ x, const int kbx0, const int stride) {
-        const int txi = threadIdx.x;
-#pragma unroll
-        for (int it = 0; it < 16; ++it) {
-            const block_q5_K * bxi = (const block_q5_K *) x + kbx0 + (it*4 + threadIdx.y)*stride;
-            ql[it] = get_int_b4(bxi->qs, txi);
-            qh[it] = get_int_b4(bxi->qh, txi % (QI5_K/4));
-        }
-        const block_q5_K * bxi = (const block_q5_K *) x + kbx0 + (threadIdx.y*16 + threadIdx.x/2)*stride;
-        const int * scales = (const int *) bxi->scales;
-        const int ksc = threadIdx.x % 2;
-        sc[0] = scales[((ksc + 0)%2) + ((ksc + 0) != 0)];
-        sc[1] = scales[(ksc + 0)/2];
-        sc[2] = scales[((ksc + 2)%2) + ((ksc + 2) != 0)];
-        sc[3] = scales[(ksc + 2)/2];
-        dm = bxi->dm;
-    }
-    __device__ __forceinline__ void store(int * __restrict__ x_tile) const {
-        constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1);
-        int   * x_qs = (int   *)  x_tile;
-        half2 * x_dm = (half2 *) (x_qs + MMQ_TILE_NE_K*2);
-        const int txi = threadIdx.x;
-#pragma unroll
-        for (int it = 0; it < 16; ++it) {
-            const int i  = it*4 + threadIdx.y;
-            const int ky = QR5_K*txi;
-            const int ql0 = (ql[it] >> 0) & 0x0F0F0F0F;
-            const int ql1 = (ql[it] >> 4) & 0x0F0F0F0F;
-            const int qh0 = ((qh[it] >> (2 * (txi / (QI5_K/4)) + 0)) << 4) & 0x10101010;
-            const int qh1 = ((qh[it] >> (2 * (txi / (QI5_K/4)) + 1)) << 4) & 0x10101010;
-            const int kq0 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + 0;
-            const int kq1 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + QI5_K/4;
-            x_qs[i*sram_stride + kq0] = ql0 | qh0;
-            x_qs[i*sram_stride + kq1] = ql1 | qh1;
-        }
-        const int i   = threadIdx.y*16 + threadIdx.x/2;
-        const int ksc = threadIdx.x % 2;
-        const int sc32 = ((sc[0] >> (4 * ((ksc + 0) & ((ksc + 0)/2)))) & 0x0F0F0F0F) | ((sc[1] >> (2 * ((ksc + 0) % 2))) & 0x30303030);
-        const int  m32 = ((sc[2] >> (4 * ((ksc + 2) & ((ksc + 2)/2)))) & 0x0F0F0F0F) | ((sc[3] >> (2 * ((ksc + 2) % 2))) & 0x30303030);
-        const uint8_t * sc8 = (const uint8_t *) &sc32;
-        const uint8_t *  m8 = (const uint8_t *)  &m32;
-        const half2 dmx = dm * make_half2(1.0f, -1.0f);
-#pragma unroll
-        for (int l = 0; l < int(sizeof(int)); ++l) {
-            x_dm[i*sram_stride + sizeof(int)*ksc + l] = dmx*make_half2(sc8[l], m8[l]);
-        }
-    }
-};
+static_assert(sizeof(block_q4_K) % 16 == 0 && offsetof(block_q4_K, qs) % 16 == 0, "Q4_K words not on 16 bytes");
+static_assert(sizeof(block_q5_K) % 16 == 0 && offsetof(block_q5_K, qs) % 16 == 0 && offsetof(block_q5_K, qh) % 16 == 0, "Q5_K words not on 16 bytes");
 
 template <> struct q35moe_xraw<GGML_TYPE_Q6_K> {
     int  ql[16];
@@ -235,19 +84,10 @@ template <> struct q35moe_xraw<GGML_TYPE_Q6_K> {
     }
 };
 
-// qwen35moe.exptail_ld16: the same weight words in shared memory, loaded and stored in 16-byte pieces. A lane takes 4 consecutive words
-// k = 4*(threadIdx.x % 8) + j of one row; the word k of q35moe_xraw goes to 16*(k/8) + k%8 (+ 8 for the high half), here base + j.
-// The rows of a warp: it*16 + threadIdx.y*4 + threadIdx.x/8. The scale words and dm are the ones of q35moe_xraw.
-static bool q35moe_exptail_ld16_enabled() {
-    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL_LD16);
-}
-
-template <ggml_type type> struct q35moe_xraw16;
-
-static_assert(sizeof(block_q4_K) % 16 == 0 && offsetof(block_q4_K, qs) % 16 == 0, "Q4_K words not on 16 bytes");
-static_assert(sizeof(block_q5_K) % 16 == 0 && offsetof(block_q5_K, qs) % 16 == 0 && offsetof(block_q5_K, qh) % 16 == 0, "Q5_K words not on 16 bytes");
-
-template <> struct q35moe_xraw16<GGML_TYPE_Q4_K> {
+// Q4_K and Q5_K: the weight words are loaded and stored in 16-byte pieces (the weights start on 16 bytes, see q35moe_exptail_wanted). A lane takes
+// 4 consecutive words k = 4*(threadIdx.x % 8) + j of one row; in shared memory the word k is at 16*(k/8) + k%8 (+ 8 for the high half), as in
+// ggml_cuda_mmq_load_tiles_q4_K / q5_K. The rows of a warp: it*16 + threadIdx.y*4 + threadIdx.x/8.
+template <> struct q35moe_xraw<GGML_TYPE_Q4_K> {
     int4  qs[4];
     int   sc[4];
     half2 dm;
@@ -302,7 +142,7 @@ template <> struct q35moe_xraw16<GGML_TYPE_Q4_K> {
     }
 };
 
-template <> struct q35moe_xraw16<GGML_TYPE_Q5_K> {
+template <> struct q35moe_xraw<GGML_TYPE_Q5_K> {
     int4 ql[4];
     int4 qh[4];
     int   sc[4];
@@ -364,14 +204,15 @@ template <> struct q35moe_xraw16<GGML_TYPE_Q5_K> {
     }
 };
 
-// Row tiles [row, row + 64*R) of one tile spec; W as in q35moe_exptail_body.
-template <ggml_type type, int W, int R, bool L16>
-static __device__ __forceinline__ void q35moe_exptail_pipe_body(const char * __restrict__ x, const int * __restrict__ y, const int * __restrict__ ids,
+// Row tiles [row, row + 64*R) of one tile spec, W columns.
+template <ggml_type type, int W, int R>
+static __device__ __forceinline__ void q35moe_exptail_body(const char * __restrict__ x, const int * __restrict__ y, const int * __restrict__ ids,
         float * __restrict__ dst, const int xoff, const int sx, const int sy, const int sd, const int imax, const int useful, const int nbk) {
 #if defined(__HIP_DEVICE_COMPILE__)
     constexpr auto c = ggml_cuda_mmq_get_config(type, W, false, GGML_PREC_Q8);
     static_assert(c.type == type && c.J == W && W % 16 == 0 && W <= q35moe_exptail_width && !c.fallback && !c.stream_k, "bad config");
     static_assert(c.I == 64 && c.nthreads == 128 && ggml_cuda_get_physical_warp_size() == 32 && c.rows_per_warp() == 16 && c.use_mma_data_layout(), "bad tile");
+    // a narrow body runs in the shared memory of the launch for 64 columns
     static_assert(ggml_cuda_mmq_get_sram_stride(c.sram_layout) == 76 && MMQ_TILE_Y_K == 36 && sizeof(block_q8_1_mmq) == 144, "bad tile sizes");
 #endif
     constexpr int nthreads = 128;
@@ -388,7 +229,7 @@ static __device__ __forceinline__ void q35moe_exptail_pipe_body(const char * __r
 
     const int tid = threadIdx.y*32 + threadIdx.x;
 
-    typename std::conditional<L16, q35moe_xraw16<type>, q35moe_xraw<type>>::type xr;
+    q35moe_xraw<type> xr;
     int y0r[NY];
     int y1r[NY];
     xr.fetch(x, xoff, sx);
@@ -448,13 +289,13 @@ static __device__ __forceinline__ void q35moe_exptail_pipe_body(const char * __r
     }
 }
 
-// Grid: blocks of q35moe_exptail_pipe_rows row tiles times the tile specs, the order of q35moe_exptail.
-template <ggml_type type, bool L16>
+// Grid: blocks of q35moe_exptail_rows row tiles times the tile specs of mm_ids_helper for a tile width of 64, like mul_mat_q for MoE on HIP.
+template <ggml_type type>
 __launch_bounds__(128, 1)
-static __global__ void q35moe_exptail_pipe(const char * __restrict__ x, const int * __restrict__ y,
+static __global__ void q35moe_exptail(const char * __restrict__ x, const int * __restrict__ y,
         const int * __restrict__ ids, const ggml_cuda_mm_id_tile_spec * __restrict__ specs, float * __restrict__ dst,
         int sx, int sex, int sy, int sd, int nrow, int nbk) {
-    constexpr int R = q35moe_exptail_pipe_rows;
+    constexpr int R = q35moe_exptail_rows;
     const ggml_cuda_mm_id_tile_spec spec = specs[blockIdx.y];
     const int useful = spec.col_high - spec.col_low;
     if (useful == 0) {
@@ -474,13 +315,13 @@ static __global__ void q35moe_exptail_pipe(const char * __restrict__ x, const in
     q35moe_lds_barrier();
 
     if (useful <= 16) {
-        q35moe_exptail_pipe_body<type, 16, R, L16>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
+        q35moe_exptail_body<type, 16, R>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
     } else if (useful <= 32) {
-        q35moe_exptail_pipe_body<type, 32, R, L16>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
+        q35moe_exptail_body<type, 32, R>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
     } else if (useful <= 48) {
-        q35moe_exptail_pipe_body<type, 48, R, L16>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
+        q35moe_exptail_body<type, 48, R>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
     } else {
-        q35moe_exptail_pipe_body<type, 64, R, L16>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
+        q35moe_exptail_body<type, 64, R>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk);
     }
 }
 
@@ -513,6 +354,11 @@ static bool q35moe_exptail_wanted(const ggml_tensor * src0, const ggml_tensor * 
             !ggml_is_contiguous(dst) || ids->ne[0] != 8 || src1->ne[0] != src0->ne[0] || src1->ne[1] != (src0->ne[0] == 2048 ? 1 : 8)) {
         return false;
     }
+    // whole blocks of row tiles (the weights have 512 or 2048 rows); Q4_K and Q5_K blocks (144 and 176 bytes) keep qs and qh on 16 bytes if the weights
+    // start on 16 bytes
+    if (src0->ne[1] % (64*q35moe_exptail_rows) != 0 || ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) && (uintptr_t) src0->data % 16 != 0)) {
+        return false;
+    }
     for (int J = 16; J <= q35moe_exptail_width; J += 16) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, false, cc, prec_src1);
         if (config.type != src0->type || config.I != 64 || config.nthreads != 128 || config.stream_k) {
@@ -522,51 +368,25 @@ static bool q35moe_exptail_wanted(const ggml_tensor * src0, const ggml_tensor * 
     return true;
 }
 
-template <ggml_type type>
-static void q35moe_exptail_launch_type(const mmq_args & args, const dim3 grid, const size_t bytes, const bool pipe, const bool ld16, cudaStream_t stream) {
-    const dim3 block(32, 4);
-    const int  nbk = args.ncols_x/ggml_cuda_type_traits<type>::qk;
-    if (pipe) {
-        const dim3 grid_pipe(grid.x/q35moe_exptail_pipe_rows, grid.y);
-if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
-            if (ld16) {
-                q35moe_exptail_pipe<type, true><<<grid_pipe, block, bytes, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, args.dst,
-                    args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, args.nrows_x, nbk);
-                return;
-            }
-        }
-        q35moe_exptail_pipe<type, false><<<grid_pipe, block, bytes, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, args.dst,
-            args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, args.nrows_x, nbk);
-        return;
-    }
-    q35moe_exptail<type><<<grid, block, bytes, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, args.dst,
-        args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, args.nrows_x, nbk);
-}
-
 // args are the ones of mul_mat_q for tile specs of q35moe_exptail_width columns
 static void q35moe_exptail_launch(const mmq_args & args, const int cc, const ggml_prec prec_src1, cudaStream_t stream) {
-    GGML_ASSERT(args.J_best == q35moe_exptail_width && args.nchannels_y == 1 && args.nsamples_y == 1 && args.nrows_x % 64 == 0);
-    const dim3   grid(args.nrows_x/64, args.ntj);
+    GGML_ASSERT(args.J_best == q35moe_exptail_width && args.nchannels_y == 1 && args.nsamples_y == 1 && args.nrows_x % (64*q35moe_exptail_rows) == 0);
+    const dim3   grid(args.nrows_x/(64*q35moe_exptail_rows), args.ntj);
+    const dim3   block(32, 4);
     const size_t bytes = mmq_get_nbytes_shared(ggml_cuda_mmq_get_config(args.type_x, args.J_best, false, cc, prec_src1), cc);
-    // qwen35moe.exptail_pipe: the weight row counts of q35moe_exptail_weight (512, 2048) are whole blocks of row tiles
-    const bool pipe = q35moe_exptail_pipe_enabled() && args.nrows_x % (64*q35moe_exptail_pipe_rows) == 0;
-    if (pipe && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_EXPTAIL_PIPE)) {
-        GGML_LOG_INFO("Q35MOE_EXPTAIL_PIPE_HIT type=%s rows=%lld k=%lld cols=%lld\n", ggml_type_name(args.type_x),
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_EXPTAIL)) {
+        GGML_LOG_INFO("Q35MOE_EXPTAIL_HIT type=%s rows=%lld k=%lld cols=%lld\n", ggml_type_name(args.type_x),
             (long long) args.nrows_x, (long long) args.ncols_x, (long long) args.ncols_y);
     }
-    // qwen35moe.exptail_ld16: Q4_K and Q5_K blocks (144 and 176 bytes) keep qs and qh on 16 bytes if the weights start on 16 bytes
-    const bool ld16 = pipe && q35moe_exptail_ld16_enabled() && (args.type_x == GGML_TYPE_Q4_K || args.type_x == GGML_TYPE_Q5_K) &&
-        (uintptr_t) args.x % 16 == 0;
-    if (ld16 && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_EXPTAIL_LD16)) {
-        GGML_LOG_INFO("Q35MOE_EXPTAIL_LD16_HIT type=%s rows=%lld k=%lld cols=%lld\n", ggml_type_name(args.type_x),
-            (long long) args.nrows_x, (long long) args.ncols_x, (long long) args.ncols_y);
-    }
+    decltype(&q35moe_exptail<GGML_TYPE_Q4_K>) kernel = nullptr;
     switch (args.type_x) {
-        case GGML_TYPE_Q4_K: q35moe_exptail_launch_type<GGML_TYPE_Q4_K>(args, grid, bytes, pipe, ld16, stream); break;
-        case GGML_TYPE_Q5_K: q35moe_exptail_launch_type<GGML_TYPE_Q5_K>(args, grid, bytes, pipe, ld16, stream); break;
-        case GGML_TYPE_Q6_K: q35moe_exptail_launch_type<GGML_TYPE_Q6_K>(args, grid, bytes, pipe, false, stream); break;
+        case GGML_TYPE_Q4_K: kernel = q35moe_exptail<GGML_TYPE_Q4_K>; break;
+        case GGML_TYPE_Q5_K: kernel = q35moe_exptail<GGML_TYPE_Q5_K>; break;
+        case GGML_TYPE_Q6_K: kernel = q35moe_exptail<GGML_TYPE_Q6_K>; break;
         default: GGML_ABORT("fatal error");
     }
+    kernel<<<grid, block, bytes, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, args.dst,
+        args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, args.nrows_x, args.ncols_x/ggml_blck_size(args.type_x));
     CUDA_CHECK(cudaGetLastError());
 }
 
