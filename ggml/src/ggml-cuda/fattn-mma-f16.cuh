@@ -2185,35 +2185,26 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             const ggml_tensor * K       = KQV->src[1];
             const ggml_tensor * V       = KQV->src[2];
             const ggml_tensor * kv_rows = KQV->src[5];
-            // pfload loads the 4 row numbers of a warp at once: the row list of each sequence must start 16-byte aligned
-            const bool rows_ok = kv_rows != nullptr && uintptr_t(kv_rows->data) % 16 == 0 && kv_rows->ne[0] % 4 == 0;
-            // pfvalu: the K/V row offsets must fit into 31 bits
-            const bool offs_ok = qwen35_pf_offsets_fit(K) && qwen35_pf_offsets_fit(V);
+            // pfvalu loads the 4 row numbers of a warp at once: the row list of each sequence must start 16-byte aligned; its K/V row offsets must fit into 31 bits
+            const bool valu_ok = kv_rows != nullptr && uintptr_t(kv_rows->data) % 16 == 0 && kv_rows->ne[0] % 4 == 0 &&
+                qwen35_pf_offsets_fit(K) && qwen35_pf_offsets_fit(V);
             // fa8q8: one tile of up to 8 tokens with Q8_0 K/V, the kernel reads the Q8_0 rows and launch_fattn makes no F16 copy
             const bool q8_ok = ncols2 == 8 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && KQV->src[0]->ne[1] <= ncols1 &&
                 K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && K->nb[3] % 4 == 0 && V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 && V->nb[3] % 4 == 0;
             fattn_kernel_t q8_kernel = nullptr; // no instance for 4 query heads
             if constexpr (ncols2 == 8) {
-                q8_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU | QWEN35_PFX_Q8>;
+                q8_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_Q8>;
             }
-            constexpr int n_cand = 7;
+            constexpr int n_cand = 4;
             const qwen35_pf_candidate cand[n_cand] = {
                 // pfattn: the base kernel
-                { q35 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN, -1, true,    false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2>,                    nullptr  },
-                // pfload: the faster loads
-                { q35 ? GGML_KPERF_QWEN35_PFLOAD : GGML_KPERF_QWEN35MOE_PFLOAD,  0, rows_ok, false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true>,              "PFLOAD" },
-                // pfqk: K in two stages of 128 elements, one Q fragment for the QK products of both row slices of a warp
-                { q35 ? GGML_KPERF_QWEN35_PFQK   : GGML_KPERF_QWEN35MOE_PFQK,    1, true,    false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true>,        "PFQK"   },
-                // pfbar: barriers that do not wait for the global loads of the next half tile
-                { q35 ? GGML_KPERF_QWEN35_PFBAR  : GGML_KPERF_QWEN35MOE_PFBAR,   2, true,    false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true>,  "PFBAR"  },
-                // pfvalu: fewer instructions per K/V tile
-                { q35 ? GGML_KPERF_QWEN35_PFVALU : GGML_KPERF_QWEN35MOE_PFVALU,  3, offs_ok, false,
-                    qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU>,                                                                "PFVALU" },
+                { q35 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN, -1, true,    false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2>,                                    nullptr  },
+                // pfvalu: fewer loads, shared memory reads, waits and instructions per K/V tile
+                { q35 ? GGML_KPERF_QWEN35_PFVALU : GGML_KPERF_QWEN35MOE_PFVALU,  0, valu_ok, false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU>,                   "PFVALU" },
                 // fa8q8: the pfvalu kernel that reads Q8_0 K/V
-                { GGML_KPERF_QWEN35MOE_FA8Q8,                                     4, q8_ok,   true,  q8_kernel,                                                    "FA8Q8"  },
+                { GGML_KPERF_QWEN35MOE_FA8Q8,                                     1, q8_ok,   true,  q8_kernel,                                                                    "FA8Q8"  },
                 // pfqpre: the pfvalu kernel with one read of Q issued before a barrier (not with fa8q8)
-                { q35 ? GGML_KPERF_QWEN35_PFQPRE : GGML_KPERF_QWEN35MOE_PFQPRE,  4, true,    false,
-                    qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, true, true, true, QWEN35_PFX_VALU | QWEN35_PFX_QPRE>,                                              "PFQPRE" },
+                { q35 ? GGML_KPERF_QWEN35_PFQPRE : GGML_KPERF_QWEN35MOE_PFQPRE,  1, true,    false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE>, "PFQPRE" },
             };
             static int split[GGML_CUDA_MAX_DEVICES][n_cand] = {};
             int run = -1;

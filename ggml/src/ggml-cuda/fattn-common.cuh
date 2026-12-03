@@ -60,7 +60,7 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
 };
 
 // qwen35moe.pfoffset: the F16 copies of quantized K/V of head size 256 with 8 query heads per KV head (the prefill attention of qwen35moe) start 128 bytes
-// past a 256-byte boundary. A K row is 512 bytes and the pfqk kernel loads K in stages of 256 bytes per row: from a 256-byte aligned copy these loads
+// past a 256-byte boundary. A K row is 512 bytes and the pfvalu kernel loads K in stages of 256 bytes per row: from a 256-byte aligned copy these loads
 // fall on half of the memory channels, from the offset copy every load spans two. Only the place of the copy changes, the size reserves the worst case. gfx1103 only.
 static inline size_t ggml_cuda_flash_attn_ext_f16_offset(const ggml_tensor * dst, const int device) {
 #if defined(GGML_USE_HIP)
