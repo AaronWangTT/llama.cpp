@@ -6,12 +6,12 @@ Fast paths for the AMD Radeon 780M (gfx1103) on top of upstream llama.cpp v1.1.0
 
 ### What this branch is
 
-Upstream llama.cpp **v1.1.0** plus 45 commits (listed in section 6):
-- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (101 entries, 11 of them `host` entries for CPU code that acts in any build).
+Upstream llama.cpp **v1.1.0** plus 51 commits (listed in section 6):
+- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (100 entries, 11 of them `host` entries for CPU code that acts in any build).
 - **Changes for gfx1103 in general:** MMVQ parameters, WMMA flash attention over K/V row lists and other fixes, which help any model on this GPU (section 4).
 - **Speculative decoding and server:** a vocabulary shortlist for the MTP draft head, and server options for long shared prompts on recurrent models.
 
-The bit-exact fast paths are on by default and give the same logits and state as the stock kernels of the same build. The two lossy entries are off by default (section 2).
+The bit-exact fast paths are on by default and give the same logits and state as the stock kernels of the same build. The one lossy entry, `qwen35.q6k_mmq`, is off by default (section 2).
 
 ### Models and files
 
@@ -69,13 +69,13 @@ A fast path is **bit-exact** when the logits and the state are equal to the same
 
 "Stock" means the stock path of this build:
 - A few changes have no entry and stay on with `OFF=all`: the MMVQ parameters for gfx1103, the rolled Q8_0 MMQ loop at J 32 on RDNA3, and the kernel choice for K/V row lists on WMMA (section 4). They do not change values.
-- Upstream v1.1.0 fuses RMS_NORM + MUL + ROPE also for MROPE/IMROPE (#32500). For qwen35 and qwen35moe the fused kernel gives other bits than the separate kernels, so a gfx1103 build keeps them separate. The lossy entry `hip.rope_fuse_mrope` turns the fusion back on.
+- Upstream v1.1.0 fuses RMS_NORM + MUL + ROPE also for MROPE/IMROPE (#32500). For qwen35 and qwen35moe the fused kernel gives other bits than the separate kernels, so a gfx1103 build keeps the three ops separate for every MROPE/IMROPE model, vision models included.
 
 ### What was verified
 
 On upstream v1.1.0, every fast path that is not marked lossy gives the same bits as the stock v1.1.0 kernels it replaces. Each model-level check below ran twice on the same gfx1103 build of this branch, once with the fast paths on and once with them off, and every pair gave the same result: equal hashes of the logits (and of the state in the memory soak and the slot file), or the same server outputs. The changes without a table entry ("Stock" above) are in both runs.
 
-Model level, Qwen3.6-35B-A3B with the verified file, defaults (78 of 80 entries on) against `GGML_KPERF_OFF=all`:
+Model level, Qwen3.6-35B-A3B with the verified file, defaults (every bit-exact entry on) against `GGML_KPERF_OFF=all`:
 - Q8_0 K/V at depth 32768: MTP verification batches of 2, 3, 4 and 5 tokens with a mixed sequence, with all drafts rejected and with all accepted; 4 and 5 tokens mixed with one-token steps; one-token decode.
 - 4-token verification at depth 102400.
 - F16 K/V at depth 4096.
@@ -89,7 +89,7 @@ Model level, Qwen3.5-4B:
 - 20 server requests with a GBNF grammar, with `GGML_QWEN35_Q6K_MMQ=1` and the bit-exact entries on against off: the same answer texts.
 
 Op level:
-- **Fixtures in `tests/`:** each fused op is compared with the stock ops it replaces on the device, bit for bit. These include decode ops, delta net replay chains, MoE FFN, shared Q8_1 copies, prefill fusions, F32 products and few-token attention. All of them ran on this build and passed, except the F32 products fixture (`q35moe-hip-pfmmn`); those products run in the prompt prefill of the model-level checks above.
+- **Fixtures in `tests/`:** each fused op is compared with the stock ops it replaces on the device, bit for bit. These include decode ops, delta net replay chains, MoE FFN, shared Q8_1 copies, prefill fusions, F32 products and few-token attention. All of them ran on this build and passed.
 - **`test-backend-ops`:** on the GPU of this build, the cases of GATED_DELTA_NET, SSM_CONV, SWIGLU, RMS_NORM, ADD, MUL_MAT with K-quant weights and FLASH_ATTN_EXT with head size 256 and 2 to 8 tokens pass.
 
 These checks ran on a default build, which has `GGML_HIP_NO_VOPD` on (section 7). The option changes the device code but not the values: on an earlier state of this branch, builds of the same code with and without VOPD gave the same hashes in the verification batches, the depth benchmark, the server MTP answers and the slot file.
@@ -98,7 +98,6 @@ These checks ran on a default build, which has `GGML_HIP_NO_VOPD` on (section 7)
 
 | Entry | Variable | Effect |
 |---|---|---|
-| `hip.rope_fuse_mrope` | `GGML_HIP_ROPE_FUSE_MROPE=1` | the upstream fused RMS_NORM + MUL + ROPE for MROPE/IMROPE. All logits of qwen35/qwen35moe change slightly: top-1 the same in every row, KL at most 1.2e-3 (depth 32768). Below 1% of a decode step on gfx1103. |
 | `qwen35.q6k_mmq` | `GGML_QWEN35_Q6K_MMQ=1` | Q6_K products take MMQ at any batch size instead of dequantization + hipBLAS. Mean KL 6.3e-4 on the Qwen3.5-4B Q4_K_M file. |
 
 A lossy entry acts on every architecture that reaches its path. Set its variable for one model, for example with the `env` key of a model section in a llama-server preset.
@@ -407,6 +406,12 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 43. **ggml-cuda : qwen35.pfqpre, qwen35moe.pfqpre, the prefill attention reads the first Q fragment of a K stage before the barrier.** `tile_Q` does not change in the K/V loop, so the `pfvalu` kernel can issue that LDS read before the stores of the K stage and its barrier. Same operations in the same order, same bits; the other kernels of the 8x8 and 16x4 instances are instruction-identical. One call at 104.8k 183.6 -> 181.2 ms, at 32k 62.4 -> 61.9 ms (same-process A/B); expected about -0.8% of the prompt time at 104.8k, within the pass-to-pass spread of the server runs. Not with `fa8q8`. Test: `qwen35-hip-pfqpre`.
 44. **ggml-cuda, llama : qwen35moe.pfmmn_tile and qwen35moe.pfmmn_ba, larger tiles for the F32 router products and one launch for beta and alpha.** `pfmmn_tile`: 8 rows x 8 tokens per thread instead of 4 x 4, the loads of the next 16 k in registers during the products, two shared buffers and one barrier per step. `pfmmn_ba`: in a prompt ubatch the graph code builds the alpha product right after the beta product of the same input and marks it, and the backend runs both in one launch (beta and alpha had 8 blocks each for 12 compute units). Each value keeps its fma chain and k order, so the bits of SGEMM stay. The 99 F32 products of a 1024-token ubatch: 44.3 -> 32.3 ms; 4096-token prompts -1.0% (d0), -0.6% (32k), within the noise at 104.8k (medians of 6 and 4 interleaved server runs). Test: `q35moe-hip-pfmmn`.
 45. **tests : q35moe-hip-pfmmn, a call of the base kernel is not counted as a call of the beta and alpha launch.** The trace line `kernel=base` also contains `kernel=ba`; the fixture now tests for `base` first.
+46. **ggml-cuda : remove the lossy entry hip.rope_fuse_mrope.** The gfx1103 build keeps RMS_NORM, MUL and ROPE separate for every MROPE/IMROPE model; the other rope modes keep the upstream fusion.
+47. **llama : qwen35moe, name the fixture of the few-token delta net check instead of a local script.** Comment only.
+48. **ggml-cuda : the qshare, pfq8 and decq8 totals of a context are logged only with the trace of the entry.** They were printed at every context destruction.
+49. **ggml-cuda : q35moe_disjoint in q35moe-common.cuh, pfmmn_ba uses it instead of its own lambda.** One overlap test for the fused ops; host code only, the device code does not change.
+50. **server : host.ckpt_pinned, the comment names the models instead of one machine setup.** Comment only.
+51. **server : README, a neutral example for preset profiles.** A profile that turns on a longer context with a Q8_0 K/V cache.
 
 ## 7. Build and switches
 
@@ -423,9 +428,7 @@ One entry per commit, in history order. `<entry>` names are rows of the kperf ta
 
 All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip`, `host`, `qwen35` and `qwen35moe`.
 
-- **Defaults:** bit-exact entries are on. The two lossy entries are off and each has its own variable:
-  - `GGML_HIP_ROPE_FUSE_MROPE=1`: `hip.rope_fuse_mrope`;
-  - `GGML_QWEN35_Q6K_MMQ=1`: `qwen35.q6k_mmq`.
+- **Defaults:** bit-exact entries are on. The lossy entry `qwen35.q6k_mmq` is off; `GGML_QWEN35_Q6K_MMQ=1` turns it on.
 - **`GGML_KPERF_OFF=all | none | <list>`:** turns entries off, for A/B runs.
   - A list item is an entry name or a family, separated by `,` or spaces. Case is ignored.
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfload`, `pfqk`, `pfbar` and `pfvalu`.
@@ -436,5 +439,6 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
 
 ### Tests
 
-- **CPU:** `test-kperf`, `test-kv-cache`, `test-recurrent-rollback`, `test-speculative-shortlist` and `test-grammar-integration` run in any build.
+- **CPU:** `test-kperf`, `test-kv-cache`, `test-recurrent-rollback`, `test-speculative-shortlist`, `test-grammar-integration`, `test-preset-profile` and `test-backend-staged` run in any build.
+- **By hand:** `test-speculative-mtp -m MODEL` needs a model with an MTP head.
 - **GPU fixtures (gfx1103):** standalone sources in `tests/`, built against the libraries of a gfx1103 build and run with the library directory as argument (see the header comment of each file). `qwen35-hip-decode`, `q35moe-hip-ffn`, `q35moe-hip-qshare`, `q35moe-hip-pfmmn`, `q35moe-hip-pffuse`, `q35moe-hip-lfuse`, `q35moe-hip-memops`, `qwen35-hip-pffuse`, `qwen35-hip-fagqa4`, `q35moe-hip-fa4valu`, `q35moe-hip-fa8q8`, `q35moe-hip-attnpre` and `qwen35-hip-pfqpre` compare the fast paths with the stock ops. `test-backend-ops` has the new attention, MUL_MAT and fused-op cases.
