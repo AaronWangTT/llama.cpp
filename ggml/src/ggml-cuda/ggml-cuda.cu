@@ -1036,11 +1036,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 #endif
     }
 #ifdef GGML_USE_HIP
-    if (qshare.n_kept > 0) {
+    // totals of the context, with the trace of the entry
+    if (qshare.n_kept > 0 && (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_QSHARE) || ggml_kperf_trace(GGML_KPERF_QWEN35_QSHARE))) {
         GGML_LOG_INFO("%s: qwen35moe.qshare: %llu products quantized their input, %llu took the Q8_1 input of the product before, %llu down products took the column lists\n",
             __func__, (unsigned long long) qshare.n_kept, (unsigned long long) qshare.n_taken, (unsigned long long) qshare.n_lists_taken);
     }
-    if (qshare.n_made > 0) {
+    if (qshare.n_made > 0 && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_PFQ8)) {
         GGML_LOG_INFO("%s: qwen35moe.pfq8: %llu producers wrote a Q8_1 copy, %llu products took one\n",
             __func__, (unsigned long long) qshare.n_made, (unsigned long long) qshare.n_pf_taken);
     }
@@ -1049,7 +1050,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             CUDA_CHECK(cudaFree(b.ptr));
         }
     }
-    if (decq8.n_made > 0) {
+    if (decq8.n_made > 0 && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_DECQ8)) {
         GGML_LOG_INFO("%s: qwen35moe.decq8: %llu producers wrote a Q8_1 copy, %llu products took one\n",
             __func__, (unsigned long long) decq8.n_made, (unsigned long long) decq8.n_taken);
     }
