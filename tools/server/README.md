@@ -2220,19 +2220,20 @@ A key written `<profile>.<key> = value` is an option of the named profile (a pro
 ```ini
 [*]
 ; one switch for all models; remove the line or write "profile = none" to turn the profile off
-profile = agent
+profile = long
 
 [my-model]
-spec-draft-n-max = 3
-; used only while the profile "agent" is on
-agent.spec-draft-n-max = 7
-agent.spec-draft-p-min = 0.6
+ctx-size = 32768
+; used only while the profile "long" is on
+long.ctx-size = 131072
+long.cache-type-k = q8_0
+long.cache-type-v = q8_0
 ```
 
 - To leave one option of a profile out, comment out its line; to use one option without the profile, write it as a plain key.
 - A profile option in `[*]` applies to every model that does not set the same profile option itself.
 - `<profile>.env` adds its `NAME=VALUE` pairs to the plain `env` of the model (a later variable wins) instead of replacing it. Other preset-only keys cannot be profile options.
-- The log lists every option a profile changes (`profile agent on: spec-draft-n-max = 7 (was 3)`) and the profiles that are off. A profile that is on but has no option in any preset is an error, so a misspelt name stops the router.
+- The log lists every option a profile changes (`profile long on: ctx-size = 131072 (was 32768)`) and the profiles that are off. A profile that is on but has no option in any preset is an error, so a misspelt name stops the router.
 - Profiles are applied before the command-line arguments of the router, so those still win (the log line of such an option says so). A change of `profile` is picked up by `GET /models?reload=1`: a model whose options changed is unloaded and starts with the new options on its next load; a model that has no option of the profile keeps running.
 - Profiles are only read from router presets; a profile option in `config.ini` is ignored with a warning.
 
