@@ -111,43 +111,44 @@ These choices are not fast paths, and each was measured on its own:
 
 ## 3. Performance
 
-All numbers in this section are for Qwen3.6-35B-A3B with the verified file. They were measured with the commits up to and including "tests : test-kperf, server README section on the kperf table" (section 6, entry 21), built with `GGML_HIP_NO_VOPD=ON`. Commits 22-25 add prompt paths for Qwen3.5-4B, and three of their entries also act in qwen35moe (`qwen35moe.convl2`, `pfres`, `shgluq8`). With them, the server prefill of the 35B was 1.0-1.7% faster (4096 tokens at depth 0 and 32768, growth from 10240 to 32768), MTP decode was unchanged, and the outputs were the same. For Qwen3.5-4B, a 512-token prompt batch at depth 8192 dropped from 754.7 to 700.6 ms (-7.2%).
+All numbers in this section are for Qwen3.6-35B-A3B with the verified file, in builds with `GGML_HIP_NO_VOPD=ON`.
+- **By context depth:** measured on a release whose GPU code is instruction-identical to the current head; the later commits only merged variants that ran with an entry off, and changed host code.
+- **Against stock upstream, against public results, cost model:** measured with the commits up to and including "tests : test-kperf, server README section on the kperf table" (section 6, entry 21). Against that state, the current head is 0.8-3.9% faster in server prefill (depth 0 to 104.8k) and the same in plain decode.
 
 ### By context depth
 
-Server, configuration of section 1, one request at a time on one slot.
+Server, configuration of section 1, one request at a time on one slot. Two measurement passes, the second in reverse depth order.
 
 **Prompt processing (t/s):**
 
-| Depth (tokens already in context) | Server, 4096-token chunk, mean +/- sd of 3 | Depth benchmark, 2048-token chunk, 3 runs |
+| Depth (tokens already in context) | Server, 4096-token chunk: median (mean +/- sd, n 6) | Depth benchmark, 2048-token chunk: median of 6 |
 |---|---|---|
-| 0 | **875.9 +/- 0.6** | - |
-| 4096 | **807.3 +/- 0.3** | 816 / 829 / 832 |
-| 32768 | **570.9 +/- 1.0** | 577 / 576 / 577 |
-| 65536 | **427.2 +/- 0.4** | 427 / 426 / 428 |
-| 104791 (depth benchmark: 102400) | **328.6 +/- 0.3** | 330 / 331 / 330 |
+| 0 | **899.9** (897.4 +/- 6.0) | - |
+| 4096 | **839.1** (837.8 +/- 4.5) | 852 |
+| 32768 | **587.6** (587.6 +/- 1.4) | 588 |
+| 65536 | **434.6** (434.7 +/- 1.8) | 437 |
+| 104791 (depth benchmark: 102400) | **331.1** (331.1 +/- 3.0) | 336 |
 
-Longer chunks: 22528 new tokens on top of 10240 ran at 674.8 t/s, and 32768 new tokens on top of 32768 at 506.1 t/s.
+`llama-bench` pp4096 at depth 0 with the same settings: 928.4 +/- 5.1 (n 10).
 
 **Token generation (t/s):**
 
-| Depth | Plain decode, no MTP | MTP, T 0.6 (6 answers, mean +/- sd) | MTP, T 0.6, pooled | MTP, T 1.0, pooled | Prose / code, T 0.6 | ms per MTP step (prose, T 0.6) | Acceptance, T 0.6 (accepted per step) |
-|---|---|---|---|---|---|---|---|
-| 0 | **25.96 +/- 0.02** | - | - | - | - | - | - |
-| 4096 | **25.42 +/- 0.03** | **48.10 +/- 2.97** | 48.14 | 46.98 | 47.46 / 48.74 | 63.77 | 0.682 (2.02) |
-| 32768 | **22.54 +/- 0.01** | **40.75 +/- 3.45** | 40.15 | 40.76 | 38.02 / 43.48 | 70.35 | 0.606 (1.82) |
-| 65536 | **19.78 +/- 0.03** | **36.29 +/- 4.08** | 33.78 | 33.65 | 32.77 / 39.82 | 78.51 | 0.558 (1.66) |
-| 104791 (plain: 102400) | **17.35 +/- 0.03** | **30.86 +/- 2.92** | 29.78 | 30.48 | 28.37 / 33.36 | 88.46 | 0.549 (1.67) |
+| Depth | Plain decode, no MTP | MTP, T 0.6 (12 answers, mean +/- sd) | MTP, T 1.0 (12 answers, mean +/- sd) | MTP, all 24 answers, pooled | Prose / code, mean | Acceptance, T 0.6 / T 1.0 | Tokens per step, T 0.6 | ms per MTP step |
+|---|---|---|---|---|---|---|---|---|
+| 0 | **25.97 +/- 0.02** | **49.48 +/- 1.80** | 48.82 +/- 2.21 | 49.27 | 48.66 / 49.64 | 0.673 / 0.664 | 3.02 | 61.05 |
+| 4096 | **25.48 +/- 0.00** | **47.47 +/- 2.17** | 46.30 +/- 3.00 | 46.93 | 45.08 / 48.70 | 0.656 / 0.626 | 2.96 | 62.15 |
+| 32768 | **22.56 +/- 0.02** | **41.37 +/- 3.62** | 41.41 +/- 4.20 | 40.91 | 38.29 / 44.49 | 0.606 / 0.619 | 2.84 | 69.27 |
+| 65536 | **19.80 +/- 0.00** | **36.81 +/- 4.07** | 36.95 +/- 5.57 | 34.08 | 33.13 / 40.62 | 0.558 / 0.552 | 2.68 | 77.69 |
+| 104791 (plain: 102400) | **17.37 +/- 0.01** | **31.04 +/- 2.85** | 32.00 +/- 3.74 | 30.29 | 28.64 / 34.39 | 0.549 / 0.569 | 2.69 | 88.09 |
 
 How these were measured:
-- **Plain decode:** the depth benchmark, a small program that is not part of this branch. It fills the context to the depth, then times one 2048-token chunk and 128 generated tokens, with Q8_0 K/V, ubatch 1024 and K/V row lists. Values are the mean +/- sd of 3 runs. The depth-0 row is `llama-bench` tg128 with the same settings.
-- **MTP:** single-slot server requests with n_max 3, probabilistic drafting and the 32768-row shortlist. Each depth has one prose and one code prompt with seeds 1-3, and answers of up to 256 tokens.
-  - The 104791-token context is a long multi-turn conversation. The other depths are cut from it or from a 10240-token conversation.
-  - "Pooled" is total tokens / total time.
-  - Acceptance is accepted / drafted tokens. A step yields 1 + (accepted per step) tokens.
-- Prose acceptance falls with depth, from about 0.65-0.68 at 4k to 0.50-0.51 at 104.8k. Code stays at about 0.68-0.76. Several code answers end early at 65k and 104.8k, so the pooled value is the conservative one there.
+- **Plain decode:** the depth benchmark, a small program that is not part of this branch. It fills the context to the depth, then times one 2048-token chunk and 128 generated tokens, with Q8_0 K/V, ubatch 1024 and K/V row lists. Values are the mean +/- sd of 6 runs. The depth-0 row is `llama-bench` tg128 with the same settings (10 runs).
+- **MTP:** single-slot server requests with n_max 3, probabilistic drafting and the 32768-row shortlist. Each depth has one prose and one code prompt, T 0.6 and T 1.0, seeds 1-3, answers of up to 256 tokens, in both passes.
+  - The 104791-token context is a long multi-turn conversation. The other depths are cut from it or from a 10240-token conversation. At depth 0 the prompt is only the user turn of the request (43 and 67 tokens).
+  - "Pooled" is total tokens / total time. Acceptance is accepted / drafted tokens; a step yields the tokens per step shown.
+  - Several code answers end early at 65k and 104.8k, so the pooled value is the conservative one there.
 
-Against the same build with every fast path off (`GGML_KPERF_OFF=all`), with the same configuration and the depth benchmark at 32768:
+Against the same build with every fast path off (`GGML_KPERF_OFF=all`), with the same configuration and the depth benchmark at 32768 (state of entry 21):
 - prefill of a 2048-token chunk: 215 / 239 -> 577 t/s (2.5x);
 - plain decode: 14.6 -> 22.54 t/s (1.54x). With Q8_0 K/V the stock path converts the whole K/V cache to F16 on every call.
 
@@ -173,7 +174,7 @@ This branch at Q8_0 K/V, ub 1024: pp4096 898.69 +/- 8.02, pp8192 866.58 +/- 0.69
 
 Summary: prefill is 1.39-1.64x stock HIP and 1.60-1.89x stock Vulkan. Plain decode is 1.27-1.32x stock HIP and 1.11-1.13x stock Vulkan. On this machine stock Vulkan decodes faster than stock HIP.
 
-**The `llama-bench` caveat (the bold row).** `llama-bench` creates its contexts without `kv_unified` and has no option for it. The fast Q8_0 decode attention works on K/V row lists, which need `kv_unified`. Without them this branch falls back to the stock path, which converts the whole Q8_0 K/V cache to F16 on every call. With `--kv-unified`, as in the server, the same decode runs at 22.54 t/s at depth 32768 (table above). Any `llama-bench` decode number with Q8_0 K/V at depth needs this note. To reproduce decode at depth with a tool of this repository, use `llama-batched-bench`, which takes `--kv-unified`:
+**The `llama-bench` caveat (the bold row).** `llama-bench` creates its contexts without `kv_unified` and has no option for it. The fast Q8_0 decode attention works on K/V row lists, which need `kv_unified`. Without them this branch falls back to the stock path, which converts the whole Q8_0 K/V cache to F16 on every call. With `--kv-unified`, as in the server, the same decode runs at 22.56 t/s at depth 32768 (depth table). Any `llama-bench` decode number with Q8_0 K/V at depth needs this note. To reproduce decode at depth with a tool of this repository, use `llama-batched-bench`, which takes `--kv-unified`:
 
     llama-batched-bench -m Qwen3.6-35B-A3B-UD-Q4_K_XL-MTP.gguf -ngl 99 -fa on --kv-unified \
         -ctk q8_0 -ctv q8_0 -c 33792 -b 2048 -ub 1024 -npp 32768 -ntg 128 -npl 1
@@ -188,11 +189,11 @@ These are the best public results we found, at the time of writing, for Qwen3.6-
 |---|---|---|---|
 | Prefill, short prompt | 795.2 (pp512, F16 K/V) | 440-445 (any engine); 409 +/- 25 (llama.cpp) | inference.rs, Vulkan, IQ4_XS experts, 7840U laptop; llama.cpp Vulkan pp512, MXFP4 |
 | Prefill, long prompt | 785.0 / 734.0 (pp8192 / pp16384, F16 K/V) | 287.3 / 263.5 | Q8_0 file, Q8_0 K/V, Vulkan, Ryzen 7 260 |
-| Prefill at depth | 500.7 (pp512 @ d32768); 328.6 (server at 104.8k) | 176.09 (pp512 @ d32768); 116.7 at about 57k-69k | ROCm, Q8_0 file; Q8_0 file with MTP. No public number above about 70k. |
-| MTP generation at depth | 40.75 (32k), 36.29 (65k), 30.86 (104.8k), T 0.6 | 21.86 at about 57k-69k | Q8_0 file, n-max 6, acceptance 0.94 |
-| MTP generation, short context | 48.10 at depth 4096, T 0.6, acceptance 0.68 | 36.0-38.6; 37.5-38.3 | inference.rs, greedy, 216-token turn, acceptance 80-99%; llmfit, 16 GB file, acceptance 0.71-0.73 |
-| Plain decode, depth 0 | 25.96 (tg128) | 27.9; 28.2-28.6; 21.4-24.1 for files of our size | 19.7 GB file; 16 GB file, Vulkan; several llama.cpp Vulkan/ROCm runs |
-| Plain decode at depth 32768 | 22.54 (`--kv-unified`); 21.46 (`llama-bench`, F16 K/V) | 16.68 (Vulkan), 13.19 (ROCm) | tg128 @ d32768, Q8_0 file |
+| Prefill at depth | 500.7 (pp512 @ d32768); 331.1 (server at 104.8k) | 176.09 (pp512 @ d32768); 116.7 at about 57k-69k | ROCm, Q8_0 file; Q8_0 file with MTP. No public number above about 70k. |
+| MTP generation at depth | 41.37 (32k), 36.81 (65k), 31.04 (104.8k), T 0.6 | 21.86 at about 57k-69k | Q8_0 file, n-max 6, acceptance 0.94 |
+| MTP generation, short context | 49.48 at depth 0, 47.47 at depth 4096, T 0.6, acceptance 0.66-0.67 | 36.0-38.6; 37.5-38.3 | inference.rs, greedy, 216-token turn, acceptance 80-99%; llmfit, 16 GB file, acceptance 0.71-0.73 |
+| Plain decode, depth 0 | 25.97 (tg128) | 27.9; 28.2-28.6; 21.4-24.1 for files of our size | 19.7 GB file; 16 GB file, Vulkan; several llama.cpp Vulkan/ROCm runs |
+| Plain decode at depth 32768 | 22.56 (`--kv-unified`); 21.46 (`llama-bench`, F16 K/V) | 16.68 (Vulkan), 13.19 (ROCm) | tg128 @ d32768, Q8_0 file |
 
 Public sources: llama.cpp discussions #27519, #32165 and #24222, issue #19894; inference.rs PRs #1006, #1009 and #1010; llmfit PR #6; the neurall/llama.cpp releases; lemonade-sdk/llamacpp-rocm issue #122; a llamaperf report and a Reddit benchmark.
 
