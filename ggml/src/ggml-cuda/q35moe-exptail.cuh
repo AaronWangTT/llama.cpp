@@ -404,6 +404,16 @@ static bool q35moe_mmids_enabled() {
 // 64 tokens 7.7-8.0 against 9.3-10.9, 96 tokens 10.8-11.1 against 9.3; verification ubatches of 2 to 4 slots have 8 to 16 tokens)
 constexpr int q35moe_mmids_min_tokens = 80;
 
+// shared memory of a q35moe_mm_ids block: one word per token and the static warp_count and warp_prev
+static size_t q35moe_mmids_shared_size(const int64_t n_tokens) {
+    return n_tokens*sizeof(uint32_t) + 3*(256/32)*sizeof(int);
+}
+
+// above this many tokens the store does not fit and mm_ids_helper makes the lists
+static bool q35moe_mmids_fits(const int64_t n_tokens) {
+    return q35moe_mmids_shared_size(n_tokens) <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+}
+
 template <int neu>
 __launch_bounds__(256, 1)
 static __global__ void q35moe_mm_ids(const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
@@ -503,7 +513,7 @@ static void q35moe_mm_ids_launch(const int32_t * ids, int32_t * ids_src1, int32_
     GGML_ASSERT(n_expert_used == 8 && n_tokens < (1 << 22));
     const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
     const size_t nbytes_shared = n_tokens*sizeof(uint32_t);
-    GGML_ASSERT(nbytes_shared <= smpbo);
+    GGML_ASSERT(q35moe_mmids_shared_size(n_tokens) <= smpbo);
     CUDA_SET_SHARED_MEMORY_LIMIT(q35moe_mm_ids<8>, smpbo);
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_MMIDS)) {
         GGML_LOG_INFO("Q35MOE_MMIDS_HIT experts=%d tokens=%d width=%d inverse=%d\n", n_experts, n_tokens, tile_width, int(write_inverse));

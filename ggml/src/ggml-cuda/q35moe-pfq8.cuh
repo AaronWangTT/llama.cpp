@@ -350,6 +350,9 @@ static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     while (k < cgraph->n_nodes - 1 && (cgraph->nodes[k]->op == GGML_OP_RESHAPE || cgraph->nodes[k]->op == GGML_OP_VIEW)) {
         ++k;
     }
+    if (k + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
     const ggml_tensor * silu = cgraph->nodes[k];
     const ggml_tensor * mul2 = cgraph->nodes[k + 1];
     if (mul1->op != GGML_OP_MUL || silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || mul2->op != GGML_OP_MUL ||
