@@ -1081,6 +1081,7 @@ struct qwen35_pf_candidate {
     int            base;   // the candidate that this kernel is a variant of, -1 for none
     bool           guard;  // the shapes, types and strides that the kernel needs
     bool           q8;     // the kernel reads Q8_0 K/V: launch_fattn makes no F16 copy
+    bool           planar; // the kernel may get the F16 copies of Q8_0 K/V with the KV heads apart (qwen35moe.pfplanar)
     fattn_kernel_t kernel;
     const char *   hit;    // name in the trace line, nullptr for no line
 };

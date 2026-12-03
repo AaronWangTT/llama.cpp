@@ -81,6 +81,70 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
 }
 
+#if defined(GGML_USE_HIP)
+// Q8_0 rows of n_heads heads of 256 values to F16 with the heads apart: head h of row r goes to y + (h*n_rows + r)*256 (ggml_cuda_q8_0_to_f16_planar).
+// A block of 32 threads converts 8 heads in the order of the source, 2176 bytes like a block of dequantize_block_q8_0_f16, with its expression per value.
+// A head behind the last one is not written; its lanes load the last head, so that the loads of a block go out together.
+static __global__ void dequantize_q8_0_f16_planar(const void * __restrict__ vx, half * __restrict__ y, const int n_rows, const int n_heads, const uint3 n_heads_fd) {
+    constexpr int nhead = 256/QK8_0*int(sizeof(block_q8_0))/int(sizeof(int)); // ints of a head
+    constexpr int nper  = CUDA_Q8_0_NE_ALIGN/256;                             // heads of a block
+    constexpr int nint  = nper*nhead;
+    static_assert(256 % QK8_0 == 0 && (256/QK8_0*sizeof(block_q8_0)) % sizeof(int) == 0 && nhead >= WARP_SIZE && nint % WARP_SIZE == 0 && 256 % (2*WARP_SIZE) == 0,
+        "a head is whole ints, a load of the warp spans at most two heads");
+
+    const int i0 = nper*blockIdx.x; // first head of the block in the order of the source
+    const int n  = n_rows*n_heads;
+
+    __shared__ int vals[nint];
+
+    const int * xh[nper];
+#pragma unroll
+    for (int e = 0; e < nper; ++e) {
+        xh[e] = ((const int *) vx) + int64_t(min(i0 + e, n - 1))*nhead;
+    }
+
+#pragma unroll
+    for (int ix0 = 0; ix0 < nint; ix0 += WARP_SIZE) {
+        const int ix = ix0 + threadIdx.x;
+        const int e0 = ix0/nhead;                   // head of the first lane
+        const int e1 = (ix0 + WARP_SIZE - 1)/nhead; // head of the last lane
+        const int * p = (e0 == e1 || ix < e1*nhead) ? xh[e0] + (ix - e0*nhead) : xh[e1] + (ix - e1*nhead);
+        vals[ix] = *p;
+    }
+
+    __syncthreads();
+
+    const uint2 dm = fast_div_modulo(uint32_t(i0), n_heads_fd);
+    int r = dm.x; // row and head of the source head i0 + e
+    int h = dm.y;
+#pragma unroll
+    for (int e = 0; e < nper; ++e) {
+        if (i0 + e >= n) {
+            return;
+        }
+        half2 * y2 = (half2 *) (y + (int64_t(h)*n_rows + r)*256);
+#pragma unroll
+        for (int iy = 0; iy < 256; iy += 2*WARP_SIZE) {
+            const half * b0 = ((const half  *) vals) + (sizeof(block_q8_0)/sizeof(half)) * ((e*256 + iy + 2*threadIdx.x)/QK8_0);
+            const half    d = *b0;
+            const char2  qs = ((const char2 *) (b0 + 1))[threadIdx.x % (QK8_0/2)];
+
+            y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
+        }
+        if (++h == n_heads) {
+            h = 0;
+            ++r;
+        }
+    }
+}
+
+void ggml_cuda_q8_0_to_f16_planar(const void * vx, half * y, const int64_t n_rows, const int64_t n_heads, cudaStream_t stream) {
+    GGML_ASSERT(n_rows > 0 && n_heads > 0 && n_rows*n_heads <= INT32_MAX - CUDA_Q8_0_NE_ALIGN/256);
+    const int num_blocks = (n_rows*n_heads + CUDA_Q8_0_NE_ALIGN/256 - 1)/(CUDA_Q8_0_NE_ALIGN/256);
+    dequantize_q8_0_f16_planar<<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, (int) n_rows, (int) n_heads, init_fastdiv_values(n_heads));
+}
+#endif // defined(GGML_USE_HIP)
+
 template<typename dst_t>
 static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
 

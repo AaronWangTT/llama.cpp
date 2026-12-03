@@ -78,6 +78,34 @@ static inline size_t ggml_cuda_flash_attn_ext_f16_offset(const ggml_tensor * dst
     return 0;
 }
 
+// qwen35moe.pfplanar: the F16 copies of Q8_0 K and V keep the KV heads apart, head h of row r at (h*n_rows + r)*512 bytes of the copy; the row conversion puts the heads of a row side by side.
+// A copy has the same size, the same place (also with qwen35moe.pfoffset) and the same values, the kernel gets them through other strides.
+// Only for a kernel that asks for it (launch_fattn planar_f16): the prefill kernels of qwen35-pfattn.cuh from pfvalu on, 8 query heads per KV head.
+// Only on gfx1103, for 2 or more KV heads (one head has the same bytes in both layouts) and for K and V rows of whole heads of 256 values without gaps; the byte offset of the last head must fit the 32-bit head stride of the kernels.
+static inline bool ggml_cuda_flash_attn_ext_f16_planar(const ggml_tensor * dst, const int device) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFPLANAR) || ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 ||
+            K->ne[2] < 2 || Q->ne[2] != 8*K->ne[2]) {
+        return false;
+    }
+    for (const ggml_tensor * t : { K, V }) {
+        if (t->type != GGML_TYPE_Q8_0 || t->ne[0] != 256 || t->ne[1] <= 0 || t->ne[2] != K->ne[2] || t->ne[3] != 1 ||
+                t->nb[2] != ggml_row_size(GGML_TYPE_Q8_0, 256) || t->nb[1] != t->ne[2]*t->nb[2] || !ggml_is_contiguously_allocated(t) ||
+                uintptr_t(t->data) % sizeof(int) != 0 || ggml_nelements(t)*int64_t(sizeof(half)) > INT32_MAX) {
+            return false;
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED(dst);
+    GGML_UNUSED(device);
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
         const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V, const int device) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
@@ -1324,7 +1352,7 @@ void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool planar_f16 = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1381,13 +1409,27 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
+    // qwen35moe.pfplanar: both copies with the KV heads apart, not when V is a view of K
+    const bool planar = planar_f16 && need_f16_K && need_f16_V && !V_is_K_view && ggml_cuda_flash_attn_ext_f16_planar(KQV, id);
+    if (planar && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_PFPLANAR)) {
+        GGML_LOG_INFO("Q35MOE_PFPLANAR_HIT %s q=%lld rows=%lld heads=%lld\n", KQV->name, (long long) Q->ne[1], (long long) K->ne[1], (long long) K->ne[2]);
+    }
+
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
 
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
-        if (ggml_is_contiguously_allocated(K)) {
+        if (planar) {
+#if defined(GGML_USE_HIP)
+            ggml_cuda_q8_0_to_f16_planar(K_data, K_f16, K->ne[1], K->ne[2], main_stream);
+#endif // defined(GGML_USE_HIP)
+
+            nb11 = K->ne[0] * sizeof(half);
+            nb12 = K->ne[1] * nb11;
+            nb13 = K->ne[2] * nb12;
+        } else if (ggml_is_contiguously_allocated(K)) {
             to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
             to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
 
@@ -1421,7 +1463,15 @@ void launch_fattn(
 
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
-            if (ggml_is_contiguously_allocated(V)) {
+            if (planar) {
+#if defined(GGML_USE_HIP)
+                ggml_cuda_q8_0_to_f16_planar(V_data, V_f16, V->ne[1], V->ne[2], main_stream);
+#endif // defined(GGML_USE_HIP)
+
+                nb21 = V->ne[0] * sizeof(half);
+                nb22 = V->ne[1] * nb21;
+                nb23 = V->ne[2] * nb22;
+            } else if (ggml_is_contiguously_allocated(V)) {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                 to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
                 V_data = (char *) V_f16;

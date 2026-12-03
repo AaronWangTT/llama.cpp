@@ -12,6 +12,12 @@ typedef to_t_cuda_t<nv_bfloat16> to_bf16_cuda_t;
 
 to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type);
 
+#if defined(GGML_USE_HIP)
+// Q8_0 rows of n_heads heads of 256 values to F16 with the heads apart: head h of row r at y + (h*n_rows + r)*256.
+// The values are those of the F16 conversion of the rows (ggml_get_to_fp16_cuda), only their places differ.
+void ggml_cuda_q8_0_to_f16_planar(const void * vx, half * y, int64_t n_rows, int64_t n_heads, cudaStream_t stream);
+#endif // defined(GGML_USE_HIP)
+
 to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);
 
 to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type);
