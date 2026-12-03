@@ -359,7 +359,7 @@ Each number compares the build with the entry against the build without it, the 
 
 ## 6. All changes
 
-One entry per commit, in history order. `<entry>` names are rows of the kperf table.
+One entry per commit, in history order. `<entry>` names are rows of the kperf table as the commit left it; entries 53-59 merge some of them into the entry they extended.
 
 1. **server : allow input messages without the optional type.** Upstream PR #32150 (Mason M), unchanged.
 2. **hip : avoid RDNA3 MMQ spills in the J=32 kernel.** Upstream PR #31751 (ravel7524), unchanged.
