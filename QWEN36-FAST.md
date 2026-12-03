@@ -7,7 +7,7 @@ Fast paths for the AMD Radeon 780M (gfx1103) on top of upstream llama.cpp v1.1.0
 ### What this branch is
 
 Upstream llama.cpp **v1.1.0** plus 60 commits (listed in section 6):
-- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (85 entries, 11 of them `host` entries for CPU code that acts in any build).
+- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (86 entries, 12 of them `host` entries for CPU code that acts in any build).
 - **Changes for gfx1103 in general:** MMVQ parameters, WMMA flash attention over K/V row lists and other fixes, which help any model on this GPU (section 4).
 - **Speculative decoding and server:** a vocabulary shortlist for the MTP draft head, and server options for long shared prompts on recurrent models.
 
@@ -266,7 +266,7 @@ Many changes are not specific to Qwen. They help any model on the 780M:
 | K-quant MMQ kernel with shared x unpack (`hip.mmq_kquant_xs`) | dense Q4_K and Q5_K products of 64 or more columns on MMQ (not 65-99), Q6_K with `qwen35.q6k_mmq` | x unpacked once per tile, y read into registers one stage ahead, the Q6_K scale made in the unpack: Q4_K products -10 to -28%, Q5_K -4 to -25%, Q6_K -19 to -39%; per 512-token ubatch of Qwen3.5-4B 506 -> 424 ms (Q4_K 322 -> 279, Q5_K 100 -> 93, Q6_K 83 -> 52), classifier prefill at depth 8192 -11%, classifier request -49 ms warm (-6.5%), -0.54 s cold |
 | MoE tile width (`hip.moe_ncols32`) | MUL_MAT_ID on MMQ | tile width chosen for 32 columns per expert |
 | `GGML_HIP_NO_VOPD` | every GFX11.0/11.5 HIP build with a compiler that lacks the fix for LLVM #220348, such as ROCm 10.1 | VOPD dual-issue pairs can read a stale operand. On the 780M a probe reproduced the stale read in both the SRC0 and VSRC1 slots after a 16-bit half-register write. With the option the gfx1103 device code has no `v_dual_` instructions (229,478 without it). Cost: prefill 1-2% slower; decode and the MTP step within 0.3%. |
-| Host entries (`host.*`) | any backend, any architecture | Row list and KQ mask of a 1-token ubatch at 104791 cells: 207.4 -> 62.3 us. Top-k sampling from one pass: 177.5 -> 23.6 us per call (248320 logits, k 20). Context checkpoint save into a reused buffer: 18.7 -> 3.1 ms (Qwen3.6-35B-A3B), 14.2 -> 3.1 ms (Qwen3.5-4B). Prompt-cache save through a pinned staging buffer into pooled blocks: 130 -> 47 ms at 32k, 338 -> 125 ms at 104.8k (Qwen3.6-35B-A3B). |
+| Host entries (`host.*`) | any backend, any architecture | Row list and KQ mask of a 1-token ubatch at 104791 cells: 207.4 -> 62.3 us. Top-k sampling from one pass: 177.5 -> 23.6 us per call (248320 logits, k 20). Context checkpoint save into a reused buffer: 18.7 -> 3.1 ms (Qwen3.6-35B-A3B), 14.2 -> 3.1 ms (Qwen3.5-4B). Prompt-cache save through a pinned staging buffer into pooled blocks: 130 -> 47 ms at 32k, 338 -> 125 ms at 104.8k (Qwen3.6-35B-A3B). Tokenization of a chat prompt whose earlier messages were seen before (`host.tok_cache`): 55 -> 1.4 ms at 105k tokens. |
 | Recurrent memory fix | recurrent models with rollback snapshots and several sequences per batch | the snapshots of a recurrent cell move with the cell. Before, a sequence could lose its rollback and the server aborted. |
 
 The model-specific kernels (head size 256 attention with 4 or 8 query heads per KV head, the gated delta net kernels, the MoE ops) are written for gfx1103 and guarded by shapes. Other models with the same shapes would reach them.
@@ -444,11 +444,11 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfvalu`, `fa8q8` and `pfqpre`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 67`, and qwen35 shows `on 35` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 68`, and qwen35 shows `on 36` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests
 
-- **CPU:** `test-kperf`, `test-kv-cache`, `test-recurrent-rollback`, `test-speculative-shortlist`, `test-grammar-integration`, `test-preset-profile` and `test-backend-staged` run in any build.
+- **CPU:** `test-kperf`, `test-tok-cache`, `test-kv-cache`, `test-recurrent-rollback`, `test-speculative-shortlist`, `test-grammar-integration`, `test-preset-profile` and `test-backend-staged` run in any build.
 - **By hand:** `test-speculative-mtp -m MODEL` needs a model with an MTP head.
 - **GPU fixtures (gfx1103):** standalone sources in `tests/`, built against the libraries of a gfx1103 build and run with the library directory as argument (see the header comment of each file). `qwen35-hip-decode`, `q35moe-hip-ffn`, `q35moe-hip-qshare`, `q35moe-hip-pfmmn`, `q35moe-hip-pffuse`, `q35moe-hip-lfuse`, `q35moe-hip-memops`, `qwen35-hip-pffuse`, `qwen35-hip-fagqa4`, `q35moe-hip-fa4valu`, `q35moe-hip-fa8q8`, `q35moe-hip-attnpre` and `qwen35-hip-pfqpre` compare the fast paths with the stock ops. `test-backend-ops` has the new attention, MUL_MAT and fused-op cases.

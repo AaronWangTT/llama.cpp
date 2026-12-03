@@ -1,6 +1,7 @@
 #include "llama-vocab.h"
 
 #include "ggml.h"
+#include "ggml-kperf.h"
 #include "gguf.h"
 #include "llama-impl.h"
 #include "llama-model-loader.h"
@@ -19,6 +20,7 @@
 #include <forward_list>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <set>
 #include <string_view>
@@ -2104,8 +2106,62 @@ struct fragment_buffer_variant {
     const uint64_t length;
 };
 
+// host.tok_cache: the tokens of the raw text fragments between special tokens, a chat prompt repeats the fragments of its earlier messages
+struct llama_vocab_tok_cache {
+    static constexpr size_t min_size       = 64;  // shorter fragments are tokenized again
+    static constexpr size_t entry_overhead = 192; // map node, string and vector headers, heap chunks
+
+    // text, tokens and overhead of all entries; the cache starts over when the next entry does not fit
+    // LLAMA_TOK_CACHE_MAX_BYTES sets another limit, for tests
+    const size_t max_bytes = [] {
+        const char * p = getenv("LLAMA_TOK_CACHE_MAX_BYTES");
+        return p ? (size_t) strtoull(p, nullptr, 10) : (size_t) 64 << 20;
+    }();
+
+    std::mutex mutex;
+    std::unordered_map<std::string, std::vector<llama_token>> map;
+    size_t bytes    = 0;
+    size_t n_resets = 0;
+
+    bool get(const std::string & text, std::vector<llama_token> & output) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = map.find(text);
+        if (it == map.end()) {
+            return false;
+        }
+        output.insert(output.end(), it->second.begin(), it->second.end());
+        return true;
+    }
+
+    void put(std::string && text, const llama_token * tokens, size_t n_tokens) {
+        // one entry takes at most a quarter of the cache, so a large text that comes once does not cost the chat fragments their place
+        const size_t max_entry = max_bytes/4;
+        if (max_entry <= entry_overhead) {
+            return;
+        }
+        const size_t max_payload = max_entry - entry_overhead;
+        if (text.size() > max_payload || n_tokens > (max_payload - text.size())/sizeof(llama_token)) {
+            return;
+        }
+        const size_t size = text.size() + n_tokens*sizeof(llama_token) + entry_overhead;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (map.find(text) != map.end()) {
+            return; // another thread was first
+        }
+        if (size > max_bytes - bytes) {
+            map.clear();
+            bytes = 0;
+            n_resets++;
+        }
+        map.emplace(std::move(text), std::vector<llama_token>(tokens, tokens + n_tokens));
+        bytes += size;
+    }
+};
+
 struct llama_vocab::impl {
     uint32_t n_token_types = 0; // for BERT-style token types
+
+    mutable llama_vocab_tok_cache tok_cache;
 
     std::string tokenizer_model;
     std::string tokenizer_pre;
@@ -3882,13 +3938,22 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 const llm_tokenizer_bpe * tok_bpe = static_cast<const llm_tokenizer_bpe *>(tokenizer.get());
 
                 std::unique_ptr<llm_tokenizer_bpe_session> session;
+                bool use_cache = false;
                 if (vocab.get_tokenizer_model() == "hybriddna") {
                     session = std::make_unique<llm_tokenizer_hybriddna_session>(vocab, *tok_bpe);
                 } else if (vocab.get_tokenizer_model() == "whitespace") {
                     session = std::make_unique<llm_tokenizer_whitespace_session>(vocab, *tok_bpe);
                 } else {
                     session = std::make_unique<llm_tokenizer_bpe_session>(vocab, *tok_bpe);
+                    // the tokens of a fragment depend only on its text: llm_tokenizer_bpe_session::tokenize() starts from an empty state and only appends
+                    use_cache = ggml_kperf_on(GGML_KPERF_HOST_TOK_CACHE);
                 }
+
+                static const bool check_cache = [] {
+                    const char * p = getenv("LLAMA_TOK_CACHE_CHECK");
+                    return p && strcmp(p, "1") == 0;
+                }();
+                size_t n_hit = 0, n_miss = 0, n_bytes_hit = 0;
 
                 if (add_special) {
                     session->append_bos(output);
@@ -3910,7 +3975,26 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 #ifdef PRETOKENIZERDEBUG
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
-                        session->tokenize(text, output);
+                        if (!use_cache || text.size() < llama_vocab_tok_cache::min_size) {
+                            session->tokenize(text, output);
+                        } else {
+                            const size_t n_out = output.size();
+                            if (tok_cache.get(text, output)) {
+                                n_hit++;
+                                n_bytes_hit += fragment.length;
+                                if (check_cache) {
+                                    std::vector<llama_token> ref;
+                                    session->tokenize(text, ref);
+                                    if (ref.size() != output.size() - n_out || !std::equal(ref.begin(), ref.end(), output.begin() + n_out)) {
+                                        GGML_ABORT("host.tok_cache: the cached tokens of a fragment of %zu bytes differ from its tokens", text.size());
+                                    }
+                                }
+                            } else {
+                                n_miss++;
+                                session->tokenize(text, output);
+                                tok_cache.put(std::move(text), output.data() + n_out, output.size() - n_out);
+                            }
+                        }
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
                         session->append(fragment.token, output);
                     }
@@ -3919,6 +4003,18 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 if (add_special) {
                     session->append_eos(output);
                     session->check_double_bos_eos(output);
+                }
+
+                if (n_hit + n_miss > 0 && ggml_kperf_trace(GGML_KPERF_HOST_TOK_CACHE)) {
+                    size_t n_entries, n_bytes, n_resets;
+                    {
+                        std::lock_guard<std::mutex> lock(tok_cache.mutex);
+                        n_entries = tok_cache.map.size();
+                        n_bytes   = tok_cache.bytes;
+                        n_resets  = tok_cache.n_resets;
+                    }
+                    LLAMA_LOG_INFO("%s: HOST_TOK_CACHE fragments hit %zu miss %zu, bytes hit %zu of %zu, tokens %zu, cache %zu entries %zu bytes %zu resets%s\n", __func__,
+                            n_hit, n_miss, n_bytes_hit, raw_text.size(), output.size(), n_entries, n_bytes, n_resets, check_cache ? ", checked" : "");
                 }
             } break;
         case LLAMA_VOCAB_TYPE_WPM:
