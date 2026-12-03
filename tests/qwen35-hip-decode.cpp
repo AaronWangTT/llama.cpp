@@ -17,8 +17,8 @@
 //   qwen35moe.gdn_replay: chains of verification batches in replay form (gdnr, gdnm) against the stock graph with snapshots and against gdnn,
 //   every token count with every number of accepted tokens, cell moves, a stock batch in between and the state write at the end; and the rows
 //   that seq_cp, seq_rm / seq_keep and state writes after a rollback leave to the next graph (run_replay_memops).
-//   qwen35moe.ban_dpp, prepn_load, gdnr_dpp: other kernels for the products of 2 to 5 tokens, prepn and gdnr with the same values; the checks above
-//   run them when the entries are on (default) and the kernels of before with GGML_KPERF_OFF=qwen35moe.ban_dpp,qwen35moe.prepn_load,qwen35moe.gdnr_dpp.
+//   qwen35moe.ban_dpp, prepn_load: other kernels for the products of 2 to 5 tokens and prepn with the same values; the checks above
+//   run them when the entries are on (default) and the kernels of before with GGML_KPERF_OFF=qwen35moe.ban_dpp,qwen35moe.prepn_load.
 //   qwen35moe.gdn8: the checks of prepn, gdnn, postn, ban and gdn_replay go up to 8 tokens (5 with the entry off); the replay chains also run every
 //   number of kept tokens (1 to 8) before every token count. With GGML_KPERF_TRACE=qwen35moe.gdn8 the fixture counts the launches for 6 to 8 tokens:
 //   some with the entry on, none with it off.
