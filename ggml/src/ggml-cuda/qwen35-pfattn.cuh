@@ -118,6 +118,27 @@ static __device__ __forceinline__ void qwen35_pf_sync() {
 #define QWEN35_PFX_VALU (QWEN35_PFX_EXP | QWEN35_PFX_MASK | QWEN35_PFX_CVT | QWEN35_PFX_ADDR)
 #define QWEN35_PFX_Q8   16 // qwen35moe.fa8q8, with ADDR: K/V are Q8_0 rows, each lane makes in registers the halves of the F16 copy that it would load
 #define QWEN35_PFX_QPRE 32 // qwen35.pfqpre, qwen35moe.pfqpre: the Q fragment of the first k step of a K stage is read before the barrier of the stage
+#define QWEN35_PFX_KEEP 64 // qwen35moe.pfkeep, with QPRE: the Q fragments of the first QWEN35_PF_NKEEP k steps of each K stage stay in registers for all K/V tiles
+
+// pfx KEEP: k steps of a K stage whose Q fragment stays in registers, 8 registers each for both stages. With 2 the K/V loop has 216 of 256 registers live at its peak (4: 248).
+#define QWEN35_PF_NKEEP 2
+
+// pfx KEEP: n tiles in registers. No object for n = 0: an array that is not used changes the instruction order of the kernels without KEEP.
+template<typename T, int n>
+struct qwen35_pf_frags {
+    T x[n];
+    __device__ __forceinline__ T & at(const int i) { return x[i]; }
+};
+template<typename T>
+struct qwen35_pf_frags<T, 0> {
+    __device__ __forceinline__ T at(const int) const { return T(); }
+};
+
+// pfx KEEP: the value stays, the compiler does not know it. A lane number made from such a thread id is made again where it is used: it does not hold a register through the K/V loop.
+static __device__ __forceinline__ uint32_t qwen35_pf_opaque(uint32_t v) {
+    asm volatile("" : "+v"(v));
+    return v;
+}
 
 // expf as the compiler expands it for gfx1103 (llvm.exp.f32 without fast-math flags: x*log2(e) as a sum of two parts, v_exp_f32 of the fraction, ldexp, 0 below the underflow limit),
 // without the test for the overflow limit: the softmax only takes arguments that are not above 0 (or NaN). The same operations on the same values otherwise.
@@ -273,6 +294,9 @@ static __device__ __forceinline__ void qwen35_pf_store_rows_ks(half2 * const __r
 // pfx Q8 (qwen35moe.fa8q8): K_h2 and V_h2 point to Q8_0 rows, stride_K and stride_V are still in units of 4 bytes. Each lane loads the int8 and the scales
 // of the elements that it would load from the F16 copy and makes the same halves before the stores to shared memory, the rest is the same.
 // pfx QPRE (qwen35.pfqpre, qwen35moe.pfqpre): one shared memory read of Q is issued earlier, the same operations in the same order.
+// pfx KEEP (qwen35moe.pfkeep): a block that runs a whole output tile reads the Q fragments of the first QWEN35_PF_NKEEP k steps of each K stage once, after the barrier that follows the Q stores.
+// The pre-read fragment of QPRE is then the one of the next k step; tile_Q is not written again before the K/V loop ends, so each product gets the bits that its own read would return.
+// The lane numbers of the Q stores and of the combine are the same numbers, made from thread ids that the compiler does not follow.
 template<int ncols1, int ncols2, bool needs_fixup, bool is_fixup, int pfx>
 static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         const float2 * const __restrict__ Q_f2,
@@ -334,7 +358,11 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
     constexpr bool x_addr  = pfx & QWEN35_PFX_ADDR;
     constexpr bool x_q8    = pfx & QWEN35_PFX_Q8;
     constexpr bool x_qpre  = pfx & QWEN35_PFX_QPRE;
+    constexpr bool x_keep  = pfx & QWEN35_PFX_KEEP;
+    constexpr int  nkeep   = x_keep && !needs_fixup && !is_fixup ? QWEN35_PF_NKEEP : 0; // the copies for a part of an output tile keep the loop of pfqpre
     static_assert(!x_q8 || x_addr, "pfx Q8: needs the 32-bit row offsets");
+    static_assert(!x_keep || (x_qpre && !x_q8 && nkeep < DKQ/(4*T_A_KQ::J)), "pfx KEEP: with QPRE, a K stage has 8 k steps");
+    static_assert(!x_keep || std::is_same_v<T_C_VKQ, tile<16, 16, half2, DATA_LAYOUT_I_MAJOR>>, "pfx KEEP: the lane numbers of the combine are written for this tile");
     static_assert(!x_mask || (np*T_C_KQ::J == nbatch_fa/2 && T_C_KQ::ne == 8), "pfx MASK: a lane reads 8 keys of one parity per KQ tile");
     // pfx ADDR: byte strides of the K/V rows
     const uint32_t stride_K_b = stride_K*sizeof(half2);
@@ -353,11 +381,33 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         KQ_max[col] = -FLT_MAX/2.0f;
     }
 
+    // pfx KEEP: thread ids of the Q stores. The other kernels read threadIdx where they use it.
+    uint32_t qx = 0;
+    uint32_t qy = 0;
+    if constexpr (x_keep) {
+        qx = qwen35_pf_opaque(threadIdx.x) & (warp_size - 1);
+        qy = qwen35_pf_opaque(threadIdx.y) & (nwarps - 1);
+    }
+    const auto q_tx = [&]() -> uint32_t {
+        if constexpr (x_keep) {
+            return qx;
+        } else {
+            return threadIdx.x;
+        }
+    };
+    const auto q_ty = [&]() -> uint32_t {
+        if constexpr (x_keep) {
+            return qy;
+        } else {
+            return threadIdx.y;
+        }
+    };
+
     // Load Q data into tile_Q, it stays there for all K/V rows.
     const half2 scale_h2 = make_half2(scale, scale);
 #pragma unroll
     for (int jc0 = 0; jc0 < ncols; jc0 += nwarps) {
-        const int jc = jc0 + threadIdx.y;
+        const int jc = jc0 + q_ty();
 
         const int j = jc / ncols2;
         const int c = jc % ncols2;
@@ -365,7 +415,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         if (jt*ncols1 + j < int(ne01.z) && zt_gqa*ncols2 + c < gqa_ratio) {
 #pragma unroll
             for (int k0 = 0; k0 < DKQ/2; k0 += warp_size) {
-                const int k = k0 + threadIdx.x;
+                const int k = k0 + q_tx();
 
                 const float2 tmp = Q_f2[(jt*ncols1 + j)*stride_Q1 + c*stride_Q2 + k];
                 tile_Q[jc*stride_tile_Q + k] = scale_h2 * make_half2(tmp.x, tmp.y);
@@ -373,7 +423,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         } else {
 #pragma unroll
             for (int k0 = 0; k0 < DKQ/2; k0 += warp_size) {
-                const int k = k0 + threadIdx.x;
+                const int k = k0 + q_tx();
 
                 tile_Q[jc*stride_tile_Q + k] = make_half2(0.0f, 0.0f);
             }
@@ -403,6 +453,18 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
 
     __syncthreads();
 
+    // pfx KEEP: tile_Q is complete and does not change in the K/V loop, these fragments are read once
+    [[maybe_unused]] qwen35_pf_frags<T_B_KQ, 2*nkeep> Q_R;
+    if constexpr (nkeep > 0) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+#pragma unroll
+            for (int i = 0; i < nkeep; ++i) {
+                load_ldmatrix(Q_R.at(s*nkeep + i), tile_Q + j0*stride_tile_Q + s*(DKQ/4) + i*T_A_KQ::J, stride_tile_Q);
+            }
+        }
+    }
+
     // The first iteration runs unconditionally, like the last one of flash_attn_ext_f16_process_tile.
     do {
         const int  k_VKQ_0  = kb0 * nbatch_fa;
@@ -420,10 +482,10 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
             // Stage s holds the k steps 8*s .. 8*s + 7 of both row slices: one Q fragment for two products, each KQ_C[h] gets its k steps in order.
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
-                // pfx QPRE: tile_Q does not change in the loop, so its first fragment of the stage can be read before the barrier
+                // pfx QPRE: tile_Q does not change in the loop, so its first fragment of the stage that is not kept can be read before the barrier
                 [[maybe_unused]] T_B_KQ Q_B0;
                 if constexpr (x_qpre) {
-                    load_ldmatrix(Q_B0, tile_Q + j0*stride_tile_Q + s*(DKQ/4), stride_tile_Q);
+                    load_ldmatrix(Q_B0, tile_Q + j0*stride_tile_Q + s*(DKQ/4) + nkeep*T_A_KQ::J, stride_tile_Q);
                 }
                 if constexpr (x_q8) {
                     qwen35_pf_q8_to_h2(R, Rq);
@@ -452,8 +514,11 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
 
 #pragma unroll
                 for (int k_KQ_0 = 0; k_KQ_0 < DKQ/4; k_KQ_0 += T_A_KQ::J) {
+                    const int ks = k_KQ_0/T_A_KQ::J;
                     T_B_KQ Q_B;
-                    if (x_qpre && k_KQ_0 == 0) {
+                    if (ks < nkeep) {
+                        Q_B = Q_R.at(s*nkeep + ks);
+                    } else if (x_qpre && ks == nkeep) {
                         Q_B = Q_B0;
                     } else {
                         load_ldmatrix(Q_B, tile_Q + j0*stride_tile_Q + s*(DKQ/4) + k_KQ_0, stride_tile_Q);
@@ -659,6 +724,28 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         }
     } while (++kb0 < kb0_stop);
 
+    // pfx KEEP: thread ids and lane numbers of the combine, T_C_VKQ::get_i and get_j of RDNA3 written out (tests/q35moe-hip-pfkeep.cpp fails if they change in mma.cuh)
+    uint32_t ex = threadIdx.x;
+    uint32_t ey = threadIdx.y;
+    if constexpr (x_keep) {
+        ex = qwen35_pf_opaque(ex) & (warp_size - 1);
+        ey = qwen35_pf_opaque(ey) & (nwarps - 1);
+    }
+    const auto vkq_i = [&](const int l) -> int {
+        if constexpr (x_keep) {
+            return ex % 16;
+        } else {
+            return T_C_VKQ::get_i(l);
+        }
+    };
+    const auto vkq_j = [&](const int l) -> int {
+        if constexpr (x_keep) {
+            return l*2 + ex / 16;
+        } else {
+            return T_C_VKQ::get_j(l);
+        }
+    };
+
     // Finally, sum up partial KQ rowsums.
     {
         // The partial sums are spread across 2 threads.
@@ -683,9 +770,9 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         // jc_cwm = jc combine write meta
         // KQ_cmr = KQ combine max rowsum
         // Use the 16 bytes of padding in each Q column to store the meta data: KQ max, KQ rowsum, KQ max scale.
-        const int jc_cwm = threadIdx.y*cols_per_warp + T_C_VKQ::get_i(0);
+        const int jc_cwm = ey*cols_per_warp + vkq_i(0);
         const float2 KQ_cmr = make_float2(KQ_max[0], KQ_rowsum[0]);
-        const bool thread_should_write = threadIdx.x / 16 < cols_per_thread;
+        const bool thread_should_write = ex / 16 < cols_per_thread;
 
         if (thread_should_write) {
             ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2] = KQ_cmr;
@@ -702,10 +789,10 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         float KQ_cms[nmeta];
         float KQ_crs;
 
-        const int jc_meta = threadIdx.y*cols_per_warp + threadIdx.x;
+        const int jc_meta = ey*cols_per_warp + ex;
         float2 * const meta_ptr = ((float2 *) tile_Q) + jc_meta*(tile_stride/2) + nbatch_combine/2;
 
-        if (threadIdx.y % np == 0) {
+        if (ey % np == 0) {
             // Combine the meta data for parallel warps via shared memory.
             float2 meta[nmeta];
 #pragma unroll
@@ -733,7 +820,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
 
         __syncthreads();
 
-        if (threadIdx.y % np == 0) {
+        if (ey % np == 0) {
             // Write back combined meta data:
 #pragma unroll
             for (int imeta = 0; imeta < nmeta; ++imeta) {
@@ -742,26 +829,26 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
             }
 
             // Combined KQ max + rowsum.
-            if (needs_fixup && threadIdx.x < cols_per_warp) {
+            if (needs_fixup && ex < cols_per_warp) {
                 float2 * dstk_fixup_meta = dstk_fixup + blockIdx.x*ncols;
-                dstk_fixup_meta[(threadIdx.y/np)*cols_per_warp + threadIdx.x] = make_float2(KQ_cmn, KQ_crs);
+                dstk_fixup_meta[(ey/np)*cols_per_warp + ex] = make_float2(KQ_cmn, KQ_crs);
             }
-            if (is_fixup && threadIdx.x < cols_per_warp) {
+            if (is_fixup && ex < cols_per_warp) {
                 float2 * dstk_fixup_meta = dstk_fixup + (gridDim.x + blockIdx.x)*ncols;
-                dstk_fixup_meta[(threadIdx.y/np)*cols_per_warp + threadIdx.x] = make_float2(KQ_cmn, KQ_crs);
+                dstk_fixup_meta[(ey/np)*cols_per_warp + ex] = make_float2(KQ_cmn, KQ_crs);
             }
         }
     }
 
 #pragma unroll
     for (int k00 = 0; k00 < DV/2; k00 += nbatch_combine) {
-        const int j0 = threadIdx.y*cols_per_warp;
+        const int j0 = ey*cols_per_warp;
 #pragma unroll
         for (int k1 = 0; k1 < nbatch_combine; k1 += T_C_VKQ::J) {
 #pragma unroll
             for (int l = 0; l < T_C_VKQ::ne; ++l) {
-                const int j = j0 + T_C_VKQ::get_i(l);
-                const int k = k1 + T_C_VKQ::get_j(l);
+                const int j = j0 + vkq_i(l);
+                const int k = k1 + vkq_j(l);
 
                 tile_Q[j*tile_stride + k] = VKQ_C[(k00 + k1)/T_C_VKQ::J].x[l];
             }
@@ -769,14 +856,14 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
 
         __syncthreads();
 
-        if (threadIdx.y % np == 0) {
+        if (ey % np == 0) {
             // The first 2*2*gridDim.x*ncols floats in dstk_fixup are for storing max. values and row sums.
             // The values after that are for the partial results of the individual blocks.
             float2 * dstk_fixup_data = dstk_fixup + gridDim.x*(2*ncols) + blockIdx.x*(ncols*(DV/2));
 
 #pragma unroll
             for (int jc0_dst = 0; jc0_dst < ncols; jc0_dst += nwarps/np) {
-                const int jc_dst = jc0_dst + threadIdx.y/np;
+                const int jc_dst = jc0_dst + ey/np;
 
                 const int jc_tile_K = (jc_dst/cols_per_warp)*(np*cols_per_warp) + jc_dst % cols_per_warp;
 
@@ -790,7 +877,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
                 const float * meta_j = (const float *) tile_Q + jc_tile_K*tile_stride + nbatch_combine;
 #pragma unroll
                 for (int k0 = 0; k0 < nbatch_combine; k0 += warp_size) {
-                    const int k = k0 + threadIdx.x;
+                    const int k = k0 + ex;
 
                     float2 dstk_val = make_float2(0.0f, 0.0f);
 #pragma unroll

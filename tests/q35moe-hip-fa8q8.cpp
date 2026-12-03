@@ -1,7 +1,7 @@
 // Fixture for qwen35moe.fa8q8 (ggml/src/ggml-cuda/qwen35-pfattn.cuh, pfx QWEN35_PFX_Q8): FLASH_ATTN_EXT with K/V row lists in the shape of the qwen35moe attention
 // (head size 256, GQA 8, Q8_0 K/V) for 2 to 8 query tokens per sequence, as the batches that verify 1 to 7 drafts run it.
 // The fixture runs every case on ROCm0 with the entry on and logs the Q35MOE_FA8Q8_HIT lines (one per op of 5 to 8 tokens with Q8_0 K/V, none for the others),
-// then runs itself again with GGML_KPERF_OFF=qwen35moe.fa8q8 (the pfvalu kernel on the F16 copy of K/V) and with GGML_KPERF_OFF=all (the stock kernels on the
+// then runs itself again with GGML_KPERF_OFF=qwen35moe.fa8q8 (the prefill kernel on the F16 copy of K/V: pfvalu with the entries inside it that are on) and with GGML_KPERF_OFF=all (the stock kernels on the
 // F16 copy), and compares the results bit for bit with both. The CPU backend checks that the values are sane. Cases: list lengths 256, 4096, 16640 and 33024
 // with padding (-1 rows) after the cells of the sequence, the cells of a sequence in a shuffled order, 1 and 2 sequences (2 x 4 tokens is a verification
 // batch of two slots), 1, 2 and 4 KV heads (Stream-K with a uniform fixup, with the general fixup, and without), Q scaled by 2 and by 16 (softmax maxima

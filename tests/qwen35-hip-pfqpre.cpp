@@ -3,6 +3,7 @@
 // The fixture runs every case on ROCm0 with the entries on and counts the *_PFVALU_HIT and *_PFQPRE_HIT lines (each op takes pfvalu, and pfqpre unless qwen35moe.fa8q8
 // takes the op: Q8_0 K/V with 5 to 8 tokens and GQA 8), then runs itself again with GGML_KPERF_OFF=qwen35.pfqpre,qwen35moe.pfqpre (the pfvalu kernel) and with
 // GGML_KPERF_OFF=all (the stock kernels), and compares the results bit for bit with both. The CPU backend checks that the values are sane on the small cases.
+// The first run has qwen35moe.pfkeep off, so that the GQA 8 ops take the pfqpre kernel and not the kernel inside it (q35moe-hip-pfkeep has that one); it counts no Q35MOE_PFKEEP_HIT line.
 // Cases: 5 to 1024 tokens (also last tiles with fewer queries than the tile), 1 and 2 sequences, 1 and 2 KV heads, lists of 4096 to 104960 rows with padding and the
 // cells of a sequence in a shuffled order, one tile per head on a long list (blocks that split the list inside a tile: the fixup paths), Q scaled by 2 and by 16.
 //   qwen35-hip-pfqpre ABS_LIBDIR
@@ -29,6 +30,7 @@ static void check(bool ok, const char * what) {
 }
 
 static int g_valu   = 0; // *_PFVALU_HIT lines
+static int g_keep   = 0; // Q35MOE_PFKEEP_HIT lines
 static int g_qpre   = 0; // *_PFQPRE_HIT lines
 static int g_unused = 0; // "is not used" lines (occupancy of a kernel not the one of the stock kernel)
 
@@ -39,6 +41,10 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
     }
     if (std::strstr(text, "_PFQPRE_HIT")) {
         g_qpre++;
+        return;
+    }
+    if (std::strstr(text, "_PFKEEP_HIT")) {
+        g_keep++;
         return;
     }
     g_unused += std::strstr(text, "is not used") != nullptr;
@@ -186,7 +192,10 @@ int main(int argc, char ** argv) {
     check(argc == 2 || (argc == 5 && std::strcmp(argv[2], "--ref") == 0), "usage: qwen35-hip-pfqpre ABS_LIBDIR");
     const bool ref     = argc == 5;
     const bool ref_all = ref && std::strcmp(argv[3], "all") == 0;
-    setenv("GGML_KPERF_TRACE", "qwen35.pfvalu,qwen35moe.pfvalu,qwen35.pfqpre,qwen35moe.pfqpre", 1);
+    if (!ref) {
+        setenv("GGML_KPERF_OFF", "qwen35moe.pfkeep", 1); // the pfqpre kernel, not the kernel inside it
+    }
+    setenv("GGML_KPERF_TRACE", "qwen35.pfvalu,qwen35moe.pfvalu,qwen35.pfqpre,qwen35moe.pfqpre,qwen35moe.pfkeep", 1);
     const bool on = ggml_kperf_on(GGML_KPERF_QWEN35_PFQPRE) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQPRE);
     const bool on_any = ggml_kperf_on(GGML_KPERF_QWEN35_PFQPRE) || ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQPRE);
     check(ref ? !on_any : on, ref ? "the reference runs must have the pfqpre entries off" : "a pfqpre entry is off (GGML_KPERF_OFF)");
@@ -299,6 +308,7 @@ int main(int argc, char ** argv) {
         (unsigned long long) hash, g_qpre, n_want, g_valu, cases.size(), ref_counts[0][0], ref_counts[1][0], ref_counts[0][1], ref_counts[1][1],
         g_unused, ref_counts[0][2], ref_counts[1][2], worst);
     check(n_hit_bad == 0, "an op did not take pfvalu once, or pfqpre not as expected");
+    check(g_keep == 0, "an op took the pfkeep kernel");
     check(ref_counts[0][0] == int(cases.size()) && ref_counts[0][1] == 0, "the run with the pfqpre entries off did not take pfvalu for each op, or took pfqpre");
     check(ref_counts[1][0] == 0 && ref_counts[1][1] == 0, "the run with all entries off took pfvalu or pfqpre");
     check(g_unused == 0 && ref_counts[0][2] == 0, "a prefill kernel is not used (occupancy)");

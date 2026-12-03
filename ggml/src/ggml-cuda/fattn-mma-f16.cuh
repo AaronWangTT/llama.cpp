@@ -2195,16 +2195,22 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             if constexpr (ncols2 == 8) {
                 q8_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_Q8>;
             }
-            constexpr int n_cand = 4;
+            fattn_kernel_t keep_kernel = nullptr; // no instance for 4 query heads: the kernels of qwen35 stay as they are
+            if constexpr (ncols2 == 8) {
+                keep_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE | QWEN35_PFX_KEEP>;
+            }
+            constexpr int n_cand = 5;
             const qwen35_pf_candidate cand[n_cand] = {
                 // pfattn: the base kernel
-                { q35 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN, -1, true,    false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2>,                                    nullptr  },
+                { q35 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN, -1, true,        false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2>,                                    nullptr  },
                 // pfvalu: fewer loads, shared memory reads, waits and instructions per K/V tile
-                { q35 ? GGML_KPERF_QWEN35_PFVALU : GGML_KPERF_QWEN35MOE_PFVALU,  0, valu_ok, false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU>,                   "PFVALU" },
+                { q35 ? GGML_KPERF_QWEN35_PFVALU : GGML_KPERF_QWEN35MOE_PFVALU,  0, valu_ok,     false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU>,                   "PFVALU" },
                 // fa8q8: the pfvalu kernel that reads Q8_0 K/V
-                { GGML_KPERF_QWEN35MOE_FA8Q8,                                     1, q8_ok,   true,  q8_kernel,                                                                    "FA8Q8"  },
+                { GGML_KPERF_QWEN35MOE_FA8Q8,                                     1, q8_ok,       true,  q8_kernel,                                                                    "FA8Q8"  },
                 // pfqpre: the pfvalu kernel with one read of Q issued before a barrier (not with fa8q8)
-                { q35 ? GGML_KPERF_QWEN35_PFQPRE : GGML_KPERF_QWEN35MOE_PFQPRE,  1, true,    false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE>, "PFQPRE" },
+                { q35 ? GGML_KPERF_QWEN35_PFQPRE : GGML_KPERF_QWEN35MOE_PFQPRE,  1, true,        false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE>, "PFQPRE" },
+                // pfkeep: the pfqpre kernel with the Q fragments of the first k steps of a K stage in registers (8 query heads per KV head)
+                { GGML_KPERF_QWEN35MOE_PFKEEP,                                    3, ncols2 == 8, false, keep_kernel,                                                                  "PFKEEP" },
             };
             static int split[GGML_CUDA_MAX_DEVICES][n_cand] = {};
             int run = -1;
