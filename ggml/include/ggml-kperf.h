@@ -52,8 +52,7 @@ extern "C" {
     X(QWEN35MOE_MVSHAREN,    "qwen35moe.mvsharen",    true,  "",                    "",                             "Q8_0 products of 2 to 5 tokens that share one input: one Q8_1 copy and one launch for the rows of all matrices (6 to 8: qwen35moe.mv8)") \
     X(QWEN35MOE_MV8,         "qwen35moe.mv8",         true,  "qwen35moe.mvsharen",  "",                             "inside mvsharen: also the products of 6 to 8 tokens (2 sequences of 4 tokens too), each row as the one-warp block of mul_mat_vec_q for that column count") \
     X(QWEN35MOE_BA1,         "qwen35moe.ba1",         true,  "",                    "",                             "one-token F32 beta/alpha products in one launch") \
-    X(QWEN35MOE_BAN,         "qwen35moe.ban",         true,  "",                    "",                             "F32 beta/alpha products of 2 to 5 tokens in one launch (6 to 8: qwen35moe.gdn8)") \
-    X(QWEN35MOE_BAN_DPP,     "qwen35moe.ban_dpp",     true,  "qwen35moe.ban",       "",                             "inside ban: the warp sums with DPP moves instead of ds_bpermute, the sums of all columns through shared memory with one barrier") \
+    X(QWEN35MOE_BAN,         "qwen35moe.ban",         true,  "",                    "",                             "F32 beta/alpha products of 2 to 5 tokens in one launch (6 to 8: qwen35moe.gdn8); the warp sums with DPP moves instead of ds_bpermute, the sums of all columns through shared memory with one barrier") \
     X(QWEN35MOE_PREP1,       "qwen35moe.prep1",       true,  "",                    "",                             "one-token conv, SiLU, norm, beta and gate in one op") \
     X(QWEN35MOE_GDN1,        "qwen35moe.gdn1",        true,  "",                    "",                             "one-token delta net in one op") \
     X(QWEN35MOE_POST1,       "qwen35moe.post1",       true,  "",                    "",                             "one-token gated norm in one op") \
