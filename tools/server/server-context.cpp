@@ -1205,6 +1205,14 @@ private:
     }
 
     void destroy() {
+        // the states of the slots and of the prompt cache belong to the context that is freed: without this their checkpoints keep pinned buffers during sleep
+        for (auto & slot : slots) {
+            slot.prompt.checkpoints.clear();
+        }
+        if (prompt_cache) {
+            prompt_cache->states.clear();
+        }
+
         // the checkpoints that still exist give their buffers back to a pool that is freed with the last of them
         if (ckpt_pool_tgt) {
             ckpt_pool_tgt->clear();
@@ -3461,6 +3469,14 @@ private:
                     server_slot *    slot = nullptr;
 
                     if (params_base.slot_select_reuse) {
+                        // get_available_slot_reuse() saves and loads slot states: a parent task without idle slots for its children is deferred before it
+                        const size_t n_slots_needed = task.child_tasks.size() + 1;
+                        if (task.is_parent() && get_free_slots(n_slots_needed, -1).size() < n_slots_needed) {
+                            SRV_DBG("not enough free slots for parent and child tasks, n_needed = %zu, defer task, id_task = %d\n", n_slots_needed, id_task);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+
                         // the prompt cache is updated in get_available_slot_reuse()
                         slot = get_available_slot_reuse(task);
                     } else {
