@@ -1,9 +1,10 @@
 #pragma once
 
-// Include from ggml-cuda.cu after q35moe-ffnm.cuh, qwen35-decode.cuh and q35moe-pfq8.cuh.
+// Include from ggml-cuda.cu after q35moe-ffnm.cuh and qwen35-decode.cuh.
 
 #include "ggml-q35moe-ffn.h"
 #include "ggml-qwen35-decode.h"
+#include "q35moe-common.cuh"
 #include "q35moe-decq8.cuh"
 
 #include <functional>

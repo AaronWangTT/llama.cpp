@@ -2,6 +2,8 @@
 
 // Include from ggml-cuda.cu after q35moe-lfuse.cuh.
 
+#include "q35moe-common.cuh"
+
 // qwen35moe.attnpre: in a prompt ubatch the norm, the RoPE and the Hadamard product of 256 of the attention q (and of k) in one kernel.
 // Nodes: RMS_NORM (marked by the graph code), MUL by the norm weight, ROPE (multi), views, MUL_MAT with the Hadamard hint; each intermediate
 // node has one reader, the next node of the chain. One warp per row of 256 values runs the statements of the stock kernels in their order:

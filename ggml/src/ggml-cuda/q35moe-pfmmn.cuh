@@ -3,6 +3,7 @@
 // include after mmf.cuh and mmvf.cuh
 #include "fwht.cuh"
 #include "ggml-q35moe-ffn.h"
+#include "q35moe-common.cuh"
 
 #include <cctype>
 #include <string>
@@ -391,12 +392,7 @@ static int q35moe_pfmmn_ba_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
         return 0;
     }
     // both outputs are written while x is read
-    const auto disjoint = [](const ggml_tensor * a, const ggml_tensor * b) {
-        const char * a0 = (const char *) a->data;
-        const char * b0 = (const char *) b->data;
-        return a0 + ggml_nbytes(a) <= b0 || b0 + ggml_nbytes(b) <= a0;
-    };
-    if (!disjoint(mb, ma) || !disjoint(mb, x) || !disjoint(ma, x)) {
+    if (!q35moe_disjoint(mb, ma, false) || !q35moe_disjoint(mb, x, false) || !q35moe_disjoint(ma, x, false)) {
         return 0;
     }
     q35moe_pfmmn_launch(ctx, mb->src[0], x, const_cast<ggml_tensor *>(mb), ma->src[0], const_cast<ggml_tensor *>(ma));
