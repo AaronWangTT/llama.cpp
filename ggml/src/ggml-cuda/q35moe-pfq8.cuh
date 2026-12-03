@@ -16,12 +16,16 @@
 // The copy sits in the buffers of qwen35moe.qshare (ggml_cuda_qshare in common.cuh) and is kept like a copy that a product made: the
 // graph loop drops it when a later node may write into the input. The F32 output is still written. The products of 2048 values share
 // the copy as with qwen35moe.qshare; the shared expert reads the norm of the routed experts only if it runs first (qwen35moe.ffntail).
+// qwen35moe.pfq8_nof32: the gated norm and the attention gate of pfattnpost write no F32 output when the product is its only reader, and run that product in their own step (q35moe_pfq8_nof32).
 // qwen35.pfaddnorm: the residual add before a block norm of qwen35 (2560 values per token, from 9 tokens) runs in the norm kernel
 // (k_bin_bcast<op_add>: one float add per value), which writes the sum (the residual stream) and the norm; the RMS_NORM node is not written,
 // so the graph code marks the ADD with the entry (ggml_q35moe_fuse_mark_entry). At 2560 values rms_norm_f32 takes 1024 threads: threads 0..639 hold one float4,
 // the others add 0 to the block sum.
 // qwen35moe.pfres: the same for the residual add after the attention of qwen35moe prompts (2048 values, from 64 tokens); with
 // qwen35moe.pfq8 on, the kernel also writes the Q8_1 copy of the norm for the shared expert gate and up.
+
+// ggml-cuda.cu
+static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t);
 
 static bool q35moe_pfq8_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8);
@@ -123,6 +127,8 @@ static __global__ void q35moe_pfq8_norm(const float * x, const float * b, float 
 
 // gated norm of the delta net blocks: the do_vec path of rms_norm_f32<32, 1, true, true> for one head of 128 values per warp, then
 // unary_gated_op_kernel<op_silu>: silu(z)*norm. x: [128, n_heads, n_seq_tokens, n_seqs] with row strides, z and dst contiguous.
+// f32: the F32 output is written (not with qwen35moe.pfq8_nof32).
+template <bool f32>
 static __global__ void q35moe_pfq8_gnorm(const float * x, const float * z, float * dst, const int ncols, const int n_heads, const int n_seq_tokens,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, const float * mul,
         block_q8_1_mmq * y, const int n_tokens) {
@@ -168,7 +174,9 @@ static __global__ void q35moe_pfq8_gnorm(const float * x, const float * z, float
     o.y = ggml_cuda_op_silu_single(g.y) * r.y;
     o.z = ggml_cuda_op_silu_single(g.z) * r.z;
     o.w = ggml_cuda_op_silu_single(g.w) * r.w;
-    ((float4 *) (dst + i_row))[lane] = o;
+    if constexpr (f32) {
+        ((float4 *) (dst + i_row))[lane] = o;
+    }
 
     // a head is one block of 128 values of the product input
     q35moe_pfq8_store(o, y, (int64_t) head*n_tokens + token, 4*lane);
@@ -236,7 +244,8 @@ static __device__ __forceinline__ void q35moe_fwht64_row(const float * src, cons
 
 // qwen35moe.pfattnpost: one warp per row of 64 values of the attention output runs fwht_cuda<64, float>, then the statements of q35moe_pfq8_sgate.
 // gate: the strided view [g_ne0, g_ne1, n_tokens] that the CONT of the stock graph makes contiguous, read at the addresses the CONT reads (g_ne0 is a multiple of 64, so a row stays inside one row of the view).
-// The 32 values of a scale of the copy are one register of the warp.
+// The 32 values of a scale of the copy are one register of the warp. f32: the F32 output is written.
+template <bool f32>
 __launch_bounds__(4*WARP_SIZE, 1)
 static __global__ void q35moe_pfq8_attnpost(const float * src, const float * gate, const int g_ne0, const int64_t g_s1, const int64_t g_s2,
         float * dst, const int ncols, const int n_tokens, const float scale, block_q8_1_mmq * y) {
@@ -263,7 +272,9 @@ static __global__ void q35moe_pfq8_attnpost(const float * src, const float * gat
     for (int i = 0; i < el_w; ++i) {
         const int   col = col0 + i * warp_size + lane;
         const float o   = (1.0f / (1.0f + expf(-g[i * warp_size + lane]))) * reg[i];
-        dst[(int64_t) token*ncols + col] = o;
+        if constexpr (f32) {
+            dst[(int64_t) token*ncols + col] = o;
+        }
 
         // q35moe_pfq8_store for one value per lane
         float amax = fabsf(o);
@@ -302,8 +313,9 @@ static bool q35moe_pfq8_weight(const ggml_tensor * w, const int64_t ne0, const c
 
 // The src1 of the first dense product of a listed weight that reads out (out itself or a contiguous reshape of it), else nullptr.
 // Before it only views and products that do not read out may run; any other node that reads out ends the search, so does the end of the graph.
+// k_prod: the node of that product.
 static const ggml_tensor * q35moe_pfq8_consumer(const ggml_cgraph * cgraph, const int first, const ggml_tensor * out,
-        const char * const * suffixes, const int n_suffixes) {
+        const char * const * suffixes, const int n_suffixes, int * k_prod = nullptr) {
     const auto reads = [out](const ggml_tensor * t) {
         return t != nullptr && (t == out || t->view_src == out);
     };
@@ -318,6 +330,9 @@ static const ggml_tensor * q35moe_pfq8_consumer(const ggml_cgraph * cgraph, cons
                 ggml_is_contiguous(out) && ggml_nelements(src1) == ggml_nelements(out));
             if (!same || src1->ne[2] != 1 || src1->ne[3] != 1 || !q35moe_pfq8_weight(node->src[0], src1->ne[0], suffixes, n_suffixes)) {
                 return nullptr;
+            }
+            if (k_prod != nullptr) {
+                *k_prod = k;
             }
             return src1;
         }
@@ -389,6 +404,72 @@ static void q35moe_pfq8_trace(const char * what, const ggml_tensor * src1) {
     }
 }
 
+// the uses of a tensor in the whole graph (ggml_node_get_use_count for a tensor that need not be a node of this split)
+static int32_t q35moe_pfq8_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t) {
+    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
+    return ggml_bitset_get(cgraph->visited_hash_set.used, pos) ? cgraph->use_counts[pos] : 0;
+}
+
+// qwen35moe.pfq8_nof32: true if the producer of out, which just kept the copy for src1, may leave the F32 values of out unwritten and run the product at node k_prod in its own step, as ggml_cuda_q35moe_gluq8 does for a SwiGLU.
+// The caller took a marked node (no eval callback). Between node first and the product there are only views and nodes that are not computed.
+// out and src1 (out itself or one reshape of it) have no other reader in the whole graph and are no graph outputs.
+// The graph loop would compute the product as a node of its own on plain MMQ, where q35moe_pfq8_take (q35moe-qshare.cuh) takes the copy.
+static bool q35moe_pfq8_nof32(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int first, const ggml_tensor * out,
+        const ggml_tensor * src1, const int k_prod) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8_NOF32) || k_prod < first || k_prod >= cgraph->n_nodes) {
+        return false;
+    }
+    for (int k = first; k < k_prod; ++k) {
+        const ggml_tensor * node = cgraph->nodes[k];
+        if (!ggml_cuda_is_view_or_noop(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+            return false;
+        }
+    }
+    const ggml_tensor * prod = cgraph->nodes[k_prod];
+    const ggml_tensor * src0 = prod->src[0];
+    if (prod->op != GGML_OP_MUL_MAT || (prod->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || prod->src[1] != src1 || prod->view_src != nullptr ||
+            prod->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if ((out->flags & GGML_TENSOR_FLAG_OUTPUT) || out->view_src != nullptr || q35moe_pfq8_use_count(cgraph, out) != 1) {
+        return false;
+    }
+    if (src1 != out && (src1->op != GGML_OP_RESHAPE || src1->src[0] != out || (src1->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            q35moe_pfq8_use_count(cgraph, src1) != 1)) {
+        return false;
+    }
+    // the fusions of ggml_cuda_try_fuse() that start at a product: a Hadamard or F32 product (tested below), a MUL right after it (weight scale), or a vector product with a bias
+    if (k_prod + 1 < cgraph->n_nodes && cgraph->nodes[k_prod + 1]->op == GGML_OP_MUL) {
+        return false;
+    }
+    // the kernel choice of ggml_cuda_mul_mat() in its order (src0 is a Q8_0 weight that is no view: no padding to clear, Q8_1 activations)
+    const int     cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int     warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    const int64_t ne11      = src1->ne[1];
+    if (ggml_cuda_op_mul_mat_use_fwht(prod) || q35moe_pfmmn_supported(ctx.device, src0, src1, prod) ||
+            ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11) ||
+            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) ||
+            ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc) || ggml_cuda_should_use_mmvq(src0->type, cc, ne11) ||
+            !ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+        return false;
+    }
+    return src0->type == GGML_TYPE_Q8_0 && !ggml_cuda_mmq_needs_fallback(src0->ne[1]) && mmq_get_q8_1_ds_layout(src0->type) == MMQ_Q8_1_DS_LAYOUT_D4;
+}
+
+// qwen35moe.pfq8_nof32: the producer of out wrote the Q8_1 copy and no F32 values, the product at node k_prod takes the copy here
+static void q35moe_pfq8_nof32_product(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int k_prod, const ggml_tensor * out, const char * what) {
+    ggml_tensor * prod  = cgraph->nodes[k_prod];
+    const int     taken = ctx.qshare.n_pf_taken_graph;
+    // qwen35moe.qshare: the product is the node that the graph loop computes
+    ctx.qshare.node = prod;
+    ggml_cuda_mul_mat_q(ctx, prod->src[0], prod->src[1], nullptr, prod);
+    GGML_ASSERT(ctx.qshare.n_pf_taken_graph == taken + 1 && "the product did not take the Q8_1 copy of an input without F32 values");
+    ctx.qshare.node = nullptr;
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_PFQ8_NOF32)) {
+        GGML_LOG_INFO("Q35MOE_PFQ8_NOF32_HIT %s %s -> %s took the copy\n", what, out->name, prod->name);
+    }
+}
+
 // block norm: nodes i, i + 1 = RMS_NORM, MUL(norm, weight row) that ggml_cuda_can_fuse() accepted
 static bool q35moe_pfq8_norm_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     static const char * const suffixes[] = {
@@ -426,7 +507,8 @@ static bool q35moe_pfq8_norm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     return true;
 }
 
-// gated norm: nodes i, i + 1 = RMS_NORM(x), MUL(norm, ssm_norm), views, UNARY silu(z), MUL(norm, silu); returns the nodes to skip, 0 if not taken
+// gated norm: nodes i, i + 1 = RMS_NORM(x), MUL(norm, ssm_norm), views, UNARY silu(z), MUL(norm, silu); returns the nodes to skip, 0 if not taken.
+// With qwen35moe.pfq8_nof32 the skipped nodes include the product.
 static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     static const char * const suffixes[] = { ".ssm_out.weight" };
     if (!q35moe_pfq8_device(ctx) || i + 3 >= cgraph->n_nodes) {
@@ -470,7 +552,8 @@ static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     if (!q35moe_disjoint(mul2, x, true) || !q35moe_disjoint(mul2, z, true) || !q35moe_disjoint(mul2, w, false)) {
         return 0;
     }
-    const ggml_tensor * src1 = q35moe_pfq8_consumer(cgraph, k + 2, mul2, suffixes, 1);
+    int k_prod = -1;
+    const ggml_tensor * src1 = q35moe_pfq8_consumer(cgraph, k + 2, mul2, suffixes, 1, &k_prod);
     if (src1 == nullptr || src1->ne[0] != x->ne[0]*x->ne[1] || src1->ne[1] != n_tokens) {
         return 0;
     }
@@ -484,9 +567,19 @@ static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     const int n_heads = x->ne[1];
     constexpr int warps = 4;
     const dim3 grid((n_heads + warps - 1)/warps, n_tokens, 1);
-    q35moe_pfq8_gnorm<<<grid, warps*WARP_SIZE, 0, ctx.stream()>>>((const float *) x->data, (const float *) z->data, (float *) mul2->data, 128,
-        n_heads, x->ne[2], x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), x->nb[3]/sizeof(float), eps, (const float *) w->data, y, n_tokens);
+    const bool nof32 = q35moe_pfq8_nof32(ctx, cgraph, k + 2, mul2, src1, k_prod);
+    if (nof32) {
+        q35moe_pfq8_gnorm<false><<<grid, warps*WARP_SIZE, 0, ctx.stream()>>>((const float *) x->data, (const float *) z->data, nullptr, 128,
+            n_heads, x->ne[2], x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), x->nb[3]/sizeof(float), eps, (const float *) w->data, y, n_tokens);
+    } else {
+        q35moe_pfq8_gnorm<true><<<grid, warps*WARP_SIZE, 0, ctx.stream()>>>((const float *) x->data, (const float *) z->data, (float *) mul2->data, 128,
+            n_heads, x->ne[2], x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), x->nb[3]/sizeof(float), eps, (const float *) w->data, y, n_tokens);
+    }
     CUDA_CHECK(cudaGetLastError());
+    if (nof32) {
+        q35moe_pfq8_nof32_product(ctx, cgraph, k_prod, mul2, "gnorm");
+        return k_prod - i;
+    }
     return k + 1 - i;
 }
 
@@ -525,7 +618,7 @@ static bool q35moe_pfq8_sgate_try(ggml_backend_cuda_context & ctx, const ggml_cg
 }
 
 // qwen35moe.pfattnpost: the chain that q35moe_lf_attnpost_match (q35moe-lfuse.cuh) found at node i in a prompt ubatch: src the attention output before the rotation, g the gate before its copy at node k, mul the output at node k + 2.
-// Returns the nodes to skip, 0 if not taken.
+// Returns the nodes to skip, 0 if not taken. With qwen35moe.pfq8_nof32 the skipped nodes include the output product.
 static int q35moe_pfq8_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const int k, const ggml_tensor * src,
         const ggml_tensor * g, const ggml_tensor * mul) {
     static const char * const suffixes[] = { ".attn_output.weight" };
@@ -536,7 +629,8 @@ static int q35moe_pfq8_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_
             g->nb[1] % sizeof(float) != 0 || g->nb[2] % sizeof(float) != 0) {
         return 0;
     }
-    if (q35moe_pfq8_consumer(cgraph, k + 3, mul, suffixes, 1) != mul) {
+    int k_prod = -1;
+    if (q35moe_pfq8_consumer(cgraph, k + 3, mul, suffixes, 1, &k_prod) != mul) {
         return 0;
     }
     block_q8_1_mmq * y = q35moe_pfq8_keep(ctx, mul, mul);
@@ -552,9 +646,19 @@ static int q35moe_pfq8_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_
     const dim3 grid((n_tokens*(ncols/64) + 3) / 4, 1, 1);
     const dim3 block(WARP_SIZE, 4, 1);
     const float scale = 1 / sqrtf(64);
-    q35moe_pfq8_attnpost<<<grid, block, 0, ctx.stream()>>>((const float *) src->data, (const float *) g->data, g->ne[0],
-        g->nb[1]/sizeof(float), g->nb[2]/sizeof(float), (float *) mul->data, ncols, n_tokens, scale, y);
+    const bool nof32 = q35moe_pfq8_nof32(ctx, cgraph, k + 3, mul, mul, k_prod);
+    if (nof32) {
+        q35moe_pfq8_attnpost<false><<<grid, block, 0, ctx.stream()>>>((const float *) src->data, (const float *) g->data, g->ne[0],
+            g->nb[1]/sizeof(float), g->nb[2]/sizeof(float), nullptr, ncols, n_tokens, scale, y);
+    } else {
+        q35moe_pfq8_attnpost<true><<<grid, block, 0, ctx.stream()>>>((const float *) src->data, (const float *) g->data, g->ne[0],
+            g->nb[1]/sizeof(float), g->nb[2]/sizeof(float), (float *) mul->data, ncols, n_tokens, scale, y);
+    }
     CUDA_CHECK(cudaGetLastError());
+    if (nof32) {
+        q35moe_pfq8_nof32_product(ctx, cgraph, k_prod, mul, "attnpost");
+        return k_prod - i;
+    }
     return k + 2 - i;
 }
 
