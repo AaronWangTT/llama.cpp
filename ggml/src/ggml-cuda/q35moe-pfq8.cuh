@@ -12,6 +12,7 @@
 //   gated norm (delta net blocks): RMS_NORM, MUL(ssm_norm), SILU(z), MUL of heads of 128 values -> ssm_out; the kernel writes the last
 //                         MUL only, so it takes a node that the graph code marked (ggml_q35moe_fuse_mark: not with an eval callback)
 //   attention gate:       SIGMOID(gate), MUL(attention) -> attn_output
+// qwen35moe.pfattnpost: the attention gate kernel also runs the Hadamard product of the attention output and reads the gate where its copy node reads it (q35moe_pfq8_attnpost_try, the nodes are matched in q35moe-lfuse.cuh).
 // The copy sits in the buffers of qwen35moe.qshare (ggml_cuda_qshare in common.cuh) and is kept like a copy that a product made: the
 // graph loop drops it when a later node may write into the input. The F32 output is still written. The products of 2048 values share
 // the copy as with qwen35moe.qshare; the shared expert reads the norm of the routed experts only if it runs first (qwen35moe.ffntail).
@@ -191,6 +192,93 @@ static __global__ void q35moe_pfq8_sgate(const float * gate, const float * attn,
     *(float4 *) (dst + i_row) = o;
 
     q35moe_pfq8_store(o, y, (int64_t) (i0/QK8_1_MMQ)*n_tokens + token, i0 % QK8_1_MMQ);
+}
+
+// The statements of fwht_cuda<64, float> for the row of 64 values at src in one warp: reg[i] holds value i*32 + lane.
+// Used by q35moe_pfq8_attnpost and by q35moe_lf_attnpost (q35moe-lfuse.cuh).
+static __device__ __forceinline__ void q35moe_fwht64_row(const float * src, const float scale, const int lane, float * reg) {
+    constexpr int N         = 64;
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int el_w      = N / warp_size;
+
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        reg[i] = src[i * warp_size + lane] * scale;
+    }
+
+#pragma unroll
+    for (int h = 1; h < warp_size; h *= 2) {
+#pragma unroll
+        for (int j = 0; j < el_w; j++) {
+            const float val  = reg[j];
+            const float val2 = __shfl_xor(val, h, warp_size);
+
+            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
+        }
+    }
+
+#pragma unroll
+    for (int h = warp_size; h < N; h *= 2) {
+        const int step = h / warp_size;
+#pragma unroll
+        for (int j = 0; j < el_w; j += 2 * step) {
+#pragma unroll
+            for (int k = 0; k < step; k++) {
+                const float x  = reg[j + k];
+                const float yv = reg[j + k + step];
+
+                reg[j + k]        = x + yv;
+                reg[j + k + step] = x - yv;
+            }
+        }
+    }
+}
+
+// qwen35moe.pfattnpost: one warp per row of 64 values of the attention output runs fwht_cuda<64, float>, then the statements of q35moe_pfq8_sgate.
+// gate: the strided view [g_ne0, g_ne1, n_tokens] that the CONT of the stock graph makes contiguous, read at the addresses the CONT reads (g_ne0 is a multiple of 64, so a row stays inside one row of the view).
+// The 32 values of a scale of the copy are one register of the warp.
+__launch_bounds__(4*WARP_SIZE, 1)
+static __global__ void q35moe_pfq8_attnpost(const float * src, const float * gate, const int g_ne0, const int64_t g_s1, const int64_t g_s2,
+        float * dst, const int ncols, const int n_tokens, const float scale, block_q8_1_mmq * y) {
+    constexpr int N         = 64;
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int el_w      = N / warp_size;
+
+    const int rows_per_token = ncols / N;
+    const int r = blockIdx.x * blockDim.y + threadIdx.y;
+    if (r >= n_tokens*rows_per_token) {
+        return;
+    }
+    src += (int64_t) r * N;
+
+    float     reg[el_w];
+    const int lane = threadIdx.x;
+    q35moe_fwht64_row(src, scale, lane, reg);
+
+    const int token = r / rows_per_token;
+    const int col0  = (r % rows_per_token) * N; // first column of the row in its token
+    const float * g = gate + token*g_s2 + (col0 / g_ne0)*g_s1 + col0 % g_ne0;
+
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        const int   col = col0 + i * warp_size + lane;
+        const float o   = (1.0f / (1.0f + expf(-g[i * warp_size + lane]))) * reg[i];
+        dst[(int64_t) token*ncols + col] = o;
+
+        // q35moe_pfq8_store for one value per lane
+        float amax = fabsf(o);
+#pragma unroll
+        for (int offset = warp_size/2; offset > 0; offset >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, offset, warp_size));
+        }
+        const float   d_inv = 127.0f / amax;
+        const int64_t ib    = (int64_t) (col/QK8_1_MMQ)*n_tokens + token;
+        const int     iqs   = col % QK8_1_MMQ;
+        y[ib].qs[iqs] = roundf(o*d_inv);
+        if (lane == 0) {
+            y[ib].d4[iqs/32] = 1.0f / d_inv;
+        }
+    }
 }
 
 static bool q35moe_pfq8_aligned(const void * p) {
@@ -434,6 +522,40 @@ static bool q35moe_pfq8_sgate_try(ggml_backend_cuda_context & ctx, const ggml_cg
     q35moe_pfq8_sgate<<<grid, 128, 0, ctx.stream()>>>((const float *) gate->data, (const float *) attn->data, (float *) mul->data, ncols, y, mul->ne[1]);
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+// qwen35moe.pfattnpost: the chain that q35moe_lf_attnpost_match (q35moe-lfuse.cuh) found at node i in a prompt ubatch: src the attention output before the rotation, g the gate before its copy at node k, mul the output at node k + 2.
+// Returns the nodes to skip, 0 if not taken.
+static int q35moe_pfq8_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const int k, const ggml_tensor * src,
+        const ggml_tensor * g, const ggml_tensor * mul) {
+    static const char * const suffixes[] = { ".attn_output.weight" };
+    // the rows of the output as q35moe_pfq8_sgate_try takes them; a row of 64 values of the kernel is inside one row of the gate view
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFATTNPOST) || !q35moe_pfq8_device(ctx) || mul->ne[0] % MATRIX_ROW_PADDING != 0 ||
+            mul->ne[1] < q35moe_pfq8_min_tokens || mul->ne[2] != 1 || mul->ne[3] != 1 || ggml_nelements(mul) > INT_MAX ||
+            g->ne[0] % 64 != 0 || g->ne[0]*g->ne[1] != mul->ne[0] || g->ne[2] != mul->ne[1] ||
+            g->nb[1] % sizeof(float) != 0 || g->nb[2] % sizeof(float) != 0) {
+        return 0;
+    }
+    if (q35moe_pfq8_consumer(cgraph, k + 3, mul, suffixes, 1) != mul) {
+        return 0;
+    }
+    block_q8_1_mmq * y = q35moe_pfq8_keep(ctx, mul, mul);
+    if (y == nullptr) {
+        return 0;
+    }
+    q35moe_pfq8_trace("attnpost", mul);
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_PFATTNPOST)) {
+        GGML_LOG_INFO("Q35MOE_PFATTNPOST_HIT %s n=%lld tokens=%lld\n", mul->name, (long long) mul->ne[0], (long long) mul->ne[1]);
+    }
+    const int ncols    = mul->ne[0];
+    const int n_tokens = mul->ne[1];
+    const dim3 grid((n_tokens*(ncols/64) + 3) / 4, 1, 1);
+    const dim3 block(WARP_SIZE, 4, 1);
+    const float scale = 1 / sqrtf(64);
+    q35moe_pfq8_attnpost<<<grid, block, 0, ctx.stream()>>>((const float *) src->data, (const float *) g->data, g->ne[0],
+        g->nb[1]/sizeof(float), g->nb[2]/sizeof(float), (float *) mul->data, ncols, n_tokens, scale, y);
+    CUDA_CHECK(cudaGetLastError());
+    return k + 2 - i;
 }
 
 // the residual add before a block norm of a model: entry, row length, threads, fewest tokens

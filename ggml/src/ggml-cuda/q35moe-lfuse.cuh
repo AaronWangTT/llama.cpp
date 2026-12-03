@@ -1,6 +1,6 @@
 #pragma once
 
-// Include from ggml-cuda.cu after q35moe-ffnm.cuh and qwen35-decode.cuh.
+// Include from ggml-cuda.cu after q35moe-pfq8.cuh, q35moe-ffnm.cuh and qwen35-decode.cuh.
 
 #include "ggml-q35moe-ffn.h"
 #include "ggml-qwen35-decode.h"
@@ -622,38 +622,7 @@ static __global__ void q35moe_lf_attnpost(const float * src, const char * gate, 
 
     float     reg[el_w];
     const int lane = threadIdx.x;
-
-#pragma unroll
-    for (int i = 0; i < el_w; ++i) {
-        reg[i] = src[i * warp_size + lane] * scale;
-    }
-
-#pragma unroll
-    for (int h = 1; h < warp_size; h *= 2) {
-#pragma unroll
-        for (int j = 0; j < el_w; j++) {
-            const float val  = reg[j];
-            const float val2 = __shfl_xor(val, h, warp_size);
-
-            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
-        }
-    }
-
-#pragma unroll
-    for (int h = warp_size; h < N; h *= 2) {
-        const int step = h / warp_size;
-#pragma unroll
-        for (int j = 0; j < el_w; j += 2 * step) {
-#pragma unroll
-            for (int k = 0; k < step; k++) {
-                const float x = reg[j + k];
-                const float yv = reg[j + k + step];
-
-                reg[j + k]        = x + yv;
-                reg[j + k + step] = x - yv;
-            }
-        }
-    }
+    q35moe_fwht64_row(src, scale, lane, reg);
 
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
@@ -700,16 +669,23 @@ static const ggml_tensor * q35moe_lf_only_reader(const ggml_cgraph * cgraph, con
     return reader;
 }
 
-// qwen35moe.attnpost: MUL_MAT (Hadamard of 64) at node i, views, CPY (the gate made contiguous), UNARY sigmoid, MUL (marked) of the
-// attention output and the sigmoid; returns the nodes to skip, 0 if not taken. Each intermediate node has one reader, the next node of the chain.
-static int q35moe_lf_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+// The chain of qwen35moe.attnpost and qwen35moe.pfattnpost: MUL_MAT (Hadamard of 64) at node i, views, CPY (the gate made contiguous), UNARY sigmoid, MUL (marked) of the attention output and the sigmoid.
+// Each intermediate node has one reader, the next node of the chain.
+struct q35moe_lf_attnpost_chain {
+    const ggml_tensor * src = nullptr; // the attention output before the rotation
+    const ggml_tensor * g   = nullptr; // the gate before its copy
+    const ggml_tensor * mul = nullptr; // the output
+    int                 k   = 0;       // node of the copy, the MUL is node k + 2
+};
+
+static bool q35moe_lf_attnpost_match(const ggml_cgraph * cgraph, const int i, q35moe_lf_attnpost_chain & c) {
     const ggml_tensor * mm = cgraph->nodes[i];
-    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_ATTNPOST) || !q35moe_lf_device(ctx) || !ggml_cuda_op_mul_mat_use_fwht(mm) || mm->ne[0] != 64) {
-        return 0;
+    if (!ggml_cuda_op_mul_mat_use_fwht(mm) || mm->ne[0] != 64) {
+        return false;
     }
     const ggml_tensor * src = mm->src[1];
     if (src->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(src) || !ggml_is_contiguous(mm)) {
-        return 0;
+        return false;
     }
     // the views after the product, then the three nodes
     int k = i + 1;
@@ -717,31 +693,31 @@ static int q35moe_lf_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_cg
         ++k;
     }
     if (k + 2 >= cgraph->n_nodes) {
-        return 0;
+        return false;
     }
     const ggml_tensor * cpy = cgraph->nodes[k];
     const ggml_tensor * sig = cgraph->nodes[k + 1];
     const ggml_tensor * mul = cgraph->nodes[k + 2];
     if (cpy->op != GGML_OP_CPY && cpy->op != GGML_OP_CONT) {
-        return 0;
+        return false;
     }
     if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != cpy || mul->op != GGML_OP_MUL ||
             !ggml_q35moe_fuse_marked(mul) || mul->src[1] != sig) {
-        return 0;
+        return false;
     }
     // the attention value: a contiguous view of the product with the shape of the gate
     const ggml_tensor * val = mul->src[0];
     if (val->data != mm->data || val->view_src != mm || !ggml_is_contiguous(val) || ggml_nelements(val) != ggml_nelements(mm)) {
-        return 0;
+        return false;
     }
     const ggml_tensor * g = cpy->src[0];
     if (g->type != GGML_TYPE_F32 || cpy->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(cpy) || !ggml_is_contiguous(mul) || !ggml_are_same_shape(cpy, val) || !ggml_are_same_shape(mul, val) ||
-            ggml_nelements(g) != ggml_nelements(cpy) || g->ne[3] != 1 || g->nb[0] != sizeof(float) || ggml_nrows(mul) > q35moe_lf_max_rows) {
-        return 0;
+            ggml_nelements(g) != ggml_nelements(cpy) || g->ne[3] != 1 || g->nb[0] != sizeof(float)) {
+        return false;
     }
     if (cpy->op == GGML_OP_CPY && cpy->src[1] != nullptr && cpy->src[1] != cpy && cpy->src[1]->data != cpy->data) {
-        return 0;
+        return false;
     }
     // the readers: the product only by its views up to the MUL, the copy only by the sigmoid, the sigmoid only by the MUL
     // (the nodes between the product and the copy are views: they compute nothing)
@@ -749,21 +725,44 @@ static int q35moe_lf_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_cg
     while (t != val) {
         const ggml_tensor * rd = q35moe_lf_only_reader(cgraph, i + 1, t);
         if (rd == nullptr || rd->view_src != mm) {
-            return 0;
+            return false;
         }
         t = rd;
     }
     if (q35moe_lf_only_reader(cgraph, i + 1, val) != mul || q35moe_lf_only_reader(cgraph, k + 1, cpy) != sig ||
             q35moe_lf_only_reader(cgraph, k + 2, sig) != mul) {
-        return 0;
+        return false;
     }
     // the output may take the memory of the attention output that the product read last (a warp reads its row of 64 values before it
     // writes that row), never memory of the gate: the gate rows of other warps are read from it at other offsets
     if (!q35moe_disjoint(mul, src, true) || !q35moe_disjoint(mul, g, false)) {
+        return false;
+    }
+    c.src = src;
+    c.g   = g;
+    c.mul = mul;
+    c.k   = k;
+    return true;
+}
+
+// qwen35moe.attnpost: the chain in a decode batch; returns the nodes to skip, 0 if not taken
+static int q35moe_lf_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    q35moe_lf_attnpost_chain c;
+    if ((!ggml_kperf_on(GGML_KPERF_QWEN35MOE_ATTNPOST) && !ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFATTNPOST)) || !q35moe_lf_device(ctx) ||
+            !q35moe_lf_attnpost_match(cgraph, i, c)) {
         return 0;
     }
+    // qwen35moe.pfattnpost: the chain in a prompt ubatch, the graph code marks the MUL with the entry
+    if (ggml_q35moe_fuse_entry(c.mul) == GGML_KPERF_QWEN35MOE_PFATTNPOST) {
+        return q35moe_pfq8_attnpost_try(ctx, cgraph, i, c.k, c.src, c.g, c.mul);
+    }
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_ATTNPOST) || ggml_nrows(c.mul) > q35moe_lf_max_rows) {
+        return 0;
+    }
+    const ggml_tensor * g   = c.g;
+    const ggml_tensor * mul = c.mul;
     block_q8_1 * y = nullptr;
-    if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_DECQ8) && mul->ne[0] % MATRIX_ROW_PADDING == 0 && q35moe_decq8_rows(cgraph, k + 3, mul)) {
+    if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_DECQ8) && mul->ne[0] % MATRIX_ROW_PADDING == 0 && q35moe_decq8_rows(cgraph, c.k + 3, mul)) {
         y = q35moe_decq8_keep(ctx, mul, mul->ne[0], ggml_nrows(mul), mul);
     }
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_ATTNPOST)) {
@@ -772,17 +771,17 @@ static int q35moe_lf_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_cg
     if (y != nullptr) {
         q35moe_lf_trace(GGML_KPERF_QWEN35MOE_DECQ8, "attnpost", mul);
     }
-    const int64_t n_rows = ggml_nelements(mm) / 64;
+    const int64_t n_rows = ggml_nelements(mul) / 64;
     const dim3 grid((n_rows + 3) / 4, 1, 1);
     const dim3 block(WARP_SIZE, 4, 1);
     const float scale = 1 / sqrtf(64);
     if (y != nullptr) {
-        q35moe_lf_attnpost<true><<<grid, block, 0, ctx.stream()>>>((const float *) src->data, (const char *) g->data, g->ne[0], g->ne[1],
+        q35moe_lf_attnpost<true><<<grid, block, 0, ctx.stream()>>>((const float *) c.src->data, (const char *) g->data, g->ne[0], g->ne[1],
             g->nb[0], g->nb[1], g->nb[2], (float *) mul->data, n_rows, scale, y);
     } else {
-        q35moe_lf_attnpost<false><<<grid, block, 0, ctx.stream()>>>((const float *) src->data, (const char *) g->data, g->ne[0], g->ne[1],
+        q35moe_lf_attnpost<false><<<grid, block, 0, ctx.stream()>>>((const float *) c.src->data, (const char *) g->data, g->ne[0], g->ne[1],
             g->nb[0], g->nb[1], g->nb[2], (float *) mul->data, n_rows, scale, nullptr);
     }
     CUDA_CHECK(cudaGetLastError());
-    return k + 2 - i;
+    return c.k + 2 - i;
 }

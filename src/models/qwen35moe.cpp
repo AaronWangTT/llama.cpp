@@ -107,6 +107,7 @@ static bool q35moe_gdnpf(const llama_cparams & cparams, const llama_model & mode
 // The order changes no value.
 //   qwen35moe.ffntail: the shared expert before the routed experts (weighted sum, shared expert gate and adds, q35moe-ffntail.cuh)
 //   qwen35moe.pfq8:    the joint projection and the gate z of a delta net block first (gated norm with its Q8_1 copy, q35moe-pfq8.cuh)
+// Other prompt entries use the same conditions for their marks (64 tokens, no eval callback).
 static bool q35moe_prompt_order(const ggml_kperf entry, const char * name, const llama_cparams & cparams, const llama_model & model,
         const llama_adapter_loras * loras, const int il, const int64_t n_tokens) {
     if (!ggml_kperf_on(entry) || n_tokens < 64) {
@@ -598,6 +599,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     cb(cur, "attn_gated", il);
 #ifdef GGML_HIP_GFX1103_FAST
     q35moe_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens, GGML_KPERF_QWEN35MOE_ATTNPOST);
+    // qwen35moe.pfattnpost: in a prompt ubatch the rotation back of the attention output, the copy of the gate, its sigmoid and this product may run as one kernel that writes this product only
+    if (cur->op == GGML_OP_MUL && q35moe_prompt_order(GGML_KPERF_QWEN35MOE_PFATTNPOST, "qwen35moe.pfattnpost", cparams, model, loras, il, n_tokens)) {
+        ggml_q35moe_fuse_mark_entry(cur, GGML_KPERF_QWEN35MOE_PFATTNPOST);
+    }
 #endif
 
     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
