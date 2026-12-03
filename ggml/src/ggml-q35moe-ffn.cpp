@@ -229,7 +229,3 @@ bool ggml_q35moe_is_ffnm(const ggml_tensor * op) {
     return custom_op(op, ffnm_cpu, GGML_Q35MOE_FFN1_N_SRC) && ffnm_layout(op->src) && op->ne[0] == n_embd &&
         op->ne[1] == op->src[GGML_Q35MOE_FFN1_X]->ne[1] && op->ne[2] == 1 && op->ne[3] == 1;
 }
-
-bool ggml_q35moe_exponce_enabled() {
-    return ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPONCE);
-}

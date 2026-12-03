@@ -1572,9 +1572,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn_one(ggml_tensor * cu
         }
         if (ggml_q35moe_ffnm_enabled()) {
             static std::once_flag reported;
-            std::call_once(reported, [&] {
-                report(ggml_q35moe_exponce_enabled() ? "qwen35moe.ffnm with qwen35moe.exponce" : "qwen35moe.ffnm", "2 to 4 tokens", 2, ggml_q35moe_try_ffnm);
-            });
+            std::call_once(reported, [&] { report("qwen35moe.ffnm", "2 to 4 tokens", 2, ggml_q35moe_try_ffnm); });
         }
     }
     static_assert(ggml_q35moe_ffnm_max == 4, "the log line names the largest graph");

@@ -11,16 +11,16 @@
 //   shared expert                       mul_mat_vec_q<type, n, false> and the SWIGLU kernel: the same sums and the same product as the fused one-token form
 //   sum                                 moe_weighted_reduction_f32, MUL, ADD of three values, per token
 // The device functions are those of the one-token op.
-// qwen35moe.exponce: tokens of the batch that selected the same expert share one warp, which loads the rows of the expert once. The sums of a token stay the same.
-// qwen35moe.ffnm_topk: the top-k block of launch 2 is the first block and has one warp per token; the shared expert rows run in blocks of 4 warps.
-// qwen35moe.ffnm_list: launch 2 also writes the list of the owner slots, and launches 3 and 5 have one warp per block for each list entry
-// (an expert of the batch) instead of 4 warps per block of which only the owners work; down takes 4 rows per warp. A sum keeps its lanes and order.
+// Tokens of the batch that selected the same expert share one warp, which loads the rows of the expert once; the sums of a token stay the same.
+// The top-k block of launch 2 is the first block and has one warp per token; the shared expert rows run in blocks of 4 warps. Launch 2 also writes
+// the list of the owner slots, and launches 3 and 5 have one warp per block for each list entry (an expert of the batch); down takes 4 rows per warp.
+// A sum keeps its lanes and order.
 // qwen35moe.ffnm_q32: a block of launch 3 makes 32 rows of an expert and writes the Q8_1 blocks of its hidden values (q35moe_quantize on the same floats),
 // so launch 4 goes away and the rows of the shared expert down run as extra blocks of launch 5 (5 launches; the same sums, products and quantized values).
 
 constexpr int q35moe_ffnm_max  = ggml_q35moe_ffnm_max;
 constexpr int q35moe_ffnm_rows = 2; // rows of a routed expert per warp, as in mul_mat_vec_q_moe
-constexpr int q35moe_ffnm_list_rows_down = 4; // rows of down per warp with qwen35moe.ffnm_list
+constexpr int q35moe_ffnm_list_rows_down = 4; // rows of down per warp
 
 // The owner word of slot s = token*n_used + place: 0 if an earlier token selected the same expert.
 // Else bits 0..2 are the number of tokens m that share the expert. Sharer 0 is the slot itself, bits 3 + 6*(j - 1) are the slot of sharer j.
@@ -33,7 +33,7 @@ static __device__ __forceinline__ int q35moe_ffnm_slot(const uint32_t own, const
     return j == 0 ? s : (own >> (3 + q35moe_ffnm_slot_bits*(j - 1))) & ((1 << q35moe_ffnm_slot_bits) - 1);
 }
 
-// one warp makes the owner words, lane l those of the slots l, l + 32, ..; once: tokens share experts
+// one warp makes the owner words, lane l those of the slots l, l + 32, ..; once: tokens share experts (the op always sets it)
 // list (if not null): an entry (owner word, slot | expert << 8) for each owner slot in slot order, then entries with a zero word up to n_tok*n_used
 static __device__ __forceinline__ void q35moe_ffnm_owners(const int32_t * ids, int32_t * own, const int n_tok, const bool once, uint2 * list) {
     for (int s = threadIdx.x; s < n_tok*q35moe_n_used; s += q35moe_warp) {
@@ -139,42 +139,29 @@ static __global__ void q35moe_ffnm_router(
     }
 }
 
-// launch 2: one warp per row of the shared expert gate/up for n_tok tokens, the last block is the top-k of every token and the owner words
-// topk_first (qwen35moe.ffnm_topk): blocks of q35moe_ffnm_max warps, the first block makes the top-k with one warp per token
-template <ggml_type type, int n_tok, bool topk_first>
-__launch_bounds__(q35moe_warp * (topk_first ? q35moe_ffnm_max : 1), 1)
+// launch 2, blocks of q35moe_ffnm_max warps: the first block makes the top-k of every token with one warp per token, the owner words and the list;
+// the others one row of the shared expert gate/up per warp for n_tok tokens
+template <ggml_type type, int n_tok>
+__launch_bounds__(q35moe_warp * q35moe_ffnm_max, 1)
 static __global__ void q35moe_ffnm_shexp_up(
         const void * vup, const void * vgate, const block_q8_1 * xq, const float * logits,
         float * h, int32_t * ids, float * weights, int32_t * own, const bool once, uint2 * list) {
     constexpr int blocks_per_row = q35moe_n_embd / ggml_cuda_type_traits<type>::qk;
     constexpr int blocks_per_y   = q35moe_n_embd / QK8_1;
 
-    int row;
-    if constexpr (topk_first) {
-        static_assert(n_tok <= q35moe_ffnm_max, "one warp per token");
-        if (blockIdx.x == 0) {
-            const int j = threadIdx.y;
-            if (j < n_tok) {
-                q35moe_topk(logits + j*q35moe_n_expert, ids + j*q35moe_n_used, weights + j*q35moe_n_used);
-            }
-            __syncthreads();
-            if (j == 0) {
-                q35moe_ffnm_owners(ids, own, n_tok, once, list);
-            }
-            return;
+    static_assert(n_tok <= q35moe_ffnm_max, "one warp per token");
+    if (blockIdx.x == 0) {
+        const int j = threadIdx.y;
+        if (j < n_tok) {
+            q35moe_topk(logits + j*q35moe_n_expert, ids + j*q35moe_n_used, weights + j*q35moe_n_used);
         }
-        row = (blockIdx.x - 1)*q35moe_ffnm_max + threadIdx.y;
-    } else {
-        if (blockIdx.x == q35moe_n_ff) {
-#pragma unroll
-            for (int j = 0; j < n_tok; ++j) {
-                q35moe_topk(logits + j*q35moe_n_expert, ids + j*q35moe_n_used, weights + j*q35moe_n_used);
-            }
+        __syncthreads();
+        if (j == 0) {
             q35moe_ffnm_owners(ids, own, n_tok, once, list);
-            return;
         }
-        row = blockIdx.x;
+        return;
     }
+    const int row = (blockIdx.x - 1)*q35moe_ffnm_max + threadIdx.y;
 
     const void *       vx[2*n_tok];
     const block_q8_1 * vy[2*n_tok];
@@ -249,43 +236,8 @@ static __device__ __forceinline__ void q35moe_ffnm_up_rows(
     }
 }
 
-// launch 3, grid (n_ff/2 + 2, n_used), one warp per token: the warp of an owner makes two rows of the gate/up of its expert for the tokens that share it
-// the last two columns quantize the hidden vectors of the shared expert
-template <ggml_type type>
-__launch_bounds__(q35moe_warp * q35moe_ffnm_max, 1)
-static __global__ void q35moe_ffnm_exps_up(
-        const void * vup, const void * vgate, const block_q8_1 * xq, const int32_t * ids, const int32_t * own_ptr,
-        const float * h_shexp, block_q8_1 * hq_shexp, float * h) {
-    constexpr int rows           = q35moe_ffnm_rows;
-    constexpr int blocks_per_row = q35moe_n_embd / ggml_cuda_type_traits<type>::qk;
-    static_assert(2*q35moe_n_used == q35moe_n_ff / QK8_1, "two columns hold the blocks of a shared hidden vector");
-    static_assert(q35moe_ffnm_max == 4, "one case for each number of tokens that share an expert");
-
-    const int t = threadIdx.y;
-    const int k = blockIdx.y;
-
-    if (blockIdx.x >= q35moe_n_ff/rows) {
-        q35moe_quantize(h_shexp, hq_shexp, t*(q35moe_n_ff/QK8_1) + (blockIdx.x - q35moe_n_ff/rows)*q35moe_n_used + k);
-        return;
-    }
-
-    const int      s   = t*q35moe_n_used + k;
-    const uint32_t own = own_ptr[s];
-
-    const int row0 = rows*blockIdx.x;
-    const int kbx0 = (ids[s]*q35moe_n_ff + row0)*blocks_per_row;
-
-    switch (own & 7) {
-        case 1: q35moe_ffnm_up_rows<type, 1>(vup, vgate, xq, kbx0, own, s, row0, h); break;
-        case 2: q35moe_ffnm_up_rows<type, 2>(vup, vgate, xq, kbx0, own, s, row0, h); break;
-        case 3: q35moe_ffnm_up_rows<type, 3>(vup, vgate, xq, kbx0, own, s, row0, h); break;
-        case 4: q35moe_ffnm_up_rows<type, 4>(vup, vgate, xq, kbx0, own, s, row0, h); break;
-        default: break;
-    }
-}
-
-// launch 3 with qwen35moe.ffnm_list, grid (n_ff/2 + 2, n_tok*n_used), one warp per block: the warp of list entry blockIdx.y makes two rows of its expert
-// for the tokens that share it, as in q35moe_ffnm_exps_up; the last two columns quantize the hidden vectors of the shared expert
+// launch 3, grid (n_ff/2 + 2, n_tok*n_used), one warp per block: the warp of list entry blockIdx.y makes two rows of the gate/up of its expert for
+// the tokens that share it, with SWIGLU; the last two columns quantize the hidden vectors of the shared expert
 template <ggml_type type>
 __launch_bounds__(q35moe_warp, 1)
 static __global__ void q35moe_ffnm_exps_up_list(
@@ -446,31 +398,8 @@ static __device__ __forceinline__ void q35moe_ffnm_down_rows(
     }
 }
 
-// launch 5, grid (n_embd/2, n_used), one warp per token: the warp of an owner makes two rows of the down of its expert for the tokens that share it
-template <ggml_type type>
-__launch_bounds__(q35moe_warp * q35moe_ffnm_max, 1)
-static __global__ void q35moe_ffnm_exps_down(
-        const void * vdown, const block_q8_1 * hq, const int32_t * ids, const int32_t * own_ptr, float * d) {
-    constexpr int rows           = q35moe_ffnm_rows;
-    constexpr int blocks_per_row = q35moe_n_ff / ggml_cuda_type_traits<type>::qk;
-
-    const int      s   = threadIdx.y*q35moe_n_used + blockIdx.y;
-    const uint32_t own = own_ptr[s];
-
-    const int row0 = rows*blockIdx.x;
-    const int kbx0 = (ids[s]*q35moe_n_embd + row0)*blocks_per_row;
-
-    switch (own & 7) {
-        case 1: q35moe_ffnm_down_rows<type, 1>(vdown, hq, kbx0, own, s, row0, d); break;
-        case 2: q35moe_ffnm_down_rows<type, 2>(vdown, hq, kbx0, own, s, row0, d); break;
-        case 3: q35moe_ffnm_down_rows<type, 3>(vdown, hq, kbx0, own, s, row0, d); break;
-        case 4: q35moe_ffnm_down_rows<type, 4>(vdown, hq, kbx0, own, s, row0, d); break;
-        default: break;
-    }
-}
-
-// launch 5 with qwen35moe.ffnm_list, grid (n_embd/4, n_tok*n_used), one warp per block: the warp of list entry blockIdx.y makes 4 rows of the down
-// of its expert for the tokens that share it
+// launch 5, grid (n_embd/4, n_tok*n_used), one warp per block: the warp of list entry blockIdx.y makes 4 rows of the down of its expert for the
+// tokens that share it
 template <ggml_type type>
 __launch_bounds__(q35moe_warp, 1)
 static __global__ void q35moe_ffnm_exps_down_list(const void * vdown, const block_q8_1 * hq, const uint2 * list, float * d) {
@@ -591,10 +520,7 @@ using q35moe_ffnm_last = std::function<void(const float *, const float *, const 
 static void q35moe_ffnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op, const q35moe_ffnm_last * last = nullptr) {
     cudaStream_t stream = ctx.stream();
 
-    const int  n_tok = op->ne[1];
-    const bool once  = ggml_q35moe_exponce_enabled();
-    const bool topk  = ggml_kperf_on(GGML_KPERF_QWEN35MOE_FFNM_TOPK);
-    const bool listw = ggml_kperf_on(GGML_KPERF_QWEN35MOE_FFNM_LIST);
+    const int n_tok = op->ne[1];
 
     const float * x   = static_cast<const float *>(op->src[GGML_Q35MOE_FFN1_X]->data);
     const float * res = static_cast<const float *>(op->src[GGML_Q35MOE_FFN1_RES]->data);
@@ -623,7 +549,7 @@ static void q35moe_ffnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     float *      weights  = gate + n_tok*q35moe_n_used;
     int32_t *    ids      = reinterpret_cast<int32_t *>(weights + n_tok*q35moe_n_used);
     int32_t *    own      = ids + n_tok*q35moe_n_used;
-    uint2 *      list     = listw ? reinterpret_cast<uint2 *>(own + n_tok*q35moe_n_used) : nullptr;
+    uint2 *      list     = reinterpret_cast<uint2 *>(own + n_tok*q35moe_n_used);
     float *      h_shexp  = weights + 5*n_tok*q35moe_n_used;
     float *      h_exps   = h_shexp + n_tok*q35moe_n_ff;
     float *      d_shexp  = h_exps + n_tok*n_h;
@@ -640,32 +566,24 @@ static void q35moe_ffnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
 
     q35moe_ffn_with_type(up_shexp->type, [&](auto t) {
         q35moe_ffnm_with_count(n_tok, [&](auto n) {
-            if (topk) {
-                q35moe_ffnm_shexp_up<decltype(t)::value, decltype(n)::value, true><<<q35moe_n_ff/q35moe_ffnm_max + 1, dim3(q35moe_warp, q35moe_ffnm_max), 0, stream>>>(
-                    up_shexp->data, w_gate_shexp, xq, logits, h_shexp, ids, weights, own, once, list);
-            } else {
-                q35moe_ffnm_shexp_up<decltype(t)::value, decltype(n)::value, false><<<q35moe_n_ff + 1, q35moe_warp, 0, stream>>>(
-                    up_shexp->data, w_gate_shexp, xq, logits, h_shexp, ids, weights, own, once, list);
-            }
+            q35moe_ffnm_shexp_up<decltype(t)::value, decltype(n)::value><<<q35moe_n_ff/q35moe_ffnm_max + 1, dim3(q35moe_warp, q35moe_ffnm_max), 0, stream>>>(
+                up_shexp->data, w_gate_shexp, xq, logits, h_shexp, ids, weights, own, true, list);
         });
     });
     CUDA_CHECK(cudaGetLastError());
 
     // qwen35moe.ffnm_q32: the gate/up of the routed experts writes their Q8_1 copy, launch 4 goes away and the shared expert down runs in launch 5
     // (only for a Q8_0 shared expert down, the type of the model; the other types keep launch 4)
-    const bool q32 = listw && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FFNM_Q32) && down_shexp->type == GGML_TYPE_Q8_0;
+    const bool q32 = ggml_kperf_on(GGML_KPERF_QWEN35MOE_FFNM_Q32) && down_shexp->type == GGML_TYPE_Q8_0;
 
     q35moe_ffn_with_type(up_exps->type, [&](auto t) {
         if (q32) {
             q35moe_ffnm_exps_up_q32<decltype(t)::value, q35moe_ffnm_rows>
                 <<<dim3(q35moe_n_ff/QK8_1 + 1, n_tok*q35moe_n_used), dim3(q35moe_warp, QK8_1/q35moe_ffnm_rows), 0, stream>>>(
                 up_exps->data, w_gate_exps, xq, list, h_shexp, hq_shexp, hq_exps);
-        } else if (listw) {
+        } else {
             q35moe_ffnm_exps_up_list<decltype(t)::value><<<dim3(q35moe_n_ff/q35moe_ffnm_rows + 2, n_tok*q35moe_n_used), q35moe_warp, 0, stream>>>(
                 up_exps->data, w_gate_exps, xq, list, h_shexp, hq_shexp, h_exps);
-        } else {
-            q35moe_ffnm_exps_up<decltype(t)::value><<<dim3(q35moe_n_ff/q35moe_ffnm_rows + 2, q35moe_n_used), dim3(q35moe_warp, n_tok), 0, stream>>>(
-                up_exps->data, w_gate_exps, xq, ids, own, h_shexp, hq_shexp, h_exps);
         }
     });
     CUDA_CHECK(cudaGetLastError());
@@ -689,12 +607,9 @@ static void q35moe_ffnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
                     <<<dim3(q35moe_n_embd/q35moe_ffnm_list_rows_down + n_sh, n_y), q35moe_warp, 0, stream>>>(
                     down_exps->data, hq_exps, list, d_exps, down_shexp->data, hq_shexp, d_shexp);
             });
-        } else if (listw) {
+        } else {
             q35moe_ffnm_exps_down_list<decltype(t)::value><<<dim3(q35moe_n_embd/q35moe_ffnm_list_rows_down, n_tok*q35moe_n_used), q35moe_warp, 0, stream>>>(
                 down_exps->data, hq_exps, list, d_exps);
-        } else {
-            q35moe_ffnm_exps_down<decltype(t)::value><<<dim3(q35moe_n_embd/q35moe_ffnm_rows, q35moe_n_used), dim3(q35moe_warp, n_tok), 0, stream>>>(
-                down_exps->data, hq_exps, ids, own, d_exps);
         }
     });
     CUDA_CHECK(cudaGetLastError());
@@ -708,13 +623,10 @@ static void q35moe_ffnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     CUDA_CHECK(cudaGetLastError());
 
     // for the fixtures: one line per op
-    if (topk && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FFNM_TOPK)) {
-        GGML_LOG_INFO("Q35MOE_FFNM_TOPK_HIT tokens=%d\n", n_tok);
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FFNM)) {
+        GGML_LOG_INFO("Q35MOE_FFNM_HIT tokens=%d %s %s\n", n_tok, ggml_type_name(up_exps->type), ggml_type_name(down_exps->type));
     }
     if (q32 && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FFNM_Q32)) {
         GGML_LOG_INFO("Q35MOE_FFNM_Q32_HIT tokens=%d %s %s\n", n_tok, ggml_type_name(up_exps->type), ggml_type_name(down_exps->type));
-    }
-    if (listw && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FFNM_LIST)) {
-        GGML_LOG_INFO("Q35MOE_FFNM_LIST_HIT tokens=%d %s %s\n", n_tok, ggml_type_name(up_exps->type), ggml_type_name(down_exps->type));
     }
 }

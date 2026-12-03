@@ -17,9 +17,6 @@ GGML_API bool ggml_q35moe_is_ffn1(const ggml_tensor * op);
 GGML_API bool ggml_q35moe_ffnm_enabled();
 GGML_API ggml_tensor * ggml_q35moe_try_ffnm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * res, ggml_tensor ** w);
 GGML_API bool ggml_q35moe_is_ffnm(const ggml_tensor * op);
-
-// qwen35moe.exponce, inside the many-token op: the rows of an expert are loaded once for all tokens of the batch that selected it. Same values.
-GGML_API bool ggml_q35moe_exponce_enabled();
 }
 
 // sources of the op
