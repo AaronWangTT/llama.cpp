@@ -26,6 +26,7 @@
 
 // ggml-cuda.cu
 static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t);
+static bool ggml_cuda_mul_mat_takes_pfq8(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
 
 static bool q35moe_pfq8_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8);
@@ -405,16 +406,11 @@ static void q35moe_pfq8_trace(const char * what, const ggml_tensor * src1) {
     }
 }
 
-// the uses of a tensor in the whole graph (ggml_node_get_use_count for a tensor that need not be a node of this split)
-static int32_t q35moe_pfq8_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t) {
-    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
-    return ggml_bitset_get(cgraph->visited_hash_set.used, pos) ? cgraph->use_counts[pos] : 0;
-}
-
 // qwen35moe.pfq8_nof32: true if the producer of out, which just kept the copy for src1, may leave the F32 values of out unwritten and run the product at node k_prod in its own step, as ggml_cuda_q35moe_gluq8 does for a SwiGLU.
 // The caller took a marked node (no eval callback). Between node first and the product there are only views and nodes that are not computed.
 // out and src1 (out itself or one reshape of it) have no other reader in the whole graph and are no graph outputs.
-// The graph loop would compute the product as a node of its own on plain MMQ, where q35moe_pfq8_take (q35moe-qshare.cuh) takes the copy.
+// The graph loop would compute the product as a node of its own on plain MMQ and take the copy there: ggml_cuda_mul_mat_takes_pfq8 (ggml-cuda.cu)
+// is what the graph loop, ggml_cuda_mul_mat() and ggml_cuda_mul_mat_q() decide with, so this guard holds no copy of their rules.
 static bool q35moe_pfq8_nof32(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int first, const ggml_tensor * out,
         const ggml_tensor * src1, const int k_prod) {
     if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8_NOF32) || k_prod < first || k_prod >= cgraph->n_nodes) {
@@ -427,34 +423,17 @@ static bool q35moe_pfq8_nof32(ggml_backend_cuda_context & ctx, const ggml_cgraph
         }
     }
     const ggml_tensor * prod = cgraph->nodes[k_prod];
-    const ggml_tensor * src0 = prod->src[0];
-    if (prod->op != GGML_OP_MUL_MAT || (prod->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || prod->src[1] != src1 || prod->view_src != nullptr ||
-            prod->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) {
+    if (prod->op != GGML_OP_MUL_MAT || (prod->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || prod->src[1] != src1 || prod->view_src != nullptr) {
         return false;
     }
-    if ((out->flags & GGML_TENSOR_FLAG_OUTPUT) || out->view_src != nullptr || q35moe_pfq8_use_count(cgraph, out) != 1) {
+    if ((out->flags & GGML_TENSOR_FLAG_OUTPUT) || out->view_src != nullptr || q35moe_use_count(cgraph, out) != 1) {
         return false;
     }
     if (src1 != out && (src1->op != GGML_OP_RESHAPE || src1->src[0] != out || (src1->flags & GGML_TENSOR_FLAG_OUTPUT) ||
-            q35moe_pfq8_use_count(cgraph, src1) != 1)) {
+            q35moe_use_count(cgraph, src1) != 1)) {
         return false;
     }
-    // the fusions of ggml_cuda_try_fuse() that start at a product: a Hadamard or F32 product (tested below), a MUL right after it (weight scale), or a vector product with a bias
-    if (k_prod + 1 < cgraph->n_nodes && cgraph->nodes[k_prod + 1]->op == GGML_OP_MUL) {
-        return false;
-    }
-    // the kernel choice of ggml_cuda_mul_mat() in its order (src0 is a Q8_0 weight that is no view: no padding to clear, Q8_1 activations)
-    const int     cc        = ggml_cuda_info().devices[ctx.device].cc;
-    const int     warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
-    const int64_t ne11      = src1->ne[1];
-    if (ggml_cuda_op_mul_mat_use_fwht(prod) || q35moe_pfmmn_supported(ctx.device, src0, src1, prod) ||
-            ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11) ||
-            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) ||
-            ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc) || ggml_cuda_should_use_mmvq(src0->type, cc, ne11) ||
-            !ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
-        return false;
-    }
-    return src0->type == GGML_TYPE_Q8_0 && !ggml_cuda_mmq_needs_fallback(src0->ne[1]) && mmq_get_q8_1_ds_layout(src0->type) == MMQ_Q8_1_DS_LAYOUT_D4;
+    return ggml_cuda_mul_mat_takes_pfq8(ctx, prod);
 }
 
 // qwen35moe.pfq8_nof32: the producer of out wrote the Q8_1 copy and no F32 values, the product at node k_prod takes the copy here

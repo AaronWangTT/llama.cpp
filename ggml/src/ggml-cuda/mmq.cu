@@ -161,6 +161,62 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+// What ggml_cuda_mul_mat_q() does with a product before it takes buffers: the row fallback, the precision and the block layout of the
+// copy of src1, the tile width. prec_requested: the src1 precision of the product node, or the one of a fusion.
+struct ggml_cuda_mmq_plan {
+    bool      fallback;
+    ggml_prec prec_src1;
+    size_t    y_block_size;
+    size_t    y_values_per_block;
+    int       J;        // 0: no tile width fits into shared memory
+    int       nthreads;
+};
+
+static ggml_cuda_mmq_plan ggml_cuda_mmq_get_plan(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+        const ggml_prec prec_requested, const int cc, const size_t smpbo) {
+    ggml_cuda_mmq_plan plan;
+    plan.fallback  = ggml_cuda_mmq_needs_fallback(src0->ne[1]);
+    plan.prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, prec_requested, cc);
+
+    const bool use_native_fp4 = plan.prec_src1 == GGML_PREC_Q4;
+    plan.y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
+    plan.y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
+
+    int64_t ncols_opt = src1->ne[1];
+    if (ids) {
+        const int64_t n_expert_used = ids->ne[0];
+        const int64_t ne02          = src0->ne[2];
+        const int64_t ne12          = src1->ne[2];
+
+        // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
+        ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+
+#if defined(GGML_USE_HIP)
+        // hip.moe_ncols32: on gfx1103 the MoE tile width is chosen for 32 columns. The tiling does not change the K order of a value.
+        if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && ggml_kperf_on(GGML_KPERF_HIP_MOE_NCOLS32)) {
+            ncols_opt = 32;
+        }
+#endif // defined(GGML_USE_HIP)
+    }
+
+    plan.nthreads = 0;
+    plan.J        = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, plan.fallback, cc, smpbo, plan.prec_src1, &plan.nthreads);
+    return plan;
+}
+
+// A tile of size J can read in at most J - 1 extra columns.
+// For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
+static size_t ggml_cuda_mmq_get_src1_padding(const int J, const int nthreads) {
+    const size_t src1_load_chunk_size = nthreads * sizeof(int);
+    return ((J * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size) * src1_load_chunk_size;
+}
+
+// bytes of the copy of src1 that a dense product reads, with the padding
+static size_t ggml_cuda_mmq_get_nbytes_src1_dense(const ggml_cuda_mmq_plan & plan, const ggml_tensor * src1, const size_t src1_padding) {
+    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    return src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * plan.y_block_size/plan.y_values_per_block + src1_padding;
+}
+
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 #include "mmvq.cuh"
 #include "unary.cuh"
@@ -340,36 +396,18 @@ void ggml_cuda_mul_mat_q(
     const int64_t s03 = src0->nb[3] / ts_src0;
     const int64_t s3  =  dst->nb[3] / ts_dst;
 
-    const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
-
     // With fusion dst is the GLU output or the scale node, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
-    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
+    const ggml_cuda_mmq_plan plan = ggml_cuda_mmq_get_plan(src0, src1, ids, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc, smpbo);
+
+    const bool      fallback  = plan.fallback;
+    const ggml_prec prec_src1 = plan.prec_src1;
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
-    const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
-    const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
+    const size_t y_block_size       = plan.y_block_size;
+    const size_t y_values_per_block = plan.y_values_per_block;
 
-    int J_best        = 0;
-    int nthreads_best = 0;
-    {
-        int64_t ncols_opt = ne11;
-        if (ids) {
-            const int64_t n_expert_used = ids->ne[0];
-            ncols_opt = ne12;
-
-            // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
-            ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
-
-#if defined(GGML_USE_HIP)
-            // hip.moe_ncols32: on gfx1103 the MoE tile width is chosen for 32 columns. The tiling does not change the K order of a value.
-            if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && ggml_kperf_on(GGML_KPERF_HIP_MOE_NCOLS32)) {
-                ncols_opt = 32;
-            }
-#endif // defined(GGML_USE_HIP)
-        }
-
-        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
-    }
+    int J_best        = plan.J;
+    int nthreads_best = plan.nthreads;
     GGML_ASSERT(J_best > 0);
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
@@ -382,16 +420,12 @@ void ggml_cuda_mul_mat_q(
     }
 #endif
 
-    // A tile of size J can read in at most J - 1 extra columns.
-    // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
-    const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
-    const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
-        * src1_load_chunk_size;
+    const size_t src1_q8_1_padding = ggml_cuda_mmq_get_src1_padding(J_best, nthreads_best);
 
     if (!ids) {
         const int ntj = (ne1 + J_best - 1) / J_best;
 
-        const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
+        const size_t nbytes_src1_q8_1 = ggml_cuda_mmq_get_nbytes_src1_dense(plan, src1, src1_q8_1_padding);
         ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
         char * src1_q8_1_d   = nullptr;
         bool   quantize_src1 = true;
@@ -737,6 +771,33 @@ bool ggml_cuda_q35moe_upq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
     GGML_UNUSED(ctx);
     GGML_UNUSED(cgraph);
     GGML_UNUSED(i);
+    return false;
+#endif
+}
+
+// qwen35moe.pfq8: true if ggml_cuda_mul_mat_q() takes the kept Q8_1 copy for the dense product dst that the graph loop computes as a node
+// of its own, with the plan and the test that it runs itself.
+bool ggml_cuda_mmq_takes_pfq8(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+#if defined(GGML_HIP_GFX1103_FAST)
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (dst->op != GGML_OP_MUL_MAT || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int    id    = ggml_cuda_get_device();
+    const int    cc    = ggml_cuda_info().devices[id].cc;
+    const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+
+    const ggml_cuda_mmq_plan plan = ggml_cuda_mmq_get_plan(src0, src1, nullptr, ggml_prec_get_src(dst, 1), cc, smpbo);
+    if (plan.J <= 0) {
+        return false;
+    }
+    const size_t nbytes_src1_q8_1 = ggml_cuda_mmq_get_nbytes_src1_dense(plan, src1, ggml_cuda_mmq_get_src1_padding(plan.J, plan.nthreads));
+    return q35moe_pfq8_takes(ctx, dst, src0, src1, dst, cc, plan.fallback, plan.prec_src1, /*has_fusion =*/ false,
+        GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING), nbytes_src1_q8_1);
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
     return false;
 #endif
 }

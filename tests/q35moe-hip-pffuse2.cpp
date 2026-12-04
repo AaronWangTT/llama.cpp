@@ -2,8 +2,7 @@
 // pfattnpost (ggml/src/ggml-cuda/q35moe-pfq8.cuh, matched in q35moe-lfuse.cuh): the Hadamard product of 64 of the attention output, the copy
 //   of the gate (a strided view of the joint q / gate product), its sigmoid and the product in one kernel that also writes the Q8_1 copy.
 // pfq8_nof32: the gated norm of a delta net block and that gate kernel do not write their F32 output when the product that takes the
-//   copy is the only reader, and run that product. Cases where it must be written: the output is a graph output, another node reads it,
-//   or a MUL follows the product.
+//   copy is the only reader, and run that product. Cases where it must be written: the output is a graph output or another node reads it.
 // Cases that the matcher of the chain must refuse (the stock nodes run): a node of another backend reads a node of the chain (the graph of
 //   the device is then one split of the whole graph), the gate is copied into a tensor that another node reads (CPY in place of CONT).
 // Every case builds its graph with the marks of the graph code of qwen35moe and without them (the stock nodes: fwht_cuda<64>, cpy_scalar,
@@ -35,7 +34,7 @@ constexpr int N_EXP  = 256;
 constexpr int N_USED = 8;
 
 enum { W_QKV, W_GATE, W_Q, W_K, W_V, W_SSM_OUT, W_ATTN_OUT, W_ROUTER, W_GATE_INP_SHEXP, W_UP_EXPS, W_GATE_EXPS, W_DOWN_EXPS,
-       W_UP_SHEXP, W_GATE_SHEXP, W_DOWN_SHEXP, W_NORM, W_SSM_NORM, N_W };
+       W_UP_SHEXP, W_GATE_SHEXP, W_DOWN_SHEXP, W_NORM, W_SSM_NORM, W_SSM_OUT_2000, W_ATTN_OUT_2000, N_W };
 
 struct weight_def {
     const char * name;
@@ -62,6 +61,9 @@ static const weight_def defs[N_W] = {
     { "blk.0.ffn_down_shexp.weight",    GGML_TYPE_Q8_0, { N_FF, N,     1     } },
     { "blk.0.attn_norm.weight",         GGML_TYPE_F32,  { N,    1,     1     } },
     { "blk.0.ssm_norm.weight",          GGML_TYPE_F32,  { 128,  1,     1     } },
+    // weights of the later cases, made from a second random stream; 2000 rows: MMQ takes its row fallback
+    { "blk.5.ssm_out.weight",           GGML_TYPE_Q8_0, { 4096, 2000,  1     } },
+    { "blk.23.attn_output.weight",      GGML_TYPE_Q8_0, { 4096, 2000,  1     } },
 };
 
 static void check(bool ok, const char * what) {
@@ -211,7 +213,7 @@ struct test_case {
     const char * name;
     int          post;  // pfattnpost kernels
     int          nof32; // producers without an F32 output
-    int          made;  // Q8_1 copies; every one must be taken by products, taken = the products that took one
+    int          made;  // Q8_1 copies, taken = the products that took one (every copy is taken but by a product with the row fallback of MMQ)
     int          taken;
     std::function<void(graph &, const model &, const data &, bool)> build;
     bool         hash2 = false; // in the second hash, so that the first one stays the hash of the first version of the fixture
@@ -386,7 +388,8 @@ static const test_case cases[] = {
         g.out(mm(g, m, W_SSM_OUT, r));
         g.out(ggml_sqr(g.c, o));
     } },
-    { "gated norm, a MUL follows the product", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+    // no fusion of the backend starts at a product that takes the copy, also not one with the MUL after it
+    { "gated norm, a MUL follows the product", 0, 1, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
         g.out(ggml_mul(g.c, mm(g, m, W_SSM_OUT, gnorm(g, m, d, mark)), g.in(d.x, N, d.n)));
     } },
     { "gated norm, a second product reads the reshaped output", 0, 0, 1, 2, [](graph & g, const model & m, const data & d, bool mark) {
@@ -430,6 +433,24 @@ static const test_case cases[] = {
         g.out(mm(g, m, W_ATTN_OUT, attn_end(g, d, 256, mark, &p)));
         g.out(ggml_sqr(g.c, p.gate_dst));
     }, true },
+    // ggml_cuda_mul_mat_q() gives a Q8_0 weight Q8_1 activations whatever the node asks for: the guard asks the same function
+    { "gated norm, the product asks for Q4 activations", 0, 1, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        ggml_tensor * prod = mm(g, m, W_SSM_OUT, gnorm(g, m, d, mark));
+        check(ggml_prec_set_src(prod, GGML_PREC_Q4, 1), "precision");
+        g.out(prod);
+    }, true },
+    { "attention end, the product asks for Q8 activations", 1, 1, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        ggml_tensor * prod = mm(g, m, W_ATTN_OUT, attn_end(g, d, 256, mark));
+        check(ggml_prec_set_src(prod, GGML_PREC_Q8, 1), "precision");
+        g.out(prod);
+    }, true },
+    // 2000 rows are no multiple of 128: ggml_cuda_mul_mat_q() takes its row fallback and not the copy, so the guard keeps the F32 output
+    { "gated norm, an output weight of 2000 rows", 0, 0, 1, 0, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_SSM_OUT_2000, gnorm(g, m, d, mark)));
+    }, true },
+    { "attention end, an output weight of 2000 rows", 1, 0, 1, 0, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_ATTN_OUT_2000, attn_end(g, d, 256, mark)));
+    }, true },
 };
 
 int main(int argc, char ** argv) {
@@ -447,6 +468,7 @@ int main(int argc, char ** argv) {
     check(m.be && m.cpu, "backends");
 
     std::mt19937_64 rng(8192);
+    std::mt19937_64 rng2(4160); // for what later versions of the fixture added: the values of the first stream do not change
     ggml_context * wctx = ggml_init({(N_W + 1)*ggml_tensor_overhead(), nullptr, true});
     for (int j = 0; j < N_W; ++j) {
         m.w[j] = ggml_new_tensor_3d(wctx, defs[j].type, defs[j].ne[0], defs[j].ne[1], defs[j].ne[2]);
@@ -457,7 +479,7 @@ int main(int argc, char ** argv) {
     ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     for (int j = 0; j < N_W; ++j) {
         // norm weights near 1, router and shared expert gate rows small
-        std::vector<char> bytes = random_weight(defs[j].type, ggml_nbytes(m.w[j]), rng, j == W_GATE_INP_SHEXP ? 0.1f : 0.05f);
+        std::vector<char> bytes = random_weight(defs[j].type, ggml_nbytes(m.w[j]), j < W_SSM_OUT_2000 ? rng : rng2, j == W_GATE_INP_SHEXP ? 0.1f : 0.05f);
         if (j == W_NORM || j == W_SSM_NORM) {
             for (size_t i = 0; i < bytes.size(); i += sizeof(float)) {
                 float v;

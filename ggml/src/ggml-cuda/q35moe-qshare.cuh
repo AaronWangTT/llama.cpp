@@ -219,13 +219,14 @@ static bool q35moe_idshare_take(ggml_backend_cuda_context & ctx, const ggml_tens
     return true;
 }
 
-// qwen35moe.pfq8 (q35moe-pfq8.cuh): a dense Q8_0 product on the plain MMQ path takes the kept Q8_1 copy if it is the copy of its src1,
-// as a producer node writes it for the product after it. It keeps nothing.
-static bool q35moe_pfq8_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
-        const int cc, const bool fallback, const ggml_prec prec_src1, const bool has_fusion, const int64_t ne10_padded, const size_t nbytes_q8) {
-    ggml_cuda_qshare & qs = ctx.qshare;
+// qwen35moe.pfq8 (q35moe-pfq8.cuh): true if a dense Q8_0 product on the plain MMQ path takes the kept Q8_1 copy: it is the copy of its src1,
+// as a producer node writes it for the product after it. node: the node that the graph loop computes.
+static bool q35moe_pfq8_takes(const ggml_backend_cuda_context & ctx, const ggml_tensor * node, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * dst, const int cc, const bool fallback, const ggml_prec prec_src1, const bool has_fusion, const int64_t ne10_padded,
+        const size_t nbytes_q8) {
+    const ggml_cuda_qshare & qs = ctx.qshare;
     if (!qs.valid || qs.n_made_graph == 0 || qs.captured || qs.src1 != src1 || !ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8) ||
-            cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || qs.node != dst || ctx.curr_stream_no != 0 || has_fusion || fallback || prec_src1 != GGML_PREC_Q8) {
+            cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || node != dst || ctx.curr_stream_no != 0 || has_fusion || fallback || prec_src1 != GGML_PREC_Q8) {
         return false;
     }
     if (dst->op != GGML_OP_MUL_MAT || dst->src[0] != src0 || dst->src[1] != src1 || src0->type != GGML_TYPE_Q8_0 ||
@@ -237,10 +238,16 @@ static bool q35moe_pfq8_take(ggml_backend_cuda_context & ctx, const ggml_tensor 
     for (int i = 0; same && i < GGML_MAX_DIMS; ++i) {
         same = qs.src1_ne[i] == src1->ne[i] && qs.src1_nb[i] == src1->nb[i];
     }
-    if (!same) {
+    return same;
+}
+
+// The product takes the kept copy and is counted. It keeps nothing.
+static bool q35moe_pfq8_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+        const int cc, const bool fallback, const ggml_prec prec_src1, const bool has_fusion, const int64_t ne10_padded, const size_t nbytes_q8) {
+    if (!q35moe_pfq8_takes(ctx, ctx.qshare.node, src0, src1, dst, cc, fallback, prec_src1, has_fusion, ne10_padded, nbytes_q8)) {
         return false;
     }
-    qs.n_pf_taken++;
-    qs.n_pf_taken_graph++;
+    ctx.qshare.n_pf_taken++;
+    ctx.qshare.n_pf_taken_graph++;
     return true;
 }

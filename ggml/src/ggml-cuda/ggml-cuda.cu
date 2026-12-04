@@ -2578,11 +2578,28 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
 }
 
-static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+// The kernel family that ggml_cuda_mul_mat() runs for a product.
+enum ggml_cuda_mul_mat_kind {
+    GGML_CUDA_MUL_MAT_KIND_FWHT,    // Hadamard src0; if the kernel refuses the product, the kind without it applies
+    GGML_CUDA_MUL_MAT_KIND_CUBLAS,
+    GGML_CUDA_MUL_MAT_KIND_PFMMN,   // qwen35moe.pfmmn
+    GGML_CUDA_MUL_MAT_KIND_MMVF,
+    GGML_CUDA_MUL_MAT_KIND_MMVF_T,  // src0 is one row: the vector kernel runs on src1
+    GGML_CUDA_MUL_MAT_KIND_MMF,
+    GGML_CUDA_MUL_MAT_KIND_MMVQ,
+    GGML_CUDA_MUL_MAT_KIND_MMQ_FEW,
+    GGML_CUDA_MUL_MAT_KIND_MMQ,
+    GGML_CUDA_MUL_MAT_KIND_FP8,     // if the kernel refuses the product, cuBLAS
+};
+
+// The one place that decides the kernel family of a product: ggml_cuda_mul_mat() runs what it returns, a guard that must know the
+// family of a product before it runs asks here. fwht: false after the Hadamard kernel refused the product.
+static ggml_cuda_mul_mat_kind ggml_cuda_mul_mat_get_kind(const int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+        const bool fwht) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
-        return;
+    if (fwht && ggml_cuda_op_mul_mat_use_fwht(dst)) {
+        return GGML_CUDA_MUL_MAT_KIND_FWHT;
     }
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
@@ -2591,62 +2608,114 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
-        return;
+        return GGML_CUDA_MUL_MAT_KIND_CUBLAS;
     }
 
-    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
-    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
-    if (q35moe_pfmmn_supported(ctx.device, src0, src1, dst)) {
-        q35moe_pfmmn_launch(ctx, src0, src1, dst);
-        return;
+    if (q35moe_pfmmn_supported(device, src0, src1, dst)) {
+        return GGML_CUDA_MUL_MAT_KIND_PFMMN;
     }
 #endif
 
+    // The custom vector kernel can be used over batched cuBLAS GEMM.
+    // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
     if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
-        // The custom vector kernel can be used over batched cuBLAS GEMM.
-        // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
-        ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
-        return;
+        return GGML_CUDA_MUL_MAT_KIND_MMVF;
     }
     // A transposed vector can still use MMVF (i.e. ne01 == 1)
     if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
             && src0->type == GGML_TYPE_F32
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
             && ggml_cuda_should_use_mmvf(src1, cc, warp_size, /*ne11 =*/ 1)) {
-        ggml_tensor dst_vec = *dst;
-        dst_vec.ne[0] = ne11;
-        dst_vec.ne[1] = 1;
-        dst_vec.nb[1] = dst_vec.nb[0]*ne11;
-        dst_vec.nb[2] = dst_vec.nb[1];
-        dst_vec.nb[3] = dst_vec.nb[1];
-        ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
-        return;
+        return GGML_CUDA_MUL_MAT_KIND_MMVF_T;
     }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
-        ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
-        return;
+        return GGML_CUDA_MUL_MAT_KIND_MMF;
     }
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
-        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
-        return;
+        return GGML_CUDA_MUL_MAT_KIND_MMVQ;
     }
     if (use_mmq_few) {
-        ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
-        return;
+        return GGML_CUDA_MUL_MAT_KIND_MMQ_FEW;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
-        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
-        return;
+        return GGML_CUDA_MUL_MAT_KIND_MMQ;
     }
-    if (src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst)) {
-        return;
+    if (src0->type == GGML_TYPE_F8_E4M3) {
+        return GGML_CUDA_MUL_MAT_KIND_FP8;
     }
-    ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    return GGML_CUDA_MUL_MAT_KIND_CUBLAS;
+}
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+// qwen35moe.pfq8: true if the input of the product node is the kept Q8_1 copy of a producer and the graph loop runs the node on plain MMQ,
+// where it takes that copy: ggml_cuda_try_fuse() starts no fusion at such a node (it asks here), ggml_cuda_mul_mat() sends it to
+// ggml_cuda_mul_mat_q() (the same kind), which takes the copy (the same test).
+static bool ggml_cuda_mul_mat_takes_pfq8(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    const ggml_cuda_qshare & qs = ctx.qshare;
+    if (!qs.valid || qs.n_made_graph == 0 || qs.src1 != node->src[1]) {
+        return false;
+    }
+    return ggml_cuda_mul_mat_get_kind(ctx.device, node->src[0], node->src[1], node, /*fwht =*/ true) == GGML_CUDA_MUL_MAT_KIND_MMQ &&
+        ggml_cuda_mmq_takes_pfq8(ctx, node);
+}
+#endif
+
+static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    ggml_cuda_mul_mat_kind kind = ggml_cuda_mul_mat_get_kind(ctx.device, src0, src1, dst, /*fwht =*/ true);
+    if (kind == GGML_CUDA_MUL_MAT_KIND_FWHT) {
+        if (ggml_cuda_op_fwht(ctx, src1, dst)) {
+            return;
+        }
+        kind = ggml_cuda_mul_mat_get_kind(ctx.device, src0, src1, dst, /*fwht =*/ false);
+    }
+
+    switch (kind) {
+        case GGML_CUDA_MUL_MAT_KIND_FWHT: // not returned with fwht false
+        case GGML_CUDA_MUL_MAT_KIND_CUBLAS:
+            ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+            break;
+        case GGML_CUDA_MUL_MAT_KIND_PFMMN:
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+            q35moe_pfmmn_launch(ctx, src0, src1, dst);
+#endif
+            break;
+        case GGML_CUDA_MUL_MAT_KIND_MMVF:
+            ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+            break;
+        case GGML_CUDA_MUL_MAT_KIND_MMVF_T: {
+            const int64_t ne11 = src1->ne[1];
+            ggml_tensor dst_vec = *dst;
+            dst_vec.ne[0] = ne11;
+            dst_vec.ne[1] = 1;
+            dst_vec.nb[1] = dst_vec.nb[0]*ne11;
+            dst_vec.nb[2] = dst_vec.nb[1];
+            dst_vec.nb[3] = dst_vec.nb[1];
+            ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
+        } break;
+        case GGML_CUDA_MUL_MAT_KIND_MMF:
+            ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+            break;
+        case GGML_CUDA_MUL_MAT_KIND_MMVQ:
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+            break;
+        case GGML_CUDA_MUL_MAT_KIND_MMQ_FEW:
+            ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
+            break;
+        case GGML_CUDA_MUL_MAT_KIND_MMQ:
+            ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+            break;
+        case GGML_CUDA_MUL_MAT_KIND_FP8:
+            if (!ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst)) {
+                ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+            }
+            break;
+    }
 }
 
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
@@ -4661,6 +4730,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // qwen35moe.attnpost, qwen35moe.pfattnpost: the rotation back of the attention output, the gate and the product
     // qwen35moe.pfmmn_ba: the beta and alpha products of a prompt ubatch
     if (node->op == GGML_OP_MUL_MAT) {
+        // qwen35moe.pfq8: a product that takes the Q8_1 copy of its producer runs as a node of its own, no fusion starts at it
+        if (ggml_cuda_mul_mat_takes_pfq8(*cuda_ctx, node)) {
+            return 0;
+        }
         if (const int skip = q35moe_lf_attnpost_try(*cuda_ctx, cgraph, i)) {
             return skip;
         }
