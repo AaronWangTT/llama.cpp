@@ -542,7 +542,7 @@ static __global__ void q35moe_exptail_upq8(const char * __restrict__ x, const in
 }
 
 // qwen35moe.actq8: q35moe_exptail (upq8 false: dst) or q35moe_exptail_upq8 (true: gate, vy, d4) for a gate or up product whose activations are the Q8_1 blocks of the tokens.
-// ya: block kb*sy + token*st holds values 128*kb to 128*kb + 127 of the token; the token of column j is ids[j] / 8. sq: columns of vy.
+// ya: block kb*sy + token*st holds values 128*kb to 128*kb + 127 of the token; the token of column j is ids[j] / q35moe_exptail_n_used. sq: columns of vy.
 template <ggml_type type, bool upq8>
 __launch_bounds__(128, 1)
 static __global__ void q35moe_exptail_act(const char * __restrict__ x, const int * __restrict__ ya,
@@ -705,7 +705,7 @@ static void q35moe_exptail_launch(const mmq_args & args, const int cc, const ggm
 
 // qwen35moe.mmids: the column lists of the exptail products (ids_src1, ids_dst and tile specs) made with the results of mm_ids_helper.
 // mm_ids_helper walks the tokens of an expert with one warp (4 tokens per step, 256 steps for a ubatch of 1024 tokens). Here a block of
-// 256 threads takes 256 tokens per step: every thread reads the 8 ids of one token, a block scan gives the compact position of the tokens
+// 256 threads takes 256 tokens per step: every thread reads the neu ids of one token, a block scan gives the compact position of the tokens
 // that use the expert, in token order. The count of ids below the expert is a sum of integers. A token lists an expert at most once (top-k).
 static bool q35moe_mmids_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_MMIDS);

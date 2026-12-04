@@ -9,7 +9,7 @@
 // Only the device code is read. Of the file around it one thing is checked: the section headers of an ELF file (a shared library, an object file) are inside the file, they are at its end. A static archive that is cut behind its last bundle passes.
 // The library must have gfx1103 among its device targets and the flash attention kernels (GGML_CUDA_FA): the test is registered for such builds only.
 // Without patterns it checks the kernels of the 8 x 8 instance for head size 256: qwen35_pfattn_f16<256, 256, 8, 8, pfx> for every pfx and qwen35_pfslice_f16<256, 256, 8, 8>.
-// Compiled with GGML_HIP_GFX1103_FAST (the library has the kperf paths: gfx1103 is its only device target) it also checks the kernels of qwen35moe.upq8 (q35moe-exptail.cuh), which only such a library has: q35moe_exptail_upq8<GGML_TYPE_Q4_K> and <GGML_TYPE_Q5_K>, 232 and 251 vector registers with ROCm 10.1.0.
+// Compiled with GGML_HIP_GFX1103_FAST (the library has the kperf paths: gfx1103 is its only device target) it also checks the kernels of qwen35moe.upq8 and qwen35moe.actq8 (q35moe-exptail.cuh), which only such a library has: q35moe_exptail_upq8<GGML_TYPE_Q4_K> and <GGML_TYPE_Q5_K>, 232 and 251 vector registers with ROCm 10.1.0, and q35moe_exptail_act<GGML_TYPE_Q4_K or GGML_TYPE_Q5_K, false or true>, 191 to 255.
 //   test-hip-kernel-scratch LIBGGML_HIP [PATTERN...]
 #include <cstdarg>
 #include <cstdint>
