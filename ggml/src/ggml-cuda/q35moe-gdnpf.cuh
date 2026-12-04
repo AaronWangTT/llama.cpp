@@ -144,6 +144,132 @@ static __global__ void q35moe_gdnpf(
     }
 }
 
+// qwen35moe.gdnpf_sync: the blocks of the order map with 8 warps (32 state columns of a value head) instead of 4, and a barrier every 128 tokens.
+// The warps of a block stay within 128 tokens of each other, so the q and k rows that several blocks read come from memory fewer times.
+// A warp runs the operations of q35moe_gdnpf on the same words in the same order, so the results have the same bits.
+// The fused multiply-adds that the compiler makes in q35moe_gdnpf are written out here, so they do not depend on its choice in this loop. q35moe_gdnpf and the stock kernel still depend on it: the fixture q35moe-hip-gdnpf compares the three and must pass after a change of the compiler.
+// The loop takes 2 tokens per turn: the new state of the first token is the old state of the second, the state needs no register moves.
+constexpr int q35moe_gdnpf_sync_warps      = 8;
+constexpr int q35moe_gdnpf_sync_tokens     = 128;
+constexpr int q35moe_gdnpf_sync_min_tokens = 512; // tokens of all sequences; below, q35moe_gdnpf<true> is as fast or faster
+
+__launch_bounds__(ggml_cuda_get_physical_warp_size() * q35moe_gdnpf_sync_warps, 2)
+static __global__ void q35moe_gdnpf_sync(
+        const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const float * curr_state, float * dst, float * state,
+        int64_t H, int64_t n_tokens,
+        int64_t sq1, int64_t sq2, int64_t sq3,
+        int64_t sv1, int64_t sv2, int64_t sv3,
+        int64_t sb1, int64_t sb2, int64_t sb3,
+        const uint3 neqk1_magic, const uint3 rq3_magic,
+        float scale) {
+    constexpr int S_v           = q35moe_gdnpf_S_v;
+    constexpr int cols_per_warp = q35moe_gdnpf_cols_per_warp;
+    constexpr int warp_size     = ggml_cuda_get_physical_warp_size();
+    static_assert(warp_size == 32, "the lane exchange is written for warps of 32 lanes");
+    constexpr int lanes_per_col = warp_size / cols_per_warp;
+    constexpr int rows_per_lane = S_v / lanes_per_col;
+    constexpr int n_sync        = q35moe_gdnpf_sync_tokens;
+    constexpr uint32_t n_slices = S_v / (cols_per_warp * q35moe_gdnpf_sync_warps);
+    static_assert(lanes_per_col == 8, "q35moe_gdnpf_reduce8 takes 8 lanes");
+
+    // the head map of q35moe_gdnpf<true>
+    const uint32_t sequence = blockIdx.y;
+    const uint32_t grp      = blockIdx.z / n_slices;
+    const uint32_t half     = gridDim.x / 2;
+    const uint32_t slice    = blockIdx.z % n_slices;
+    const uint32_t h_idx    = grp * half + blockIdx.x % half + (blockIdx.x / half) * neqk1_magic.z;
+
+    const int lane        = threadIdx.x;
+    const int col_in_warp = lane / lanes_per_col;
+    const int lane_in_col = lane - col_in_warp * lanes_per_col;
+    const int col = (slice * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const float * q_h  = q + iq3 * sq3 + iq1 * sq1;
+    const float * k_h  = k + iq3 * sq3 + iq1 * sq1;
+    const float * v_h  = v + sequence * sv3 + h_idx * sv1;
+    const int64_t gb_h = sequence * sb3 + h_idx * sb1;
+
+    state      += (sequence * H + h_idx) * S_v * S_v + col * S_v;
+    curr_state += (sequence * H + h_idx) * S_v * S_v + col * S_v;
+    float * attn_data = dst + (sequence * n_tokens * H + h_idx) * S_v;
+
+    float s_shard[rows_per_lane];
+
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; r++) {
+        const int i = r * lanes_per_col + lane_in_col;
+        s_shard[r]  = curr_state[i];
+    }
+
+    const auto token = [&](const int t) {
+        const float * q_t = q_h + t * sq2;
+        const float * k_t = k_h + t * sq2;
+        const float * v_t = v_h + t * sv2;
+
+        const int64_t gb_offset = gb_h + t * sb2;
+
+        const float beta_val = beta[gb_offset];
+
+        float k_reg[rows_per_lane];
+        float q_reg[rows_per_lane];
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * lanes_per_col + lane_in_col;
+            k_reg[r] = k_t[i];
+            q_reg[r] = q_t[i];
+        }
+
+        const float g_val = expf(g[gb_offset]);
+
+        float kv_shard = 0.0f;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            kv_shard = fmaf(s_shard[r], k_reg[r], kv_shard);
+        }
+        const float kv_col = q35moe_gdnpf_reduce8(kv_shard);
+
+        const float delta_col = fmaf(-g_val, kv_col, v_t[col]) * beta_val;
+
+        float attn_partial = 0.0f;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            s_shard[r]   = fmaf(g_val, s_shard[r], k_reg[r] * delta_col);
+            attn_partial = fmaf(s_shard[r], q_reg[r], attn_partial);
+        }
+
+        const float attn_col = q35moe_gdnpf_reduce8(attn_partial);
+
+        if (lane_in_col == 0) {
+            attn_data[t * S_v * H + col] = attn_col * scale;
+        }
+    };
+
+    for (int t0 = 0; t0 < n_tokens; t0 += n_sync) {
+        const int t1 = min(t0 + n_sync, (int) n_tokens);
+        int       t  = t0;
+        for (; t + 1 < t1; t += 2) {
+            token(t);
+            token(t + 1);
+        }
+        if (t < t1) {
+            token(t);
+        }
+        // every warp of the block runs the same token count: all of them get here
+        __builtin_amdgcn_s_barrier();
+    }
+
+    // one slot: the state after the last token
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; r++) {
+        const int i = r * lanes_per_col + lane_in_col;
+        state[i] = s_shard[r];
+    }
+}
+
 // the model of the mark (ggml_gdnpf_model_*) if the node takes the kernel, else 0
 static int32_t q35moe_gdnpf_supported(const int device, const ggml_tensor * gdn) {
     const auto & info = ggml_cuda_info().devices[device];
@@ -182,12 +308,24 @@ static void q35moe_gdnpf_launch(
     const ggml_kperf order = qwen35 ? GGML_KPERF_QWEN35_GDNPF_ORDER : GGML_KPERF_QWEN35MOE_GDNPF_ORDER;
     const bool qk_groups = ggml_kperf_on(order) && num_warps == 4 && H == 2 * neqk1 && neqk1 % 4 == 0;
 
+    // gdnpf_sync: the head groups of gdnpf_order in blocks of 8 warps with a barrier every 128 tokens
+    const bool sync = qk_groups && !qwen35 && n_tokens * n_seqs >= q35moe_gdnpf_sync_min_tokens && ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_SYNC);
+
+    if (qk_groups && ggml_kperf_trace(order)) {
+        GGML_LOG_INFO("%s_GDNPF_ORDER_HIT heads=%lld tokens=%lld sequences=%lld\n", qwen35 ? "QWEN35" : "Q35MOE",
+            (long long) H, (long long) n_tokens, (long long) n_seqs);
+    }
+
     // one slot: the state after the last token
-    if (qk_groups) {
-        if (ggml_kperf_trace(order)) {
-            GGML_LOG_INFO("%s_GDNPF_ORDER_HIT heads=%lld tokens=%lld sequences=%lld\n", qwen35 ? "QWEN35" : "Q35MOE",
-                (long long) H, (long long) n_tokens, (long long) n_seqs);
+    if (sync) {
+        if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_SYNC)) {
+            GGML_LOG_INFO("Q35MOE_GDNPF_SYNC_HIT heads=%lld tokens=%lld sequences=%lld\n", (long long) H, (long long) n_tokens, (long long) n_seqs);
         }
+        const dim3 grid_sync(8, n_seqs, (S_v / (cols_per_warp * q35moe_gdnpf_sync_warps)) * (H / 8));
+        const dim3 block_sync(32, q35moe_gdnpf_sync_warps, 1);
+        q35moe_gdnpf_sync<<<grid_sync, block_sync, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
+            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale);
+    } else if (qk_groups) {
         const dim3 grid_groups(8, n_seqs, grid_dims.z * (H / 8));
         q35moe_gdnpf<true><<<grid_groups, block_dims, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
             sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale, 0, 1);

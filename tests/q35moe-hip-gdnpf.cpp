@@ -1,0 +1,210 @@
+// Fixture for qwen35moe.gdnpf_sync (ggml/src/ggml-cuda/q35moe-gdnpf.cuh): the delta net node of a prompt batch with the mark of the qwen35moe or qwen35 graph against the node without the mark (the stock kernel of one slot). The attention output and the state must have the same bits. The node with the mark of the qwen35 graph must not take the kernel of the entry.
+// Cases: token counts around the barrier period (128) and its multiples, odd counts, batches below the 512 tokens that the kernel needs, 1 to 8 sequences, q and k as tensors and as views of the conv output, the state as the tail of the node and through the copy into a state cache, gates at and below the range limit of expf, and head counts that the order map does not take (these must run the kernel of before).
+// The fixture sets GGML_KPERF_TRACE and counts the Q35MOE_GDNPF_SYNC_HIT lines: one per marked node that the kernel takes while its entry is on, none else. "hash" covers all results; it must be the same with the entry on and off.
+// q35moe_gdnpf_sync writes its fused multiply-adds out, q35moe_gdnpf and the stock kernel leave them to the compiler: this fixture is the check that the three agree. Run it with the entry on and off for every release build and after a change of the compiler.
+//   q35moe-hip-gdnpf ABS_LIBDIR
+//   GGML_KPERF_OFF=qwen35moe.gdnpf_sync q35moe-hip-gdnpf ABS_LIBDIR
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-kperf.h"
+#include "ggml-qwen35-decode.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+constexpr int S       = ggml_qwen35_head_dim;
+constexpr int N_CELLS = 3;
+
+static void check(bool ok, const char * what) {
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::printf("FAIL: %s\n", what); std::exit(1); }
+}
+
+static int sync_hits = 0;
+
+static void log_callback(enum ggml_log_level, const char * text, void *) {
+    if (std::strstr(text, "Q35MOE_GDNPF_SYNC_HIT")) {
+        sync_hits++;
+    } else if (!std::strstr(text, "_GDNPF_ORDER_HIT") && !std::strstr(text, "QWEN35_GDNPF_HIT")) {
+        std::fputs(text, stderr);
+    }
+}
+
+static uint64_t fnv(uint64_t h, const std::vector<float> & v) {
+    const unsigned char * p = (const unsigned char *) v.data();
+    for (size_t i = 0; i < v.size()*sizeof(float); ++i) { h = (h ^ p[i]) * 1099511628211ull; }
+    return h;
+}
+
+struct tcase {
+    int  h_k, h;      // q/k heads and value heads
+    int  n_t, n_seqs; // tokens per sequence, sequences
+    int  cell;        // state cache row of the first sequence, -1: no cache, the state is read from the tail of the node
+    bool qk_view;     // q and k are views of the conv output (row stride C)
+};
+
+struct inputs {
+    std::vector<float> qk, conv, gb, s0, s_all;
+};
+
+// The delta net of a prompt batch as build_recurrent_attn() builds it for one slot. model: 0 the stock node, else the node
+// gets the mark of that graph. Returns the attention output followed by the state (the whole cache, or the tail of the node)
+static std::vector<float> run_gdn(ggml_backend_t be, const tcase & tc, const int32_t model, const inputs & in) {
+    const size_t  fs  = sizeof(float);
+    const int     KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL;
+    const int64_t D_S = (int64_t) S*S*tc.h;
+    ggml_context * c  = ggml_init({64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+    ggml_cgraph *  gf = ggml_new_graph(c);
+    ggml_tensor * cv = ggml_new_tensor_3d(c, GGML_TYPE_F32, C, tc.n_t, tc.n_seqs); ggml_set_input(cv);
+    ggml_tensor * q  = tc.qk_view ? ggml_view_4d(c, cv, S, tc.h_k, tc.n_t, tc.n_seqs, S*fs, C*fs, C*fs*tc.n_t, 0) :
+        ggml_new_tensor_4d(c, GGML_TYPE_F32, S, tc.h_k, tc.n_t, tc.n_seqs);
+    ggml_tensor * k  = tc.qk_view ? ggml_view_4d(c, cv, S, tc.h_k, tc.n_t, tc.n_seqs, S*fs, C*fs, C*fs*tc.n_t, KEY*fs) :
+        ggml_new_tensor_4d(c, GGML_TYPE_F32, S, tc.h_k, tc.n_t, tc.n_seqs);
+    if (!tc.qk_view) {
+        ggml_set_input(q);
+        ggml_set_input(k);
+    }
+    ggml_tensor * g   = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, tc.h, tc.n_t, tc.n_seqs); ggml_set_input(g);
+    ggml_tensor * b   = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, tc.h, tc.n_t, tc.n_seqs); ggml_set_input(b);
+    ggml_tensor * s   = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, S, tc.h, tc.n_seqs);      ggml_set_input(s);
+    ggml_tensor * st  = ggml_new_tensor_2d(c, GGML_TYPE_F32, D_S, N_CELLS + 3);           ggml_set_input(st);
+    ggml_tensor * v   = ggml_view_4d(c, cv, S, tc.h, tc.n_t, tc.n_seqs, S*fs, C*fs, C*fs*tc.n_t, 2*KEY*fs);
+    ggml_tensor * gdn = ggml_gated_delta_net_ext(c, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
+    if (model == ggml_gdnpf_model_qwen35) {
+        ggml_qwen35_gdnpf_mark(gdn);
+    } else if (model == ggml_gdnpf_model_qwen35moe) {
+        ggml_q35moe_gdnpf_mark(gdn);
+    }
+    ggml_tensor * tail = ggml_view_3d(c, gdn, D_S, tc.n_seqs, 1, D_S*fs, D_S*fs*tc.n_seqs, (size_t) VAL*tc.n_t*tc.n_seqs*fs);
+    ggml_tensor * keep;
+    if (tc.cell >= 0) {
+        keep = ggml_cpy(c, tail, ggml_view_2d(c, st, D_S, tc.n_seqs, st->nb[1], tc.cell*st->nb[1]));
+    } else {
+        keep = ggml_cont(c, tail);
+        ggml_set_output(keep);
+    }
+    ggml_build_forward_expand(gf, keep);
+    ggml_tensor * out = ggml_cont(c, ggml_view_4d(c, gdn, S, tc.h, tc.n_t, tc.n_seqs, S*fs, VAL*fs, VAL*fs*tc.n_t, 0));
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
+
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+    check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
+    if (!tc.qk_view) {
+        ggml_backend_tensor_set(q, in.qk.data(),                     0, ggml_nbytes(q));
+        ggml_backend_tensor_set(k, in.qk.data() + ggml_nelements(q), 0, ggml_nbytes(k));
+    }
+    ggml_backend_tensor_set(cv, in.conv.data(),                    0, ggml_nbytes(cv));
+    ggml_backend_tensor_set(g,  in.gb.data(),                      0, ggml_nbytes(g));
+    ggml_backend_tensor_set(b,  in.gb.data() + ggml_nelements(g),  0, ggml_nbytes(b));
+    ggml_backend_tensor_set(s,  in.s0.data(),                      0, ggml_nbytes(s));
+    if (tc.cell >= 0) {
+        // without the copy the cache is not in the graph and has no buffer
+        ggml_backend_tensor_set(st, in.s_all.data(),               0, ggml_nbytes(st));
+    }
+    check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
+    ggml_tensor * state = tc.cell >= 0 ? st : keep;
+    std::vector<float> res((size_t) ggml_nelements(out) + ggml_nelements(state));
+    ggml_backend_tensor_get(out,   res.data(),                       0, ggml_nbytes(out));
+    ggml_backend_tensor_get(state, res.data() + ggml_nelements(out), 0, ggml_nbytes(state));
+    ggml_gallocr_free(ga);
+    ggml_free(c);
+    return res;
+}
+
+int main(int argc, char ** argv) {
+    check(argc == 2, "usage: q35moe-hip-gdnpf ABS_LIBDIR");
+    setenv("GGML_KPERF_TRACE", "qwen35moe.gdnpf_sync", 1);
+    const bool on_moe = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_SYNC);
+    const bool on_q35 = false;
+    ggml_backend_load_all_from_path(argv[1]);
+    ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
+    check(hip != nullptr, "backend ROCm0");
+    ggml_log_set(log_callback, nullptr);
+
+    // the kernel takes batches of 512 tokens or more (q35moe_gdnpf_sync_min_tokens), the barrier period is 128 (q35moe_gdnpf_sync_tokens)
+    constexpr int MIN_TOKENS = 512;
+    const tcase cases[] = {
+        { 16, 32,  512, 1,  0, true  }, { 16, 32,  513, 1,  1, false }, { 16, 32,  596, 1, -1, true  }, { 16, 32,  639, 1,  2, true  },
+        { 16, 32,  640, 1,  0, false }, { 16, 32,  641, 1, -1, true  }, { 16, 32,  767, 1,  1, true  }, { 16, 32, 1023, 1,  2, true  },
+        { 16, 32, 1024, 1,  0, true  }, { 16, 32, 1024, 1, -1, false }, { 16, 32, 1325, 1,  1, true  },
+        { 16, 32,  512, 2,  0, true  }, { 16, 32,  256, 2,  1, false }, { 16, 32,  257, 2, -1, true  }, { 16, 32,  341, 3,  0, true  },
+        { 16, 32,  171, 3,  1, false }, { 16, 32,  256, 4,  0, true  }, { 16, 32,  128, 4, -1, false }, { 16, 32,  129, 4,  0, true  },
+        // below 512 tokens: the kernel of before
+        { 16, 32,    2, 1,  0, false }, { 16, 32,   39, 1, -1, true  }, { 16, 32,  127, 1,  1, true  }, { 16, 32,  129, 1,  2, false },
+        { 16, 32,  511, 1,  0, true  }, { 16, 32,  255, 2,  1, true  }, { 16, 32,  127, 4,  0, false },
+        // 8 value heads take the kernel too (one group of the order map)
+        {  4,  8,  600, 1,  0, true  }, {  4,  8,  300, 2, -1, false },
+        // the order map needs 2 value heads per q/k head and q/k heads in fours: these run the kernel of before
+        {  2,  4,  600, 1,  1, true  }, {  8,  8,  600, 1,  2, true  }, {  6, 12,  515, 1, -1, false },
+        // more than 4 sequences, shorter than the barrier period: 512 tokens of all sequences take the kernel, 504 do not
+        { 16, 32,   64, 8, -1, true  }, { 16, 32,  103, 5,  0, false }, { 16, 32,   63, 8, -1, false },
+    };
+    std::mt19937 rng(8192);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    uint64_t hash    = 1469598103934665603ull;
+    long     n_bad   = 0;
+    int      n_cases = 0, n_sync = 0;
+    for (const tcase & tc : cases) {
+        const int    KEY  = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL;
+        const size_t rows = (size_t) tc.n_t*tc.n_seqs;
+        const size_t n_qk = KEY*rows;
+        inputs in;
+        in.qk.resize(2*n_qk); in.conv.resize(C*rows); in.gb.resize(2*tc.h*rows); in.s0.resize((size_t) S*S*tc.h*tc.n_seqs);
+        in.s_all.resize((size_t) S*S*tc.h*(N_CELLS + 3));
+        // q and k are unit vectors per head, the gate is negative, beta is a sigmoid
+        for (size_t i = 0; i < in.qk.size(); i += S) {
+            float n2 = 0.0f;
+            for (int j = 0; j < S; ++j) { in.qk[i + j] = nd(rng); n2 += in.qk[i + j]*in.qk[i + j]; }
+            for (int j = 0; j < S; ++j) { in.qk[i + j] /= std::sqrt(n2); }
+        }
+        for (auto & val : in.conv)  { val = nd(rng); }
+        for (size_t i = 0; i < in.gb.size(); ++i) { in.gb[i] = i < in.gb.size()/2 ? -4.0f*ud(rng)*ud(rng) : ud(rng); }
+        // gates at and below the lower range limit of expf (-103.28), zero and a small positive one
+        in.gb[1] = -103.0f; in.gb[tc.h + 2] = -104.0f; in.gb[tc.h + 3] = -1000.0f; in.gb[5] = 0.0f; in.gb[tc.h + 7] = 0.25f;
+        for (auto & val : in.s0)    { val = 0.1f*nd(rng); }
+        for (auto & val : in.s_all) { val = nd(rng); }
+        if (tc.qk_view) {
+            for (size_t r = 0; r < rows; ++r) {
+                std::memcpy(&in.conv[r*C],       &in.qk[r*KEY],        KEY*sizeof(float));
+                std::memcpy(&in.conv[r*C + KEY], &in.qk[n_qk + r*KEY], KEY*sizeof(float));
+            }
+        }
+        // the kernel takes the shapes of the order map (2 value heads per q/k head, q/k heads in fours) from 512 tokens on
+        const bool shape_ok = tc.h == 2*tc.h_k && tc.h_k % 4 == 0 && tc.n_t*tc.n_seqs >= MIN_TOKENS;
+        for (const int32_t model : { ggml_gdnpf_model_qwen35moe, ggml_gdnpf_model_qwen35 }) {
+            const bool on = model == ggml_gdnpf_model_qwen35 ? on_q35 : on_moe;
+            const int h0 = sync_hits;
+            const std::vector<float> ref = run_gdn(hip, tc, 0, in);
+            const int h1 = sync_hits;
+            const std::vector<float> got = run_gdn(hip, tc, model, in);
+            const int hits = sync_hits - h1, want = on && shape_ok ? 1 : 0;
+            check(ref.size() == got.size(), "result sizes");
+            long diff = 0, not_finite = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                diff       += std::memcmp(&ref[i], &got[i], sizeof(float)) != 0;
+                not_finite += !std::isfinite(got[i]);
+            }
+            const bool bad = diff != 0 || not_finite != 0 || h1 != h0 || hits != want;
+            n_bad   += bad;
+            n_sync  += hits;
+            n_cases++;
+            hash = fnv(hash, got);
+            std::printf("%s heads %d/%d tokens %d sequences %d %s %s: %ld/%zu differ, %ld not finite, sync launches %d (expected %d), stock node %d%s\n",
+                model == ggml_gdnpf_model_qwen35 ? "qwen35" : "qwen35moe", tc.h_k, tc.h, tc.n_t, tc.n_seqs, tc.qk_view ? "q/k views" : "q/k tensors",
+                tc.cell >= 0 ? "state cache" : "state tail", diff, ref.size(), not_finite, hits, want, h1 - h0, bad ? " BAD" : "");
+        }
+    }
+    ggml_log_set(nullptr, nullptr);
+    std::printf("hash %016llx\n", (unsigned long long) hash);
+    std::printf("%s %d cases, %ld bad, sync launches %d, qwen35moe.gdnpf_sync %s\n", n_bad == 0 ? "PASS" : "FAIL", n_cases, n_bad, n_sync,
+        on_moe ? "on" : "off");
+    ggml_backend_free(hip);
+    return n_bad == 0 ? 0 : 1;
+}
