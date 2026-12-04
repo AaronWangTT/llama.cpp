@@ -2,9 +2,12 @@
 // Every case builds the nodes gate, up, SwiGLU (marked as the graph code of qwen35moe marks it) and down, and a reference graph.
 // In the reference the SwiGLU output has a second reader and down reads another ids tensor with the same values, so it runs the stock SwiGLU kernel and quantize_mmq_q8_1.
 // The down outputs must have the same bits.
-// Cases in which the up product must write its F32 output (then only qwen35moe.gluq8 applies): the up output is read back (and compared), the down product reads another ids tensor.
+// Cases in which the up product must write its F32 output (then only qwen35moe.gluq8 applies): the up output is read back (and compared), a second node reads it, it is also the gate, the down product reads another ids tensor.
+// "a second node reads the up output" is refused by the use count of the up node alone. "the up output is also the gate" is refused by the use count too (the SwiGLU counts as two uses), before the test that the gate is another node: the case pins the result, not that test.
 // Weight types: up and gate Q4_K, Q5_K, Q6_K; down Q5_K (Q8_1 blocks with sums) and Q6_K (blocks without sums).
+// The entry has no kernel for a Q6_K up product: its cases expect no Q35MOE_UPQ8_HIT line and the same bits.
 // Token 3 of every case is all zero: its SwiGLU values are zero, the scale of their Q8_1 groups is not finite in the stock kernel.
+// Before a graph runs, the memory of all its nodes is filled with NaN, so a node that reads an output that was not written gives other bits.
 // The fixture sets GGML_KPERF_TRACE and counts the Q35MOE_UPQ8_HIT and Q35MOE_GLUQ8_HIT lines: the expected number with the entries on, none in the reference graphs.
 // "hash" covers all results; it must be the same with the entries on and off, and with qwen35moe.qshare, idshare or mmids off (the products then make their own column lists).
 //   [GGML_KPERF_OFF=qwen35moe.upq8] q35moe-hip-upq8 ABS_LIBDIR [BACKEND [N_TOKENS...]]
@@ -132,6 +135,13 @@ static std::vector<float> run(const model & m, graph & g) {
     ggml_backend_t backends[2] = { m.be, m.cpu };
     ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, m.be == m.cpu ? 1 : 2, 512, false, true);
     check(sched && ggml_backend_sched_alloc_graph(sched, g.gf), "alloc");
+    // no node may read values that an earlier graph left in the compute buffer, or an output that the fused step does not write
+    for (int i = 0; i < ggml_graph_n_nodes(g.gf); ++i) {
+        ggml_tensor * t = ggml_graph_node(g.gf, i);
+        if (t->view_src == nullptr && t->data != nullptr && t->buffer != nullptr) {
+            ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t));
+        }
+    }
     for (auto & [t, data] : g.in_f32) {
         ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
     }
@@ -209,6 +219,32 @@ static const test_case cases[] = {
             reference_tail(g, w, d, glu);
         }
         g.out(up);
+    } },
+    { "a second node reads the up output", 0, 1, [](graph & g, const weights & w, const data & d, bool fused) {
+        ggml_tensor * x   = g.x3(d.x, d.n);
+        ggml_tensor * ids = g.in_ids(d.sel);
+        ggml_tensor * up   = ggml_mul_mat_id(g.c, w.up, x, ids);
+        ggml_tensor * gate = ggml_mul_mat_id(g.c, w.gate, x, ids);
+        ggml_tensor * glu  = ggml_swiglu_split(g.c, gate, up);
+        ggml_q35moe_fuse_mark(glu);
+        if (fused) {
+            g.out(ggml_mul_mat_id(g.c, w.down, glu, ids));
+        } else {
+            reference_tail(g, w, d, glu);
+        }
+        // the up output is not a graph output, the node that reads it is one
+        g.out(ggml_scale(g.c, up, 2.0f));
+    } },
+    { "the up output is also the gate", 0, 1, [](graph & g, const weights & w, const data & d, bool fused) {
+        ggml_tensor * ids = g.in_ids(d.sel);
+        ggml_tensor * up  = ggml_mul_mat_id(g.c, w.up, g.x3(d.x, d.n), ids);
+        ggml_tensor * glu = ggml_swiglu_split(g.c, up, up);
+        ggml_q35moe_fuse_mark(glu);
+        if (fused) {
+            g.out(ggml_mul_mat_id(g.c, w.down, glu, ids));
+        } else {
+            reference_tail(g, w, d, glu);
+        }
     } },
     { "down reads another ids tensor", 0, 1, [](graph & g, const weights & w, const data & d, bool fused) {
         ggml_tensor * x   = g.x3(d.x, d.n);
@@ -339,9 +375,11 @@ int main(int argc, char ** argv) {
                     hash = (hash ^ ((const unsigned char *) got.data())[i])*0x100000001b3ull;
                 }
                 // a ubatch of up to 8 tokens takes the vector kernels
-                const bool mmq   = n > 8;
-                const int  e_glu = on_glu && mmq ? tc.glu : 0;
-                const int  e_up  = on_up && on_glu && mmq ? tc.up : 0;
+                const bool mmq     = n > 8;
+                const int  e_glu   = on_glu && mmq ? tc.glu : 0;
+                // no kernel for a Q6_K up product
+                const bool up_type = w.type_up == GGML_TYPE_Q4_K || w.type_up == GGML_TYPE_Q5_K;
+                const int  e_up    = on_up && on_glu && mmq && up_type ? tc.up : 0;
                 // the reference of "SwiGLU not marked" has no mark either; the other references have a second reader of the SwiGLU output
                 const bool count_ok = up == e_up && glu == e_glu && up_ref == 0 && glu_ref == 0;
                 std::printf("%s up %s down, %4lld tokens, %s: %ld/%zu differ, upq8 %d (expected %d), gluq8 %d (expected %d), in the reference %d and %d%s",

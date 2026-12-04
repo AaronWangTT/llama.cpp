@@ -209,7 +209,7 @@ template <> struct q35moe_xraw<GGML_TYPE_Q5_K> {
 // gate: the gate values of these rows, yq: the Q8_1 blocks of the columns of the tile, iqs0: the first of the 64 rows in the block.
 constexpr int q35moe_upq8_stride = 66; // words per column in xs; a warp stores 2 rows of 16 columns per step: 32 banks
 
-// lane i of a row of 16 lanes gets the value of lane i ^ mask (row_xmask); all lanes of the warp must be active
+// lane i of a row of 16 lanes gets the value of lane i ^ mask (row_xmask); all lanes of the row must be active
 template <int mask>
 static __device__ __forceinline__ int q35moe_upq8_xor(const int x) {
     static_assert(mask > 0 && mask < 16, "row_xmask stays in a row of 16 lanes");
@@ -236,20 +236,22 @@ static __device__ __forceinline__ void q35moe_upq8_write_back(const float * __re
             const int j = j0 + tile_C::get_j(l);
             const int i = threadIdx.y*tile_C::I + tile_C::get_i(l);
             if (j < useful) {
+                // the index with which ggml_cuda_mmq_write_back_mma stored the gate values: an int product in both places, it holds while the gate tensor has fewer than 2^31 values
                 xs[j*S + i] = ggml_cuda_op_silu_single(gate[ids[j]*sd + i]) * sum[(j0/tile_C::J)*tile_C::ne + l];
             }
         }
     }
     q35moe_lds_barrier();
 
-    // step n: this lane takes rows 4*(u % 16) to 4*(u % 16) + 3 of column u / 16, u = n*128 + thread; a warp takes 2 columns
+    // step n: this lane takes rows 4*(u % 16) to 4*(u % 16) + 3 of column u / 16, u = n*128 + thread; a row of 16 lanes takes one column
     const int tid = threadIdx.y*32 + threadIdx.x;
 #pragma unroll
     for (int n = 0; n < W/8; ++n) {
         const int u   = n*128 + tid;
         const int j   = u / 16;
         const int iqs = iqs0 + (u % 16)*4;
-        if ((u / 32)*2 >= useful) {
+        // xs has no values of a column past the last one
+        if (j >= useful) {
             continue;
         }
         const float * x4 = xs + j*S + (u % 16)*4;
@@ -281,14 +283,12 @@ static __device__ __forceinline__ void q35moe_upq8_write_back(const float * __re
         sum_q += q35moe_upq8_xor<2>(sum_q);
         sum_q += q35moe_upq8_xor<1>(sum_q);
 
-        if (j < useful) {
-            ((char4 *) yq[j].qs)[iqs/4] = q;
-            if (iqs % 32 == 0) {
-                if (d4) {
-                    yq[j].d4[iqs/32] = d;
-                } else {
-                    yq[j].ds4[iqs/32] = make_half2(d, d * float(sum_q));
-                }
+        ((char4 *) yq[j].qs)[iqs/4] = q;
+        if (iqs % 32 == 0) {
+            if (d4) {
+                yq[j].d4[iqs/32] = d;
+            } else {
+                yq[j].ds4[iqs/32] = make_half2(d, d * float(sum_q));
             }
         }
     }
@@ -425,6 +425,12 @@ static __global__ void q35moe_exptail(const char * __restrict__ x, const int * _
     }
 }
 
+// qwen35moe.upq8: the weight types of the up product that have a kernel.
+// A Q6_K kernel would take all 256 vector registers of a thread, and its up product would gain nothing.
+static constexpr bool q35moe_upq8_type(const ggml_type type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K;
+}
+
 // qwen35moe.upq8: q35moe_exptail for the up product when only the down product reads SwiGLU(gate, up).
 // gate: the gate product of the same ids, in the layout of dst.
 // vy: the Q8_1 copy of the SwiGLU values in the column order of this product (block k_block*sy + column), d4: its layout has no sums.
@@ -434,6 +440,7 @@ static __global__ void q35moe_exptail_upq8(const char * __restrict__ x, const in
         const int * __restrict__ ids, const ggml_cuda_mm_id_tile_spec * __restrict__ specs, const float * __restrict__ gate, void * __restrict__ vy,
         int sx, int sex, int sy, int sd, int nrow, int nbk, bool d4) {
     constexpr int R = q35moe_exptail_rows;
+    static_assert(q35moe_upq8_type(type), "no kernel for this weight type");
     static_assert(64*R == QK8_1_MMQ, "a block must make whole Q8_1 blocks");
     const ggml_cuda_mm_id_tile_spec spec = specs[blockIdx.y];
     const int useful = spec.col_high - spec.col_low;
@@ -445,7 +452,7 @@ static __global__ void q35moe_exptail_upq8(const char * __restrict__ x, const in
     const int imax = nrow - row - 1;
     y    += spec.col_low*(sizeof(block_q8_1_mmq)/sizeof(int));
     gate += row;
-    block_q8_1_mmq * yq = (block_q8_1_mmq *) vy + int(blockIdx.x)*sy + spec.col_low;
+    block_q8_1_mmq * yq = (block_q8_1_mmq *) vy + int64_t(blockIdx.x)*sy + spec.col_low;
 
     extern __shared__ int data_mul_mat_q[];
     const int j = threadIdx.y*32 + threadIdx.x;
@@ -524,11 +531,11 @@ static void q35moe_exptail_launch(const mmq_args & args, const int cc, const ggm
     }
     const int nbk = args.ncols_x/ggml_blck_size(args.type_x);
     if (vy != nullptr) {
+        // one case per type of q35moe_upq8_type (the kernel has a static_assert on it); q35moe_upq8_site refused every other type
         decltype(&q35moe_exptail_upq8<GGML_TYPE_Q4_K>) kernel = nullptr;
         switch (args.type_x) {
             case GGML_TYPE_Q4_K: kernel = q35moe_exptail_upq8<GGML_TYPE_Q4_K>; break;
             case GGML_TYPE_Q5_K: kernel = q35moe_exptail_upq8<GGML_TYPE_Q5_K>; break;
-            case GGML_TYPE_Q6_K: kernel = q35moe_exptail_upq8<GGML_TYPE_Q6_K>; break;
             default: GGML_ABORT("fatal error");
         }
         kernel<<<grid, block, bytes, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, gate, vy,
@@ -841,7 +848,7 @@ static bool q35moe_upq8_site(const ggml_cgraph * cgraph, const int i, const int 
     const ggml_tensor * up   = cgraph->nodes[i];
     const ggml_tensor * glu  = cgraph->nodes[i + 1];
     const ggml_tensor * down = cgraph->nodes[i + 2];
-    // gate is not up: its values are in memory when the up product runs
+    // gate is not up: its values are in memory when the up product runs (a SwiGLU of up with itself also counts as two uses of up)
     if (up->op != GGML_OP_MUL_MAT_ID || glu->src[1] != up || glu->src[0] == up || (up->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
             (up->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || up->view_src != nullptr || !ggml_node_has_n_uses(cgraph, i, 1)) {
         return false;
@@ -851,7 +858,7 @@ static bool q35moe_upq8_site(const ggml_cgraph * cgraph, const int i, const int 
     const ggml_tensor * src0 = up->src[0];
     const ggml_tensor * src1 = up->src[1];
     const ggml_tensor * ids  = up->src[2];
-    if (ids != down->src[2] || src1->type != GGML_TYPE_F32 || !ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], src0->ne[2])) {
+    if (ids != down->src[2] || src1->type != GGML_TYPE_F32 || !q35moe_upq8_type(src0->type) || !ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], src0->ne[2])) {
         return false;
     }
     const bool      fallback  = ggml_cuda_mmq_needs_fallback(src0->ne[1]);
