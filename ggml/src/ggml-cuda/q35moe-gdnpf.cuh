@@ -144,7 +144,7 @@ static __global__ void q35moe_gdnpf(
     }
 }
 
-// qwen35moe.gdnpf_sync: the blocks of the order map with 8 warps (32 state columns of a value head) instead of 4, and a barrier every 128 tokens.
+// qwen35moe.gdnpf_sync, qwen35.gdnpf_sync: the blocks of the order map with 8 warps (32 state columns of a value head) instead of 4, and a barrier every 128 tokens.
 // The warps of a block stay within 128 tokens of each other, so the q and k rows that several blocks read come from memory fewer times.
 // A warp runs the operations of q35moe_gdnpf on the same words in the same order, so the results have the same bits.
 // The fused multiply-adds that the compiler makes in q35moe_gdnpf are written out here, so they do not depend on its choice in this loop. q35moe_gdnpf and the stock kernel still depend on it: the fixture q35moe-hip-gdnpf compares the three and must pass after a change of the compiler.
@@ -309,7 +309,8 @@ static void q35moe_gdnpf_launch(
     const bool qk_groups = ggml_kperf_on(order) && num_warps == 4 && H == 2 * neqk1 && neqk1 % 4 == 0;
 
     // gdnpf_sync: the head groups of gdnpf_order in blocks of 8 warps with a barrier every 128 tokens
-    const bool sync = qk_groups && !qwen35 && n_tokens * n_seqs >= q35moe_gdnpf_sync_min_tokens && ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_SYNC);
+    const ggml_kperf sync_entry = qwen35 ? GGML_KPERF_QWEN35_GDNPF_SYNC : GGML_KPERF_QWEN35MOE_GDNPF_SYNC;
+    const bool sync = qk_groups && n_tokens * n_seqs >= q35moe_gdnpf_sync_min_tokens && ggml_kperf_on(sync_entry);
 
     if (qk_groups && ggml_kperf_trace(order)) {
         GGML_LOG_INFO("%s_GDNPF_ORDER_HIT heads=%lld tokens=%lld sequences=%lld\n", qwen35 ? "QWEN35" : "Q35MOE",
@@ -318,8 +319,9 @@ static void q35moe_gdnpf_launch(
 
     // one slot: the state after the last token
     if (sync) {
-        if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_SYNC)) {
-            GGML_LOG_INFO("Q35MOE_GDNPF_SYNC_HIT heads=%lld tokens=%lld sequences=%lld\n", (long long) H, (long long) n_tokens, (long long) n_seqs);
+        if (ggml_kperf_trace(sync_entry)) {
+            GGML_LOG_INFO("%s_GDNPF_SYNC_HIT heads=%lld tokens=%lld sequences=%lld\n", qwen35 ? "QWEN35" : "Q35MOE",
+                (long long) H, (long long) n_tokens, (long long) n_seqs);
         }
         const dim3 grid_sync(8, n_seqs, (S_v / (cols_per_warp * q35moe_gdnpf_sync_warps)) * (H / 8));
         const dim3 block_sync(32, q35moe_gdnpf_sync_warps, 1);

@@ -38,6 +38,7 @@ extern "C" {
     X(QWEN35_CONVPF_SMALL,   "qwen35.convpf_small",   true,  "qwen35.convpf",       "",                             "the same conv op for 3 to 31 tokens of one sequence (from 32 tokens qwen35.convpf), no concat tensor") \
     X(QWEN35_GDNPF,          "qwen35.gdnpf",          true,  "",                    "",                             "delta net prompt kernel (the kernel of qwen35moe.gdnpf)") \
     X(QWEN35_GDNPF_ORDER,    "qwen35.gdnpf_order",    true,  "qwen35.gdnpf",        "",                             "inside gdnpf: the blocks of 4 q/k heads and their 8 value heads run together, the q and k rows stay in L2") \
+    X(QWEN35_GDNPF_SYNC,     "qwen35.gdnpf_sync",     true,  "qwen35.gdnpf_order",  "",                             "inside gdnpf_order, batches of 512 or more tokens: the kernel of qwen35moe.gdnpf_sync (blocks of 8 warps with a barrier every 128 tokens, 2 tokens per loop turn)") \
     X(QWEN35_CONVL2,         "qwen35.convl2",         true,  "qwen35.convpf",       "",                             "the convpf op also runs the L2 norms of q and k, the graph has no norm nodes for them (not with an eval callback)") \
     X(QWEN35_FAGQA,          "qwen35.fagqa",          true,  "",                    "",                             "one-token attention, D256, 4 query heads per KV head") \
     X(QWEN35_FAGQA4,         "qwen35.fagqa4",         true,  "",                    "",                             "attention of 2 to 8 tokens, D256, 4 query heads per KV head, F16 K/V (the kernel of qwen35moe.fagqa4)") \
