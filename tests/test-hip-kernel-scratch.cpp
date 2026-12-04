@@ -33,6 +33,11 @@ static const char * const DEFAULT_PATTERNS[] = {
     // qwen35moe.upq8: the template argument is the enumerator value of the weight type, 12 = GGML_TYPE_Q4_K, 13 = GGML_TYPE_Q5_K
     "q35moe_exptail_upq8IL9ggml_type12E",
     "q35moe_exptail_upq8IL9ggml_type13E",
+    // qwen35moe.actq8: the same types, then Lb0E = the stock write-back, Lb1E = the write-back of qwen35moe.upq8; q35moe_exptail_act<GGML_TYPE_Q5_K, true> has 255 of the 256 vector registers with ROCm 10.1.0
+    "q35moe_exptail_actIL9ggml_type12ELb0E",
+    "q35moe_exptail_actIL9ggml_type12ELb1E",
+    "q35moe_exptail_actIL9ggml_type13ELb0E",
+    "q35moe_exptail_actIL9ggml_type13ELb1E",
 #endif
 };
 
