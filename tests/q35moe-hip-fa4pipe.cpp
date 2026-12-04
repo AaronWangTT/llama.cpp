@@ -5,6 +5,8 @@
 // or the row list not aligned to 16 bytes). Then it runs itself again three times and compares the results bit for bit:
 // with GGML_KPERF_OFF=qwen35moe.fa4pipe (the kernel of qwen35moe.fagqa4_burst), with GGML_KPERF_OFF=qwen35moe.fagqa4 (the stock op), and with
 // GGML_KPERF_OFF=qwen35moe.fa4valu, where the path must be taken by the same ops (the entry does not need qwen35moe.fa4valu).
+// It also counts the Q35MOE_FA4VALU_HIT lines of each op: none for an op of the path (the kernel is not one of qwen35moe.fa4valu), one for an op that
+// qwen35moe.fagqa4 takes with another kernel, and one for each op of qwen35moe.fagqa4 in the run with qwen35moe.fa4pipe off.
 // Cases: list lengths 16128, 16384, 16640, 33024 and 104960; 1, 2 and 4 KV heads with 1 to 6 sequences (blocks of Stream-K that are in one KV head, that have
 // a whole KV head, that have parts of two KV heads, a block with a whole head and a part of the next one, and 24 blocks instead of 12); padding after the cells, padding between the
 // cells, a list that is almost all padding; cells in a shuffled order and in order; Q scaled by 2 and by 16; infinity and NaN in K, in V and in the mask.
@@ -36,11 +38,16 @@ static void check(bool ok, const char * what) {
 }
 
 static int g_hits   = 0; // Q35MOE_FA4PIPE_HIT lines
+static int g_valu   = 0; // Q35MOE_FA4VALU_HIT lines
 static int g_unused = 0; // "qwen35moe.fagqa4 is not used" lines
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
     if (std::strstr(text, "Q35MOE_FA4PIPE_HIT")) {
         g_hits++;
+        return;
+    }
+    if (std::strstr(text, "Q35MOE_FA4VALU_HIT")) {
+        g_valu++;
         return;
     }
     g_unused += std::strstr(text, "qwen35moe.fagqa4 is not used") != nullptr;
@@ -74,8 +81,12 @@ struct fa_case {
     int       flags;
     int64_t   hs = HS; // head size
 
+    // an op that qwen35moe.fagqa4 takes
+    bool fagqa4() const {
+        return hs == HS && n_tok >= 2 && n_tok <= 4 && !(flags & FA_SHIFT_ANY);
+    }
     bool pipe() const {
-        return hs == HS && type == GGML_TYPE_Q8_0 && (n_tok == 3 || n_tok == 4) && n_kv >= ROWS_MIN && !(flags & FA_SHIFT_ANY);
+        return fagqa4() && type == GGML_TYPE_Q8_0 && n_tok >= 3 && n_kv >= ROWS_MIN;
     }
     // values that are not finite are a part of the case
     bool special() const {
@@ -289,8 +300,11 @@ int main(int argc, char ** argv) {
     const bool ref    = argc == 5;
     const bool stock  = ref && std::strcmp(argv[3], "stock") == 0;
     const bool novalu = ref && std::strcmp(argv[3], "novalu") == 0; // the path with qwen35moe.fa4valu off: not a reference, the entry stays on
+    const bool before = ref && std::strcmp(argv[3], "before") == 0;
     if (!ref || novalu) {
-        setenv("GGML_KPERF_TRACE", "qwen35moe.fa4pipe", 1);
+        setenv("GGML_KPERF_TRACE", "qwen35moe.fa4pipe,qwen35moe.fa4valu", 1);
+    } else if (before) {
+        setenv("GGML_KPERF_TRACE", "qwen35moe.fa4valu", 1);
     }
     const bool on = ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4PIPE);
     check(ref && !novalu ? !on : on, ref && !novalu ? "a reference run must have qwen35moe.fa4pipe off" : "qwen35moe.fa4pipe is off (GGML_KPERF_OFF)");
@@ -307,17 +321,20 @@ int main(int argc, char ** argv) {
     const std::vector<fa_case> cases = make_cases();
 
     if (ref) {
-        // the kernel of before, the stock op or the path without qwen35moe.fa4valu: all results to the file, then the hits of each case and the number of fagqa4 warnings
+        // the kernel of before, the stock op or the path without qwen35moe.fa4valu: all results to the file, then the hits and the fa4valu lines of each case
+        // and the number of fagqa4 warnings
         FILE * f = std::fopen(argv[4], "wb");
         check(f != nullptr, "reference file");
-        std::vector<int> counts(cases.size() + 1);
+        std::vector<int> counts(2*cases.size() + 1);
         for (size_t i = 0; i < cases.size(); ++i) {
             const int hits0 = g_hits;
+            const int valu0 = g_valu;
             const std::vector<float> res = run_case(hip, cases[i], uint32_t(4000 + i));
-            counts[i] = g_hits - hits0;
+            counts[i]                = g_hits - hits0;
+            counts[cases.size() + i] = g_valu - valu0;
             check(std::fwrite(res.data(), sizeof(float), res.size(), f) == res.size(), "write");
         }
-        counts[cases.size()] = g_unused;
+        counts[2*cases.size()] = g_unused;
         check(std::fwrite(counts.data(), sizeof(int), counts.size(), f) == counts.size(), "write");
         std::fclose(f);
         ggml_backend_free(hip);
@@ -328,16 +345,21 @@ int main(int argc, char ** argv) {
     check(cpu != nullptr, "backend CPU");
     std::vector<std::vector<float>> got(cases.size());
     std::vector<int> hits(cases.size());
+    std::vector<int> valu(cases.size()); // Q35MOE_FA4VALU_HIT lines of each case
     long n_hit_bad = 0;
+    long n_valu_bad = 0;
     long n_pipe = 0;
     bool shifted = false; // the warning of the alignment guard comes once per process
     double worst = 0.0;
     for (size_t i = 0; i < cases.size(); ++i) {
         const fa_case & fc = cases[i];
         const int hits0 = g_hits;
+        const int valu0 = g_valu;
         got[i] = run_case(hip, fc, uint32_t(4000 + i));
         hits[i] = g_hits - hits0;
-        n_hit_bad += hits[i] != (fc.pipe() ? 1 : 0);
+        valu[i] = g_valu - valu0;
+        n_hit_bad  += hits[i] != (fc.pipe() ? 1 : 0);
+        n_valu_bad += valu[i] != (fc.fagqa4() && !fc.pipe() ? 1 : 0);
         n_pipe += fc.pipe();
         shifted = shifted || (fc.flags & FA_SHIFT_ANY);
         // CPU only for one sequence of 1 or 2 KV heads at the threshold, it is slow
@@ -361,6 +383,7 @@ int main(int argc, char ** argv) {
     constexpr int NR = 3;
     std::vector<std::vector<float>> want[NR];
     std::vector<int> ref_hits[NR];           // hits of each case
+    std::vector<int> ref_valu[NR];           // Q35MOE_FA4VALU_HIT lines of each case
     int ref_counts[NR][2];                   // all hits, fagqa4 warnings
     const char * ref_name[NR] = { "before", "stock", "novalu" };
     const char * ref_off[NR]  = { "qwen35moe.fa4pipe", "qwen35moe.fagqa4", "qwen35moe.fa4valu" };
@@ -380,7 +403,9 @@ int main(int argc, char ** argv) {
             check(std::fread(want[ir][i].data(), sizeof(float), want[ir][i].size(), f) == want[ir][i].size(), "read");
         }
         ref_hits[ir].resize(cases.size());
+        ref_valu[ir].resize(cases.size());
         check(std::fread(ref_hits[ir].data(), sizeof(int), cases.size(), f) == cases.size(), "read");
+        check(std::fread(ref_valu[ir].data(), sizeof(int), cases.size(), f) == cases.size(), "read");
         check(std::fread(&ref_counts[ir][1], sizeof(int), 1, f) == 1, "read");
         ref_counts[ir][0] = 0;
         for (const int h : ref_hits[ir]) {
@@ -393,6 +418,8 @@ int main(int argc, char ** argv) {
     long n_diff = 0;
     long n_bad_finite = 0;
     long n_hit_bad_novalu = 0;
+    long n_valu_bad_ref = 0;
+    int  n_valu_ref[NR] = { 0, 0, 0 };
     uint64_t hash = 0xcbf29ce484222325ull;
     for (size_t i = 0; i < cases.size(); ++i) {
         const fa_case & fc = cases[i];
@@ -405,23 +432,30 @@ int main(int argc, char ** argv) {
             n_nonfinite += !std::isfinite(got[i][j]);
         }
         n_hit_bad_novalu += ref_hits[2][i] != (fc.pipe() ? 1 : 0);
+        // with qwen35moe.fa4pipe off each op of qwen35moe.fagqa4 has a kernel of qwen35moe.fa4valu; the stock run and the run without fa4valu have none
+        n_valu_bad_ref += (ref_valu[0][i] != (fc.fagqa4() ? 1 : 0)) + (ref_valu[1][i] != 0) + (ref_valu[2][i] != 0);
+        for (int ir = 0; ir < NR; ++ir) {
+            n_valu_ref[ir] += ref_valu[ir][i];
+        }
         for (size_t j = 0; j < got[i].size()*sizeof(float); ++j) {
             hash = (hash ^ ((const unsigned char *) got[i].data())[j])*0x100000001b3ull;
         }
-        std::printf("%-4s list %6lld (%6lld cells), %lld tokens, %lld KV heads, %lld sequences, head size %lld, q %4.1f, flags %3d, hits %d: %ld/%zu values differ from the kernel of before, %ld from the stock op, %ld from the run without fa4valu (hits %d), %ld not finite\n",
+        std::printf("%-4s list %6lld (%6lld cells), %lld tokens, %lld KV heads, %lld sequences, head size %lld, q %4.1f, flags %3d, hits %d, fa4valu lines %d (fa4pipe off %d): %ld/%zu values differ from the kernel of before, %ld from the stock op, %ld from the run without fa4valu (hits %d), %ld not finite\n",
             ggml_type_name(fc.type), (long long) fc.n_kv, (long long) fc.n_used, (long long) fc.n_tok, (long long) fc.nh, (long long) fc.n_seq,
-            (long long) fc.hs, fc.q_amp, fc.flags, hits[i], diff[0], got[i].size(), diff[1], diff[2], ref_hits[2][i], n_nonfinite);
+            (long long) fc.hs, fc.q_amp, fc.flags, hits[i], valu[i], ref_valu[0][i], diff[0], got[i].size(), diff[1], diff[2], ref_hits[2][i], n_nonfinite);
         n_diff += diff[0] + diff[1] + diff[2];
         // a case with values that are not finite must have some, and must keep finite values (the first KV head, or the first tokens)
         n_bad_finite += fc.special() ? (n_nonfinite == 0 || n_nonfinite == long(got[i].size())) : n_nonfinite != 0;
     }
 
-    std::printf("hash %016llx, hits %d (%ld cases of the path of %zu), reference runs %d / %d, without fa4valu %d, fagqa4 not used %d / %d / %d / %d, worst cpu nmse %.2e\n",
+    std::printf("hash %016llx, hits %d (%ld cases of the path of %zu), reference runs %d / %d, without fa4valu %d, fa4valu lines %d (fa4pipe off %d, stock %d, without fa4valu %d), fagqa4 not used %d / %d / %d / %d, worst cpu nmse %.2e\n",
         (unsigned long long) hash, g_hits, n_pipe, cases.size(), ref_counts[0][0], ref_counts[1][0], ref_counts[2][0],
-        g_unused, ref_counts[0][1], ref_counts[1][1], ref_counts[2][1], worst);
+        g_valu, n_valu_ref[0], n_valu_ref[1], n_valu_ref[2], g_unused, ref_counts[0][1], ref_counts[1][1], ref_counts[2][1], worst);
     check(n_pipe > 0 && n_hit_bad == 0, "an op of the path did not take qwen35moe.fa4pipe, or an op that a guard keeps out took it");
     check(ref_counts[0][0] == 0 && ref_counts[1][0] == 0, "a reference run took qwen35moe.fa4pipe");
     check(n_hit_bad_novalu == 0, "with qwen35moe.fa4valu off an op of the path did not take qwen35moe.fa4pipe, or an op that a guard keeps out took it");
+    check(n_valu_bad == 0, "an op of the path has a Q35MOE_FA4VALU_HIT line, or an op of qwen35moe.fagqa4 that is not of the path has none");
+    check(n_valu_bad_ref == 0, "Q35MOE_FA4VALU_HIT lines of a reference run: with qwen35moe.fa4pipe off one per op of qwen35moe.fagqa4, none in the other runs");
     // the warning of the alignment guard comes once per process, for the first op with a tensor that is not aligned
     check(g_unused == int(shifted) && ref_counts[0][1] == int(shifted) && ref_counts[2][1] == int(shifted),
         "an op did not take qwen35moe.fagqa4, or an op with a tensor that is not aligned took it");

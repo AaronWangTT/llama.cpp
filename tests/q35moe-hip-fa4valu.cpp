@@ -2,8 +2,8 @@
 // (head size 256, GQA 8, Q8_0 and F16 K/V) for 2 to 4 query tokens per sequence, as the batches that verify the drafts run it (qwen35moe.fagqa4).
 // The fixture runs every case on ROCm0 with the entry on and logs the Q35MOE_FA4VALU_HIT lines (one per op), then runs itself again with
 // GGML_KPERF_OFF=qwen35moe.fa4valu (the fagqa4 kernel of before, no hit) and compares the two results bit for bit. The CPU backend checks
-// that the values are sane. Both runs have qwen35moe.fa4pipe off: that entry takes the lists of fagqa4_burst with its own kernel, with fa4valu on or off,
-// and this fixture is for the kernels of fa4valu (tests/q35moe-hip-fa4pipe.cpp has the other kernel). Cases: list lengths 256, 4096, 16640 (fagqa4_burst from 16384 rows) and 33024 with padding (-1 rows) after the cells
+// that the values are sane. Both runs have qwen35moe.fa4pipe off: that entry takes the lists of fagqa4_burst with its own kernel and no Q35MOE_FA4VALU_HIT line, with fa4valu on or off,
+// and this fixture is for the kernels of fa4valu (tests/q35moe-hip-fa4pipe.cpp has the other kernel and counts the lines of both entries). Cases: list lengths 256, 4096, 16640 (fagqa4_burst from 16384 rows) and 33024 with padding (-1 rows) after the cells
 // of the sequence, the cells of a sequence in a shuffled order, 1 and 2 sequences, 1, 2 and 4 KV heads (Stream-K with a uniform fixup, with the
 // general fixup, and without), Q scaled by 2 and by 16 (softmax maxima that move a lot), and two lists of 104960 rows with Q8_0 K/V.
 //   q35moe-hip-fa4valu ABS_LIBDIR

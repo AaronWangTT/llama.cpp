@@ -442,6 +442,7 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
         }
     }
 
+    // q35moe_fa4pipe_tile (q35moe-fa4pipe.cuh) has a copy of the lines from here to the end and of the Q rows prologue above: change them together.
     // Finally, sum up partial KQ rowsums. The partial sums are spread across 2 threads.
 #pragma unroll
     for (int g = 0; g < G; ++g) {
@@ -813,10 +814,26 @@ static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_cont
 
     q35moe_fagqa4_kernel_t kernel = q35moe_fagqa4_kernel<ncols1, ncols2, 0>(q8, burst);
 
+    // qwen35moe.fa4pipe: q35moe_fa4pipe_wmma takes the place of the kernel of qwen35moe.fagqa4_burst, the same results. Every other choice stays.
+    // It has no condition of its own: it takes each op that the burst kernel took, with qwen35moe.fa4valu on or off and for K/V of any size.
+    // It has the exp of qwen35moe.fa4valu and 64-bit row addresses, as the burst kernel has with and without that entry.
+    // The launch below has 4 warps: the caller sends any other plan to the stock kernel, and q35moe_fa4pipe_tile is made for this one.
+    bool pipe = false;
+    if constexpr (ncols1 == 4 && ncols2 == 8) {
+        static_assert(q35moe_fa4pipe_nthreads<ncols>() == 4*WARP_SIZE, "the kernel must be made for the threads of the launch");
+        if (burst && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4PIPE)) {
+            pipe   = true;
+            kernel = q35moe_fa4pipe_wmma<ncols1, ncols2, q35moe_fa4pipe_npk<ncols>()>;
+            if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FA4PIPE)) {
+                GGML_LOG_INFO("Q35MOE_FA4PIPE_HIT kv=%lld tokens=%lld sequences=%lld\n", (long long) rows->ne[0], (long long) Q->ne[1], (long long) Q->ne[3]);
+            }
+        }
+    }
+
     // qwen35moe.fa4valu (8 query heads per KV head): the kernel with the parts of qwen35moe.pfvalu that make it faster (exp, KQ conversion, 32-bit row offsets,
-    // see Q35MOE_FA4X_*), the same results.
+    // see Q35MOE_FA4X_*), the same results. An op of qwen35moe.fa4pipe has its kernel already: no choice and no trace line of this entry.
     if constexpr (ncols2 == 8) {
-        if (valu_on && qwen35_pf_offsets_fit(K) && qwen35_pf_offsets_fit(V)) {
+        if (!pipe && valu_on && qwen35_pf_offsets_fit(K) && qwen35_pf_offsets_fit(V)) {
             if constexpr (ncols1 == 4) {
                 kernel = q35moe_fagqa4_kernel<ncols1, ncols2, Q35MOE_FA4X_ALL, Q35MOE_FA4X_Q8NB4, Q35MOE_FA4X_BURST>(q8, burst);
             } else {
@@ -828,20 +845,6 @@ static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_cont
         }
     } else {
         GGML_ASSERT(!valu_on);
-    }
-
-    // qwen35moe.fa4pipe: q35moe_fa4pipe_wmma takes the place of the kernel of qwen35moe.fagqa4_burst, the same results. Every other choice above stays.
-    // It has no condition of its own: it takes each op that the burst kernel took, with qwen35moe.fa4valu on or off and for K/V of any size.
-    // It has the exp of qwen35moe.fa4valu and 64-bit row addresses, as the burst kernel has with and without that entry.
-    // The launch below has 4 warps: the caller sends any other plan to the stock kernel, and q35moe_fa4pipe_tile is made for this one.
-    if constexpr (ncols1 == 4 && ncols2 == 8) {
-        static_assert(q35moe_fa4pipe_nthreads<ncols>() == 4*WARP_SIZE, "the kernel must be made for the threads of the launch");
-        if (burst && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4PIPE)) {
-            kernel = q35moe_fa4pipe_wmma<ncols1, ncols2, q35moe_fa4pipe_npk<ncols>()>;
-            if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FA4PIPE)) {
-                GGML_LOG_INFO("Q35MOE_FA4PIPE_HIT kv=%lld tokens=%lld sequences=%lld\n", (long long) rows->ne[0], (long long) Q->ne[1], (long long) Q->ne[3]);
-            }
-        }
     }
 
     const int64_t n_kv       = rows->ne[0];
