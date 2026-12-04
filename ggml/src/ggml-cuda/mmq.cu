@@ -616,7 +616,7 @@ void ggml_cuda_mul_mat_q(
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
         // qwen35moe.mmids: the same lists from a kernel with 256 threads per expert, for prompt ubatches
-        if (q35moe_exptail && q35moe_mmids_enabled() && n_expert_used == 8 && ne12 >= q35moe_mmids_min_tokens && q35moe_mmids_fits(ne12)) {
+        if (q35moe_exptail && q35moe_mmids_enabled() && n_expert_used == q35moe_exptail_n_used && ne12 >= q35moe_mmids_min_tokens && q35moe_mmids_fits(ne12)) {
             q35moe_mm_ids_launch((const int32_t *) ids->data, ids_src1_d, ids_dst_d, tile_spec_d,
                 ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
         } else

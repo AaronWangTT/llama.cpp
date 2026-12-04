@@ -152,7 +152,8 @@ static bool q35moe_qshare_take(ggml_backend_cuda_context & ctx, const ggml_tenso
         return true;
     }
 
-    qs.valid = false;
+    qs.valid    = false;
+    qs.q8_empty = false;
     q35moe_qshare_reserve(qs.q8, nbytes_q8, stream);
     if (ids != nullptr) {
         q35moe_qshare_reserve(qs.ids_src1,  nbytes_ids_src1,  stream);

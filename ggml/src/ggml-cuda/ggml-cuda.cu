@@ -5657,6 +5657,7 @@ static void ggml_cuda_qshare_reset(ggml_backend_cuda_context & ctx, const ggml_c
     qs.node                = nullptr;
     qs.captured            = captured;
     qs.valid               = false;
+    qs.q8_empty            = false;
     qs.producer            = nullptr;
     qs.n_kept_graph        = 0;
     qs.n_taken_graph       = 0;

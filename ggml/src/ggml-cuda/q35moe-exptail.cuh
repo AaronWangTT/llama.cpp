@@ -19,6 +19,10 @@
 // and every output keeps its k order, dot products and write-back, so the results are those of mul_mat_q.
 constexpr int q35moe_exptail_width = 64;
 constexpr int q35moe_exptail_rows  = 2; // row tiles per block
+// experts per token: q35moe_mm_ids reads this many ids of a token, and qwen35moe.actq8 takes the token of a column as ids_dst >> log2
+constexpr int q35moe_exptail_n_used      = ggml_q35moe_n_used;
+constexpr int q35moe_exptail_n_used_log2 = 3;
+static_assert(q35moe_exptail_n_used == 1 << q35moe_exptail_n_used_log2, "experts per token must be a power of two");
 
 static bool q35moe_exptail_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL);
@@ -370,7 +374,7 @@ static __device__ __forceinline__ void q35moe_exptail_body(const char * __restri
     // qwen35moe.actq8: the blocks of the token of the thread's column; a column past the last one takes the token of the last one, its sums are not stored. The offset is an int product, it holds while the blocks of all tokens have fewer than 2^31 words (3.7 million tokens of 16 blocks)
     const int * ya = y;
     if constexpr (act) {
-        ya = y + (ids[min(q35moe_actq8_half<W, act>::column(tid), useful - 1)] >> 3)*st*sz;
+        ya = y + (ids[min(q35moe_actq8_half<W, act>::column(tid), useful - 1)] >> q35moe_exptail_n_used_log2)*st*sz;
     }
     xr.fetch(x, xoff, sx);
     if constexpr (act) {
@@ -609,7 +613,7 @@ static bool q35moe_exptail_wanted(const ggml_tensor * src0, const ggml_tensor * 
     }
     // gate and up read one activation per token, down reads one per used expert
     if (!q35moe_exptail_weight(src0) || dst->op != GGML_OP_MUL_MAT_ID || dst->src[0] != src0 || dst->src[1] != src1 || dst->src[2] != ids ||
-            !ggml_is_contiguous(dst) || ids->ne[0] != 8 || src1->ne[0] != src0->ne[0] || src1->ne[1] != (src0->ne[0] == 2048 ? 1 : 8)) {
+            !ggml_is_contiguous(dst) || ids->ne[0] != q35moe_exptail_n_used || src1->ne[0] != src0->ne[0] || src1->ne[1] != (src0->ne[0] == 2048 ? 1 : q35moe_exptail_n_used)) {
         return false;
     }
     // whole blocks of row tiles (the weights have 512 or 2048 rows); Q4_K and Q5_K blocks (144 and 176 bytes) keep qs and qh on 16 bytes if the weights
@@ -817,15 +821,15 @@ static __global__ void q35moe_mm_ids(const int32_t * __restrict__ ids, int32_t *
 static void q35moe_mm_ids_launch(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, ggml_cuda_mm_id_tile_spec * tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
-    GGML_ASSERT(n_expert_used == 8 && n_tokens < (1 << 22));
+    GGML_ASSERT(n_expert_used == q35moe_exptail_n_used && n_tokens < (1 << 22));
     const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
     const size_t nbytes_shared = n_tokens*sizeof(uint32_t);
     GGML_ASSERT(q35moe_mmids_shared_size(n_tokens) <= smpbo);
-    CUDA_SET_SHARED_MEMORY_LIMIT(q35moe_mm_ids<8>, smpbo);
+    CUDA_SET_SHARED_MEMORY_LIMIT(q35moe_mm_ids<q35moe_exptail_n_used>, smpbo);
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_MMIDS)) {
         GGML_LOG_INFO("Q35MOE_MMIDS_HIT experts=%d tokens=%d width=%d inverse=%d\n", n_experts, n_tokens, tile_width, int(write_inverse));
     }
-    q35moe_mm_ids<8><<<n_experts, 256, nbytes_shared, stream>>>(ids, ids_src1, ids_dst, tile_spec, n_tokens, nchannels_y, tile_width,
+    q35moe_mm_ids<q35moe_exptail_n_used><<<n_experts, 256, nbytes_shared, stream>>>(ids, ids_src1, ids_dst, tile_spec, n_tokens, nchannels_y, tile_width,
         si1, sis1, write_inverse);
 }
 
