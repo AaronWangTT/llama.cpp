@@ -6,6 +6,9 @@
 //   pos0:   a prompt at position 0 gives the same draft state after another prompt in the same sequence as in a new speculative context
 //   reset:  common_speculative_reset() clears the speculative state of the sequence
 //   pcache: a prompt saved to the server prompt cache and loaded back after another prompt gives the same draft state as the prompt that stayed
+//   steps:  generation steps of two sequences as the server runs them (draft, one target batch of both, catch-up, acceptance, rollback), with a failed decode, an erased sequence and a restored state between steps
+//   smpl:   a draft context with a sampler chain that keeps an input tensor of its graph (dist) samples the same tokens as with every graph built again
+// The lines "HASH steps" and "HASH smpl" are for a comparison of two runs, for example of two builds.
 #include "arg.h"
 #include "common.h"
 #include "llama.h"
@@ -14,6 +17,7 @@
 
 #include "server-slot-sched.h"
 
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -101,6 +105,339 @@ struct mtp_run {
         return res;
     }
 };
+
+// generation steps of two sequences, the order of the server
+struct steps_run {
+    static constexpr int n_seq   = 2;
+    static constexpr int n_draft = 3;
+
+    llama_context * ctx_tgt;
+    llama_context * ctx_dft;
+    int             n_vocab;
+
+    common_speculative * spec = nullptr;
+
+    llama_tokens tokens[n_seq]; // the tokens in the memory of each sequence
+    llama_token  id_last[n_seq] = { 0, 0 };
+
+    // everything that the steps computed
+    std::vector<uint8_t> rec;
+
+    steps_run(common_params & params, llama_context * ctx_tgt, llama_context * ctx_dft, int n_vocab) :
+        ctx_tgt(ctx_tgt), ctx_dft(ctx_dft), n_vocab(n_vocab) {
+        llama_memory_clear(llama_get_memory(ctx_tgt), true);
+        llama_memory_clear(llama_get_memory(ctx_dft), true);
+        spec = common_speculative_init(params.speculative, n_seq);
+    }
+
+    ~steps_run() {
+        common_speculative_free(spec);
+    }
+
+    void record(const void * data, size_t size) {
+        const auto * p = (const uint8_t *) data;
+        rec.insert(rec.end(), p, p + size);
+    }
+
+    void record_state(llama_seq_id seq_id) {
+        std::vector<uint8_t> data;
+        common_speculative_get_state(spec, seq_id, data);
+        record(data.data(), data.size());
+    }
+
+    // the target decode and the catch-up, in the order of the server
+    bool decode(common_batch & batch) {
+        if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            return false;
+        }
+        llama_synchronize(ctx_tgt);
+        return common_speculative_process(spec, batch);
+    }
+
+    llama_token argmax(int32_t i_batch) {
+        const float * logits = llama_get_logits_ith(ctx_tgt, i_batch);
+        record(logits, (size_t) n_vocab * sizeof(float));
+        int best = 0;
+        for (int i = 1; i < n_vocab; i++) {
+            if (logits[i] > logits[best]) {
+                best = i;
+            }
+        }
+        return (llama_token) best;
+    }
+
+    // prompt batches: `parts` holds (seq_id, tokens) pairs that go to one batch, only the last token of each sequence has an output
+    bool prompt(const std::vector<std::pair<llama_seq_id, llama_tokens>> & parts) {
+        common_batch batch(ctx_tgt);
+        std::vector<int32_t> i_last(n_seq, -1);
+        for (const auto & [seq_id, toks] : parts) {
+            for (size_t i = 0; i < toks.size(); i++) {
+                i_last[seq_id] = batch.add(toks[i], (llama_pos) tokens[seq_id].size(), seq_id, i + 1 == toks.size());
+                tokens[seq_id].push_back(toks[i]);
+            }
+        }
+        if (!decode(batch)) {
+            return false;
+        }
+        for (llama_seq_id seq_id = 0; seq_id < n_seq; seq_id++) {
+            if (i_last[seq_id] >= 0) {
+                id_last[seq_id] = argmax(i_last[seq_id]);
+                record_state(seq_id);
+            }
+        }
+        return true;
+    }
+
+    // one step of the sequences in `seqs`: n_accept[seq] drafts are taken, the rest is rolled back
+    bool step(const std::vector<llama_seq_id> & seqs, const int * n_accept) {
+        llama_tokens draft[n_seq];
+        for (llama_seq_id seq_id : seqs) {
+            auto & dp = common_speculative_get_draft_params(spec, seq_id);
+            dp = {};
+            dp.drafting = true;
+            dp.n_max    = n_draft;
+            dp.pos0     = (llama_pos) tokens[seq_id].size();
+            dp.id_last  = id_last[seq_id];
+            dp.prompt   = &tokens[seq_id];
+            dp.result   = &draft[seq_id];
+        }
+        common_speculative_draft(spec);
+
+        // the server drops the tokens of the draft from the draft context, the catch-up evaluates them again
+        for (llama_seq_id seq_id : seqs) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, (llama_pos) tokens[seq_id].size(), -1);
+            record(draft[seq_id].data(), draft[seq_id].size() * sizeof(llama_token));
+        }
+
+        common_batch batch(ctx_tgt);
+        int32_t i_beg[n_seq] = { -1, -1 };
+        for (llama_seq_id seq_id : seqs) {
+            const llama_pos pos0 = (llama_pos) tokens[seq_id].size();
+            i_beg[seq_id] = batch.add(id_last[seq_id], pos0, seq_id, true);
+            for (size_t i = 0; i < draft[seq_id].size(); i++) {
+                batch.add(draft[seq_id][i], pos0 + 1 + (llama_pos) i, seq_id, true);
+            }
+        }
+        if (!decode(batch)) {
+            return false;
+        }
+
+        for (llama_seq_id seq_id : seqs) {
+            const int n_acc = std::min<int>(n_accept[seq_id], (int) draft[seq_id].size());
+
+            llama_token next = 0;
+            for (int i = 0; i <= (int) draft[seq_id].size(); i++) {
+                const llama_token id = argmax(i_beg[seq_id] + i);
+                if (i == n_acc) {
+                    next = id;
+                }
+            }
+
+            common_speculative_accept(spec, seq_id, (uint16_t) n_acc);
+
+            tokens[seq_id].push_back(id_last[seq_id]);
+            tokens[seq_id].insert(tokens[seq_id].end(), draft[seq_id].begin(), draft[seq_id].begin() + n_acc);
+            id_last[seq_id] = next;
+
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, (llama_pos) tokens[seq_id].size(), -1);
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, (llama_pos) tokens[seq_id].size(), -1);
+
+            record_state(seq_id);
+        }
+        return true;
+    }
+
+    // a batch that the target context refuses: the server then does not call the speculative context
+    bool decode_invalid() {
+        common_batch batch(ctx_tgt);
+        batch.add(id_last[0], (llama_pos) tokens[0].size() - 1, 0, true);
+        return llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0;
+    }
+
+    void erase(llama_seq_id seq_id) {
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+        common_speculative_reset(spec, seq_id);
+        tokens[seq_id].clear();
+    }
+
+    struct saved {
+        std::vector<uint8_t> tgt;
+        std::vector<uint8_t> dft;
+        std::vector<uint8_t> spec;
+        llama_tokens         tokens;
+        llama_token          id_last;
+    };
+
+    saved save(llama_seq_id seq_id) {
+        saved res;
+        res.tgt.resize(llama_state_seq_get_size_ext(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE));
+        res.tgt.resize(llama_state_seq_get_data_ext(ctx_tgt, res.tgt.data(), res.tgt.size(), seq_id, LLAMA_STATE_SEQ_FLAGS_NONE));
+        res.dft.resize(llama_state_seq_get_size_ext(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE));
+        res.dft.resize(llama_state_seq_get_data_ext(ctx_dft, res.dft.data(), res.dft.size(), seq_id, LLAMA_STATE_SEQ_FLAGS_NONE));
+        common_speculative_get_state(spec, seq_id, res.spec);
+        res.tokens  = tokens[seq_id];
+        res.id_last = id_last[seq_id];
+        return res;
+    }
+
+    bool load(llama_seq_id seq_id, const saved & s) {
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+        const bool ok =
+            llama_state_seq_set_data_ext(ctx_tgt, s.tgt.data(), s.tgt.size(), seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) != 0 &&
+            llama_state_seq_set_data_ext(ctx_dft, s.dft.data(), s.dft.size(), seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) != 0;
+        common_speculative_reset(spec, seq_id);
+        common_speculative_set_state(spec, seq_id, s.spec);
+        tokens[seq_id]  = s.tokens;
+        id_last[seq_id] = s.id_last;
+        return ok;
+    }
+};
+
+static uint64_t fnv1a(const std::vector<uint8_t> & data) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint8_t b : data) {
+        h = (h ^ b) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+// n_reused4: graphs that the draft context reused in the first four steps
+static std::vector<uint8_t> run_steps(common_params & params, llama_context * ctx_tgt, llama_context * ctx_dft, int n_vocab, int & n_reused4) {
+    auto what = [&](const char * text) {
+        static std::string buf;
+        buf = std::string("steps: ") + text;
+        return buf.c_str();
+    };
+
+    const llama_tokens P0  = make_tokens(110, 11, n_vocab);
+    const llama_tokens P1  = make_tokens(28, 12, n_vocab);
+    const llama_tokens P1b = make_tokens(20, 13, n_vocab);
+
+    // drafts taken per step and sequence: every count from none to all
+    static const int n_accept[12][2] = {
+        { 3, 0 }, { 1, 3 }, { 0, 2 }, { 2, 1 }, { 3, 3 }, { 0, 0 }, { 1, 2 }, { 2, 3 }, { 3, 1 }, { 0, 3 }, { 2, 0 }, { 1, 1 },
+    };
+
+    steps_run r(params, ctx_tgt, ctx_dft, n_vocab);
+
+    // the prompt of sequence 0 in two batches, the second one together with the prompt of sequence 1
+    check(r.prompt({ { 0, llama_tokens(P0.begin(), P0.begin() + 80) } }), what("first prompt batch of sequence 0"));
+    check(r.prompt({ { 0, llama_tokens(P0.begin() + 80, P0.end()) }, { 1, P1 } }), what("prompt batch of both sequences"));
+    common_speculative_begin(r.spec, 0, r.tokens[0]);
+    common_speculative_begin(r.spec, 1, r.tokens[1]);
+
+    const int n_reused0 = llama_perf_context(ctx_dft).n_reused;
+
+    bool ok = true;
+    for (int i = 0; i < 4; i++) {
+        ok = ok && r.step({ 0, 1 }, n_accept[i]);
+    }
+    check(ok, what("4 steps of both sequences"));
+
+    n_reused4 = llama_perf_context(ctx_dft).n_reused - n_reused0;
+
+    // a refused batch changes nothing
+    check(r.decode_invalid(), what("the target context refuses a batch at a position that it has"));
+    check(r.step({ 0, 1 }, n_accept[4]) && r.step({ 0, 1 }, n_accept[5]), what("2 steps after the refused batch"));
+
+    // sequence 1 is erased and gets a new prompt, sequence 0 goes on alone and then with it
+    r.erase(1);
+    check(r.step({ 0 }, n_accept[6]), what("a step of sequence 0 after sequence 1 was erased"));
+    check(r.prompt({ { 1, P1b } }), what("new prompt of sequence 1"));
+    common_speculative_begin(r.spec, 1, r.tokens[1]);
+    check(r.step({ 0, 1 }, n_accept[7]), what("a step of both sequences after the new prompt"));
+
+    // sequence 0 goes back to a saved state: the step after the load repeats the step after the save
+    const auto saved = r.save(0);
+    const size_t rec0 = r.rec.size();
+    check(r.step({ 0 }, n_accept[8]), what("a step of sequence 0 after its state was saved"));
+    const std::vector<uint8_t> rec_a(r.rec.begin() + rec0, r.rec.end());
+
+    check(r.step({ 0, 1 }, n_accept[9]), what("a step of both sequences"));
+
+    check(r.load(0, saved), what("the saved state of sequence 0 is loaded"));
+    const size_t rec1 = r.rec.size();
+    check(r.step({ 0 }, n_accept[8]), what("a step of sequence 0 after the load"));
+    const std::vector<uint8_t> rec_b(r.rec.begin() + rec1, r.rec.end());
+    if (params.kv_unified) {
+        // the loaded cells have other places in a unified cache, the attention then adds the rows in another order
+        printf("note: %s\n", what("unified KV cache, the step after the load is not compared with the step after the save"));
+    } else {
+        check(rec_a == rec_b, what("the step after the load gives the logits, draft and state of the step after the save"));
+    }
+
+    check(r.step({ 0, 1 }, n_accept[10]) && r.step({ 0, 1 }, n_accept[11]), what("2 steps of both sequences after the load"));
+
+    return r.rec;
+}
+
+// decodes of the draft context with a chain [temp, dist] on the backend, 1 token or more tokens than sequences, the last one with an output
+// the dist sampler keeps the input tensor of the graph that was built last with it, a decode that runs a graph again must give its random number to that graph
+// no top_k in the chain: the top-k of a device gives its candidates in any order, and the token of dist depends on that order
+// rebuild: a new reserve before every decode, every graph is built again (the reference)
+// returns false when the context does not take the chain
+static bool run_smpl(llama_context * ctx_dft, int n_vocab, int n_embd, bool rebuild, std::vector<uint8_t> & rec, int & n_reused) {
+    static const int n_long[12] = { 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0 };
+
+    rec.clear();
+
+    llama_memory_clear(llama_get_memory(ctx_dft), true);
+
+    // a high temperature: the token then follows the random number of the decode
+    llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(chain, llama_sampler_init_temp(100.0f));
+    llama_sampler_chain_add(chain, llama_sampler_init_dist(1234));
+
+    if (!llama_set_sampler(ctx_dft, SEQ, chain)) {
+        llama_sampler_free(chain);
+        return false;
+    }
+
+    const int n_reused0 = llama_perf_context(ctx_dft).n_reused;
+
+    std::vector<float> h(n_embd);
+
+    llama_pos pos = 0;
+    for (int i = 0; i < 12; i++) {
+        const int n_tokens = n_long[i] ? (int) llama_n_seq_max(ctx_dft) + 1 : 1;
+
+        if (rebuild) {
+            // the setting goes back to its value, the change asks for a new reserve
+            llama_set_embeddings_nextn(ctx_dft, true, false);
+            llama_set_embeddings_nextn(ctx_dft, true, true);
+        }
+
+        for (int j = 0; j < n_embd; j++) {
+            h[j] = 0.02f * (float) ((j * 31 + i * 17) % 97 - 48);
+        }
+
+        common_batch batch(ctx_dft);
+        int32_t idx = -1;
+        for (int k = 0; k < n_tokens; k++) {
+            idx = batch.add((llama_token) (500 + (i * 131 + k * 17) % (n_vocab - 1000)), pos++, SEQ, k + 1 == n_tokens);
+            batch.set_embd_state(idx, { h.data(), 1, (size_t) n_embd });
+        }
+        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            rec.clear();
+            break;
+        }
+
+        const llama_token id = llama_get_sampled_token_ith(ctx_dft, idx);
+        const auto * p = (const uint8_t *) &id;
+        rec.insert(rec.end(), p, p + sizeof(id));
+    }
+
+    n_reused = llama_perf_context(ctx_dft).n_reused - n_reused0;
+
+    llama_set_sampler(ctx_dft, SEQ, nullptr);
+    llama_sampler_free(chain);
+
+    llama_memory_clear(llama_get_memory(ctx_dft), true);
+
+    return true;
+}
 
 static llama_tokens concat(const llama_tokens & a, const llama_tokens & b) {
     llama_tokens res = a;
@@ -230,6 +567,46 @@ static void run(common_params & params) {
         check(r.fingerprint(concat(P, S), id_last) == fp_stay, "pcache: S after the loaded P gives the draft state of S after P in the sequence");
     }
 
+    // steps
+    {
+        int n_reused = 0;
+        const auto rec = run_steps(params, ctx_tgt, ctx_dft, n_vocab, n_reused);
+        check(!rec.empty(), "steps: the steps gave results");
+
+        // the draft context runs a catch-up and 3 drafts per step
+        printf("steps: the draft context reused %d graphs in 4 steps\n", n_reused);
+
+        printf("HASH steps %016" PRIx64 " (%zu bytes)\n", fnv1a(rec), rec.size());
+    }
+
+    // smpl
+    {
+        const int n_embd = llama_model_n_embd_out(model);
+
+        // the masked rows of the MTP drafts, as common_speculative_init() sets them
+        llama_set_embeddings_nextn(ctx_dft, true, true);
+
+        int n_reused_run  = 0;
+        int n_reused_ref  = 0;
+        int n_reused_ref2 = 0;
+        std::vector<uint8_t> rec_run;
+        std::vector<uint8_t> rec_ref;
+        std::vector<uint8_t> rec_ref2;
+        if (!run_smpl(ctx_dft, n_vocab, n_embd, false, rec_run,  n_reused_run) ||
+            !run_smpl(ctx_dft, n_vocab, n_embd, true,  rec_ref,  n_reused_ref) ||
+            !run_smpl(ctx_dft, n_vocab, n_embd, true,  rec_ref2, n_reused_ref2)) {
+            printf("note: smpl: the draft context does not take the sampler chain on the backend, the case is skipped\n");
+        } else if (rec_ref != rec_ref2) {
+            // nothing to compare with when the reference itself does not repeat
+            printf("note: smpl: two runs that build every graph again sample other tokens, the case is skipped\n");
+        } else {
+            check(!rec_run.empty() && rec_run == rec_ref, "smpl: the decodes sample the same tokens as with every graph built again");
+            check(n_reused_ref == 0, "smpl: the reference reused no graph");
+
+            printf("smpl: the draft context reused %d of 12 graphs\n", n_reused_run);
+            printf("HASH smpl %016" PRIx64 " (%zu bytes)\n", fnv1a(rec_run), rec_run.size());
+        }
+    }
 }
 
 int main(int argc, char ** argv) {
@@ -241,12 +618,14 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    params.n_ctx       = 1024;
+    // two sequences of 1024 cells for the steps, the other cases use the first one
+    params.n_ctx       = 2048;
     params.n_batch     = 256;
     params.n_ubatch    = 256;
-    params.n_parallel  = 1;
+    params.n_parallel  = 2;
     params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
     params.speculative.draft.n_max = 3;
+    params.speculative.draft.p_min = 0.0f;
     params.sampling.backend_sampling = false;
 
     const auto output_limits = common_speculative_get_output_limits(params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
