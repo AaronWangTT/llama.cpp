@@ -613,6 +613,7 @@ static __global__ void q35moe_lf_attnpost(const float * src, const char * gate, 
     constexpr int N = 64;
     constexpr int warp_size = WARP_SIZE;
     constexpr int el_w = N / warp_size;
+    static_assert(WARP_SIZE == QK8_1 && N % QK8_1 == 0, "q8: a row is whole Q8_1 blocks, one register of the warp holds the values of a block and a lane writes one of them");
 
     const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
     if (r >= n_rows) {
