@@ -24,6 +24,7 @@ struct test_case {
     std::vector<ggml_kperf>                         trace;
     const char *                                    describe_arch;
     const char *                                    describe_part; // must appear in the line of describe_arch
+    const char *                                    model_arch = nullptr; // optional: call ggml_kperf_set_model(model_arch) before checks
 };
 
 extern char ** environ;
@@ -47,7 +48,20 @@ static int run_case(const test_case & tc) {
     for (const auto & e : tc.env) {
         setenv(e.first, e.second, 1);
     }
+    if (tc.model_arch) {
+        ggml_kperf_set_model(tc.model_arch);
+    }
     int bad = 0;
+    if (tc.model_arch) {
+        for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
+            const bool a = ggml_kperf_on((ggml_kperf) k);
+            const bool b = ggml_kperf_on_for((ggml_kperf) k, tc.model_arch);
+            if (a != b) {
+                fprintf(stderr, "%s: on(%s)=%d != on_for(%s)=%d\n", tc.name, ggml_kperf_name((ggml_kperf) k), int(a), tc.model_arch, int(b));
+                bad++;
+            }
+        }
+    }
     for (ggml_kperf k : tc.on) {
         if (!ggml_kperf_on(k)) {
             fprintf(stderr, "%s: %s should be on\n", tc.name, ggml_kperf_name(k));
@@ -467,6 +481,18 @@ int main() {
         { "a variable name aborts", { { "GGML_KPERF_OFF", "GGML_QWEN35_Q6K_MMQ" } }, true, {}, {}, {}, nullptr, nullptr },
         { "unknown entry of a known family aborts", { { "GGML_KPERF_OFF", "qwen35moe.pfmm" } }, true, {}, {}, {}, nullptr, nullptr },
         { "unknown name in TRACE aborts", { { "GGML_KPERF_TRACE", "nosuch.bogus" } }, true, {}, {}, {}, nullptr, nullptr },
+        { "model scope: qwen4exp lists verified shared entries only", {}, false,
+            { GGML_KPERF_HIP_MMQ_DENSE_PIPE, GGML_KPERF_HOST_TOPK_FIRST, GGML_KPERF_QWEN35MOE_PFATTN, GGML_KPERF_QWEN35MOE_PFOFFSET,
+              GGML_KPERF_QWEN35MOE_EXPTAIL, GGML_KPERF_QWEN35MOE_MMIDS, GGML_KPERF_QWEN35MOE_QSHARE, GGML_KPERF_QWEN35MOE_IDSHARE,
+              GGML_KPERF_QWEN35MOE_PFQ8, GGML_KPERF_QWEN35MOE_PFMMN },
+            { GGML_KPERF_QWEN35MOE_FAGQA, GGML_KPERF_QWEN35MOE_GDNPF, GGML_KPERF_QWEN35MOE_FFN1, GGML_KPERF_QWEN35_GDN1 }, {},
+            "qwen4exp", "on 26: hip.moe_ncols32 hip.mmq_dense_order hip.mmq_kquant_order hip.mmq_dense_pipe hip.mmq_kquant_xs qwen35moe.pfattn qwen35moe.pfoffset qwen35moe.exptail qwen35moe.mmids qwen35moe.qshare qwen35moe.idshare qwen35moe.pfq8 qwen35moe.pfmmn host.lazy_clone",
+            "qwen4exp" },
+        { "model scope: unknown arch gets only universal entries", { { "GGML_QWEN35_Q6K_MMQ", "1" } }, false,
+            { GGML_KPERF_HIP_MOE_NCOLS32, GGML_KPERF_HOST_TOK_CACHE, GGML_KPERF_QWEN35_Q6K_MMQ },
+            { GGML_KPERF_QWEN35MOE_PFATTN, GGML_KPERF_QWEN35MOE_EXPTAIL, GGML_KPERF_QWEN35_GDN1 }, {},
+            "gpt-oss", "on 18: hip.moe_ncols32",
+            "gpt-oss" },
     };
 
     int n_fail = 0;

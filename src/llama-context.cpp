@@ -184,6 +184,8 @@ llama_context::llama_context(
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
+    ggml_kperf_set_model(llm_arch_name(model.arch));
+
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
 
