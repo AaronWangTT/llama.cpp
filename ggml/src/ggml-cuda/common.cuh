@@ -1464,6 +1464,16 @@ struct ggml_cuda_decq8 {
     int      n_made_graph = 0, n_taken_graph = 0;
     uint64_t n_made       = 0, n_taken       = 0;
 };
+
+// qwen35moe.upq8 (mmq.cu): the up product of the routed experts writes the Q8_1 copy of their SwiGLU values for the down product.
+// Set for the up, SwiGLU and down nodes of one site only.
+struct ggml_cuda_upq8 {
+    const ggml_tensor * glu       = nullptr; // the SwiGLU node of the site
+    void *              q8        = nullptr; // the Q8_1 copy, a pool buffer of the site
+    size_t              size      = 0;
+    int                 ds_layout = -1;      // layout of the copy, the one of the down weight
+    bool                made      = false;   // the up product wrote the copy
+};
 #endif
 
 struct ggml_backend_cuda_context {
@@ -1486,6 +1496,7 @@ struct ggml_backend_cuda_context {
     ggml_cuda_decq8  decq8;
     // qwen35moe.gluq8: the SwiGLU node whose values the next MMQ product quantizes from its gate and up (mmq.cu)
     const ggml_tensor * q35moe_glu = nullptr;
+    ggml_cuda_upq8 q35moe_upq8;
 #endif
 
 #ifdef USE_CUDA_GRAPH

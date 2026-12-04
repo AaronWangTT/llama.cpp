@@ -7,7 +7,7 @@ Fast paths for the AMD Radeon 780M (gfx1103) on top of upstream llama.cpp v1.1.0
 ### What this branch is
 
 Upstream llama.cpp **v1.1.0** plus 60 commits (listed in section 6):
-- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (91 entries, 12 of them `host` entries for CPU code that acts in any build).
+- **gfx1103 fast paths:** HIP kernels and fused graph ops for the integrated **Radeon 780M (gfx1103, RDNA3)**. They are compiled only into a native gfx1103 HIP build, and each one is an entry of one table, `ggml/include/ggml-kperf.h` (92 entries, 12 of them `host` entries for CPU code that acts in any build).
 - **Changes for gfx1103 in general:** MMVQ parameters, WMMA flash attention over K/V row lists and other fixes, which help any model on this GPU (section 4).
 - **Speculative decoding and server:** a vocabulary shortlist for the MTP draft head, and server options for long shared prompts on recurrent models.
 
@@ -112,7 +112,7 @@ These choices are not fast paths, and each was measured on its own:
 ## 3. Performance
 
 All numbers in this section are for Qwen3.6-35B-A3B with the verified file, in builds with `GGML_HIP_NO_VOPD=ON`.
-- **By context depth:** measured on a release without `qwen35moe.pfkeep`, `qwen35moe.pfplanar`, `qwen35moe.pfslice`, `qwen35moe.pfattnpost` and `qwen35moe.pfq8_nof32` (section 5). With these five entries off, the GPU code of the current head is instruction-identical to that release. With the first two on, a 1024-token prompt ubatch is 55 to 62 ms shorter at 102.4k depth (about 2%) and about 23 ms shorter at 32k in the depth benchmark, and not slower at 4k and at depth 0; `pfslice` takes another 62 to 66 ms off at 102.4k, 41 ms at 65.5k and 22.5 ms at 32k. The tables were not measured again.
+- **By context depth:** measured on a release without `qwen35moe.pfkeep`, `qwen35moe.pfplanar`, `qwen35moe.pfslice`, `qwen35moe.pfattnpost`, `qwen35moe.pfq8_nof32` and `qwen35moe.upq8` (section 5). With these six entries off, the GPU code of the current head is instruction-identical to that release. With the first two on, a 1024-token prompt ubatch is 55 to 62 ms shorter at 102.4k depth (about 2%) and about 23 ms shorter at 32k in the depth benchmark, and not slower at 4k and at depth 0; `pfslice` takes another 62 to 66 ms off at 102.4k, 41 ms at 65.5k and 22.5 ms at 32k. The tables were not measured again.
 - **Against stock upstream, against public results, cost model:** measured with the commits up to and including "tests : test-kperf, server README section on the kperf table" (section 6, entry 21). Against that state, the release of the depth tables is 0.8-3.9% faster in server prefill (depth 0 to 104.8k) and the same in plain decode.
 
 ### By context depth
@@ -306,7 +306,8 @@ After `pfvalu` the kernel ran at 193 ms against a floor of 165-174 ms, with WMMA
 - **Prefill (`qwen35moe.exptail`):** the routed expert products of a ubatch (Q4_K, Q5_K, Q6_K) on their own MMQ kernel:
   - The kernel loads the next k step during the dot products of the current one: 472.9 -> 411.4 ms per 1024 tokens.
   - 16-byte weight loads in the kernel, and `mmids`, `idshare` and `gluq8`: id lists with 256 threads per expert, shared id lists for down, and a SwiGLU that writes the Q8_1 input of down directly. Expert path 464.5 -> 422.4 ms, id lists 18.3 -> 2.3 ms.
-  - The expert products now take 400.6 ms against a compute-only floor of 341 ms (85%).
+  - After these steps the expert products take 400.6 ms against a compute-only floor of 341 ms (85%).
+  - `upq8` (measured after the line above): the up product reads the gate values of its tile after the last k step and writes the Q8_1 input of down itself, with the expressions of the SwiGLU and quantize kernels. No SwiGLU kernel (0.50 ms per layer) and no F32 output of up; the up call is 0.14-0.17 ms longer. The four expert kernels of a layer take 0.32-0.33 ms less for 1024 tokens (median of 78 layer calls in a kernel trace), 13-14 ms per ubatch. A 2048-token prompt: -1.2% at depth 4096, -0.7% at 32768, -0.4% at 102400 (medians of 5 runs per arm). Server prefill does not resolve a difference of this size.
 
 ### MTP verification: fused few-token ops and delta net replay
 
@@ -357,7 +358,7 @@ The picked rows get the same products as in the whole head. The backend samplers
 | Class | Entries | Phase | Representative number |
 |---|---|---|---|
 | **1. Fuse small ops, cut launches** | one token: `qwen35moe.prep1/gdn1/post1/ba1/mvshare/ffn1`, `qwen35.prep1/gdn1/post1/mvshare`; 2-5 tokens: `qwen35moe.rs1/prepn/gdnn/postn/convpfrs/mvsharen/ban/gdnn_pre/decq8/addnorm/attnpost/sumnorm/ffnm_q32`, 6-8 tokens: `qwen35moe.gdn8/mv8`; prompt ubatch: `qwen35moe.pfattnpost` | decode (`pfattnpost`: prefill) | 4-token verification step: 930 -> 800 -> 619 launches. One-token graph: 1503 -> 1143. MoE FFN: 15 -> 5 launches per block. 4-token recurrent block: 27 -> 13. |
-| **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/fa8q8/mtpstore/ffnm`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/pfq8/pfq8_nof32/qshare/idshare/attnpre`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
+| **2. Read fewer bytes** | decode: `qwen35moe.fagqa/fagqa4/fa8q8/mtpstore/ffnm`; prefill: `hip.mmq_dense_order`, `qwen35moe.gdnpf_order/gluq8/upq8/pfq8/pfq8_nof32/qshare/idshare/attnpre`; the draft shortlist (a server option) | both | Dense Q8_0 products: 18.2 -> 5.5 GiB read per ubatch. Q8_0 K/V decode at 100k: 8.1 -> 15.9 t/s. Drafting: 24.6 -> 5.9 ms per step. |
 | **3. Change the read pattern** | `qwen35moe.pfvalu` (loads, stages, barriers), `qwen35moe.pfoffset/pfplanar/exptail/fagqa/fagqa4_burst/gdn_replay/ban/prepn_load/pfmmn/pfmmn_ba`, `hip.mmq_dense_pipe`, `qwen35.pfvalu` (loads, stages, barriers) | prefill (bursts, `gdn_replay/ban/prepn_load`: decode) | Prefill attention at 102.4k: 299.7 -> 228.0 ms per call (-24%). Experts: 473 -> 411 ms per ubatch (-13%). Dense: 334 -> 304 ms (-9%). |
 | **4. Use the matrix units (WMMA)** | `qwen35moe.pfattn/pfvalu/pfqpre/pfkeep/pfslice/fa4valu`, `qwen35.pfattn/pfvalu/pfqpre` | prefill (`fa4valu`: decode) | Prefill attention at depth 102400: 378 -> 150 ms per call. WMMA now at 61% of peak in that kernel. |
 
@@ -449,7 +450,7 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
   - An entry that needs a turned-off entry is off too. For example, `qwen35moe.pfattn` off also turns off `pfvalu`, `fa8q8`, `pfqpre`, `pfkeep`, `pfslice` and `pfplanar`.
   - An unknown name aborts.
 - **`GGML_KPERF_TRACE=all | <list>`:** logs a line when a path runs. The fixtures in `tests/` use it. The prefill attention logs one line per kernel of its candidate chain, so an op that the `pfslice` kernel runs has the `Q35MOE_PFKEEP_HIT` line too: `Q35MOE_PFSLICE_HIT` says that the `pfslice` kernel ran, and the `pfkeep` kernel ran for the `PFKEEP` lines without one. A replayed graph logs nothing.
-- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 73`, and qwen35 shows `on 36` with `GGML_QWEN35_Q6K_MMQ=1`.
+- **Start-up line:** the server logs one line per model, `kperf: arch <arch>, gfx1103 yes|no, on N: ...; off: ...; lossy on: ...`. With the configuration of section 1, qwen35moe shows `on 74`, and qwen35 shows `on 36` with `GGML_QWEN35_Q6K_MMQ=1`.
 - **Upstream variables that also keep paths off:** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_DISABLE_GRAPHS`, `GGML_CUDA_GRAPH_OPT`, `LLAMA_KV_ROWS_DISABLE` and the others listed in the header.
 
 ### Tests
@@ -457,4 +458,4 @@ All fast paths are entries of `ggml/include/ggml-kperf.h` in four families: `hip
 - **CPU:** `test-kperf`, `test-tok-cache`, `test-kv-cache`, `test-recurrent-rollback`, `test-speculative-shortlist`, `test-grammar-integration`, `test-preset-profile` and `test-backend-staged` run in any build.
 - **gfx1103 builds, no GPU:** `test-hip-kernel-scratch` reads the built `ggml-hip` library and fails if a prefill attention kernel of the 8 x 8 instance for gfx1103 (`qwen35_pfattn_f16`, `qwen35_pfslice_f16`) has scratch memory (registers that the compiler spilled to memory, or stack objects). It is registered when gfx1103 is among the device targets of the build and `GGML_CUDA_FA` is on.
 - **By hand:** `test-speculative-mtp -m MODEL` needs a model with an MTP head.
-- **GPU fixtures (gfx1103):** standalone sources in `tests/`, built against the libraries of a gfx1103 build and run with the library directory as argument (see the header comment of each file). `qwen35-hip-decode`, `q35moe-hip-ffn`, `q35moe-hip-qshare`, `q35moe-hip-pfmmn`, `q35moe-hip-pffuse`, `q35moe-hip-pffuse2`, `q35moe-hip-lfuse`, `q35moe-hip-memops`, `qwen35-hip-pffuse`, `qwen35-hip-fagqa4`, `q35moe-hip-fa4valu`, `q35moe-hip-fa8q8`, `q35moe-hip-attnpre`, `qwen35-hip-pfqpre`, `q35moe-hip-pfkeep`, `q35moe-hip-pfslice` and `q35moe-hip-pfplanar` compare the fast paths with the stock ops. `test-backend-ops` has the new attention, MUL_MAT and fused-op cases.
+- **GPU fixtures (gfx1103):** standalone sources in `tests/`, built against the libraries of a gfx1103 build and run with the library directory as argument (see the header comment of each file). `qwen35-hip-decode`, `q35moe-hip-ffn`, `q35moe-hip-qshare`, `q35moe-hip-upq8`, `q35moe-hip-pfmmn`, `q35moe-hip-pffuse`, `q35moe-hip-pffuse2`, `q35moe-hip-lfuse`, `q35moe-hip-memops`, `qwen35-hip-pffuse`, `qwen35-hip-fagqa4`, `q35moe-hip-fa4valu`, `q35moe-hip-fa8q8`, `q35moe-hip-attnpre`, `qwen35-hip-pfqpre`, `q35moe-hip-pfkeep`, `q35moe-hip-pfslice` and `q35moe-hip-pfplanar` compare the fast paths with the stock ops. `test-backend-ops` has the new attention, MUL_MAT and fused-op cases.

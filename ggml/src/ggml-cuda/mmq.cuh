@@ -1753,6 +1753,9 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 #if defined(GGML_USE_HIP)
 // qwen35moe.gluq8: computes the SwiGLU node i and the down product node i + 1 of the routed experts in one step, false if it does not apply
 bool ggml_cuda_q35moe_gluq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+
+// qwen35moe.upq8: computes the up product node i, the SwiGLU node i + 1 and the down product node i + 2 of the routed experts in one step, false if it does not apply
+bool ggml_cuda_q35moe_upq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 #endif
 
 // prec_requested: the src1 precision requested by the fused MUL_MATs.

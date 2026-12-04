@@ -4680,6 +4680,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 #endif
 #ifdef GGML_USE_HIP
+    // qwen35moe.upq8: the up product of the routed experts, their SwiGLU and the down product that reads it
+    if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_q35moe_upq8(*cuda_ctx, cgraph, i)) {
+        return 2;
+    }
     // qwen35moe.gluq8: the SwiGLU of the routed experts and the down product that reads it
     if (node->op == GGML_OP_GLU && cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_q35moe_gluq8(*cuda_ctx, cgraph, i)) {
         return 1;
