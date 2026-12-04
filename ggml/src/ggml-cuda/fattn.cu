@@ -7,6 +7,7 @@
 #include "qwen35-fagqa.cuh"
 #include "q35moe-fagqa.cuh"
 #include "q35moe-fagqa4.cuh"
+#include "q35moe-fasparse.cuh"
 #include "qwen35-fagqa4.cuh"
 
 #if !defined(GGML_USE_MUSA)
@@ -836,6 +837,13 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     bool need_f16_K = false;
     bool need_f16_V = false;
 
+#ifdef GGML_USE_HIP
+    if ((kernel == BEST_FATTN_KERNEL_MMA_F16 || kernel == BEST_FATTN_KERNEL_TILE) &&
+            (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) &&
+            ggml_cuda_flash_attn_ext_hip_fasparse_dec_eligible(device, dst, /*check_ptrs=*/false)) {
+        // hip.fasparse_dec reads Q8_0 K/V directly via fagqa/fagqa4 without F16 copies.
+    } else
+#endif
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
         case BEST_FATTN_KERNEL_MMA_F16:
@@ -861,6 +869,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_set_device(ctx.device);
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
 #ifdef GGML_USE_HIP
+    if (ggml_cuda_flash_attn_ext_hip_fasparse_dec(ctx, dst)) {
+        return;
+    }
     if (ggml_cuda_flash_attn_ext_qwen35_fagqa(ctx, dst, kernel == BEST_FATTN_KERNEL_MMA_F16)) {
         return;
     }

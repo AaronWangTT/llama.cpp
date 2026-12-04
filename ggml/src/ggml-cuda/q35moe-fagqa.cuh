@@ -691,13 +691,9 @@ static __global__ void q35moe_fagqa_wmma(
 #endif // defined(FLASH_ATTN_AVAILABLE) && defined(AMD_WMMA_256B_AVAILABLE)
 }
 
-// qwen35moe.fagqa takes the one-token attention of qwen35moe (head size 256, 8 query heads per KV head, K/V rows, F16 or Q8_0 K and V) on gfx1103.
-// mma_f16 says that the op goes to flash_attn_ext_f16 otherwise. The result has the same bits as with that kernel, also for Q8_0 K and V.
-static bool ggml_cuda_flash_attn_ext_q35moe_fagqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16) {
-    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_FAGQA)) {
-        return false;
-    }
-
+// Core dispatcher shared by qwen35moe.fagqa (explicit row list) and hip.fasparse_dec (compacted sparse mask).
+static bool ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16, const char * entry_name, const bool log_refusal) {
     constexpr int DKQ    = 256;
     constexpr int DV     = 256;
     constexpr int ncols1 = 2;
@@ -712,14 +708,14 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa(ggml_backend_cuda_context & ct
 
     // An op of this shape is the one-token attention of the model: each reason that sends it to the stock kernel goes to the log once.
     // Ops of other shapes (other models, prompt batches) come here too, they say nothing.
-    const bool   candidate = Q->ne[0] == DKQ && Q->ne[1] == 1 && Q->ne[2] == ncols2*K->ne[2] && !dst->src[4];
+    const bool   candidate = log_refusal && Q->ne[0] == DKQ && Q->ne[1] == 1 && Q->ne[2] == ncols2*K->ne[2] && !dst->src[4];
     const char * func      = __func__;
     static bool  logged[10] = {false};
     const auto stock = [&](const int reason, const char * why) {
         if (candidate && !logged[reason]) {
             logged[reason] = true;
-            GGML_LOG_WARN("%s: qwen35moe.fagqa is not used: %s (sequences = %lld, K %s, V %s)\n",
-                func, why, (long long) Q->ne[3], ggml_type_name(K->type), ggml_type_name(V->type));
+            GGML_LOG_WARN("%s: %s is not used: %s (sequences = %lld, K %s, V %s)\n",
+                func, entry_name, why, (long long) Q->ne[3], ggml_type_name(K->type), ggml_type_name(V->type));
         }
         return false;
     };
@@ -806,8 +802,8 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa(ggml_backend_cuda_context & ct
     static bool logged_use = false;
     if (!logged_use) {
         logged_use = true;
-        GGML_LOG_INFO("%s: qwen35moe.fagqa is used, K and V %s, kv = %lld, sequences = %lld, blocks = %d\n",
-            __func__, ggml_type_name(K->type), (long long) n_kv, (long long) Q->ne[3], nblocks);
+        GGML_LOG_INFO("%s: %s is used, K and V %s, kv = %lld, sequences = %lld, blocks = %d\n",
+            __func__, entry_name, ggml_type_name(K->type), (long long) n_kv, (long long) Q->ne[3], nblocks);
     }
 
     ggml_cuda_pool & pool = ctx.pool();
@@ -866,6 +862,15 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa(ggml_backend_cuda_context & ct
     CUDA_CHECK(cudaGetLastError());
 
     return true;
+}
+
+// qwen35moe.fagqa takes the one-token attention of qwen35moe (head size 256, 8 query heads per KV head, K/V rows, F16 or Q8_0 K and V) on gfx1103.
+// mma_f16 says that the op goes to flash_attn_ext_f16 otherwise. The result has the same bits as with that kernel, also for Q8_0 K and V.
+static bool ggml_cuda_flash_attn_ext_q35moe_fagqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_FAGQA)) {
+        return false;
+    }
+    return ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(ctx, dst, mma_f16, "qwen35moe.fagqa", true);
 }
 
 #endif // defined(GGML_USE_HIP)

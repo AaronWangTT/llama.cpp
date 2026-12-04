@@ -943,15 +943,9 @@ static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_cont
     CUDA_CHECK(cudaGetLastError());
 }
 
-// qwen35moe.fagqa4 takes the attention of qwen35moe for 2 to 4 query tokens of each sequence (head size 256, 8 query heads per KV head, K/V rows,
-// F16 or Q8_0 K and V) on gfx1103. These are the batches that verify the drafts of speculative decoding. One token is qwen35moe.fagqa, 5 and more qwen35moe.pfattn.
-// mma_f16 says that the op goes to flash_attn_ext_f16 otherwise. The result has the same bits as with that kernel, also for Q8_0 K and V:
-// that path makes F16 copies of the whole K and V first.
-static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16) {
-    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_FAGQA4)) {
-        return false;
-    }
-
+// Core dispatcher shared by qwen35moe.fagqa4 (explicit row list) and hip.fasparse_dec (compacted sparse mask).
+static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16, const char * entry_name, const bool valu_on, const bool log_refusal) {
     constexpr int DKQ    = 256;
     constexpr int DV     = 256;
     constexpr int ncols2 = 8;
@@ -964,14 +958,14 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4(ggml_backend_cuda_context & c
 
     // An op of this shape is the attention of the model for 2 to 4 tokens: each reason that sends it to the stock kernel goes to the log once.
     // Ops of other shapes (other models, one token, prompt batches) come here too, they say nothing.
-    const bool   candidate = Q->ne[0] == DKQ && Q->ne[1] >= 2 && Q->ne[1] <= 4 && Q->ne[2] == ncols2*K->ne[2] && !dst->src[4];
+    const bool   candidate = log_refusal && Q->ne[0] == DKQ && Q->ne[1] >= 2 && Q->ne[1] <= 4 && Q->ne[2] == ncols2*K->ne[2] && !dst->src[4];
     const char * func      = __func__;
     static bool  logged[10] = {false};
     const auto stock = [&](const int reason, const char * why) {
         if (candidate && !logged[reason]) {
             logged[reason] = true;
-            GGML_LOG_WARN("%s: qwen35moe.fagqa4 is not used: %s (tokens = %lld, sequences = %lld, K %s, V %s)\n",
-                func, why, (long long) Q->ne[1], (long long) Q->ne[3], ggml_type_name(K->type), ggml_type_name(V->type));
+            GGML_LOG_WARN("%s: %s is not used: %s (tokens = %lld, sequences = %lld, K %s, V %s)\n",
+                func, entry_name, why, (long long) Q->ne[1], (long long) Q->ne[3], ggml_type_name(K->type), ggml_type_name(V->type));
         }
         return false;
     };
@@ -1021,14 +1015,24 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4(ggml_backend_cuda_context & c
         return stock(9, "the configuration of the WMMA kernel");
     }
 
-    const bool valu = ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4VALU);
     if (ncols1 == 2) {
-        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<2, ncols2>(ctx, dst, q8, "qwen35moe.fagqa4", valu);
+        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<2, ncols2>(ctx, dst, q8, entry_name, valu_on);
     } else {
-        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<4, ncols2>(ctx, dst, q8, "qwen35moe.fagqa4", valu);
+        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<4, ncols2>(ctx, dst, q8, entry_name, valu_on);
     }
 
     return true;
+}
+
+// qwen35moe.fagqa4 takes the attention of qwen35moe for 2 to 4 query tokens of each sequence (head size 256, 8 query heads per KV head, K/V rows,
+// F16 or Q8_0 K and V) on gfx1103. These are the batches that verify the drafts of speculative decoding. One token is qwen35moe.fagqa, 5 and more qwen35moe.pfattn.
+// mma_f16 says that the op goes to flash_attn_ext_f16 otherwise. The result has the same bits as with that kernel, also for Q8_0 K and V:
+// that path makes F16 copies of the whole K and V first.
+static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_FAGQA4)) {
+        return false;
+    }
+    return ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(ctx, dst, mma_f16, "qwen35moe.fagqa4", ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4VALU), true);
 }
 
 #endif // defined(GGML_USE_HIP)
