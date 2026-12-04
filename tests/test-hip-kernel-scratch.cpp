@@ -9,6 +9,7 @@
 // Only the device code is read. Of the file around it one thing is checked: the section headers of an ELF file (a shared library, an object file) are inside the file, they are at its end. A static archive that is cut behind its last bundle passes.
 // The library must have gfx1103 among its device targets and the flash attention kernels (GGML_CUDA_FA): the test is registered for such builds only.
 // Without patterns it checks the kernels of the 8 x 8 instance for head size 256: qwen35_pfattn_f16<256, 256, 8, 8, pfx> for every pfx and qwen35_pfslice_f16<256, 256, 8, 8>.
+// Compiled with GGML_HIP_GFX1103_FAST (the library has the kperf paths: gfx1103 is its only device target) it also checks the kernels of qwen35moe.upq8 (q35moe-exptail.cuh), which only such a library has: q35moe_exptail_upq8<GGML_TYPE_Q4_K> and <GGML_TYPE_Q5_K>, 232 and 251 vector registers with ROCm 10.1.0.
 //   test-hip-kernel-scratch LIBGGML_HIP [PATTERN...]
 #include <cstdarg>
 #include <cstdint>
@@ -24,10 +25,15 @@
 #include <cxxabi.h>
 #endif
 
-// the template arguments are part of the mangled name: I, then L i <value> E per int argument. The patterns stop in front of pfx.
+// the template arguments are part of the mangled name: I, then L i <value> E per int argument. The attention patterns stop in front of pfx.
 static const char * const DEFAULT_PATTERNS[] = {
     "qwen35_pfattn_f16ILi256ELi256ELi8ELi8E",
     "qwen35_pfslice_f16ILi256ELi256ELi8ELi8E",
+#if defined(GGML_HIP_GFX1103_FAST)
+    // qwen35moe.upq8: the template argument is the enumerator value of the weight type, 12 = GGML_TYPE_Q4_K, 13 = GGML_TYPE_Q5_K
+    "q35moe_exptail_upq8IL9ggml_type12E",
+    "q35moe_exptail_upq8IL9ggml_type13E",
+#endif
 };
 
 static const char BUNDLE_MAGIC[] = "__CLANG_OFFLOAD_BUNDLE__";
