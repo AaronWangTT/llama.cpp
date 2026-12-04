@@ -4394,8 +4394,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-shortlist-n"}, "N",
         string_format("draft-mtp: number of vocabulary rows the draft head computes logits for, 1024 or more (a smaller value is "
-                      "raised to 1024); needs --spec-draft-shortlist and backend sampling of the draft; only for the Q8_0 output head "
-                      "of qwen35moe on a ROCm device, in any other case and in graphs that cannot use the list the whole head is "
+                      "raised to 1024); needs --spec-draft-shortlist and backend sampling of the draft; only for the Q8_0 or Q6_K output head "
+                      "of qwen35moe and qwen4exp on a ROCm device, in any other case and in graphs that cannot use the list the whole head is "
                       "computed and a warning says why (default: %d, 0 = all rows)", params.speculative.draft.shortlist_n),
         [](common_params & params, int value) {
             if (value < 0) {

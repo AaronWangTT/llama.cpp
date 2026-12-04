@@ -1881,25 +1881,28 @@ bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * row
 
     const int32_t n_vocab = model.vocab.n_tokens();
 
-    // only the MTP graph of qwen35moe takes the list, and it was verified for a Q8_0 head on a ROCm device only (the gfx1103 fast paths are a ROCm build):
-    // other head types have kernels that read two matrix rows per block, and a head on the CPU reserves n_vocab x n_rows work values
+    // the MTP graphs of qwen35moe and qwen4exp take the row list, verified for Q8_0 and Q6_K heads on a ROCm device
+    // (both have rows_per_block == 1 in mmvq.cu for ncols_dst == 1; low-bit types read two rows per block)
     ggml_backend_dev_t dev = model.dev_output();
 
+    const bool arch_ok = model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
     const ggml_tensor * head = nullptr;
-    if (model.arch == LLM_ARCH_QWEN35MOE && model.layers.size() > (size_t) model.hparams.n_layer()) {
+    if (arch_ok && model.layers.size() > (size_t) model.hparams.n_layer()) {
         const auto & nextn = model.layers[model.hparams.n_layer()].nextn;
         head = nextn.shared_head_head ? nextn.shared_head_head : model.output;
     }
 
+    const bool head_type_ok = head != nullptr && (head->type == GGML_TYPE_Q8_0 || head->type == GGML_TYPE_Q6_K);
+
     const char * why =
         cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP                           ? "the context is not an MTP context" :
-        model.arch != LLM_ARCH_QWEN35MOE                                     ? "only the MTP head of qwen35moe takes a row list" :
+        !arch_ok                                                             ? "only the MTP head of qwen35moe and qwen4exp takes a row list" :
         model.devices.size() != 1 || model.devices.front().is_meta           ? "the model is not on one plain device" :
         model.has_tensor_overrides()                                         ? "tensor overrides are set (-ot, --cpu-moe)" :
         dev == nullptr || dev != model.devices.front().dev                   ? "the output head is not on the device" :
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0 ? "the device is not a ROCm device" :
         backend_from_dev(dev) == nullptr                                     ? "the context has no backend for the device" :
-        head == nullptr || head->type != GGML_TYPE_Q8_0                      ? "the output head is not a Q8_0 tensor" :
+        !head_type_ok                                                        ? "the output head is not a Q8_0 or Q6_K tensor" :
         rows == nullptr || n_rows < 256 || n_rows > n_vocab                  ? "the list must have 256 to n_vocab rows" :
         seq_id >= (llama_seq_id) cparams.n_seq_max                           ? "the sequence id is out of range" :
         seq_id >= 0 && (logits_rows == nullptr || logits_rows->ne[0] != n_rows) ? "no list of all sequences with this number of rows is set" : nullptr;
