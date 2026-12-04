@@ -5,6 +5,9 @@
 //   copy is the only reader, and run that product. Cases where it must be written: the output is a graph output or another node reads it.
 // Cases that the matcher of the chain must refuse (the stock nodes run): a node of another backend reads a node of the chain (the graph of
 //   the device is then one split of the whole graph), the gate is copied into a tensor that another node reads (CPY in place of CONT).
+// Cases with a value that the kernels do not take (the stock nodes run): gate heads that are no multiple of 64, an output weight that
+//   is not Q8_0, a row length that is no multiple of 512, an output that overlaps the gate or part of the attention output. For the
+//   overlaps the fixture places the tensors itself (ggml_backend_tensor_alloc): ggml-alloc computes this product in place.
 // Every case builds its graph with the marks of the graph code of qwen35moe and without them (the stock nodes: fwht_cuda<64>, cpy_scalar,
 // the stock norm and gate kernels) and compares all bits of the outputs. The graphs run through the
 // scheduler as llama.cpp runs them. Before a graph runs, the memory of all its nodes is filled with NaN, so a node that reads an output
@@ -17,6 +20,7 @@
 #include "ggml-kperf.h"
 #include "ggml-q35moe-ffn.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -34,7 +38,8 @@ constexpr int N_EXP  = 256;
 constexpr int N_USED = 8;
 
 enum { W_QKV, W_GATE, W_Q, W_K, W_V, W_SSM_OUT, W_ATTN_OUT, W_ROUTER, W_GATE_INP_SHEXP, W_UP_EXPS, W_GATE_EXPS, W_DOWN_EXPS,
-       W_UP_SHEXP, W_GATE_SHEXP, W_DOWN_SHEXP, W_NORM, W_SSM_NORM, W_SSM_OUT_2000, W_ATTN_OUT_2000, N_W };
+       W_UP_SHEXP, W_GATE_SHEXP, W_DOWN_SHEXP, W_NORM, W_SSM_NORM, W_SSM_OUT_2000, W_ATTN_OUT_2000,
+       W_ATTN_OUT_3072, W_ATTN_OUT_4160, W_ATTN_OUT_Q4K, W_ATTN_OUT_Q6K, W_SSM_OUT_Q4K, W_SSM_OUT_Q6K, W_SSM_OUT_3840, N_W };
 
 struct weight_def {
     const char * name;
@@ -64,6 +69,14 @@ static const weight_def defs[N_W] = {
     // weights of the later cases, made from a second random stream; 2000 rows: MMQ takes its row fallback
     { "blk.5.ssm_out.weight",           GGML_TYPE_Q8_0, { 4096, 2000,  1     } },
     { "blk.23.attn_output.weight",      GGML_TYPE_Q8_0, { 4096, 2000,  1     } },
+    // output weights that the kernels do not take: other row lengths, other types
+    { "blk.7.attn_output.weight",       GGML_TYPE_Q8_0, { 3072, N,     1     } },
+    { "blk.11.attn_output.weight",      GGML_TYPE_Q8_0, { 4160, N,     1     } },
+    { "blk.15.attn_output.weight",      GGML_TYPE_Q4_K, { 4096, N,     1     } },
+    { "blk.19.attn_output.weight",      GGML_TYPE_Q6_K, { 4096, N,     1     } },
+    { "blk.1.ssm_out.weight",           GGML_TYPE_Q4_K, { 4096, N,     1     } },
+    { "blk.2.ssm_out.weight",           GGML_TYPE_Q6_K, { 4096, N,     1     } },
+    { "blk.4.ssm_out.weight",           GGML_TYPE_Q8_0, { 3840, N,     1     } },
 };
 
 static void check(bool ok, const char * what) {
@@ -117,6 +130,7 @@ static std::vector<char> random_weight(ggml_type type, size_t nbytes, std::mt199
             case GGML_TYPE_Q8_0: put(b, 2e-4f*ud(rng)); break;
             case GGML_TYPE_Q4_K: put(b, 1.5e-4f*ud(rng)); put(b + 2, 1e-3f*ud(rng)); break;
             case GGML_TYPE_Q5_K: put(b, 1e-4f*ud(rng));   put(b + 2, 1e-3f*ud(rng)); break;
+            case GGML_TYPE_Q6_K: put(b + bs - 2, 1e-5f*ud(rng)); break;
             default: check(false, "weight type");
         }
     }
@@ -136,6 +150,8 @@ struct graph {
     std::vector<std::pair<ggml_tensor *, std::vector<float>>> in_f32;
     std::vector<ggml_tensor *> outputs;
     std::vector<ggml_tensor *> on_cpu;                       // nodes that the scheduler gives to the CPU backend
+    std::vector<std::pair<ggml_tensor *, size_t>> placed;    // tensors at byte offsets of a buffer of the fixture
+    size_t placed_size = 0;
 
     graph() {
         c  = ggml_init({512*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
@@ -143,11 +159,12 @@ struct graph {
     }
     ~graph() { ggml_free(c); }
 
+    // the first ne0*ne1 values of data
     ggml_tensor * in(const std::vector<float> & data, int64_t ne0, int64_t ne1) {
-        check((int64_t) data.size() == ne0*ne1, "input size");
+        check((int64_t) data.size() >= ne0*ne1, "input size");
         ggml_tensor * t = ggml_new_tensor_2d(c, GGML_TYPE_F32, ne0, ne1);
         ggml_set_input(t);
-        in_f32.emplace_back(t, data);
+        in_f32.emplace_back(t, std::vector<float>(data.begin(), data.begin() + ne0*ne1));
         return t;
     }
     // a node whose value is read back
@@ -164,6 +181,11 @@ struct graph {
         on_cpu.push_back(t);
         out(t);
     }
+    // t gets the bytes from offs of the buffer that run() makes for the placed tensors
+    void place(ggml_tensor * t, size_t offs) {
+        placed.emplace_back(t, offs);
+        placed_size = std::max(placed_size, offs + ggml_nbytes(t));
+    }
 };
 
 static std::vector<float> run(const model & m, graph & g) {
@@ -173,7 +195,19 @@ static std::vector<float> run(const model & m, graph & g) {
     for (ggml_tensor * t : g.on_cpu) {
         ggml_backend_sched_set_tensor_backend(sched, t, m.cpu);
     }
+    ggml_backend_buffer_t pbuf = nullptr;
+    if (!g.placed.empty()) {
+        // room for the padding that the buffer type adds to a tensor
+        pbuf = ggml_backend_alloc_buffer(m.be, g.placed_size + (1 << 20));
+        check(pbuf != nullptr, "buffer of the placed tensors");
+        for (auto & [t, offs] : g.placed) {
+            check(ggml_backend_tensor_alloc(pbuf, t, (char *) ggml_backend_buffer_get_base(pbuf) + offs) == GGML_STATUS_SUCCESS, "placed tensor");
+        }
+    }
     check(ggml_backend_sched_alloc_graph(sched, g.gf), "alloc");
+    for (auto & [t, offs] : g.placed) {
+        check(t->data == (char *) ggml_backend_buffer_get_base(pbuf) + offs, "a placed tensor moved");
+    }
     // no node may read values that an earlier graph left in the compute buffer
     for (int i = 0; i < ggml_graph_n_nodes(g.gf); ++i) {
         ggml_tensor * t = ggml_graph_node(g.gf, i);
@@ -196,6 +230,9 @@ static std::vector<float> run(const model & m, graph & g) {
         res.insert(res.end(), v.begin(), v.end());
     }
     ggml_backend_sched_free(sched);
+    if (pbuf != nullptr) {
+        ggml_backend_buffer_free(pbuf);
+    }
     return res;
 }
 
@@ -204,6 +241,7 @@ struct data {
     int64_t n; // tokens
     std::vector<float> x, y, z; // [N, n], [4096, n] for the attention and delta net inputs
     std::vector<float> q;       // [8192, n]: the joint q / gate product
+    std::vector<float> q2;      // [8320, n]: the same for 4160 values per token, from the second random stream
     std::vector<float> rot;     // [64, 64]: the Hadamard matrix of the value rotation
 };
 
@@ -294,7 +332,11 @@ static ggml_tensor * ffn(graph & g, const model & m, ggml_tensor * cur, ggml_ten
 
 // nodes of attn_end() and what a case changes in it
 struct attn_parts {
+    int64_t       ncols    = 4096;    // values per token of the attention output
+    const std::vector<float> * q = nullptr; // values of the joint product, d.q if not set
     ggml_tensor * gate_dst = nullptr; // the gate is copied into this tensor (CPY) and not made contiguous in a new one (CONT)
+    ggml_tensor * qfull = nullptr;    // the joint q / gate product
+    ggml_tensor * attn  = nullptr;    // the attention output before the rotation
     ggml_tensor * had   = nullptr;    // the rotated attention output
     ggml_tensor * val   = nullptr;    // its view with the shape of the gate
     ggml_tensor * gate  = nullptr;    // the copy of the gate
@@ -307,21 +349,25 @@ static ggml_tensor * attn_end(graph & g, const data & d, const int64_t head, con
     ggml_context * c = g.c;
     attn_parts p0;
     attn_parts & p = parts ? *parts : p0;
-    const int64_t n_head = 4096/head;
-    ggml_tensor * qfull = var(g, d.q, 8192, d.n);
-    ggml_tensor * attn  = var(g, d.y, 4096, d.n);
+    const int64_t nc     = p.ncols;
+    const int64_t n_head = nc/head;
+    check(n_head*head == nc && nc % 64 == 0, "gate heads");
+    ggml_tensor * qfull = var(g, p.q ? *p.q : d.q, 2*nc, d.n);
+    ggml_tensor * attn  = var(g, nc <= 4096 ? d.y : d.q, nc, d.n);
     g.step(qfull);
-    ggml_tensor * gate = ggml_view_3d(c, qfull, head, n_head, d.n, 2*head*sizeof(float), 8192*sizeof(float), head*sizeof(float));
-    gate = p.gate_dst ? ggml_cpy(c, gate, p.gate_dst) : ggml_cont_2d(c, gate, 4096, d.n);
+    ggml_tensor * gate = ggml_view_3d(c, qfull, head, n_head, d.n, 2*head*sizeof(float), 2*nc*sizeof(float), head*sizeof(float));
+    gate = p.gate_dst ? ggml_cpy(c, gate, p.gate_dst) : ggml_cont_2d(c, gate, nc, d.n);
     // llama_mul_mat_hadamard()
-    ggml_tensor * had = ggml_mul_mat(c, g.in(d.rot, 64, 64), ggml_reshape_2d(c, attn, 64, 4096*d.n/64));
+    ggml_tensor * had = ggml_mul_mat(c, g.in(d.rot, 64, 64), ggml_reshape_2d(c, attn, 64, nc*d.n/64));
     ggml_mul_mat_set_hint(had, GGML_HINT_SRC0_IS_HADAMARD);
-    ggml_tensor * val = ggml_reshape_4d(c, had, 4096, d.n, 1, 1);
+    ggml_tensor * val = ggml_reshape_4d(c, had, nc, d.n, 1, 1);
     ggml_tensor * sig = ggml_sigmoid(c, gate);
     ggml_tensor * cur = ggml_mul(c, val, sig);
     if (mark) {
         ggml_q35moe_fuse_mark_entry(cur, GGML_KPERF_QWEN35MOE_PFATTNPOST);
     }
+    p.qfull = qfull;
+    p.attn  = attn;
     p.had   = had;
     p.val   = val;
     p.gate  = gate;
@@ -329,14 +375,26 @@ static ggml_tensor * attn_end(graph & g, const data & d, const int64_t head, con
     return cur;
 }
 
+// attn_end() with its tensors at offsets of one buffer: the joint product at 0 (the bytes of two attention outputs), the attention output
+// before the rotation behind it, the gated output mul_rows rows of 64 values behind the start of the joint product (at_attn false) or of the attention output
+static ggml_tensor * attn_end_placed(graph & g, const data & d, const bool mark, const bool at_attn, const int mul_rows) {
+    attn_parts p;
+    ggml_tensor * o = attn_end(g, d, 256, mark, &p);
+    const size_t  r = ggml_nbytes(o);
+    g.place(p.qfull, 0);
+    g.place(p.attn, 2*r);
+    g.place(o, (at_attn ? 2*r : 0) + mul_rows*64*sizeof(float));
+    return o;
+}
+
 // the gated norm of a delta net block and its reshape for the output product; the delta net output and z are computed before the chain, as in the model
-static ggml_tensor * gnorm(graph & g, const model & m, const data & d, const bool mark, ggml_tensor ** norm_out = nullptr) {
-    ggml_tensor * xv = var(g, d.y, 4096, d.n);
-    ggml_tensor * zv = var(g, d.z, 4096, d.n);
+static ggml_tensor * gnorm(graph & g, const model & m, const data & d, const bool mark, ggml_tensor ** norm_out = nullptr, const int64_t n_heads = 32) {
+    ggml_tensor * xv = var(g, d.y, 128*n_heads, d.n);
+    ggml_tensor * zv = var(g, d.z, 128*n_heads, d.n);
     g.step(xv);
     g.step(zv);
-    ggml_tensor * x = ggml_reshape_4d(g.c, xv, 128, 32, d.n, 1);
-    ggml_tensor * z = ggml_reshape_4d(g.c, zv, 128, 32, d.n, 1);
+    ggml_tensor * x = ggml_reshape_4d(g.c, xv, 128, n_heads, d.n, 1);
+    ggml_tensor * z = ggml_reshape_4d(g.c, zv, 128, n_heads, d.n, 1);
     ggml_tensor * o = ggml_mul(g.c, ggml_mul(g.c, ggml_rms_norm(g.c, x, 1e-6f), m.w[W_SSM_NORM]), ggml_silu(g.c, z));
     if (mark) {
         ggml_q35moe_fuse_mark(o);
@@ -344,7 +402,7 @@ static ggml_tensor * gnorm(graph & g, const model & m, const data & d, const boo
     if (norm_out) {
         *norm_out = o;
     }
-    return ggml_reshape_2d(g.c, o, 4096, d.n);
+    return ggml_reshape_2d(g.c, o, 128*n_heads, d.n);
 }
 
 static const test_case cases[] = {
@@ -451,6 +509,56 @@ static const test_case cases[] = {
     { "attention end, an output weight of 2000 rows", 1, 0, 1, 0, [](graph & g, const model & m, const data & d, bool mark) {
         g.out(mm(g, m, W_ATTN_OUT_2000, attn_end(g, d, 256, mark)));
     }, true },
+    { "two attention ends", 2, 2, 2, 2, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_ATTN_OUT, attn_end(g, d, 256, mark)));
+        g.out(mm(g, m, W_ATTN_OUT, attn_end(g, d, 128, mark)));
+    }, true },
+    // 3072 values per token: gate heads of 192 = 3*64 are taken, gate heads of 96 are not (a row of 64 would cross two heads); the stock
+    // gate kernel then writes the copy
+    { "attention end, 3072 values, 16 gate heads of 192", 1, 1, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        attn_parts p;
+        p.ncols = 3072;
+        g.out(mm(g, m, W_ATTN_OUT_3072, attn_end(g, d, 192, mark, &p)));
+    }, true },
+    { "attention end, 3072 values, 32 gate heads of 96", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        attn_parts p;
+        p.ncols = 3072;
+        g.out(mm(g, m, W_ATTN_OUT_3072, attn_end(g, d, 96, mark, &p)));
+    }, true },
+    // 4160 values per token are no multiple of 512: no kernel writes a copy
+    { "attention end, 4160 values, 13 gate heads of 320", 0, 0, 0, 0, [](graph & g, const model & m, const data & d, bool mark) {
+        attn_parts p;
+        p.ncols = 4160;
+        p.q     = &d.q2;
+        g.out(mm(g, m, W_ATTN_OUT_4160, attn_end(g, d, 320, mark, &p)));
+    }, true },
+    { "gated norm, 30 heads of 128 (3840 values)", 0, 0, 0, 0, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_SSM_OUT_3840, gnorm(g, m, d, mark, nullptr, 30)));
+    }, true },
+    // an output weight that is not Q8_0 (a Q4_K_M file): no copy
+    { "attention end, the output weight is Q4_K", 0, 0, 0, 0, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_ATTN_OUT_Q4K, attn_end(g, d, 256, mark)));
+    }, true },
+    { "attention end, the output weight is Q6_K", 0, 0, 0, 0, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_ATTN_OUT_Q6K, attn_end(g, d, 256, mark)));
+    }, true },
+    { "gated norm, the output weight is Q4_K", 0, 0, 0, 0, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_SSM_OUT_Q4K, gnorm(g, m, d, mark)));
+    }, true },
+    { "gated norm, the output weight is Q6_K", 0, 0, 0, 0, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_SSM_OUT_Q6K, gnorm(g, m, d, mark)));
+    }, true },
+    // The gated output at the address of the attention output before the rotation: a warp reads its row before it writes it, the kernel runs.
+    // One row of 64 values further, or in the memory of the joint product that holds the gate: the stock nodes run, the stock gate kernel writes the copy.
+    { "attention end, the output has the memory of the attention output", 1, 1, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_ATTN_OUT, attn_end_placed(g, d, mark, true, 0)));
+    }, true },
+    { "attention end, the output overlaps the attention output from its second row", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_ATTN_OUT, attn_end_placed(g, d, mark, true, 1)));
+    }, true },
+    { "attention end, the output overlaps the gate", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        g.out(mm(g, m, W_ATTN_OUT, attn_end_placed(g, d, mark, false, 0)));
+    }, true },
 };
 
 int main(int argc, char ** argv) {
@@ -513,6 +621,10 @@ int main(int argc, char ** argv) {
         fill(d.y, 4096*n, 4096, 1.0f);
         fill(d.z, 4096*n, 4096, 1.0f);
         fill(d.q, 8192*n, 8192, 4.0f);
+        d.q2.resize(8320*n);
+        for (float & v : d.q2) {
+            v = 4.0f*0.3f*std::normal_distribution<float>(0.0f, 1.0f)(rng2);
+        }
         d.rot.resize(64*64);
         for (int i = 0; i < 64; ++i) {
             for (int j = 0; j < 64; ++j) {
@@ -547,8 +659,8 @@ int main(int argc, char ** argv) {
             }
             const bool big     = n >= 64;
             const int  e_post  = pfq8 && post && big ? tc.post : 0;
-            // the gate kernel without an F32 output is the kernel of pfattnpost
-            const int  e_nof32 = pfq8 && nof32 && big ? tc.nof32 - (!post && tc.post > 0 && tc.nof32 > 0 ? 1 : 0) : 0;
+            // the gate kernel without an F32 output is the kernel of pfattnpost: in a case with such producers every pfattnpost kernel is one
+            const int  e_nof32 = pfq8 && nof32 && big ? tc.nof32 - (!post && tc.nof32 > 0 ? tc.post : 0) : 0;
             const int  e_made  = pfq8 && big ? tc.made  : 0;
             const int  e_taken = pfq8 && big ? tc.taken : 0;
             const bool ok = counts[0] == e_post && counts[1] == e_nof32 && counts[2] == e_made && counts[3] == e_taken;
