@@ -1050,6 +1050,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             CUDA_CHECK(cudaFree(b.ptr));
         }
     }
+    if (q35moe_actq8.ptr != nullptr) {
+        CUDA_CHECK(cudaFree(q35moe_actq8.ptr));
+    }
     if (decq8.n_made > 0 && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_DECQ8)) {
         GGML_LOG_INFO("%s: qwen35moe.decq8: %llu producers wrote a Q8_1 copy, %llu products took one\n",
             __func__, (unsigned long long) decq8.n_made, (unsigned long long) decq8.n_taken);
@@ -5660,6 +5663,16 @@ static void ggml_cuda_qshare_reset(ggml_backend_cuda_context & ctx, const ggml_c
     qs.n_lists_taken_graph = 0;
     qs.n_made_graph        = 0;
     qs.n_pf_taken_graph    = 0;
+
+    ggml_cuda_actq8 & aq = ctx.q35moe_actq8;
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_ACTQ8) && aq.n_made_graph > 0) {
+        GGML_LOG_INFO("%s: qwen35moe.actq8: graph of %d nodes, %d norm kernels wrote the blocks of the tokens, %d products took them\n",
+            __func__, cgraph->n_nodes, aq.n_made_graph, aq.n_taken_graph);
+    }
+    aq.valid         = false;
+    aq.producer      = nullptr;
+    aq.n_made_graph  = 0;
+    aq.n_taken_graph = 0;
 }
 
 // qwen35moe.qshare: the nodes first..last were computed. Drops the kept Q8_1 input if one of them may have written into the
@@ -5669,6 +5682,21 @@ static void ggml_cuda_qshare_reset(ggml_backend_cuda_context & ctx, const ggml_c
 static void ggml_cuda_qshare_written(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int first, const int last) {
     ggml_cuda_qshare & qs = ctx.qshare;
     qs.node = nullptr;
+    // qwen35moe.actq8: the same rule for the blocks of the tokens of a norm output
+    ggml_cuda_actq8 & aq = ctx.q35moe_actq8;
+    const bool aq_producer = aq.producer != nullptr && cgraph->nodes[last] == aq.producer;
+    aq.producer = nullptr;
+    for (int i = first; i <= last && aq.valid && !aq_producer; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        const bool output_only = first == last && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->view_src == nullptr;
+        for (int j = -1; j < (output_only ? 0 : GGML_MAX_SRC) && aq.valid; ++j) {
+            const ggml_tensor * t = j < 0 ? node : node->src[j];
+            if (t != nullptr && t->data != nullptr) {
+                const char * lo = (const char *) t->data;
+                aq.valid = !(lo < aq.hi && aq.lo < lo + ggml_nbytes(t));
+            }
+        }
+    }
     // qwen35moe.pfq8: the nodes of the producer wrote the kept copy and its input together
     const bool producer = qs.producer != nullptr && cgraph->nodes[last] == qs.producer;
     qs.producer = nullptr;

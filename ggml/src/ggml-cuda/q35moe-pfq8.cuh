@@ -23,6 +23,8 @@
 // the others add 0 to the block sum.
 // qwen35moe.pfres: the same for the residual add after the attention of qwen35moe prompts (2048 values, from 64 tokens); with
 // qwen35moe.pfq8 on, the kernel also writes the Q8_1 copy of the norm for the shared expert gate and up.
+// qwen35moe.actq8: the kernel of qwen35moe.pfres also writes the Q8_1 blocks with sums of the norm, the blocks of a token in a row (ggml_cuda_actq8 in common.cuh).
+// The gate and up products of the routed experts read the blocks of the token of a column (q35moe-exptail.cuh), so no scatter quantize runs.
 
 // ggml-cuda.cu
 static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t);
@@ -59,6 +61,48 @@ static __device__ __forceinline__ void q35moe_pfq8_store(const float4 xi, block_
     yqs4[iqs/4] = q;
     if (iqs % 32 == 0) {
         y[ib].d4[iqs/32] = d;
+    }
+}
+
+// qwen35moe.actq8: the 4 values of a thread as quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4> stores them in block ibs of ys, and as q35moe_pfq8_store stores them in block ib of y (nullptr for none).
+// The two layouts have the same scale and the same quantized values; the block with sums also holds scale * sum of the 32 quantized values.
+static __device__ __forceinline__ void q35moe_actq8_store(const float4 xi, block_q8_1_mmq * y, const int64_t ib, block_q8_1_mmq * ys, const int64_t ibs, const int iqs) {
+    float amax = fabsf(xi.x);
+    amax = fmaxf(amax, fabsf(xi.y));
+    amax = fmaxf(amax, fabsf(xi.z));
+    amax = fmaxf(amax, fabsf(xi.w));
+
+#pragma unroll
+    for (int offset = 32/8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, offset, WARP_SIZE));
+    }
+
+    const float d_inv = 127.0f / amax;
+    char4 q;
+    q.x = roundf(xi.x*d_inv);
+    q.y = roundf(xi.y*d_inv);
+    q.z = roundf(xi.z*d_inv);
+    q.w = roundf(xi.w*d_inv);
+    const float d = 1.0f / d_inv;
+
+    int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+
+#pragma unroll
+    for (int offset = 32/8; offset > 0; offset >>= 1) {
+        sum_q += __shfl_xor(sum_q, offset, WARP_SIZE);
+    }
+
+    const float sum = d * float(sum_q);
+
+    ((char4 *) ys[ibs].qs)[iqs/4] = q;
+    if (iqs % 32 == 0) {
+        ys[ibs].ds4[iqs/32] = make_half2(d, sum);
+    }
+    if (y != nullptr) {
+        ((char4 *) y[ib].qs)[iqs/4] = q;
+        if (iqs % 32 == 0) {
+            y[ib].d4[iqs/32] = d;
+        }
     }
 }
 
@@ -124,6 +168,62 @@ static __global__ void q35moe_pfq8_norm(const float * x, const float * b, float 
     if (y != nullptr) {
         q35moe_pfq8_store(r, y, (int64_t) (tid/32)*nrows + row, (4*tid) % QK8_1_MMQ);
     }
+}
+
+// qwen35moe.actq8: q35moe_pfq8_norm<512, true> (the same statements) that also writes the blocks with sums of the norm to ys, the ncols/128 blocks of a row one after the other.
+static __global__ void q35moe_actq8_norm(const float * x, const float * b, float * sum, const int64_t stride_b, float * dst, const int ncols,
+        const int64_t stride_row, const float eps, const float * mul, block_q8_1_mmq * y, block_q8_1_mmq * ys, const int nrows) {
+    constexpr int block_size = 512;
+    ggml_cuda_pdl_lc();
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    extern __shared__ float s_sum[];
+
+    ggml_cuda_pdl_sync();
+
+    const float * xc   = x   + row*stride_row;
+    float       * dstc = dst + (int64_t) row*ncols;
+
+    const int      ncols4 = ncols / 4;
+    const float4 * x4     = (const float4 *) xc;
+    const float4 * mul4   = (const float4 *) mul;
+    float4 *       dst4   = (float4 *) dstc;
+
+    float4 xs[1];
+    float  tmp = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < 1; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            const float4 u = x4[i];
+            const float4 v = ((const float4 *) (b + row*stride_b))[i];
+            xs[k].x = u.x + v.x;
+            xs[k].y = u.y + v.y;
+            xs[k].z = u.z + v.z;
+            xs[k].w = u.w + v.w;
+            ((float4 *) (sum + (int64_t) row*ncols))[i] = xs[k];
+            tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+        }
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+    // ncols4 is a multiple of 32: a warp has values in all lanes or in none
+    if (tid >= ncols4) {
+        return;
+    }
+    float4 r = make_float4(scale*xs[0].x, scale*xs[0].y, scale*xs[0].z, scale*xs[0].w);
+    const float4 m = mul4[tid];
+    r.x *= m.x;
+    r.y *= m.y;
+    r.z *= m.z;
+    r.w *= m.w;
+    dst4[tid] = r;
+
+    // a warp holds the 128 values of one block_q8_1_mmq
+    q35moe_actq8_store(r, y, (int64_t) (tid/32)*nrows + row, ys, (int64_t) row*(ncols/QK8_1_MMQ) + tid/32, (4*tid) % QK8_1_MMQ);
 }
 
 // gated norm of the delta net blocks: the do_vec path of rms_norm_f32<32, 1, true, true> for one head of 128 values per warp, then
@@ -642,6 +742,56 @@ static int q35moe_pfq8_attnpost_try(ggml_backend_cuda_context & ctx, const ggml_
     return k + 2 - i;
 }
 
+// qwen35moe.actq8: the buffer for the blocks with sums of the norm output out, nullptr if they are not wanted.
+// Wanted: the first MUL_MAT_ID after node first is a gate or up product of the routed experts that reads out (one activation per token, Q4_K or Q5_K weights: blocks with sums, 8 experts per token).
+// The product checks the rest (q35moe_actq8_take); if it does not take the copy it quantizes as before.
+static block_q8_1_mmq * q35moe_actq8_keep(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int first, const ggml_tensor * out) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_ACTQ8) || !ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL) || ctx.qshare.captured || ctx.curr_stream_no != 0 ||
+            out->ne[0] % QK8_1_MMQ != 0) {
+        return nullptr;
+    }
+    const ggml_tensor * prod = nullptr;
+    for (int k = first; k < cgraph->n_nodes && k < first + 64 && prod == nullptr; ++k) {
+        if (cgraph->nodes[k]->op == GGML_OP_MUL_MAT_ID) {
+            prod = cgraph->nodes[k];
+        }
+    }
+    if (prod == nullptr) {
+        return nullptr;
+    }
+    const ggml_tensor * w    = prod->src[0];
+    const ggml_tensor * src1 = prod->src[1];
+    const ggml_tensor * ids  = prod->src[2];
+    if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K) || w->ne[0] != out->ne[0] || w->ne[2] != 256 || ids->ne[0] != 8 ||
+            (src1 != out && src1->view_src != out) || src1->data != out->data || src1->ne[0] != out->ne[0] || src1->ne[1] != 1 || src1->ne[2] != out->ne[1]) {
+        return nullptr;
+    }
+    ggml_cuda_actq8 & aq = ctx.q35moe_actq8;
+    const size_t nbytes = out->ne[1]*(out->ne[0]/QK8_1_MMQ)*sizeof(block_q8_1_mmq);
+    aq.valid = false;
+    if (aq.size < nbytes) {
+        if (aq.ptr != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            CUDA_CHECK(cudaFree(aq.ptr));
+            aq.ptr  = nullptr;
+            aq.size = 0;
+        }
+        const size_t size_alloc = GGML_PAD(nbytes, 4096);
+        CUDA_CHECK(cudaMalloc(&aq.ptr, size_alloc));
+        aq.size = size_alloc;
+    }
+    aq.lo       = (const char *) out->data;
+    aq.hi       = aq.lo + ggml_nbytes(out);
+    aq.n_tokens = out->ne[1];
+    aq.valid    = true;
+    aq.producer = out;
+    aq.n_made_graph++;
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_ACTQ8)) {
+        GGML_LOG_INFO("Q35MOE_ACTQ8_HIT norm %s k=%lld tokens=%lld\n", out->name, (long long) out->ne[0], (long long) out->ne[1]);
+    }
+    return (block_q8_1_mmq *) aq.ptr;
+}
+
 // the residual add before a block norm of a model: entry, row length, threads, fewest tokens
 struct q35moe_pfq8_addnorm_rules {
     ggml_kperf entry;
@@ -717,10 +867,15 @@ static int q35moe_pfq8_addnorm_try(ggml_backend_cuda_context & ctx, const ggml_c
         GGML_LOG_INFO("%s %s k=%lld tokens=%lld copy=%d\n", r == &q35moe_pfq8_addnorm_moe ? "Q35MOE_PFRES_HIT" : "QWEN35_PFADDNORM_HIT", mul->name,
             (long long) ne0, (long long) add->ne[1], int(y != nullptr));
     }
+    // qwen35moe.actq8: also the blocks with sums of the norm for the gate and up products of the routed experts; q35moe_actq8_norm is the form with 512 threads only
+    block_q8_1_mmq * ys = r == &q35moe_pfq8_addnorm_moe && r->block_size == 512 ? q35moe_actq8_keep(ctx, cgraph, i + 3, mul) : nullptr;
     float eps = 0.0f;
     memcpy(&eps, norm->op_params, sizeof(float));
     const int nrows = add->ne[1];
-    if (r->block_size == 512) {
+    if (ys != nullptr) {
+        q35moe_actq8_norm<<<nrows, 512, 32*sizeof(float), ctx.stream()>>>((const float *) a->data, (const float *) b->data,
+            (float *) add->data, b->nb[1]/sizeof(float), (float *) mul->data, ne0, a->nb[1]/sizeof(float), eps, (const float *) w->data, y, ys, nrows);
+    } else if (r->block_size == 512) {
         q35moe_pfq8_norm<512, true><<<nrows, 512, 32*sizeof(float), ctx.stream()>>>((const float *) a->data, (const float *) b->data,
             (float *) add->data, b->nb[1]/sizeof(float), (float *) mul->data, ne0, a->nb[1]/sizeof(float), eps, (const float *) w->data, y, nrows);
     } else {

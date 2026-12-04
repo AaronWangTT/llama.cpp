@@ -578,6 +578,20 @@ void ggml_cuda_mul_mat_q(
     }
     // qwen35moe.upq8 (ggml_cuda_q35moe_upq8): the up product wrote the Q8_1 copy of src1
     const bool upq8_made = ctx.q35moe_upq8.made && ctx.q35moe_upq8.glu == src1;
+    // qwen35moe.actq8: gate and up read the Q8_1 blocks of the tokens that the norm kernel wrote, no scatter quantize.
+    // The kept Q8_1 copy of qwen35moe.qshare then stays empty; a product that takes the kept lists but not the blocks of the tokens fills it first.
+    const bool actq8 = dedup_bcast && q35moe_exptail && q35moe_actq8_take(ctx, src0, src1, dst);
+    if (src1_q8_1_d != nullptr) {
+        if (make_src1) {
+            ctx.qshare.q8_empty = actq8;
+        } else if (!actq8 && ctx.qshare.q8_empty) {
+            ctx.qshare.q8_empty = false;
+            make_src1           = true;
+        }
+    }
+    if (actq8) {
+        make_src1 = false;
+    }
 #endif
     if (src1_q8_1_d == nullptr) {
         if (make_lists) {
@@ -675,11 +689,11 @@ void ggml_cuda_mul_mat_q(
         if (ctx.q35moe_upq8.glu != nullptr && !ctx.q35moe_upq8.made && ctx.q35moe_upq8.glu->src[1] == dst) {
             GGML_ASSERT(dedup_bcast && ctx.q35moe_upq8.size >= ne_get_rows*(ne01/QK8_1_MMQ)*sizeof(block_q8_1_mmq));
             q35moe_exptail_launch(args, cc, prec_src1, stream, (const float *) ctx.q35moe_upq8.glu->src[0]->data, ctx.q35moe_upq8.q8,
-                ctx.q35moe_upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4);
+                ctx.q35moe_upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4, actq8 ? (const int *) ctx.q35moe_actq8.ptr : nullptr);
             ctx.q35moe_upq8.made = true;
             return;
         }
-        q35moe_exptail_launch(args, cc, prec_src1, stream);
+        q35moe_exptail_launch(args, cc, prec_src1, stream, nullptr, nullptr, false, actq8 ? (const int *) ctx.q35moe_actq8.ptr : nullptr);
         return;
     }
 #endif

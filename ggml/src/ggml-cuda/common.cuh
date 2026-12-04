@@ -1435,6 +1435,9 @@ struct ggml_cuda_qshare {
     int      n_lists_taken_graph = 0;
     uint64_t n_lists_taken       = 0;
 
+    // qwen35moe.actq8: the keeper of the routed experts took the per-token copy and did not write q8
+    bool q8_empty = false;
+
     // qwen35moe.pfq8 (q35moe-pfq8.cuh): the last node of the producer that wrote the kept copy, until the graph loop is past it;
     // copies that producers made and products that took one
     const ggml_tensor * producer = nullptr;
@@ -1463,6 +1466,26 @@ struct ggml_cuda_decq8 {
     // copies written and products that took one: in this graph run, in all runs
     int      n_made_graph = 0, n_taken_graph = 0;
     uint64_t n_made       = 0, n_taken       = 0;
+};
+
+// qwen35moe.actq8 (q35moe-pfq8.cuh, q35moe-exptail.cuh): the Q8_1 blocks with sums of the norm output of a prompt ubatch, the blocks of a token in a row.
+// The add and norm kernel writes them; the gate and up products of the routed experts read the blocks of the token of a column, so no scatter quantize runs.
+// A copy lives inside one graph run: the graph loop drops it under the rule of qwen35moe.qshare (ggml_cuda_qshare_written).
+struct ggml_cuda_actq8 {
+    void * ptr   = nullptr;
+    size_t size  = 0;
+    bool   valid = false;
+
+    // the F32 rows that the copy was made from
+    const char * lo       = nullptr;
+    const char * hi       = nullptr;
+    int64_t      n_tokens = 0;
+
+    // the last node of the producer, until the graph loop is past it
+    const ggml_tensor * producer = nullptr;
+
+    // copies written and products that took one in this graph run
+    int n_made_graph = 0, n_taken_graph = 0;
 };
 
 // qwen35moe.upq8 (mmq.cu): the up product of the routed experts writes the Q8_1 copy of their SwiGLU values for the down product.
@@ -1497,6 +1520,7 @@ struct ggml_backend_cuda_context {
     // qwen35moe.gluq8: the SwiGLU node whose values the next MMQ product quantizes from its gate and up (mmq.cu)
     const ggml_tensor * q35moe_glu = nullptr;
     ggml_cuda_upq8 q35moe_upq8;
+    ggml_cuda_actq8 q35moe_actq8;
 #endif
 
 #ifdef USE_CUDA_GRAPH
