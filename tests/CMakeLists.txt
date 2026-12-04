@@ -341,9 +341,10 @@ if (NOT WIN32)
     # the table reads the environment once per process: every case runs in a forked child
     llama_build_and_test(test-kperf.cpp  LABEL behavior LINK ggml-base)
 endif()
-if (GGML_HIP AND TARGET ggml-hip AND NOT WIN32)
+if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
     # Reads the gfx1103 code objects in the built library: needs no GPU and links no library of the project.
     # Only for builds with gfx1103 among the device targets, a library for other targets has no such code object.
+    # Only with GGML_CUDA_FA: without it (GGML_CUDA_NO_FA) these kernels are stubs that print an error, and the test fails on them.
     # The targets are the ones the compiler gets (ggml/src/ggml-hip/CMakeLists.txt): the HIP architectures of the library, or GPU_TARGETS with hipcc.
     if (CMAKE_CXX_COMPILER MATCHES "hipcc(\\.bat)?$")
         set(LLAMA_TEST_HIP_TARGETS ${GPU_TARGETS})
@@ -353,6 +354,8 @@ if (GGML_HIP AND TARGET ggml-hip AND NOT WIN32)
     if ("gfx1103" IN_LIST LLAMA_TEST_HIP_TARGETS)
         add_executable(test-hip-kernel-scratch test-hip-kernel-scratch.cpp)
         target_compile_features(test-hip-kernel-scratch PRIVATE cxx_std_17)
+        # the test reads the file of the library and does not link it: building the test builds the library first
+        add_dependencies(test-hip-kernel-scratch ggml-hip)
         llama_test(test-hip-kernel-scratch LABEL behavior ARGS $<TARGET_FILE:ggml-hip>)
     endif()
 endif()

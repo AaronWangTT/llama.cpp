@@ -7,7 +7,7 @@
 // A kernel uses scratch memory if its descriptor has private_segment_fixed_size != 0 (bytes per thread: spilled registers and stack objects) or the dynamic stack bit.
 // It fails if a pattern has no kernel, if a kernel of a pattern uses scratch memory, or if the file is not what the program expects.
 // Only the device code is read. Of the file around it one thing is checked: the section headers of an ELF file (a shared library, an object file) are inside the file, they are at its end. A static archive that is cut behind its last bundle passes.
-// The library must have gfx1103 among its device targets: the test is registered for such builds only.
+// The library must have gfx1103 among its device targets and the flash attention kernels (GGML_CUDA_FA): the test is registered for such builds only.
 // Without patterns it checks the kernels of the 8 x 8 instance for head size 256: qwen35_pfattn_f16<256, 256, 8, 8, pfx> for every pfx and qwen35_pfslice_f16<256, 256, 8, 8>.
 //   test-hip-kernel-scratch LIBGGML_HIP [PATTERN...]
 #include <cstdarg>
@@ -15,7 +15,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #if defined(__GNUG__)
@@ -131,9 +133,11 @@ static void read_code_object(const bytes & co, std::vector<kernel> & kernels) {
     if (shentsize != 64 || shnum == 0) {
         fail("a code object for %s has %llu section headers of %llu bytes", ARCH, (unsigned long long) shnum, (unsigned long long) shentsize);
     }
+    // the table is one checked range: shoff is a value of the file, no offset is added to it
+    const bytes shtab = co.sub(shoff, shnum*shentsize, "section headers");
     std::vector<section> sections(shnum);
     for (uint64_t i = 0; i < shnum; ++i) {
-        const bytes sh = co.sub(shoff + i*shentsize, shentsize, "section header");
+        const bytes sh = shtab.sub(i*shentsize, shentsize, "section header");
         sections[i] = { uint32_t(sh.u(0x04, 4)), sh.u(0x10, 8), sh.u(0x18, 8), sh.u(0x20, 8), uint32_t(sh.u(0x28, 4)), sh.u(0x38, 8) };
     }
     const size_t n_before = kernels.size();
@@ -187,6 +191,12 @@ int main(int argc, char ** argv) {
         if (f == nullptr) {
             fail("cannot open %s", argv[1]);
         }
+        // the size only reserves the memory, the loop reads to the end of the file
+        std::error_code ec;
+        const std::uintmax_t size = std::filesystem::file_size(argv[1], ec);
+        if (!ec) {
+            data.reserve(size);
+        }
         uint8_t buf[1 << 16];
         size_t n;
         while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
@@ -205,6 +215,7 @@ int main(int argc, char ** argv) {
     }
 
     // a bundle: the magic, the number of entries, per entry the offset from the magic, the size, the length of the target and the target
+    // a compressed bundle (magic CCOB, clang --offload-compress) is not read: a library with such bundles has no bundle magic and fails below
     const size_t n_magic = sizeof(BUNDLE_MAGIC) - 1;
     std::vector<kernel> kernels;
     long n_bundles = 0;
@@ -214,6 +225,8 @@ int main(int argc, char ** argv) {
             continue;
         }
         n_bundles++;
+        // the offset of an entry counts from the magic: a code object is taken from this range, its offset is not added to pos
+        const bytes    bundle    = file.sub(pos, file.n - pos, "offload bundle");
         const uint64_t n_entries = file.u(pos + n_magic, 8);
         uint64_t p = pos + n_magic + 8;
         for (uint64_t e = 0; e < n_entries; ++e) {
@@ -226,7 +239,7 @@ int main(int argc, char ** argv) {
                 continue;
             }
             n_objects++;
-            read_code_object(file.sub(pos + off, size, "code object"), kernels);
+            read_code_object(bundle.sub(off, size, "code object"), kernels);
         }
         pos += n_magic - 1;
     }
