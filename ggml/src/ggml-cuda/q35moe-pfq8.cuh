@@ -252,6 +252,7 @@ static __global__ void q35moe_pfq8_attnpost(const float * src, const float * gat
     constexpr int N         = 64;
     constexpr int warp_size = WARP_SIZE;
     constexpr int el_w      = N / warp_size;
+    static_assert(WARP_SIZE == 32, "one register of the warp holds the 32 values of a scale");
 
     const int rows_per_token = ncols / N;
     const int r = blockIdx.x * blockDim.y + threadIdx.y;

@@ -4,11 +4,14 @@
 // pfq8_nof32: the gated norm of a delta net block and that gate kernel do not write their F32 output when the product that takes the
 //   copy is the only reader, and run that product. Cases where it must be written: the output is a graph output, another node reads it,
 //   or a MUL follows the product.
+// Cases that the matcher of the chain must refuse (the stock nodes run): a node of another backend reads a node of the chain (the graph of
+//   the device is then one split of the whole graph), the gate is copied into a tensor that another node reads (CPY in place of CONT).
 // Every case builds its graph with the marks of the graph code of qwen35moe and without them (the stock nodes: fwht_cuda<64>, cpy_scalar,
 // the stock norm and gate kernels) and compares all bits of the outputs. The graphs run through the
 // scheduler as llama.cpp runs them. Before a graph runs, the memory of all its nodes is filled with NaN, so a node that reads an output
 // that was not written gives other bits. With GGML_KPERF_TRACE (the fixture sets it) the backend logs each fused kernel; the fixture checks the
-// counts: the expected number with the entries on, none of an entry that is off. The hash of all outputs is the same with any entry off.
+// counts: the expected number with the entries on, none of an entry that is off. The hash of all outputs is the same with any entry off
+// ("hash": the cases of the first version of the fixture, "hash2": the later ones).
 //   [GGML_KPERF_OFF=qwen35moe.pfattnpost,qwen35moe.pfq8_nof32] q35moe-hip-pffuse2 ABS_LIBDIR
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -130,6 +133,7 @@ struct graph {
     ggml_cgraph *  gf;
     std::vector<std::pair<ggml_tensor *, std::vector<float>>> in_f32;
     std::vector<ggml_tensor *> outputs;
+    std::vector<ggml_tensor *> on_cpu;                       // nodes that the scheduler gives to the CPU backend
 
     graph() {
         c  = ggml_init({512*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
@@ -153,12 +157,21 @@ struct graph {
     void step(ggml_tensor * t) {
         ggml_build_forward_expand(gf, t);
     }
+    // a node whose value is read back and that runs on the CPU backend: its sources then have a reader in another split
+    void out_cpu(ggml_tensor * t) {
+        on_cpu.push_back(t);
+        out(t);
+    }
 };
 
 static std::vector<float> run(const model & m, graph & g) {
     ggml_backend_t backends[2] = { m.be, m.cpu };
     ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 1024, false, true);
-    check(sched && ggml_backend_sched_alloc_graph(sched, g.gf), "alloc");
+    check(sched != nullptr, "scheduler");
+    for (ggml_tensor * t : g.on_cpu) {
+        ggml_backend_sched_set_tensor_backend(sched, t, m.cpu);
+    }
+    check(ggml_backend_sched_alloc_graph(sched, g.gf), "alloc");
     // no node may read values that an earlier graph left in the compute buffer
     for (int i = 0; i < ggml_graph_n_nodes(g.gf); ++i) {
         ggml_tensor * t = ggml_graph_node(g.gf, i);
@@ -201,6 +214,7 @@ struct test_case {
     int          made;  // Q8_1 copies; every one must be taken by products, taken = the products that took one
     int          taken;
     std::function<void(graph &, const model &, const data &, bool)> build;
+    bool         hash2 = false; // in the second hash, so that the first one stays the hash of the first version of the fixture
 };
 
 static ggml_tensor * mm(graph & g, const model & m, int w, ggml_tensor * x) {
@@ -276,27 +290,40 @@ static ggml_tensor * ffn(graph & g, const model & m, ggml_tensor * cur, ggml_ten
     return ggml_add(c, ggml_add(c, moe, shexp), res);
 }
 
+// nodes of attn_end() and what a case changes in it
+struct attn_parts {
+    ggml_tensor * gate_dst = nullptr; // the gate is copied into this tensor (CPY) and not made contiguous in a new one (CONT)
+    ggml_tensor * had   = nullptr;    // the rotated attention output
+    ggml_tensor * val   = nullptr;    // its view with the shape of the gate
+    ggml_tensor * gate  = nullptr;    // the copy of the gate
+    ggml_tensor * sig   = nullptr;    // its sigmoid
+};
+
 // the end of an attention block as build_layer_attn() and build_attn() make it: the rotation back of the attention output, the gate
 // view of the joint q / gate product made contiguous, sigmoid, product; head: values per head of the gate view, mark: the mark of the graph code
-static ggml_tensor * attn_end(graph & g, const data & d, const int64_t head, const bool mark, ggml_tensor ** had_out = nullptr) {
+static ggml_tensor * attn_end(graph & g, const data & d, const int64_t head, const bool mark, attn_parts * parts = nullptr) {
     ggml_context * c = g.c;
+    attn_parts p0;
+    attn_parts & p = parts ? *parts : p0;
     const int64_t n_head = 4096/head;
     ggml_tensor * qfull = var(g, d.q, 8192, d.n);
     ggml_tensor * attn  = var(g, d.y, 4096, d.n);
     g.step(qfull);
     ggml_tensor * gate = ggml_view_3d(c, qfull, head, n_head, d.n, 2*head*sizeof(float), 8192*sizeof(float), head*sizeof(float));
-    gate = ggml_cont_2d(c, gate, 4096, d.n);
+    gate = p.gate_dst ? ggml_cpy(c, gate, p.gate_dst) : ggml_cont_2d(c, gate, 4096, d.n);
     // llama_mul_mat_hadamard()
     ggml_tensor * had = ggml_mul_mat(c, g.in(d.rot, 64, 64), ggml_reshape_2d(c, attn, 64, 4096*d.n/64));
     ggml_mul_mat_set_hint(had, GGML_HINT_SRC0_IS_HADAMARD);
-    if (had_out) {
-        *had_out = had;
-    }
-    ggml_tensor * cur = ggml_reshape_4d(c, had, 4096, d.n, 1, 1);
-    cur = ggml_mul(c, cur, ggml_sigmoid(c, gate));
+    ggml_tensor * val = ggml_reshape_4d(c, had, 4096, d.n, 1, 1);
+    ggml_tensor * sig = ggml_sigmoid(c, gate);
+    ggml_tensor * cur = ggml_mul(c, val, sig);
     if (mark) {
         ggml_q35moe_fuse_mark_entry(cur, GGML_KPERF_QWEN35MOE_PFATTNPOST);
     }
+    p.had   = had;
+    p.val   = val;
+    p.gate  = gate;
+    p.sig   = sig;
     return cur;
 }
 
@@ -336,10 +363,10 @@ static const test_case cases[] = {
         g.out(ggml_sqr(g.c, o));
     } },
     { "attention end, the rotated attention output is a graph output", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
-        ggml_tensor * had = nullptr;
-        ggml_tensor * o   = attn_end(g, d, 256, mark, &had);
+        attn_parts p;
+        ggml_tensor * o = attn_end(g, d, 256, mark, &p);
         g.out(mm(g, m, W_ATTN_OUT, o));
-        g.out(had);
+        g.out(p.had);
     } },
     { "attention end without a product that takes the copy", 0, 0, 0, 0, [](graph & g, const model &, const data & d, bool mark) {
         g.out(ggml_sqr(g.c, attn_end(g, d, 256, mark)));
@@ -378,6 +405,31 @@ static const test_case cases[] = {
         g.out(mm(g, m, W_QKV, x2));
         g.out(mm(g, m, W_GATE, x2));
     } },
+    // The matcher of the chain counts the readers of the whole graph. The CPU node is in a later split: without the stock nodes it reads
+    // memory that no kernel wrote. With a reader of the sigmoid the stock gate kernel does not run either (no copy).
+    { "attention end, a node on the CPU reads the sigmoid of the gate", 0, 0, 0, 0, [](graph & g, const model & m, const data & d, bool mark) {
+        attn_parts p;
+        g.out(mm(g, m, W_ATTN_OUT, attn_end(g, d, 256, mark, &p)));
+        g.out_cpu(ggml_sqr(g.c, p.sig));
+    }, true },
+    { "attention end, a node on the CPU reads the copy of the gate", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        attn_parts p;
+        g.out(mm(g, m, W_ATTN_OUT, attn_end(g, d, 256, mark, &p)));
+        g.out_cpu(ggml_sqr(g.c, p.gate));
+    }, true },
+    { "attention end, a node on the CPU reads the rotated attention output", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        attn_parts p;
+        g.out(mm(g, m, W_ATTN_OUT, attn_end(g, d, 256, mark, &p)));
+        g.out_cpu(ggml_sqr(g.c, p.val));
+    }, true },
+    // a CPY writes the gate into its second source: the node after the chain must read the gate there
+    { "attention end, the gate is copied into a tensor that a later node reads", 0, 0, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
+        attn_parts p;
+        p.gate_dst = var(g, d.z, 4096, d.n);
+        g.step(p.gate_dst);
+        g.out(mm(g, m, W_ATTN_OUT, attn_end(g, d, 256, mark, &p)));
+        g.out(ggml_sqr(g.c, p.gate_dst));
+    }, true },
 };
 
 int main(int argc, char ** argv) {
@@ -421,6 +473,7 @@ int main(int argc, char ** argv) {
     // 1024: a production ubatch; 64 / 63: the fewest tokens of the entries and one fewer; the others do not fill the last blocks
     static const int64_t sizes[] = { 300, 1024, 65, 64, 63, 16 };
     uint64_t hash    = 0xcbf29ce484222325ull;
+    uint64_t hash2   = 0xcbf29ce484222325ull;
     long     n_count = 0;
     long     n_diff  = 0;
     for (const int64_t n : sizes) {
@@ -465,9 +518,10 @@ int main(int argc, char ** argv) {
                 diff += std::memcmp(&res[0][i], &res[1][i], sizeof(float)) != 0;
             }
             uint64_t h = 0xcbf29ce484222325ull;
+            uint64_t & total = tc.hash2 ? hash2 : hash;
             for (size_t i = 0; i < res[1].size()*sizeof(float); ++i) {
-                h    = (h    ^ ((const unsigned char *) res[1].data())[i])*0x100000001b3ull;
-                hash = (hash ^ ((const unsigned char *) res[1].data())[i])*0x100000001b3ull;
+                h     = (h     ^ ((const unsigned char *) res[1].data())[i])*0x100000001b3ull;
+                total = (total ^ ((const unsigned char *) res[1].data())[i])*0x100000001b3ull;
             }
             const bool big     = n >= 64;
             const int  e_post  = pfq8 && post && big ? tc.post : 0;
@@ -484,6 +538,7 @@ int main(int argc, char ** argv) {
         }
     }
     std::printf("hash %016llx\n", (unsigned long long) hash);
+    std::printf("hash2 %016llx\n", (unsigned long long) hash2);
     check(n_diff == 0, "outputs differ from the stock nodes");
     check(n_count == 0, "unexpected number of fused kernels, copies or products that took one");
     std::printf("PASS pfq8 %s, pfattnpost %s, pfq8_nof32 %s\n", pfq8 ? "on" : "off", post ? "on" : "off", nof32 ? "on" : "off");

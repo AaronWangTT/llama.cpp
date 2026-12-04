@@ -650,27 +650,21 @@ static __global__ void q35moe_lf_attnpost(const float * src, const char * gate, 
     }
 }
 
-// the node that reads t: k, nullptr if there is not exactly one (views count as readers), or if t is a graph output
-static const ggml_tensor * q35moe_lf_only_reader(const ggml_cgraph * cgraph, const int k_from, const ggml_tensor * t) {
-    if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
-        return nullptr;
-    }
-    const ggml_tensor * reader = nullptr;
-    for (int k = k_from; k < cgraph->n_nodes; ++k) {
-        const ggml_tensor * node = cgraph->nodes[k];
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            if (node->src[j] == t) {
-                if (reader != nullptr && reader != node) {
-                    return nullptr;
-                }
-                reader = node;
-            }
+// True if the views from view back to base (each one a view of the one before it, src[0]) have one reader each: base only the first view,
+// each view only the next one, view only reader. view == base: base has only reader.
+static bool q35moe_lf_view_chain(const ggml_cgraph * cgraph, const ggml_tensor * base, const ggml_tensor * view, const ggml_tensor * reader) {
+    const ggml_tensor * t = view;
+    while (t != base) {
+        if (!ggml_cuda_is_view_or_noop(t) || t->view_src != base || t->src[0] == nullptr || !q35moe_read_only_by(cgraph, t, reader)) {
+            return false;
         }
+        reader = t;
+        t      = t->src[0];
     }
-    return reader;
+    return q35moe_read_only_by(cgraph, base, reader);
 }
 
-// The chain of qwen35moe.attnpost and qwen35moe.pfattnpost: MUL_MAT (Hadamard of 64) at node i, views, CPY (the gate made contiguous), UNARY sigmoid, MUL (marked) of the attention output and the sigmoid.
+// The chain of qwen35moe.attnpost and qwen35moe.pfattnpost: MUL_MAT (Hadamard of 64) at node i, views, CONT (the gate made contiguous), UNARY sigmoid, MUL (marked) of the attention output and the sigmoid.
 // Each intermediate node has one reader, the next node of the chain.
 struct q35moe_lf_attnpost_chain {
     const ggml_tensor * src = nullptr; // the attention output before the rotation
@@ -699,7 +693,8 @@ static bool q35moe_lf_attnpost_match(const ggml_cgraph * cgraph, const int i, q3
     const ggml_tensor * cpy = cgraph->nodes[k];
     const ggml_tensor * sig = cgraph->nodes[k + 1];
     const ggml_tensor * mul = cgraph->nodes[k + 2];
-    if (cpy->op != GGML_OP_CPY && cpy->op != GGML_OP_CONT) {
+    // the copy of the gate has memory of its own: a CPY writes into its second source, which other nodes may read
+    if (cpy->op != GGML_OP_CONT || cpy->view_src != nullptr) {
         return false;
     }
     if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != cpy || mul->op != GGML_OP_MUL ||
@@ -717,21 +712,8 @@ static bool q35moe_lf_attnpost_match(const ggml_cgraph * cgraph, const int i, q3
             ggml_nelements(g) != ggml_nelements(cpy) || g->ne[3] != 1 || g->nb[0] != sizeof(float)) {
         return false;
     }
-    if (cpy->op == GGML_OP_CPY && cpy->src[1] != nullptr && cpy->src[1] != cpy && cpy->src[1]->data != cpy->data) {
-        return false;
-    }
-    // the readers: the product only by its views up to the MUL, the copy only by the sigmoid, the sigmoid only by the MUL
-    // (the nodes between the product and the copy are views: they compute nothing)
-    const ggml_tensor * t = mm;
-    while (t != val) {
-        const ggml_tensor * rd = q35moe_lf_only_reader(cgraph, i + 1, t);
-        if (rd == nullptr || rd->view_src != mm) {
-            return false;
-        }
-        t = rd;
-    }
-    if (q35moe_lf_only_reader(cgraph, i + 1, val) != mul || q35moe_lf_only_reader(cgraph, k + 1, cpy) != sig ||
-            q35moe_lf_only_reader(cgraph, k + 2, sig) != mul) {
+    // the readers in the whole graph: the product only by its views up to the MUL, the copy only by the sigmoid, the sigmoid only by the MUL
+    if (!q35moe_lf_view_chain(cgraph, mm, val, mul) || !q35moe_read_only_by(cgraph, cpy, sig) || !q35moe_read_only_by(cgraph, sig, mul)) {
         return false;
     }
     // the output may take the memory of the attention output that the product read last (a warp reads its row of 64 values before it

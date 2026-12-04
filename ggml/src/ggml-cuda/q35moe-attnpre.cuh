@@ -241,19 +241,9 @@ static int q35moe_attnpre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph
             mm->src[1]->data != rope->data || ggml_nelements(mm) != ggml_nelements(rope)) {
         return 0;
     }
-    // the readers: each node of the chain only by the next one, the rope only by its views up to the product
-    if (q35moe_lf_only_reader(cgraph, i + 1, norm) != mul || q35moe_lf_only_reader(cgraph, i + 2, mul) != rope) {
-        return 0;
-    }
-    const ggml_tensor * t = rope;
-    while (t != mm->src[1]) {
-        const ggml_tensor * rd = q35moe_lf_only_reader(cgraph, i + 3, t);
-        if (rd == nullptr || rd->view_src != rope) {
-            return 0;
-        }
-        t = rd;
-    }
-    if (q35moe_lf_only_reader(cgraph, i + 3, mm->src[1]) != mm || !q35moe_disjoint(mm, x, false)) {
+    // the readers in the whole graph: each node of the chain only by the next one, the rope only by its views up to the product
+    if (!q35moe_read_only_by(cgraph, norm, mul) || !q35moe_read_only_by(cgraph, mul, rope) || !q35moe_lf_view_chain(cgraph, rope, mm->src[1], mm) ||
+            !q35moe_disjoint(mm, x, false)) {
         return 0;
     }
 
