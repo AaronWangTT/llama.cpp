@@ -2,7 +2,8 @@
 // (head size 256, GQA 8, Q8_0 and F16 K/V) for 2 to 4 query tokens per sequence, as the batches that verify the drafts run it (qwen35moe.fagqa4).
 // The fixture runs every case on ROCm0 with the entry on and logs the Q35MOE_FA4VALU_HIT lines (one per op), then runs itself again with
 // GGML_KPERF_OFF=qwen35moe.fa4valu (the fagqa4 kernel of before, no hit) and compares the two results bit for bit. The CPU backend checks
-// that the values are sane. Cases: list lengths 256, 4096, 16640 (fagqa4_burst from 16384 rows) and 33024 with padding (-1 rows) after the cells
+// that the values are sane. Both runs have qwen35moe.fa4pipe off: that entry takes the lists of fagqa4_burst with its own kernel, with fa4valu on or off,
+// and this fixture is for the kernels of fa4valu (tests/q35moe-hip-fa4pipe.cpp has the other kernel). Cases: list lengths 256, 4096, 16640 (fagqa4_burst from 16384 rows) and 33024 with padding (-1 rows) after the cells
 // of the sequence, the cells of a sequence in a shuffled order, 1 and 2 sequences, 1, 2 and 4 KV heads (Stream-K with a uniform fixup, with the
 // general fixup, and without), Q scaled by 2 and by 16 (softmax maxima that move a lot), and two lists of 104960 rows with Q8_0 K/V.
 //   q35moe-hip-fa4valu ABS_LIBDIR
@@ -168,8 +169,12 @@ int main(int argc, char ** argv) {
     const bool ref = argc == 4;
     if (!ref) {
         setenv("GGML_KPERF_TRACE", "qwen35moe.fa4valu", 1);
+        // qwen35moe.fa4pipe off, next to what the caller has turned off
+        const char * off = getenv("GGML_KPERF_OFF");
+        setenv("GGML_KPERF_OFF", (std::string(off && off[0] ? off : "") + (off && off[0] ? "," : "") + "qwen35moe.fa4pipe").c_str(), 1);
     }
     check(ggml_kperf_on(GGML_KPERF_QWEN35MOE_FAGQA4), "qwen35moe.fagqa4 is off (GGML_KPERF_OFF)");
+    check(!ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4PIPE), "qwen35moe.fa4pipe must be off in both runs");
     const bool on = ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4VALU);
     check(ref ? !on : on, ref ? "the reference run must have qwen35moe.fa4valu off" : "qwen35moe.fa4valu is off (GGML_KPERF_OFF)");
 
@@ -224,7 +229,7 @@ int main(int argc, char ** argv) {
     const ssize_t n_exe = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     check(n_exe > 0, "own path");
     exe[n_exe] = '\0';
-    setenv("GGML_KPERF_OFF", "qwen35moe.fa4valu", 1);
+    setenv("GGML_KPERF_OFF", "qwen35moe.fa4valu,qwen35moe.fa4pipe", 1);
     unsetenv("GGML_KPERF_TRACE");
     const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref '" + path + "'";
     check(std::system(cmd.c_str()) == 0, "reference run");
