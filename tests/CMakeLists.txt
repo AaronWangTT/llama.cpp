@@ -341,6 +341,21 @@ if (NOT WIN32)
     # the table reads the environment once per process: every case runs in a forked child
     llama_build_and_test(test-kperf.cpp  LABEL behavior LINK ggml-base)
 endif()
+if (GGML_HIP AND TARGET ggml-hip AND NOT WIN32)
+    # Reads the gfx1103 code objects in the built library: needs no GPU and links no library of the project.
+    # Only for builds with gfx1103 among the device targets, a library for other targets has no such code object.
+    # The targets are the ones the compiler gets (ggml/src/ggml-hip/CMakeLists.txt): the HIP architectures of the library, or GPU_TARGETS with hipcc.
+    if (CMAKE_CXX_COMPILER MATCHES "hipcc(\\.bat)?$")
+        set(LLAMA_TEST_HIP_TARGETS ${GPU_TARGETS})
+    else()
+        get_target_property(LLAMA_TEST_HIP_TARGETS ggml-hip HIP_ARCHITECTURES)
+    endif()
+    if ("gfx1103" IN_LIST LLAMA_TEST_HIP_TARGETS)
+        add_executable(test-hip-kernel-scratch test-hip-kernel-scratch.cpp)
+        target_compile_features(test-hip-kernel-scratch PRIVATE cxx_std_17)
+        llama_test(test-hip-kernel-scratch LABEL behavior ARGS $<TARGET_FILE:ggml-hip>)
+    endif()
+endif()
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp

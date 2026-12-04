@@ -1,0 +1,263 @@
+// Check of a built ggml-hip library: the prefill attention kernels of gfx1103 use no scratch memory.
+// The kernels of qwen35-pfattn.cuh and qwen35-pfslice.cuh need most of the 256 vector registers of a thread: with ROCm 10.1.0 the 8 x 8 instance for head size 256 has 224 (qwen35moe.pfslice) to 256 (qwen35moe.fa8q8) of them, qwen35moe.pfkeep 249.
+// A compiler that needs more registers puts the rest into scratch memory: the results stay the same and the kernel gets slower, so no other test sees it.
+// The test sees scratch memory, not the registers: scalar registers that the compiler keeps in free vector registers take no memory and pass.
+// The program only reads the file, it needs no GPU and no ROCm tool. It finds the offload bundles (clang-offload-bundler) in the file, in them the code objects for gfx1103 (ELF),
+// and in their symbol tables the kernel descriptor (symbol <kernel>.kd, 64 bytes) of every kernel whose mangled name contains one of the patterns.
+// A kernel uses scratch memory if its descriptor has private_segment_fixed_size != 0 (bytes per thread: spilled registers and stack objects) or the dynamic stack bit.
+// It fails if a pattern has no kernel, if a kernel of a pattern uses scratch memory, or if the file is not what the program expects.
+// Only the device code is read. Of the file around it one thing is checked: the section headers of an ELF file (a shared library, an object file) are inside the file, they are at its end. A static archive that is cut behind its last bundle passes.
+// The library must have gfx1103 among its device targets: the test is registered for such builds only.
+// Without patterns it checks the kernels of the 8 x 8 instance for head size 256: qwen35_pfattn_f16<256, 256, 8, 8, pfx> for every pfx and qwen35_pfslice_f16<256, 256, 8, 8>.
+//   test-hip-kernel-scratch LIBGGML_HIP [PATTERN...]
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#if defined(__GNUG__)
+#include <cxxabi.h>
+#endif
+
+// the template arguments are part of the mangled name: I, then L i <value> E per int argument. The patterns stop in front of pfx.
+static const char * const DEFAULT_PATTERNS[] = {
+    "qwen35_pfattn_f16ILi256ELi256ELi8ELi8E",
+    "qwen35_pfslice_f16ILi256ELi256ELi8ELi8E",
+};
+
+static const char BUNDLE_MAGIC[] = "__CLANG_OFFLOAD_BUNDLE__";
+static const char ARCH[]         = "gfx1103"; // part of the target of a bundle entry, e.g. hipv4-amdgcn-amd-amdhsa--gfx1103
+
+// kernel descriptor (llvm/Support/AMDHSAKernelDescriptor.h)
+constexpr size_t   KD_SIZE                  = 64;
+constexpr size_t   KD_PRIVATE_SEGMENT_SIZE  = 4;  // uint32_t private_segment_fixed_size
+constexpr size_t   KD_KERNEL_CODE_PROPS     = 56; // uint16_t kernel_code_properties
+constexpr uint32_t KD_USES_DYNAMIC_STACK    = 1u << 11;
+
+[[noreturn]] static void fail(const char * fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    std::fflush(stdout);
+    std::fputs("FAIL: ", stderr);
+    std::vfprintf(stderr, fmt, args);
+    std::fputc('\n', stderr);
+    va_end(args);
+    std::exit(1);
+}
+
+// a byte range of the file, every read is checked against its size
+struct bytes {
+    const uint8_t * p;
+    size_t          n;
+    const char *    what;
+
+    bytes sub(const uint64_t off, const uint64_t size, const char * sub_what) const {
+        if (off > n || size > n - off) {
+            fail("%s: %s at %llu with %llu bytes is outside of its %zu bytes", what, sub_what, (unsigned long long) off, (unsigned long long) size, n);
+        }
+        return { p + off, size_t(size), sub_what };
+    }
+
+    // little-endian unsigned integer of nb bytes
+    uint64_t u(const uint64_t off, const int nb) const {
+        const bytes b = sub(off, nb, "integer");
+        uint64_t v = 0;
+        for (int i = nb - 1; i >= 0; --i) {
+            v = (v << 8) | b.p[i];
+        }
+        return v;
+    }
+
+    std::string str(const uint64_t off) const {
+        if (off >= n) {
+            fail("%s: a string at %llu is outside of its %zu bytes", what, (unsigned long long) off, n);
+        }
+        const void * end = std::memchr(p + off, 0, n - off);
+        if (end == nullptr) {
+            fail("%s: a string at %llu has no end", what, (unsigned long long) off);
+        }
+        return std::string((const char *) p + off, (const char *) end);
+    }
+};
+
+struct section {
+    uint32_t type;
+    uint64_t addr;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t link;
+    uint64_t entsize;
+};
+
+struct kernel {
+    std::string name; // mangled, without .kd
+    uint32_t    private_size;
+    bool        dynamic_stack;
+};
+
+static std::string demangled(const std::string & name) {
+#if defined(__GNUG__)
+    int status = 0;
+    char * d = abi::__cxa_demangle(name.c_str(), nullptr, nullptr, &status);
+    if (status == 0 && d != nullptr) {
+        std::string res(d);
+        std::free(d);
+        // without the argument list: it starts at the first parenthesis that is not inside the template arguments
+        int depth = 0;
+        for (size_t i = 0; i < res.size(); ++i) {
+            depth += (res[i] == '<') - (res[i] == '>');
+            if (res[i] == '(' && depth == 0) {
+                return res.substr(0, i);
+            }
+        }
+        return res;
+    }
+#endif
+    return name;
+}
+
+// the kernels of one code object: every symbol <kernel>.kd of its symbol tables, with the values of the descriptor
+static void read_code_object(const bytes & co, std::vector<kernel> & kernels) {
+    constexpr uint32_t SHT_SYMTAB = 2, SHT_NOBITS = 8, SHT_DYNSYM = 11;
+    if (co.n < 64 || std::memcmp(co.p, "\x7f" "ELF", 4) != 0 || co.p[4] != 2 || co.p[5] != 1) {
+        fail("a code object for %s is not a 64-bit little-endian ELF file", ARCH);
+    }
+    const uint64_t shoff     = co.u(0x28, 8);
+    const uint64_t shentsize = co.u(0x3a, 2);
+    const uint64_t shnum     = co.u(0x3c, 2);
+    if (shentsize != 64 || shnum == 0) {
+        fail("a code object for %s has %llu section headers of %llu bytes", ARCH, (unsigned long long) shnum, (unsigned long long) shentsize);
+    }
+    std::vector<section> sections(shnum);
+    for (uint64_t i = 0; i < shnum; ++i) {
+        const bytes sh = co.sub(shoff + i*shentsize, shentsize, "section header");
+        sections[i] = { uint32_t(sh.u(0x04, 4)), sh.u(0x10, 8), sh.u(0x18, 8), sh.u(0x20, 8), uint32_t(sh.u(0x28, 4)), sh.u(0x38, 8) };
+    }
+    const size_t n_before = kernels.size();
+    for (const section & tab : sections) {
+        if (tab.type != SHT_SYMTAB && tab.type != SHT_DYNSYM) {
+            continue;
+        }
+        if (tab.entsize != 24 || tab.link >= shnum) {
+            fail("a symbol table of a code object for %s has entries of %llu bytes or no string table", ARCH, (unsigned long long) tab.entsize);
+        }
+        const bytes syms = co.sub(tab.offset, tab.size, "symbol table");
+        const bytes strs = co.sub(sections[tab.link].offset, sections[tab.link].size, "string table");
+        for (uint64_t o = 0; o + 24 <= syms.n; o += 24) {
+            std::string name = strs.str(syms.u(o, 4));
+            if (name.size() <= 3 || name.compare(name.size() - 3, 3, ".kd") != 0) {
+                continue;
+            }
+            name.resize(name.size() - 3);
+            // the dynamic symbol table and the full one both have the descriptor
+            bool seen = false;
+            for (size_t i = n_before; i < kernels.size() && !seen; ++i) {
+                seen = kernels[i].name == name;
+            }
+            if (seen) {
+                continue;
+            }
+            const uint64_t shndx = syms.u(o + 6, 2);
+            const uint64_t value = syms.u(o + 8, 8);
+            const uint64_t size  = syms.u(o + 16, 8);
+            if (size != KD_SIZE || shndx == 0 || shndx >= shnum || sections[shndx].type == SHT_NOBITS || value < sections[shndx].addr) {
+                fail("the kernel descriptor of %s has %llu bytes (expected %zu) or no data in the file", name.c_str(), (unsigned long long) size, KD_SIZE);
+            }
+            const bytes kd = co.sub(sections[shndx].offset, sections[shndx].size, "section of a kernel descriptor").sub(value - sections[shndx].addr, KD_SIZE, "kernel descriptor");
+            kernels.push_back({ name, uint32_t(kd.u(KD_PRIVATE_SEGMENT_SIZE, 4)), (kd.u(KD_KERNEL_CODE_PROPS, 2) & KD_USES_DYNAMIC_STACK) != 0 });
+        }
+    }
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 2) {
+        fail("usage: test-hip-kernel-scratch LIBGGML_HIP [PATTERN...]");
+    }
+    std::vector<std::string> patterns(argv + 2, argv + argc);
+    if (patterns.empty()) {
+        patterns.assign(std::begin(DEFAULT_PATTERNS), std::end(DEFAULT_PATTERNS));
+    }
+
+    std::vector<uint8_t> data;
+    {
+        FILE * f = std::fopen(argv[1], "rb");
+        if (f == nullptr) {
+            fail("cannot open %s", argv[1]);
+        }
+        uint8_t buf[1 << 16];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+            data.insert(data.end(), buf, buf + n);
+        }
+        const bool bad = std::ferror(f) != 0;
+        std::fclose(f);
+        if (bad || data.empty()) {
+            fail("cannot read %s", argv[1]);
+        }
+    }
+    const bytes file = { data.data(), data.size(), "the file" };
+    // the section headers of an ELF file are at its end: a file that is cut behind its last bundle fails here
+    if (file.n >= 64 && std::memcmp(file.p, "\x7f" "ELF", 4) == 0 && file.p[4] == 2 && file.p[5] == 1) {
+        file.sub(file.u(0x28, 8), file.u(0x3a, 2)*file.u(0x3c, 2), "section headers");
+    }
+
+    // a bundle: the magic, the number of entries, per entry the offset from the magic, the size, the length of the target and the target
+    const size_t n_magic = sizeof(BUNDLE_MAGIC) - 1;
+    std::vector<kernel> kernels;
+    long n_bundles = 0;
+    long n_objects = 0;
+    for (size_t pos = 0; pos + n_magic <= file.n; ++pos) {
+        if (file.p[pos] != BUNDLE_MAGIC[0] || std::memcmp(file.p + pos, BUNDLE_MAGIC, n_magic) != 0) {
+            continue;
+        }
+        n_bundles++;
+        const uint64_t n_entries = file.u(pos + n_magic, 8);
+        uint64_t p = pos + n_magic + 8;
+        for (uint64_t e = 0; e < n_entries; ++e) {
+            const uint64_t off   = file.u(p, 8);
+            const uint64_t size  = file.u(p + 8, 8);
+            const uint64_t n_tgt = file.u(p + 16, 8);
+            const bytes    tgt   = file.sub(p + 24, n_tgt, "target of a bundle entry");
+            p += 24 + n_tgt;
+            if (size == 0 || std::string((const char *) tgt.p, tgt.n).find(ARCH) == std::string::npos) {
+                continue;
+            }
+            n_objects++;
+            read_code_object(file.sub(pos + off, size, "code object"), kernels);
+        }
+        pos += n_magic - 1;
+    }
+    if (n_bundles == 0) {
+        fail("%s has no offload bundle (%s)", argv[1], BUNDLE_MAGIC);
+    }
+    if (n_objects == 0) {
+        fail("%s has %ld offload bundles and no code object for %s", argv[1], n_bundles, ARCH);
+    }
+
+    long n_checked = 0;
+    long n_scratch = 0;
+    for (const std::string & pattern : patterns) {
+        long n_match = 0;
+        for (const kernel & k : kernels) {
+            if (k.name.find(pattern) == std::string::npos) {
+                continue;
+            }
+            n_match++;
+            const bool scratch = k.private_size != 0 || k.dynamic_stack;
+            n_scratch += scratch;
+            std::printf("%s %s: private segment %u bytes per thread, dynamic stack %d\n", scratch ? "SCRATCH" : "ok     ", demangled(k.name).c_str(), k.private_size, k.dynamic_stack ? 1 : 0);
+        }
+        if (n_match == 0) {
+            fail("no kernel of %s for %s has %s in its name (%zu kernels in %ld code objects)", argv[1], ARCH, pattern.c_str(), kernels.size(), n_objects);
+        }
+        n_checked += n_match;
+    }
+    if (n_scratch != 0) {
+        fail("%ld of %ld kernels use scratch memory", n_scratch, n_checked);
+    }
+    std::printf("PASS no scratch memory in %ld kernels of %zu patterns (%s: %zu kernels in %ld code objects for %s)\n", n_checked, patterns.size(), argv[1], kernels.size(), n_objects, ARCH);
+    return 0;
+}

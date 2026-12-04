@@ -8,6 +8,7 @@
 // Cases: 5 to 1024 tokens (batches of 9 to 63 tokens, last tiles with fewer queries than the tile), 1 and 2 sequences, 1 and 2 KV heads, Q scaled by 2 and by 16.
 // Lists of 4096 to 104960 rows with padding and the cells of a sequence in a shuffled order.
 // Few tiles on a long list: the blocks split the list inside a tile, so the copies of the kernel for a part of a tile run, which keep no fragment.
+// The two reference runs write 171 MB each to TMPDIR (default /tmp); the files are unlinked as soon as they are open.
 //   q35moe-hip-pfkeep ABS_LIBDIR
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -269,19 +270,20 @@ int main(int argc, char ** argv) {
     check(n_exe > 0, "own path");
     exe[n_exe] = '\0';
     std::vector<FILE *> refs;
-    std::vector<std::string> paths;
+    const char * tmpdir = std::getenv("TMPDIR");
     for (const char * mode : { "entry", "all" }) {
-        char path[] = "/tmp/q35moe-hip-pfkeep-XXXXXX";
-        const int fd = mkstemp(path);
+        std::string path = std::string(tmpdir && tmpdir[0] ? tmpdir : "/tmp") + "/q35moe-hip-pfkeep-XXXXXX";
+        const int fd = mkstemp(path.data());
         check(fd >= 0, "temporary file");
         close(fd);
         setenv("GGML_KPERF_OFF", std::strcmp(mode, "all") == 0 ? "all" : "qwen35moe.pfkeep", 1);
         const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref " + mode + " '" + path + "'";
-        check(std::system(cmd.c_str()) == 0, "reference run");
-        FILE * f = std::fopen(path, "rb");
+        const int rc = std::system(cmd.c_str());
+        FILE * f = std::fopen(path.c_str(), "rb");
+        std::remove(path.c_str()); // the open file keeps the data, nothing stays behind when a check fails
+        check(rc == 0, "reference run");
         check(f != nullptr, "reference file");
         refs.push_back(f);
-        paths.push_back(path);
     }
 
     long n_diff = 0;
@@ -312,7 +314,6 @@ int main(int argc, char ** argv) {
     for (size_t r = 0; r < refs.size(); ++r) {
         check(std::fread(ref_counts[r], sizeof(ref_counts[r]), 1, refs[r]) == 1, "read");
         std::fclose(refs[r]);
-        std::remove(paths[r].c_str());
     }
 
     int n_want_keep = 0;
