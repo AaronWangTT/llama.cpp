@@ -601,7 +601,7 @@ static __device__ __forceinline__ void qwen35_pfattn_process_tile(
         }
 
         // Calculate softmax for each KQ column using the current max. value.
-        // The divisor is stored in KQ_rowsum and will be applied at the end.
+        // The divisor is stored in KQ_rowsum and will be applied at the end. qwen35_pfslice_f16 (qwen35-pfslice.cuh) has a copy of the statements from the mask to the B tiles of the PV products, with EXP, MASK and CVT: a change here must be made there too.
 #pragma unroll
         for (int k0 = 0; k0 < nbatch_fa; k0 += np*T_C_KQ::J) {
 #pragma unroll
@@ -1082,20 +1082,22 @@ struct qwen35_pf_candidate {
     bool           guard;  // the shapes, types and strides that the kernel needs
     bool           q8;     // the kernel reads Q8_0 K/V: launch_fattn makes no F16 copy
     bool           planar; // the kernel may get the F16 copies of Q8_0 K/V with the KV heads apart (qwen35moe.pfplanar)
+    bool           pair;   // qwen35_pfslice_f16 (qwen35-pfslice.cuh): it does not take the place of its base in the list; launch_fattn runs it instead of the base when that one has a block per output tile
     fattn_kernel_t kernel;
     const char *   hit;    // name in the trace line, nullptr for no line
 };
 
 // The work split of launch_fattn depends on the occupancy: a kernel of this file is taken only if it splits like the generic kernel ref.
+// nbytes: the shared memory of a block of the kernel. For qwen35_pfslice_f16 the same occupancy means that as many of its blocks run at once as of the others.
 // split: per kernel and device, 0 (not checked yet), 1 (same split) or -1 (not used, logged once with the name of the caller).
-static bool qwen35_pf_same_split(int & split, const fattn_kernel_t ref, const int nthreads, const size_t nbytes_ref, const fattn_kernel_t kernel,
+static bool qwen35_pf_same_split(int & split, const fattn_kernel_t ref, const int nthreads, const size_t nbytes_ref, const fattn_kernel_t kernel, const size_t nbytes,
         const ggml_kperf entry, const char * caller) {
     if (split == 0) {
         int occupancy_ref = 0;
         int occupancy     = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy_ref, ref,    nthreads, nbytes_ref));
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy,     kernel, nthreads, QWEN35_PF_NBYTES_SHARED));
-        CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void *>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, QWEN35_PF_NBYTES_SHARED));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy,     kernel, nthreads, nbytes));
+        CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void *>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes));
         split = occupancy_ref == occupancy ? 1 : -1;
         if (split < 0) {
             GGML_LOG_WARN("%s: %s is not used, occupancy %d instead of %d\n", caller, ggml_kperf_name(entry), occupancy, occupancy_ref);

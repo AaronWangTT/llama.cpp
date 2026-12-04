@@ -1352,7 +1352,10 @@ void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool planar_f16 = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool planar_f16 = false,
+    // qwen35moe.pfslice: a kernel with two output tiles per block, the shared memory of a block and the float2 of pool memory that a block needs.
+    // It runs instead of fattn_kernel when each block of fattn_kernel is one whole output tile.
+    const fattn_kernel_t pair_kernel = nullptr, const size_t pair_nbytes_shared = 0, const size_t pair_pool_f2 = 0
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1559,6 +1562,7 @@ void launch_fattn(
     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
     dim3 blocks_num;
+    bool pair = false; // pair_kernel runs
     if (stream_k) {
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
@@ -1604,6 +1608,18 @@ void launch_fattn(
 
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
+        }
+
+        // qwen35moe.pfslice: Stream-K splits the K/V rows of an output tile over blocks and so sums them in other groups than a block per output tile.
+        // pair_kernel has the results of a block per output tile, so it only runs when fattn_kernel would run that way.
+        // It writes whole tiles to dst, so there is no fixup; the registers of the first pass of its blocks wait in dst_tmp_meta.
+        if (pair_kernel != nullptr && !use_stream_k) {
+            pair = true;
+            blocks_num.x = ((ntiles_x + 1) / 2) * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+            dst_tmp_meta.alloc(size_t(blocks_num.x) * pair_pool_f2);
+            if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_PFSLICE)) {
+                GGML_LOG_INFO("Q35MOE_PFSLICE_HIT %s kv=%lld q=%lld s=%lld\n", KQV->name, (long long) n_kv, (long long) Q->ne[1], (long long) Q->ne[3]);
+            }
         }
     } else {
         // parallel_blocks must not be larger than what the tensor size allows:
@@ -1664,8 +1680,8 @@ void launch_fattn(
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
-    ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
-    ggml_cuda_kernel_launch(fattn_kernel, launch_params,
+    ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, pair ? pair_nbytes_shared : nbytes_shared, main_stream);
+    ggml_cuda_kernel_launch(pair ? pair_kernel : fattn_kernel, launch_params,
         (const float2 *) Q->data,
         (const char *) K_data,
         (const char *) V_data,
@@ -1687,7 +1703,9 @@ void launch_fattn(
     );
     CUDA_CHECK(cudaGetLastError());
 
-    if (stream_k) {
+    if (pair) {
+        // qwen35moe.pfslice: dst is complete
+    } else if (stream_k) {
         if ((int)blocks_num.x % ntiles_dst == 0 && (int)blocks_num.x > ntiles_dst) {
             // Optimized fixup: nblocks_stream_k is a multiple of ntiles_dst, launch one block per tile.
             const int nblocks_sk  = (int)blocks_num.x;

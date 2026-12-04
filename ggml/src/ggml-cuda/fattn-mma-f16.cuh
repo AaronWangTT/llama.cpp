@@ -2074,6 +2074,7 @@ static __global__ void flash_attn_ext_f16(
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2);
 
 #include "qwen35-pfattn.cuh"
+#include "qwen35-pfslice.cuh"
 
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
 void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -2178,7 +2179,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 #if defined(GGML_USE_HIP)
     // Prefill kernels for head size 256 on gfx1103 (qwen35-pfattn.cuh), same results: the qwen35 entries for 4 query heads per KV head, the qwen35moe ones for 8.
     // Each candidate is a variant of the kernel of its base candidate, and its entry needs the entry of the base. A candidate is taken if its base is
-    // the one taken so far, its entry is on, its guard holds and it splits the work like the generic kernel; the last one taken runs.
+    // the one taken so far, its entry is on, its guard holds and it splits the work like the generic kernel; the last one taken runs. A pair row (pfslice) does not replace its base: launch_fattn gets both kernels and runs the pair kernel where the base has a block per output tile. The trace line of the base (Q35MOE_PFKEEP_HIT) is printed for these ops too; Q35MOE_PFSLICE_HIT of launch_fattn says that the pair kernel ran.
     if constexpr (DKQ == 256 && DV == 256 && ((ncols1 == 16 && ncols2 == 4) || (ncols1 == 8 && ncols2 == 8)) && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
         if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && logit_softcap == 0.0f && !use_sparse && KQV->src[3] != nullptr && KQV->src[4] == nullptr) {
             constexpr bool q35 = ncols2 == 4;
@@ -2199,25 +2200,43 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             if constexpr (ncols2 == 8) {
                 keep_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE | QWEN35_PFX_KEEP>;
             }
-            constexpr int n_cand = 5;
+            // pfslice: blocks of two output tiles, one instance (8 queries x 8 query heads per KV head), for one sequence.
+            // It needs QWEN35_PS_MIN_BLOCKS blocks on a row list of QWEN35_PS_MIN_ROWS rows to be faster than the pfkeep kernel: a block is twice as long and has a fixed part (the pool, the combine).
+            const ggml_tensor * Q = KQV->src[0];
+            const int64_t slice_blocks = (((Q->ne[1] + ncols1 - 1) / ncols1 + 1) / 2) * K->ne[2];
+            const bool slice_ok = ncols1 == 8 && ncols2 == 8 && Q->ne[2] == 8*K->ne[2] && Q->ne[3] == 1 && kv_rows != nullptr && kv_rows->ne[0] >= QWEN35_PS_MIN_ROWS &&
+                slice_blocks >= QWEN35_PS_MIN_BLOCKS;
+            fattn_kernel_t slice_kernel = nullptr;
+            if constexpr (ncols1 == 8 && ncols2 == 8) {
+                slice_kernel = qwen35_pfslice_f16<DKQ, DV, ncols1, ncols2>;
+            }
+            constexpr int n_cand = 6;
             const qwen35_pf_candidate cand[n_cand] = {
                 // pfattn: the base kernel
-                { q35 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN, -1, true,        false, false,       qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2>,                                    nullptr  },
+                { q35 ? GGML_KPERF_QWEN35_PFATTN : GGML_KPERF_QWEN35MOE_PFATTN, -1, true,        false, false,       false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2>,                                    nullptr  },
                 // pfvalu: fewer loads, shared memory reads, waits and instructions per K/V tile
-                { q35 ? GGML_KPERF_QWEN35_PFVALU : GGML_KPERF_QWEN35MOE_PFVALU,  0, valu_ok,     false, ncols2 == 8, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU>,                   "PFVALU" },
+                { q35 ? GGML_KPERF_QWEN35_PFVALU : GGML_KPERF_QWEN35MOE_PFVALU,  0, valu_ok,     false, ncols2 == 8, false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU>,                   "PFVALU" },
                 // fa8q8: the pfvalu kernel that reads Q8_0 K/V
-                { GGML_KPERF_QWEN35MOE_FA8Q8,                                     1, q8_ok,       true,  false,       q8_kernel,                                                                    "FA8Q8"  },
+                { GGML_KPERF_QWEN35MOE_FA8Q8,                                     1, q8_ok,       true,  false,       false, q8_kernel,                                                                    "FA8Q8"  },
                 // pfqpre: the pfvalu kernel with one read of Q issued before a barrier (not with fa8q8)
-                { q35 ? GGML_KPERF_QWEN35_PFQPRE : GGML_KPERF_QWEN35MOE_PFQPRE,  1, true,        false, ncols2 == 8, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE>, "PFQPRE" },
+                { q35 ? GGML_KPERF_QWEN35_PFQPRE : GGML_KPERF_QWEN35MOE_PFQPRE,  1, true,        false, ncols2 == 8, false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE>, "PFQPRE" },
                 // pfkeep: the pfqpre kernel with the Q fragments of the first k steps of a K stage in registers (8 query heads per KV head)
-                { GGML_KPERF_QWEN35MOE_PFKEEP,                                    3, ncols2 == 8, false, true,        keep_kernel,                                                                  "PFKEEP" },
+                { GGML_KPERF_QWEN35MOE_PFKEEP,                                    3, ncols2 == 8, false, true,        false, keep_kernel,                                                                  "PFKEEP" },
+                // pfslice: two output tiles and one row slice set per block, the K/V tiles run twice; launch_fattn logs Q35MOE_PFSLICE_HIT when it runs
+                { GGML_KPERF_QWEN35MOE_PFSLICE,                                   4, slice_ok,    false, true,        true,  slice_kernel,                                                                 nullptr  },
             };
             static int split[GGML_CUDA_MAX_DEVICES][n_cand] = {};
-            int run = -1;
+            int run  = -1;
+            int pair = -1;
             for (int i = 0; i < n_cand; ++i) {
                 const qwen35_pf_candidate & c = cand[i];
                 if (c.base != run || !c.guard || !ggml_kperf_on(c.entry) ||
-                        !qwen35_pf_same_split(split[id][i], fattn_kernel, nthreads, nbytes_shared_total, c.kernel, c.entry, __func__)) {
+                        !qwen35_pf_same_split(split[id][i], fattn_kernel, nthreads, nbytes_shared_total, c.kernel,
+                            c.pair ? QWEN35_PS_NBYTES_SHARED : QWEN35_PF_NBYTES_SHARED, c.entry, __func__)) {
+                    continue;
+                }
+                if (c.pair) {
+                    pair = i;
                     continue;
                 }
                 run = i;
@@ -2227,9 +2246,11 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 }
             }
             if (run >= 0) {
-                const bool f16_KV = !cand[run].q8; // launch_fattn makes F16 copies of quantized K/V
+                const qwen35_pf_candidate & c = cand[run];
+                const bool f16_KV = !c.q8; // launch_fattn makes F16 copies of quantized K/V
                 launch_fattn<DV, ncols1, ncols2, T_K, T_V>
-                    (ctx, dst, cand[run].kernel, nwarps, QWEN35_PF_NBYTES_SHARED, nbatch_fa, f16_KV, f16_KV, true, false, warp_size_host, false, cand[run].planar);
+                    (ctx, dst, c.kernel, nwarps, QWEN35_PF_NBYTES_SHARED, nbatch_fa, f16_KV, f16_KV, true, false, warp_size_host, false, c.planar,
+                     pair >= 0 ? cand[pair].kernel : nullptr, QWEN35_PS_NBYTES_SHARED, QWEN35_PS_POOL_F2_PER_BLOCK);
                 return;
             }
         }
