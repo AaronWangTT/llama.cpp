@@ -21,7 +21,7 @@
 #define QWEN35_PS_NPOOL 66
 #define QWEN35_PS_POOL_F2_PER_BLOCK (8*QWEN35_PS_NPOOL*32*sizeof(float)/sizeof(float2))
 
-// Row numbers of the 4 rows of a warp from row0 on, in one 16-byte load (qwen35_pf_load_index for the pfvalu kernel takes the rows of the warp in a half tile). Not qwen35_pf_load_index<true> with the warp offset taken off row0: that gives the kernel another instruction text (5523 instead of 5525 instructions), which was not measured.
+// Row numbers of the 4 rows of a warp from row0 on, in one 16-byte load (qwen35_pf_load_index for the pfvalu kernel takes the rows of the warp in a half tile). Not qwen35_pf_load_index<true> with the warp offset taken off row0: that gives the kernel another instruction text (2 instructions fewer), which was not measured.
 static __device__ __forceinline__ void qwen35_ps_load_index(int32_t * const __restrict__ idx, const uint32_t row0, const int32_t * const __restrict__ indices) {
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -427,15 +427,20 @@ static __global__ void qwen35_pfslice_f16(
         const int c  = jc % ncols2;
 
         // KQ max and row sum of a column: the values of the lanes below 16, they are the ones that qwen35_pfattn_f16 hands over.
+        // The swaps run in all lanes, in front of the test of the lane number: the lanes below 16 that they read must be active.
         float m0  = __uint_as_float(pool[64*32]);
         float rs0 = __uint_as_float(pool[65*32]);
         float m1  = KQ_max[0];
         float rs1 = KQ_rowsum[0];
+        const float m0_lo  = qwen35_pf_swap16(m0);
+        const float rs0_lo = qwen35_pf_swap16(rs0);
+        const float m1_lo  = qwen35_pf_swap16(m1);
+        const float rs1_lo = qwen35_pf_swap16(rs1);
         if (ex >= 16) {
-            m0  = qwen35_pf_swap16(m0);
-            rs0 = qwen35_pf_swap16(rs0);
-            m1  = qwen35_pf_swap16(m1);
-            rs1 = qwen35_pf_swap16(rs1);
+            m0  = m0_lo;
+            rs0 = rs0_lo;
+            m1  = m1_lo;
+            rs1 = rs1_lo;
         }
 
         // KQ combine max new of the first and of the second parallel warp, their scales, the combined row sum.

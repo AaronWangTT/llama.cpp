@@ -2223,7 +2223,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 // pfkeep: the pfqpre kernel with the Q fragments of the first k steps of a K stage in registers (8 query heads per KV head)
                 { GGML_KPERF_QWEN35MOE_PFKEEP,                                    3, ncols2 == 8, false, true,        false, keep_kernel,                                                                  "PFKEEP" },
                 // pfslice: two output tiles and one row slice set per block, the K/V tiles run twice; launch_fattn logs Q35MOE_PFSLICE_HIT when it runs
-                { GGML_KPERF_QWEN35MOE_PFSLICE,                                   4, slice_ok,    false, true,        true,  slice_kernel,                                                                 nullptr  },
+                { GGML_KPERF_QWEN35MOE_PFSLICE,                                   4, slice_ok,    false, false,       true,  slice_kernel,                                                                 nullptr  },
             };
             static int split[GGML_CUDA_MAX_DEVICES][n_cand] = {};
             int run  = -1;

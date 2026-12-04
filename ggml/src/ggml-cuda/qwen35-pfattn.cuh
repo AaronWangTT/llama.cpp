@@ -1082,7 +1082,7 @@ struct qwen35_pf_candidate {
     bool           guard;  // the shapes, types and strides that the kernel needs
     bool           q8;     // the kernel reads Q8_0 K/V: launch_fattn makes no F16 copy
     bool           planar; // the kernel may get the F16 copies of Q8_0 K/V with the KV heads apart (qwen35moe.pfplanar)
-    bool           pair;   // qwen35_pfslice_f16 (qwen35-pfslice.cuh): it does not take the place of its base in the list; launch_fattn runs it instead of the base when that one has a block per output tile
+    bool           pair;   // qwen35_pfslice_f16 (qwen35-pfslice.cuh): it does not take the place of its base in the list; launch_fattn runs it instead of the base when that one has a block per output tile. It gets the K/V that launch_fattn makes for the base: q8 and planar of a pair row are not read
     fattn_kernel_t kernel;
     const char *   hit;    // name in the trace line, nullptr for no line
 };

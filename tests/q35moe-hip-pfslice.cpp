@@ -431,6 +431,7 @@ int main(int argc, char ** argv) {
     int ref_counts[2][4] = { { -1, -1, -1, -1 }, { -1, -1, -1, -1 } };
     for (size_t r = 0; r < refs.size(); ++r) {
         check(std::fread(ref_counts[r], sizeof(ref_counts[r]), 1, refs[r]) == 1, "read");
+        check(std::fgetc(refs[r]) == EOF, "a reference file has more data than the cases");
         std::fclose(refs[r]);
     }
 
