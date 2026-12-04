@@ -38,6 +38,8 @@ static const char * const DEFAULT_PATTERNS[] = {
     "q35moe_exptail_actIL9ggml_type12ELb1E",
     "q35moe_exptail_actIL9ggml_type13ELb0E",
     "q35moe_exptail_actIL9ggml_type13ELb1E",
+    // qwen4.qsa_pfattn: direct tile-sparse prefill attention (F16 and Q8_0 K/V)
+    "qwen4_qsa_pfattn_f16ILi256ELi256ELi8ELi8E",
 #endif
 };
 
