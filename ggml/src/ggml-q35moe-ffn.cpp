@@ -135,8 +135,14 @@ void ffn_cpu_token(ggml_tensor ** src, const float * x, const float * res, float
     matvec(src[GGML_Q35MOE_FFN1_GATE_INP_SHEXP], 0, x, &g, row);
     expert(GGML_Q35MOE_FFN1_UP_SHEXP, GGML_Q35MOE_FFN1_GATE_SHEXP, GGML_Q35MOE_FFN1_DOWN_SHEXP, 0, 1.0f/(1.0f + expf(-g)));
 
-    for (int i = 0; i < n_embd; ++i) {
-        out[i] = acc[i] + res[i];
+    if (res != nullptr) {
+        for (int i = 0; i < n_embd; ++i) {
+            out[i] = acc[i] + res[i];
+        }
+    } else {
+        for (int i = 0; i < n_embd; ++i) {
+            out[i] = acc[i];
+        }
     }
 }
 
@@ -145,8 +151,8 @@ void ffn1_cpu(ggml_tensor * dst, int ith, int, void *) {
         return;
     }
     ggml_tensor ** src = dst->src;
-    ffn_cpu_token(src, static_cast<const float *>(src[GGML_Q35MOE_FFN1_X]->data), static_cast<const float *>(src[GGML_Q35MOE_FFN1_RES]->data),
-        static_cast<float *>(dst->data));
+    const float * res = ggml_q35moe_ffn_no_res(dst) ? nullptr : static_cast<const float *>(src[GGML_Q35MOE_FFN1_RES]->data);
+    ffn_cpu_token(src, static_cast<const float *>(src[GGML_Q35MOE_FFN1_X]->data), res, static_cast<float *>(dst->data));
 }
 
 void ffnm_cpu(ggml_tensor * dst, int ith, int, void *) {
@@ -155,10 +161,10 @@ void ffnm_cpu(ggml_tensor * dst, int ith, int, void *) {
     }
     ggml_tensor ** src = dst->src;
     const float * x   = static_cast<const float *>(src[GGML_Q35MOE_FFN1_X]->data);
-    const float * res = static_cast<const float *>(src[GGML_Q35MOE_FFN1_RES]->data);
+    const float * res = ggml_q35moe_ffn_no_res(dst) ? nullptr : static_cast<const float *>(src[GGML_Q35MOE_FFN1_RES]->data);
     float *       out = static_cast<float *>(dst->data);
     for (int64_t t = 0; t < dst->ne[1]; ++t) {
-        ffn_cpu_token(src, x + t*n_embd, res + t*n_embd, out + t*n_embd);
+        ffn_cpu_token(src, x + t*n_embd, res ? res + t*n_embd : nullptr, out + t*n_embd);
     }
 }
 
@@ -183,7 +189,8 @@ bool custom_op(const ggml_tensor * op, ggml_custom_op_t fun, int n_src) {
 // the op node for n_tokens tokens, nullptr if layout refuses the sources
 ggml_tensor * ffn_node(ggml_context * ctx, ggml_tensor * x, ggml_tensor * res, ggml_tensor ** w, int64_t n_tokens,
         bool (*layout)(const ggml_tensor * const *), ggml_custom_op_t fun) {
-    ggml_tensor * args[GGML_Q35MOE_FFN1_N_SRC] = { x, res };
+    const bool no_res = (res == nullptr);
+    ggml_tensor * args[GGML_Q35MOE_FFN1_N_SRC] = { x, no_res ? x : res };
     for (int j = GGML_Q35MOE_FFN1_GATE_INP; j < GGML_Q35MOE_FFN1_N_SRC; ++j) {
         args[j] = w[j - GGML_Q35MOE_FFN1_GATE_INP];
     }
@@ -194,6 +201,9 @@ ggml_tensor * ffn_node(ggml_context * ctx, ggml_tensor * x, ggml_tensor * res, g
     constexpr int last = GGML_Q35MOE_FFN1_N_SRC - 1;
     ggml_tensor * op = ggml_custom_4d(ctx, GGML_TYPE_F32, n_embd, n_tokens, 1, 1, args, last, fun, 1, nullptr);
     op->src[last] = args[last];
+    if (no_res) {
+        ggml_set_op_params_i32(op, ggml_q35moe_ffn_slot_flags, ggml_q35moe_ffn_flag_no_res);
+    }
     return op;
 }
 } // namespace

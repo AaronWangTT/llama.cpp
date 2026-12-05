@@ -50,12 +50,19 @@ static __global__ void q35moe_ffntail_f32(const float4 * __restrict__ experts, c
     const float s = 1.0f / (1.0f + expf(-gate[token]));
 
     const float4 h = shexp[token*n_embd4 + col];
-    const float4 r = res[token*n_embd4 + col];
     float4 out;
-    out.x = (sum.x + h.x*s) + r.x;
-    out.y = (sum.y + h.y*s) + r.y;
-    out.z = (sum.z + h.z*s) + r.z;
-    out.w = (sum.w + h.w*s) + r.w;
+    if (res != nullptr) {
+        const float4 r = res[token*n_embd4 + col];
+        out.x = (sum.x + h.x*s) + r.x;
+        out.y = (sum.y + h.y*s) + r.y;
+        out.z = (sum.z + h.z*s) + r.z;
+        out.w = (sum.w + h.w*s) + r.w;
+    } else {
+        out.x = sum.x + h.x*s;
+        out.y = sum.y + h.y*s;
+        out.z = sum.z + h.z*s;
+        out.w = sum.w + h.w*s;
+    }
     dst[token*n_embd4 + col] = out;
 }
 
@@ -83,7 +90,7 @@ static bool q35moe_ffntail_match(const ggml_backend_cuda_context & ctx, const gg
         return false;
     }
     const int j = i + n_wr;
-    if (j + 3 >= cgraph->n_nodes) {
+    if (j + 2 >= cgraph->n_nodes) {
         return false;
     }
     const int64_t n_embd   = experts->ne[0];
@@ -96,8 +103,7 @@ static bool q35moe_ffntail_match(const ggml_backend_cuda_context & ctx, const gg
 
     const ggml_tensor * sig  = cgraph->nodes[j];
     const ggml_tensor * mul  = cgraph->nodes[j + 1];
-    const ggml_tensor * add1 = cgraph->nodes[j + 2];
-    ggml_tensor *       add2 = cgraph->nodes[j + 3];
+    ggml_tensor *       add1 = cgraph->nodes[j + 2];
     if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || !ggml_q35moe_fuse_marked(sig) || !q35moe_ffntail_f32_rows(sig, 1, n_tokens) ||
             !q35moe_ffntail_f32_rows(sig->src[0], 1, n_tokens)) {
         return false;
@@ -109,19 +115,41 @@ static bool q35moe_ffntail_match(const ggml_backend_cuda_context & ctx, const gg
     if (add1->op != GGML_OP_ADD || add1->src[0] != moe || add1->src[1] != mul || !q35moe_ffntail_f32_rows(add1, n_embd, n_tokens)) {
         return false;
     }
-    if (add2->op != GGML_OP_ADD || add2->src[0] != add1 || !q35moe_ffntail_f32_rows(add2, n_embd, n_tokens) ||
-            !q35moe_ffntail_f32_rows(add2->src[1], n_embd, n_tokens)) {
-        return false;
-    }
 
-    const int n = n_wr + 4;
-    std::vector<ggml_op> ops(n);
-    for (int k = 0; k < n; ++k) {
-        ops[k] = cgraph->nodes[i + k]->op;
+    // optional trailing residual add (qwen35moe has add2(add1, res); qwen4exp updates the residual in dsv4_hc_post)
+    ggml_tensor *       dst = nullptr;
+    const ggml_tensor * res = nullptr;
+    int                 n   = 0;
+    if (j + 3 < cgraph->n_nodes) {
+        ggml_tensor * add2 = cgraph->nodes[j + 3];
+        if (add2->op == GGML_OP_ADD && add2->src[0] == add1 && q35moe_ffntail_f32_rows(add2, n_embd, n_tokens) &&
+                q35moe_ffntail_f32_rows(add2->src[1], n_embd, n_tokens)) {
+            const int n4 = n_wr + 4;
+            std::vector<ggml_op> ops4(n4);
+            for (int k = 0; k < n4; ++k) {
+                ops4[k] = cgraph->nodes[i + k]->op;
+            }
+            const int out_idx4 = j + 3;
+            if (ggml_can_fuse_subgraph(cgraph, i, n4, ops4.data(), &out_idx4, 1)) {
+                dst = add2;
+                res = add2->src[1];
+                n   = n4;
+            }
+        }
     }
-    const int out_idx = j + 3;
-    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops.data(), &out_idx, 1)) {
-        return false;
+    if (dst == nullptr) {
+        const int n3 = n_wr + 3;
+        std::vector<ggml_op> ops3(n3);
+        for (int k = 0; k < n3; ++k) {
+            ops3[k] = cgraph->nodes[i + k]->op;
+        }
+        const int out_idx3 = j + 2;
+        if (!ggml_can_fuse_subgraph(cgraph, i, n3, ops3.data(), &out_idx3, 1)) {
+            return false;
+        }
+        dst = add1;
+        res = nullptr;
+        n   = n3;
     }
 
     // The kernel reads every source before it writes the value of the same index: the output may take the memory of the shared expert
@@ -134,22 +162,23 @@ static bool q35moe_ffntail_match(const ggml_backend_cuda_context & ctx, const gg
         return a0 < b1 && b0 < a1;
     };
     for (const ggml_tensor * src : { experts, weights, (const ggml_tensor *) sig->src[0] }) {
-        if (overlaps(add2, src)) {
+        if (overlaps(dst, src)) {
             return false;
         }
     }
-    for (const ggml_tensor * src : { (const ggml_tensor *) mul->src[0], (const ggml_tensor *) add2->src[1] }) {
-        if (overlaps(add2, src) && src->data != add2->data) {
-            return false;
-        }
+    if (overlaps(dst, mul->src[0]) && mul->src[0]->data != dst->data) {
+        return false;
+    }
+    if (res != nullptr && overlaps(dst, res) && res->data != dst->data) {
+        return false;
     }
 
     args.experts = experts;
     args.weights = weights;
     args.gate    = sig->src[0];
     args.shexp   = mul->src[0];
-    args.res     = add2->src[1];
-    args.dst     = add2;
+    args.res     = res;
+    args.dst     = dst;
     args.n_nodes = n;
     return true;
 }
@@ -158,11 +187,12 @@ static void q35moe_ffntail_launch(ggml_backend_cuda_context & ctx, const q35moe_
     const int     n_embd4  = args.dst->ne[0]/4;
     const int64_t n_tokens = args.dst->ne[1];
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FFNTAIL)) {
-        GGML_LOG_INFO("Q35MOE_FFNTAIL_HIT %s tokens=%lld\n", args.dst->name, (long long) n_tokens);
+        GGML_LOG_INFO("Q35MOE_FFNTAIL_HIT %s tokens=%lld res=%d\n", args.dst->name, (long long) n_tokens, args.res != nullptr);
     }
     constexpr int block = 256;
     const dim3 grid((n_embd4 + block - 1)/block, n_tokens, 1);
     q35moe_ffntail_f32<<<grid, block, 0, ctx.stream()>>>((const float4 *) args.experts->data, (const float *) args.weights->data,
-        (const float *) args.gate->data, (const float4 *) args.shexp->data, (const float4 *) args.res->data, (float4 *) args.dst->data, n_embd4);
+        (const float *) args.gate->data, (const float4 *) args.shexp->data,
+        args.res ? (const float4 *) args.res->data : nullptr, (float4 *) args.dst->data, n_embd4);
     CUDA_CHECK(cudaGetLastError());
 }

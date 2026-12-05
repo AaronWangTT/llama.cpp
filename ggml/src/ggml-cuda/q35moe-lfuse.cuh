@@ -578,7 +578,7 @@ static __global__ void q35moe_lf_sumnorm(const float * d_exps, const float * wei
 static int q35moe_lf_sumnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     ggml_tensor * op = cgraph->nodes[i];
     if (op->op != GGML_OP_CUSTOM || !ggml_q35moe_fuse_marked(op) || !ggml_kperf_on(GGML_KPERF_QWEN35MOE_SUMNORM) || !q35moe_lf_device(ctx) ||
-            i + 2 >= cgraph->n_nodes || !q35moe_ffnm_supported(ctx.device, op)) {
+            i + 2 >= cgraph->n_nodes || !q35moe_ffnm_supported(ctx.device, op) || ggml_q35moe_ffn_no_res(op)) {
         return 0;
     }
     const ggml_tensor * x = nullptr;

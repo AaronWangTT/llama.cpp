@@ -392,13 +392,18 @@ static __global__ void q35moe_ffn_exps_down(
 
     const float shexp = d_shexp[row];
     const float g     = gate[0];
-    const float r     = res[row];
-    float prod, part, out;
-    // explicit instructions, the stock nodes are a MUL and two ADD: no contraction
+    float prod, part;
+    // explicit instructions, the stock nodes are a MUL and ADD (+ optional residual ADD): no contraction
     asm("v_mul_f32_e32 %0, %1, %2" : "=v"(prod) : "v"(shexp), "v"(g));
     asm("v_add_f32_e32 %0, %1, %2" : "=v"(part) : "v"(sum), "v"(prod));
-    asm("v_add_f32_e32 %0, %1, %2" : "=v"(out) : "v"(part), "v"(r));
-    dst[row] = out;
+    if (res != nullptr) {
+        const float r = res[row];
+        float out;
+        asm("v_add_f32_e32 %0, %1, %2" : "=v"(out) : "v"(part), "v"(r));
+        dst[row] = out;
+    } else {
+        dst[row] = part;
+    }
 }
 
 static bool ggml_cuda_fusion_disabled(); // ggml-cuda.cu
@@ -439,7 +444,7 @@ static void q35moe_ffn1_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     cudaStream_t stream = ctx.stream();
 
     const float * x   = static_cast<const float *>(op->src[GGML_Q35MOE_FFN1_X]->data);
-    const float * res = static_cast<const float *>(op->src[GGML_Q35MOE_FFN1_RES]->data);
+    const float * res = ggml_q35moe_ffn_no_res(op) ? nullptr : static_cast<const float *>(op->src[GGML_Q35MOE_FFN1_RES]->data);
 
     const ggml_tensor * up_exps    = op->src[GGML_Q35MOE_FFN1_UP_EXPS];
     const ggml_tensor * down_exps  = op->src[GGML_Q35MOE_FFN1_DOWN_EXPS];

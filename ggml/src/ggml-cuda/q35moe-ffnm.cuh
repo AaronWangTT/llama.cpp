@@ -474,13 +474,18 @@ static __global__ void q35moe_ffnm_sum(
 
     const float shexp = d_shexp[t*q35moe_n_embd + row];
     const float g     = gate[t];
-    const float r     = res[t*q35moe_n_embd + row];
-    float prod, part, out;
-    // explicit instructions, the stock nodes are a MUL and two ADD: no contraction
+    float prod, part;
+    // explicit instructions, the stock nodes are a MUL and ADD (+ optional residual ADD): no contraction
     asm("v_mul_f32_e32 %0, %1, %2" : "=v"(prod) : "v"(shexp), "v"(g));
     asm("v_add_f32_e32 %0, %1, %2" : "=v"(part) : "v"(sum), "v"(prod));
-    asm("v_add_f32_e32 %0, %1, %2" : "=v"(out) : "v"(part), "v"(r));
-    dst[t*q35moe_n_embd + row] = out;
+    if (res != nullptr) {
+        const float r = res[t*q35moe_n_embd + row];
+        float out;
+        asm("v_add_f32_e32 %0, %1, %2" : "=v"(out) : "v"(part), "v"(r));
+        dst[t*q35moe_n_embd + row] = out;
+    } else {
+        dst[t*q35moe_n_embd + row] = part;
+    }
 }
 
 static bool q35moe_ffnm_supported(int device, const ggml_tensor * op) {
@@ -523,7 +528,7 @@ static void q35moe_ffnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     const int n_tok = op->ne[1];
 
     const float * x   = static_cast<const float *>(op->src[GGML_Q35MOE_FFN1_X]->data);
-    const float * res = static_cast<const float *>(op->src[GGML_Q35MOE_FFN1_RES]->data);
+    const float * res = ggml_q35moe_ffn_no_res(op) ? nullptr : static_cast<const float *>(op->src[GGML_Q35MOE_FFN1_RES]->data);
 
     const ggml_tensor * up_exps    = op->src[GGML_Q35MOE_FFN1_UP_EXPS];
     const ggml_tensor * down_exps  = op->src[GGML_Q35MOE_FFN1_DOWN_EXPS];

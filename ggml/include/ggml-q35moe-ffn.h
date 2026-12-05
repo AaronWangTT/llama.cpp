@@ -4,19 +4,27 @@
 
 // Native gfx1103 build only. Feed-forward of a qwen35moe block in one op, for one token and for a few tokens.
 extern "C" {
-// qwen35moe.ffn1: router, top-k, routed experts, shared expert and residual of one token.
-// x: n_embd F32 (the normed block input), res: n_embd F32, w: the 8 weight leafs from GGML_Q35MOE_FFN1_GATE_INP on
-// result: n_embd F32 = sum_k p_k*down_k(silu(gate_k*x)*(up_k*x)) + sigmoid(gate_inp_shexp*x)*down_sh(silu(gate_sh*x)*(up_sh*x)) + res
+// qwen35moe.ffn1: router, top-k, routed experts, shared expert and optional residual of one token.
+// x: n_embd F32 (the normed block input), res: n_embd F32 or nullptr (no residual add), w: the 8 weight leafs from GGML_Q35MOE_FFN1_GATE_INP on
+// result: n_embd F32 = sum_k p_k*down_k(silu(gate_k*x)*(up_k*x)) + sigmoid(gate_inp_shexp*x)*down_sh(silu(gate_sh*x)*(up_sh*x)) [+ res]
 // k: the n_used experts with the largest router probability, p_k: their probabilities divided by their sum
 GGML_API bool ggml_q35moe_ffn1_enabled();
 GGML_API ggml_tensor * ggml_q35moe_try_ffn1(ggml_context * ctx, ggml_tensor * x, ggml_tensor * res, ggml_tensor ** w);
 GGML_API bool ggml_q35moe_is_ffn1(const ggml_tensor * op);
 
 // qwen35moe.ffnm: the same feed-forward for 2 to ggml_q35moe_ffnm_max tokens in one op.
-// x, res and the result: [n_embd, n_tokens] F32, the sources are those of the one-token op. Every token gets the value of the one-token formula.
+// x, res (or nullptr for no residual add) and the result: [n_embd, n_tokens] F32, the sources are those of the one-token op. Every token gets the value of the one-token formula.
 GGML_API bool ggml_q35moe_ffnm_enabled();
 GGML_API ggml_tensor * ggml_q35moe_try_ffnm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * res, ggml_tensor ** w);
 GGML_API bool ggml_q35moe_is_ffnm(const ggml_tensor * op);
+}
+
+// op_params flag slot past ggml_custom_op_params (first 24 bytes = 6 int32s) and before ggml_q35moe_fuse_entry_slot
+constexpr int     ggml_q35moe_ffn_slot_flags  = 8;
+constexpr int32_t ggml_q35moe_ffn_flag_no_res = 1;
+
+static inline bool ggml_q35moe_ffn_no_res(const ggml_tensor * op) {
+    return (op->op_params[ggml_q35moe_ffn_slot_flags] & ggml_q35moe_ffn_flag_no_res) != 0;
 }
 
 // sources of the op

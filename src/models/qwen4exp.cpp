@@ -637,6 +637,12 @@ static void qwen4exp_log_rows_off(const char * why, const int64_t n_out, const i
             (long long) n_out, (long long) n_rows, why);
 }
 
+#ifdef GGML_HIP_GFX1103_FAST
+static ggml_backend_dev_t qwen4exp_rocm_dev(
+        const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
+        const int il, const bool rs = false, const char ** why = nullptr);
+#endif
+
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
@@ -712,8 +718,43 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         const int64_t n_embd_head = hparams.n_embd_head_v();
         GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
-        ggml_tensor * Kcur = build_lora_mm(layer.wk, cur, layer.wk_s);
-        ggml_tensor * Vcur = build_lora_mm(layer.wv, cur, layer.wv_s);
+        ggml_tensor * Kcur = nullptr;
+        ggml_tensor * Vcur = nullptr;
+#ifdef GGML_HIP_GFX1103_FAST
+        {
+            ggml_tensor * const w[]   = { layer.wk,   layer.wv };
+            const ggml_tensor * const w_s[] = { layer.wk_s, layer.wv_s };
+            ggml_tensor * out[2] = {};
+            if (n_tokens == 1 && ggml_q35moe_mvshare_enabled()) {
+                const auto dev = qwen4exp_rocm_dev(cparams, model, loras, il);
+                const bool plain = dev && !layer.wk_s && !layer.wv_s &&
+                    (!hdmd || (!hdmd->rot.count(layer.wk) && !hdmd->rot.count(layer.wv))) &&
+                    !prec_policy.prec_src1.count(layer.wk) && !prec_policy.prec_src1.count(layer.wv) &&
+                    !prec_policy.prec_acc.count(layer.wk)  && !prec_policy.prec_acc.count(layer.wv);
+                if (plain) {
+                    ggml_tensor * ws[2] = { layer.wk, layer.wv };
+                    ggml_context_ptr probe{ggml_init({2*ggml_tensor_overhead(), nullptr, true})};
+                    ggml_tensor * cand = ggml_qwen35_try_mvshare(probe.get(), ws, 2, cur);
+                    if (cand && ggml_backend_dev_supports_op(dev, cand)) {
+                        ggml_tensor * shared = ggml_qwen35_try_mvshare(ctx0, ws, 2, cur);
+                        cb(shared, "mtp_kv_shared", il);
+                        const size_t fs = sizeof(float);
+                        const int64_t nk = layer.wk->ne[1];
+                        const int64_t nv = layer.wv->ne[1];
+                        Kcur = ggml_view_2d(ctx0, shared, nk, 1, nk*fs, 0);
+                        Vcur = ggml_view_2d(ctx0, shared, nv, 1, nv*fs, nk*fs);
+                    }
+                }
+            } else if (build_mvsharen(w, w_s, 2, cur, il, out)) {
+                Kcur = out[0];
+                Vcur = out[1];
+            }
+        }
+#endif
+        if (!Kcur) {
+            Kcur = build_lora_mm(layer.wk, cur, layer.wk_s);
+            Vcur = build_lora_mm(layer.wv, cur, layer.wv_s);
+        }
 
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
@@ -1009,7 +1050,7 @@ void llama_model_qwen4exp::graph::build_qsa_store(
 #ifdef GGML_HIP_GFX1103_FAST
 static ggml_backend_dev_t qwen4exp_rocm_dev(
         const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
-        const int il, const bool rs = false, const char ** why = nullptr) {
+        const int il, const bool rs, const char ** why) {
     const char * reason = nullptr;
     if (cparams.cb_eval) {
         reason = "an eval callback is set";
@@ -1083,9 +1124,44 @@ static bool qwen4exp_prompt_order(const ggml_kperf entry, const char * name, con
     return true;
 }
 
+static void qwen4exp_gluq8_mark(ggml_cgraph * gf, const int n_before, const ggml_tensor * down_exps, const llama_cparams & cparams,
+        const llama_model & model, const llama_adapter_loras * loras, const int il) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_GLUQ8)) {
+        return;
+    }
+    const char * why = nullptr;
+    if (!qwen4exp_rocm_dev(cparams, model, loras, il, false, &why)) {
+        qwen4exp_log_off("qwen35moe.gluq8", why);
+        return;
+    }
+    for (int k = n_before; k < ggml_graph_n_nodes(gf); ++k) {
+        ggml_tensor * node = ggml_graph_node(gf, k);
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == down_exps && node->src[1]->op == GGML_OP_GLU) {
+            ggml_q35moe_fuse_mark(node->src[1]);
+        }
+    }
+}
+
+static void qwen4exp_shgluq8_mark(ggml_tensor * down, const ggml_tensor * w_down, const llama_cparams & cparams, const llama_model & model,
+        const llama_adapter_loras * loras, const int il, const int64_t n_tokens) {
+    if (down->op == GGML_OP_MUL_MAT && down->src[0] == w_down && down->src[1]->op == GGML_OP_GLU &&
+            qwen4exp_prompt_order(GGML_KPERF_QWEN35MOE_SHGLUQ8, "qwen35moe.shgluq8", cparams, model, loras, il, n_tokens)) {
+        ggml_q35moe_fuse_mark(down->src[1]);
+    }
+}
+
+static void qwen4exp_attnpre_mark(ggml_tensor * normed, const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
+        const int il, const int64_t n_tokens) {
+    if (normed->op == GGML_OP_MUL && normed->src[0]->op == GGML_OP_RMS_NORM &&
+            qwen4exp_prompt_order(GGML_KPERF_QWEN35MOE_ATTNPRE, "qwen35moe.attnpre", cparams, model, loras, il, n_tokens)) {
+        ggml_q35moe_fuse_mark_entry(normed->src[0], GGML_KPERF_QWEN35MOE_ATTNPRE);
+    }
+}
+
 static void qwen4exp_lf_mark(ggml_tensor * node, const ggml_op op, const ggml_kperf entry, const char * name, const llama_cparams & cparams,
-        const llama_model & model, const llama_adapter_loras * loras, const int il, const int64_t n_tokens) {
-    if (!ggml_kperf_on(entry) || n_tokens < 1 || n_tokens > 8 || node == nullptr || node->op != op) {
+        const llama_model & model, const llama_adapter_loras * loras, const int il, const int64_t n_tokens, const ggml_kperf entry2 = GGML_KPERF_COUNT) {
+    const bool on = ggml_kperf_on(entry) || (entry2 != GGML_KPERF_COUNT && ggml_kperf_on(entry2));
+    if (!on || n_tokens < 1 || n_tokens > 8 || node == nullptr || node->op != op) {
         return;
     }
     const char * why = nullptr;
@@ -1093,7 +1169,7 @@ static void qwen4exp_lf_mark(ggml_tensor * node, const ggml_op op, const ggml_kp
         qwen4exp_log_off(name, why);
         return;
     }
-    ggml_q35moe_fuse_mark_entry(node, entry);
+    ggml_q35moe_fuse_mark(node);
 }
 #endif
 
@@ -1347,8 +1423,52 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const qsa_sel sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : qsa_sel{};
 
     // Qwen3Next uses a single Q projection that outputs query + gate
-    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
+    ggml_tensor * Qcur_full = nullptr;
+    ggml_tensor * Kcur      = nullptr;
+    ggml_tensor * Vcur      = nullptr;
+#ifdef GGML_HIP_GFX1103_FAST
+    {
+        const auto & layer = model.layers[il];
+        ggml_tensor * const w[]   = { layer.wq,   layer.wk,   layer.wv };
+        const ggml_tensor * const w_s[] = { layer.wq_s, layer.wk_s, layer.wv_s };
+        ggml_tensor * out[3] = {};
+        if (n_tokens == 1 && ggml_q35moe_mvshare_enabled()) {
+            const auto dev = qwen4exp_rocm_dev(cparams, model, loras, il);
+            const bool plain = dev && !layer.wq_s && !layer.wk_s && !layer.wv_s &&
+                (!hdmd || (!hdmd->rot.count(layer.wq) && !hdmd->rot.count(layer.wk) && !hdmd->rot.count(layer.wv))) &&
+                !prec_policy.prec_src1.count(layer.wq) && !prec_policy.prec_src1.count(layer.wk) && !prec_policy.prec_src1.count(layer.wv) &&
+                !prec_policy.prec_acc.count(layer.wq)  && !prec_policy.prec_acc.count(layer.wk)  && !prec_policy.prec_acc.count(layer.wv);
+            if (plain) {
+                ggml_tensor * ws[3] = { layer.wq, layer.wk, layer.wv };
+                ggml_context_ptr probe{ggml_init({2*ggml_tensor_overhead(), nullptr, true})};
+                ggml_tensor * cand = ggml_qwen35_try_mvshare(probe.get(), ws, 3, cur);
+                if (cand && ggml_backend_dev_supports_op(dev, cand)) {
+                    ggml_tensor * shared = ggml_qwen35_try_mvshare(ctx0, ws, 3, cur);
+                    cb(shared, "attn_qkv_shared", il);
+                    const size_t fs = sizeof(float);
+                    const int64_t nq = layer.wq->ne[1];
+                    const int64_t nk = layer.wk->ne[1];
+                    const int64_t nv = layer.wv->ne[1];
+                    Qcur_full = ggml_view_2d(ctx0, shared, nq, 1, nq*fs, 0);
+                    Kcur      = ggml_view_2d(ctx0, shared, nk, 1, nk*fs, nq*fs);
+                    Vcur      = ggml_view_2d(ctx0, shared, nv, 1, nv*fs, (nq + nk)*fs);
+                }
+            }
+        } else if (build_mvsharen(w, w_s, 3, cur, il, out)) {
+            Qcur_full = out[0];
+            Kcur      = out[1];
+            Vcur      = out[2];
+        }
+    }
+#endif
+    if (!Qcur_full) {
+        Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
+        Kcur      = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);
+        Vcur      = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
+    }
     cb(Qcur_full, "Qcur_full", il);
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
@@ -1358,15 +1478,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
     cb(Qcur, "Qcur_normed", il);
 
-    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);
-    cb(Kcur, "Kcur", il);
-
-    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
-    cb(Vcur, "Vcur", il);
-
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(Kcur, "Kcur_normed", il);
+#ifdef GGML_HIP_GFX1103_FAST
+    qwen4exp_attnpre_mark(Qcur, cparams, model, loras, il, n_tokens);
+    qwen4exp_attnpre_mark(Kcur, cparams, model, loras, il, n_tokens);
+#endif
 
     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
@@ -1401,6 +1519,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
+#ifdef GGML_HIP_GFX1103_FAST
+    qwen4exp_lf_mark(cur, GGML_OP_MUL, GGML_KPERF_QWEN35MOE_DECQ8, "qwen35moe.decq8", cparams, model, loras, il, n_tokens, GGML_KPERF_QWEN35MOE_ATTNPOST);
+    if (cur->op == GGML_OP_MUL && qwen4exp_prompt_order(GGML_KPERF_QWEN35MOE_PFATTNPOST, "qwen35moe.pfattnpost", cparams, model, loras, il, n_tokens)) {
+        ggml_q35moe_fuse_mark_entry(cur, GGML_KPERF_QWEN35MOE_PFATTNPOST);
+    }
+#endif
 
     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
     cb(cur, "attn_output", il);
@@ -2161,6 +2285,86 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
+#ifdef GGML_HIP_GFX1103_FAST
+// build_layer_ffn() as a fused op of ggml-q35moe-ffn.h without residual add (dsv4_hc_post handles residual),
+// nullptr if no op takes this layer or token count.
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn_one(ggml_tensor * cur, const int il) {
+    if (!ggml_q35moe_ffn1_enabled() && !ggml_q35moe_ffnm_enabled()) {
+        return nullptr;
+    }
+
+    constexpr int n_w = GGML_Q35MOE_FFN1_N_SRC - GGML_Q35MOE_FFN1_GATE_INP;
+    using try_op_t = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor **);
+
+    const auto refusal = [&](const int i, ggml_tensor * x, ggml_tensor ** w, const try_op_t try_op) -> const char * {
+        const auto & layer = model.layers[i];
+
+        if (moe_cache != nullptr) {
+            return "the MoE cache is on";
+        }
+        const char * why = nullptr;
+        const auto dev = qwen4exp_rocm_dev(cparams, model, loras, i, false, &why);
+        if (dev == nullptr) {
+            return why;
+        }
+
+        constexpr float eps = 1e-6f;
+        const bool plain_graph = n_expert == ggml_q35moe_n_expert && n_expert_used == ggml_q35moe_n_used &&
+            hparams.n_expert_used(i) == (uint32_t) ggml_q35moe_n_used && hparams.n_expert_groups <= 1 &&
+            (hparams.expert_weights_scale == 0.0f || hparams.expert_weights_scale == 1.0f) && hparams.expert_weights_norm_eps <= 0.0f &&
+            !hparams.expert_router_f32 && !(hparams.swiglu_clamp_exp[i] > eps) && !(hparams.swiglu_clamp_shexp[i] > eps) &&
+            !layer.ffn_gate_up_exps && !layer.ffn_up_exps_s && !layer.ffn_gate_exps_s && !layer.ffn_down_exps_s &&
+            !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s;
+        if (!plain_graph) {
+            return "feed-forward settings that the op does not replay";
+        }
+
+        ggml_tensor * const ws[n_w] = {
+            layer.ffn_gate_inp, layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps,
+            layer.ffn_gate_inp_shexp, layer.ffn_up_shexp, layer.ffn_gate_shexp, layer.ffn_down_shexp,
+        };
+        for (int j = 0; j < n_w; ++j) {
+            const ggml_tensor * m = ws[j];
+            if (m == nullptr || (hdmd && hdmd->rot.count(m)) || prec_policy.prec_src1.count(m) || prec_policy.prec_acc.count(m)) {
+                return "a weight is missing, rotated or has a precision request";
+            }
+            w[j] = ws[j];
+        }
+
+        ggml_context_ptr probe{ggml_init({2*ggml_tensor_overhead(), nullptr, true})};
+        auto * candidate = try_op(probe.get(), x, nullptr, w);
+        if (candidate == nullptr) {
+            return "weight types or sizes without a kernel";
+        }
+        if (!ggml_backend_dev_supports_op(dev, candidate)) {
+            return "the backend refuses the op (a weight is not in device memory, or GGML_CUDA_DISABLE_FUSION is set)";
+        }
+        return nullptr;
+    };
+
+    const int64_t n_tok = cur->ne[1];
+    try_op_t try_op = nullptr;
+    if (n_tok == 1 && ggml_q35moe_ffn1_enabled()) {
+        try_op = ggml_q35moe_try_ffn1;
+    } else if (n_tok >= 2 && n_tok <= ggml_q35moe_ffnm_max && ggml_q35moe_ffnm_enabled()) {
+        try_op = ggml_q35moe_try_ffnm;
+    } else {
+        return nullptr;
+    }
+
+    ggml_tensor * w[n_w];
+    if (const char * why = refusal(il, cur, w, try_op)) {
+        qwen4exp_log_off(n_tok == 1 ? "qwen35moe.ffn1" : "qwen35moe.ffnm", why);
+        return nullptr;
+    }
+
+    ggml_tensor * out = try_op(ctx0, cur, nullptr, w);
+    GGML_ASSERT(out != nullptr);
+    cb(out, "ffn_out", il);
+    return out;
+}
+#endif
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
@@ -2172,6 +2376,35 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(cur, "ffn_out", il);
         return cur;
     }
+
+#ifdef GGML_HIP_GFX1103_FAST
+    if (ggml_tensor * fused = build_layer_ffn_one(cur, il)) {
+        return fused;
+    }
+#endif
+
+    ggml_tensor * ffn_shexp   = nullptr;
+    ggml_tensor * shared_gate = nullptr;
+#ifdef GGML_HIP_GFX1103_FAST
+    const bool shexp_first = model.layers[il].ffn_up_shexp != nullptr &&
+        qwen4exp_prompt_order(GGML_KPERF_QWEN35MOE_FFNTAIL, "qwen35moe.ffntail", cparams, model, loras, il, cur->ne[1]);
+    if (shexp_first) {
+        ffn_shexp = build_ffn(cur,
+            model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+            model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+            model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+            NULL,
+            LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
+        qwen4exp_shgluq8_mark(ffn_shexp, model.layers[il].ffn_down_shexp, cparams, model, loras, il, cur->ne[1]);
+        ggml_build_forward_expand(gf, ffn_shexp);
+
+        shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        cb(shared_gate, "shared_expert_gate", il);
+        ggml_build_forward_expand(gf, shared_gate);
+    }
+    const int n_before_moe = ggml_graph_n_nodes(gf);
+#endif
 
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
@@ -2186,24 +2419,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
             nullptr, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
+#ifdef GGML_HIP_GFX1103_FAST
+    qwen4exp_gluq8_mark(gf, n_before_moe, model.layers[il].ffn_down_exps, cparams, model, loras, il);
+#endif
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+        if (ffn_shexp == nullptr) {
+            ffn_shexp =
+                build_ffn(cur,
+                    model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+                    model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+                    model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+                    NULL,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
+#ifdef GGML_HIP_GFX1103_FAST
+            qwen4exp_shgluq8_mark(ffn_shexp, model.layers[il].ffn_down_shexp, cparams, model, loras, il, cur->ne[1]);
+#endif
 
-        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
-        cb(shared_gate, "shared_expert_gate", il);
+            // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+            shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+            cb(shared_gate, "shared_expert_gate", il);
+        }
 
         shared_gate = ggml_sigmoid(ctx0, shared_gate);
         cb(shared_gate, "shared_expert_gate_sigmoid", il);
+#ifdef GGML_HIP_GFX1103_FAST
+        if (shexp_first) {
+            ggml_q35moe_fuse_mark(shared_gate);
+        }
+#endif
 
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);

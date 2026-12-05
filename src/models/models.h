@@ -3197,6 +3197,10 @@ struct llama_model_qwen4exp : public llama_model_base {
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
                             int   il);
+
+        ggml_tensor * build_layer_ffn_one(
+                    ggml_tensor * cur,
+                            int   il);
 #endif
 
         ggml_tensor * build_layer_ffn(
