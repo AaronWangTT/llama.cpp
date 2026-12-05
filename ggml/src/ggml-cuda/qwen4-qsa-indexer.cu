@@ -128,9 +128,10 @@ static __global__ void qwen4_qsa_indexer_vec(
     }
 }
 
-// RDNA3 WMMA token-x-key tiled direct indexer for prefill (T >= 8, arbitrary n_head >= 1).
-// Tiles A = Q_tile (BM tokens x 128) and B = K_tile (BN keys x 128) via v_wmma_f32_16x16x16_f16
-// so D(i, j) has i = tok_local = 2*l + lane/16 and j = key_local = lane % 16 (coalesced),
+// Lossy RDNA3 WMMA token-x-key tiled direct indexer for prefill (T >= 8, opt-in via GGML_QWEN4_INDEXER_WMMA=1).
+// Converts Q (F32) and K (Q8_0/F16/BF16/F32) to half for v_wmma_f32_16x16x16_f16 (in qwen4exp, pooled keys are
+// RMS-normed and well within FP16 range, so BF16/F32 inputs do not overflow half).
+// D(i, j) has i = tok_local = 2*l + lane/16 and j = key_local = lane % 16 (RDNA3 WMMA layout, coalesced),
 // eliminating LDS epilogue staging completely. Grid maps blockIdx.x = key tile, blockIdx.y = token tile
 // so consecutive workgroups stream through dst/M rows sequentially without L2/TLB thrashing while keeping Q_tile L2-resident.
 template <int BM, int BN, int WARPS_M, int WARPS_N, ggml_type TYPE_K>
@@ -414,11 +415,11 @@ void launch_typed(
 } // namespace
 
 bool qwen4_qsa_indexer_supported(int device, const ggml_tensor * dst) {
-    if (!ggml_qwen4_is_qsa_indexer(dst) || !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER)) {
+    if (!ggml_qwen4_is_qsa_indexer(dst)) {
         return false;
     }
     const auto & info = ggml_cuda_info().devices[device];
-    if (info.warp_size != 32 || !amd_wmma_available(info.cc)) {
+    if (info.warp_size != 32 || info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
         return false;
     }
 
@@ -429,6 +430,10 @@ bool qwen4_qsa_indexer_supported(int device, const ggml_tensor * dst) {
     const ggml_tensor * pool_mask  = dst->src[4];
 
     if (!q || !k_table || !pool_cells || !weights || !pool_mask) {
+        return false;
+    }
+    const bool use_wmma = q->ne[2] >= 8;
+    if (use_wmma ? !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA) : !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER)) {
         return false;
     }
     if (dst->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 ||
@@ -486,7 +491,7 @@ void qwen4_qsa_indexer_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT((reinterpret_cast<uintptr_t>(q_d) % 16) == 0);
     GGML_ASSERT((reinterpret_cast<uintptr_t>(k_d) % k_align) == 0);
 
-    if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER)) {
+    if (n_batch < 8 ? ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER) : ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA)) {
         GGML_LOG_INFO("QWEN4_QSA_INDEXER_HIT %s T=%d H=%d pool=%d s=%d K %s mode=%s\n",
             dst->name, n_batch, n_head, n_pool, n_stream, ggml_type_name(k_table->type),
             n_batch < 8 ? "vec" : (n_batch < 48 ? "wmma32x64" : "wmma64x128"));

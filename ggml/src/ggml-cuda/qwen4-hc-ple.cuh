@@ -49,10 +49,10 @@ static __global__ void qwen4_hc_post_only_f32(
     const float4 xv = ((const float4 *) x)[it * n_embd4 + col4];
     const float4 rv = ((const float4 *) residual)[(it * hc + ih) * n_embd4 + col4];
     float4 out;
-    out.x = xv.x * p + rv.x;
-    out.y = xv.y * p + rv.y;
-    out.z = xv.z * p + rv.z;
-    out.w = xv.w * p + rv.w;
+    out.x = fmaf(xv.x, p, rv.x);
+    out.y = fmaf(xv.y, p, rv.y);
+    out.z = fmaf(xv.z, p, rv.z);
+    out.w = fmaf(xv.w, p, rv.w);
     ((float4 *) dst)[(it * hc + ih) * n_embd4 + col4] = out;
 }
 
@@ -92,10 +92,10 @@ static __global__ void qwen4_hc_post_norm_q8(
     const float4 xv = ((const float4 *) x)[it * n_embd4 + tid];
     const float4 rv = ((const float4 *) residual)[(it * hc + ih) * n_embd4 + tid];
     float4 res_v;
-    res_v.x = xv.x * p + rv.x;
-    res_v.y = xv.y * p + rv.y;
-    res_v.z = xv.z * p + rv.z;
-    res_v.w = xv.w * p + rv.w;
+    res_v.x = fmaf(xv.x, p, rv.x);
+    res_v.y = fmaf(xv.y, p, rv.y);
+    res_v.z = fmaf(xv.z, p, rv.z);
+    res_v.w = fmaf(xv.w, p, rv.w);
     ((float4 *) dst_post)[(it * hc + ih) * n_embd4 + tid] = res_v;
 
     float tmp = res_v.x*res_v.x + res_v.y*res_v.y + res_v.z*res_v.z + res_v.w*res_v.w;
@@ -165,60 +165,6 @@ static const ggml_tensor * qwen4_hc_pfq8_consumer(
         }
     }
     return nullptr;
-}
-
-// Allocate actq8 DS4 buffer if a routed MoE Q4_K/Q5_K MUL_MAT_ID reads out before anything overwrites out.
-static block_q8_1_mmq * qwen4_hc_actq8_keep(
-        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int first, const ggml_tensor * out) {
-    if (!ggml_kperf_on(GGML_KPERF_QWEN4_HC_FUSE) || !ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL) ||
-            ctx.qshare.captured || ctx.curr_stream_no != 0 || out->ne[0] % QK8_1_MMQ != 0) {
-        return nullptr;
-    }
-    const ggml_tensor * prod = nullptr;
-    for (int k = first; k < cgraph->n_nodes && k < first + 64 && prod == nullptr; ++k) {
-        const ggml_tensor * node = cgraph->nodes[k];
-        if (!ggml_cuda_is_view_or_noop(node) && !q35moe_disjoint(node, out, false)) {
-            return nullptr;
-        }
-        if (node->op == GGML_OP_MUL_MAT_ID) {
-            prod = node;
-        }
-    }
-    if (prod == nullptr) {
-        return nullptr;
-    }
-    const ggml_tensor * w    = prod->src[0];
-    const ggml_tensor * src1 = prod->src[1];
-    const ggml_tensor * ids  = prod->src[2];
-    if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K) || w->ne[0] != out->ne[0] || w->ne[2] != 256 ||
-            ids->ne[0] != 8 || (src1 != out && src1->view_src != out) || src1->data != out->data ||
-            src1->ne[0] != out->ne[0] || src1->ne[1] != 1 || src1->ne[2] != out->ne[1]) {
-        return nullptr;
-    }
-    ggml_cuda_actq8 & aq = ctx.q35moe_actq8;
-    const size_t nbytes = out->ne[1] * (out->ne[0] / QK8_1_MMQ) * sizeof(block_q8_1_mmq);
-    aq.valid = false;
-    if (aq.size < nbytes) {
-        if (aq.ptr != nullptr) {
-            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-            CUDA_CHECK(cudaFree(aq.ptr));
-            aq.ptr  = nullptr;
-            aq.size = 0;
-        }
-        const size_t size_alloc = GGML_PAD(nbytes, 4096);
-        CUDA_CHECK(cudaMalloc(&aq.ptr, size_alloc));
-        aq.size = size_alloc;
-    }
-    aq.lo       = (const char *) out->data;
-    aq.hi       = aq.lo + ggml_nbytes(out);
-    aq.n_tokens = out->ne[1];
-    aq.valid    = true;
-    aq.producer = out;
-    aq.n_made_graph++;
-    if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_FUSE)) {
-        GGML_LOG_INFO("QWEN4_HC_ACTQ8_HIT %s k=%lld tokens=%lld\n", out->name, (long long) out->ne[0], (long long) out->ne[1]);
-    }
-    return (block_q8_1_mmq *) aq.ptr;
 }
 
 // Match UNARY(SIGMOID, marked) -> SCALE(bias==0) -> DSV4_HC_POST(no comb) [+ optional RMS_NORM -> MUL].
@@ -386,10 +332,10 @@ static __global__ void qwen4_hc_pre_q8(
             const int64_t idx = (it * hc + ih) * n_embd4 + col4;
             const float4 xv = x4[idx];
             const float4 gv = g4[idx];
-            sum.x += xv.x * (1.0f / (1.0f + expf(-gv.x)));
-            sum.y += xv.y * (1.0f / (1.0f + expf(-gv.y)));
-            sum.z += xv.z * (1.0f / (1.0f + expf(-gv.z)));
-            sum.w += xv.w * (1.0f / (1.0f + expf(-gv.w)));
+            sum.x = fmaf(xv.x, 1.0f / (1.0f + expf(-gv.x)), sum.x);
+            sum.y = fmaf(xv.y, 1.0f / (1.0f + expf(-gv.y)), sum.y);
+            sum.z = fmaf(xv.z, 1.0f / (1.0f + expf(-gv.z)), sum.z);
+            sum.w = fmaf(xv.w, 1.0f / (1.0f + expf(-gv.w)), sum.w);
         }
         float4 out = make_float4(scale * sum.x, scale * sum.y, scale * sum.z, scale * sum.w);
         dst4[it * n_embd4 + col4] = out;
@@ -447,7 +393,8 @@ static bool qwen4_hc_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
                 y_pf = q35moe_pfq8_keep(ctx, dst, dst);
             }
         }
-        y_act = qwen4_hc_actq8_keep(ctx, cgraph, i + 1, dst);
+        // Note: q35moe_actq8_keep uses ctx.q35moe_actq8 (device cudaMalloc outside gallocr compute buffer, shared with qwen35moe.pfres).
+        y_act = q35moe_actq8_keep(ctx, cgraph, i + 1, dst);
     } else if (nt >= 1 && nt <= q35moe_lf_max_rows && ggml_kperf_on(GGML_KPERF_QWEN35MOE_DECQ8)) {
         if (q35moe_decq8_rows(cgraph, i + 1, dst)) {
             y_dec = q35moe_decq8_keep(ctx, dst, n_embd, nt, dst);

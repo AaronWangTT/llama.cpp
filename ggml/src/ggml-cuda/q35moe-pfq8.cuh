@@ -773,8 +773,12 @@ static block_q8_1_mmq * q35moe_actq8_keep(ggml_backend_cuda_context & ctx, const
     }
     const ggml_tensor * prod = nullptr;
     for (int k = first; k < cgraph->n_nodes && k < first + 64 && prod == nullptr; ++k) {
-        if (cgraph->nodes[k]->op == GGML_OP_MUL_MAT_ID) {
-            prod = cgraph->nodes[k];
+        const ggml_tensor * node = cgraph->nodes[k];
+        if (!ggml_cuda_is_view_or_noop(node) && !q35moe_disjoint(node, out, false)) {
+            return nullptr;
+        }
+        if (node->op == GGML_OP_MUL_MAT_ID) {
+            prod = node;
         }
     }
     if (prod == nullptr) {

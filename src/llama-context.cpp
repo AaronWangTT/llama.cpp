@@ -211,9 +211,19 @@ llama_context::llama_context(
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
 #ifdef GGML_HIP_GFX1103_FAST
-    // gfx1103 build: the fused recurrent ops of qwen35, qwen35moe and qwen4exp read and write the rollback snapshots
-    if (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
-        cparams.rs_replay = false;
+    // gfx1103 build: the fused recurrent ops of qwen35, qwen35moe and qwen4exp read and write rollback snapshots
+    // (gated on kperf entries so GGML_KPERF_OFF=all restores upstream rs_replay=true behavior)
+    {
+        const char * arch = llm_arch_name(model.arch);
+        if (model.arch == LLM_ARCH_QWEN35) {
+            if (ggml_kperf_on_for(GGML_KPERF_QWEN35_GDN1, arch)) {
+                cparams.rs_replay = false;
+            }
+        } else if (model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
+            if (ggml_kperf_on_for(GGML_KPERF_QWEN35MOE_GDNN, arch) || ggml_kperf_on_for(GGML_KPERF_QWEN35MOE_RS1, arch)) {
+                cparams.rs_replay = false;
+            }
+        }
     }
 #endif
 
@@ -2191,7 +2201,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     return res;
 }
 
+namespace {
+struct kperf_model_scope {
+    const char * prev;
+    explicit kperf_model_scope(const char * arch) : prev(ggml_kperf_set_thread_model(arch)) {}
+    ~kperf_model_scope() { ggml_kperf_set_thread_model(prev); }
+};
+} // namespace
+
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    kperf_model_scope kperf_scope(llm_arch_name(model.arch));
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2444,6 +2463,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    kperf_model_scope kperf_scope(llm_arch_name(model.arch));
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -3301,6 +3321,7 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+    kperf_model_scope kperf_scope(llm_arch_name(model.arch));
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 

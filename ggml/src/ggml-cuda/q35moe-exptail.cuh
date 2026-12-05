@@ -634,7 +634,7 @@ static bool q35moe_exptail_wanted(const ggml_tensor * src0, const ggml_tensor * 
 // The copy has blocks with sums (Q4_K and Q5_K weights) and is the copy of the bytes of src1: same memory, rows of whole blocks, not written since.
 static bool q35moe_actq8_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     ggml_cuda_actq8 & aq = ctx.q35moe_actq8;
-    if (!aq.valid || (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_ACTQ8) && !ggml_kperf_on(GGML_KPERF_QWEN4_HC_FUSE)) ||
+    if (!aq.valid || !ggml_kperf_on(GGML_KPERF_QWEN35MOE_ACTQ8) ||
             ctx.qshare.captured || ctx.qshare.node != dst || ctx.curr_stream_no != 0 ||
             mmq_get_q8_1_ds_layout(src0->type) != MMQ_Q8_1_DS_LAYOUT_DS4) {
         return false;

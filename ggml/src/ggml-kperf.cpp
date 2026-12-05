@@ -28,7 +28,7 @@ const entry entries[GGML_KPERF_COUNT] = {
 #undef GGML_KPERF_ENTRY
 };
 
-const char * const families[] = { "hip", "host", "qwen35", "qwen35moe" };
+const char * const families[] = { "hip", "host", "qwen35", "qwen35moe", "qwen4" };
 
 struct state {
     bool        on[GGML_KPERF_COUNT]    = {};
@@ -42,17 +42,17 @@ state             g_state;
 std::once_flag    g_once;
 std::atomic<bool> g_device_ok { false };
 std::mutex        g_model_mu;
+std::string       g_loaded_archs;
 std::atomic<bool> g_model_filter_on { false };
 std::atomic<bool> g_model_allow[GGML_KPERF_COUNT];
 
-bool arch_in_models(const char * models, const char * arch) {
-    if (models[0] == '*' && models[1] == '\0') {
-        return true;
-    }
-    if (!arch || !arch[0]) {
-        return false;
-    }
-    const size_t n = std::strlen(arch);
+thread_local bool        tl_model_active = false;
+thread_local const char * tl_model_ptr   = nullptr;
+thread_local std::string tl_model_arch;
+thread_local bool        tl_model_allow[GGML_KPERF_COUNT] = {};
+
+template <typename Fn>
+void for_each_model_token(const char * models, Fn && fn) {
     const char * p = models;
     while (*p) {
         while (*p == ' ') {
@@ -62,11 +62,31 @@ bool arch_in_models(const char * models, const char * arch) {
         while (*p && *p != ' ') {
             ++p;
         }
-        if ((size_t) (p - start) == n && std::memcmp(start, arch, n) == 0) {
-            return true;
+        if (p > start) {
+            if (!fn(start, (size_t) (p - start))) {
+                return;
+            }
         }
     }
-    return false;
+}
+
+bool arch_in_models(const char * models, const char * arch) {
+    if (models[0] == '*' && models[1] == '\0') {
+        return true;
+    }
+    if (!arch || !arch[0]) {
+        return false;
+    }
+    const size_t n = std::strlen(arch);
+    bool found = false;
+    for_each_model_token(models, [&](const char * tok, size_t len) {
+        if (len == n && std::memcmp(tok, arch, n) == 0) {
+            found = true;
+            return false;
+        }
+        return true;
+    });
+    return found;
 }
 
 std::string family_of(const char * name) {
@@ -140,23 +160,14 @@ void init() {
         GGML_ASSERT(s.needs[k] < k && (entries[k].needs[0] == 0 || s.needs[k] >= 0));
         if (s.needs[k] >= 0) {
             const char * req_models = entries[s.needs[k]].models;
-            if (entries[k].models[0] == '*') {
+            if (entries[k].models[0] == '*' && entries[k].models[1] == '\0') {
                 GGML_ASSERT(req_models[0] == '*' && req_models[1] == '\0');
             } else {
-                const char * p = entries[k].models;
-                while (*p) {
-                    while (*p == ' ') {
-                        ++p;
-                    }
-                    const char * start = p;
-                    while (*p && *p != ' ') {
-                        ++p;
-                    }
-                    if (p > start) {
-                        const std::string arch(start, (size_t) (p - start));
-                        GGML_ASSERT(arch_in_models(req_models, arch.c_str()));
-                    }
-                }
+                for_each_model_token(entries[k].models, [&](const char * tok, size_t len) {
+                    const std::string arch(tok, len);
+                    GGML_ASSERT(arch_in_models(req_models, arch.c_str()));
+                    return true;
+                });
             }
         }
     }
@@ -210,6 +221,9 @@ bool ggml_kperf_on(enum ggml_kperf k) {
     if (!get().on[k]) {
         return false;
     }
+    if (tl_model_active) {
+        return tl_model_allow[k];
+    }
     if (g_model_filter_on.load(std::memory_order_acquire)) {
         return g_model_allow[k].load(std::memory_order_relaxed);
     }
@@ -239,21 +253,54 @@ void ggml_kperf_set_model(const char * arch) {
     std::lock_guard<std::mutex> lock(g_model_mu);
     if (!arch || !arch[0]) {
         g_model_filter_on.store(false, std::memory_order_release);
+        g_loaded_archs.clear();
         for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
             g_model_allow[k].store(false, std::memory_order_relaxed);
         }
         return;
     }
     const bool already = g_model_filter_on.load(std::memory_order_relaxed);
-    for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
-        const bool allow = !entries[k].exact || arch_in_models(entries[k].models, arch);
-        if (!already) {
+    if (!already) {
+        g_loaded_archs = arch;
+        for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
+            const bool allow = !entries[k].exact || arch_in_models(entries[k].models, arch);
             g_model_allow[k].store(allow, std::memory_order_relaxed);
-        } else if (allow) {
-            g_model_allow[k].store(true, std::memory_order_relaxed);
+        }
+        g_model_filter_on.store(true, std::memory_order_release);
+        return;
+    }
+    if (arch_in_models(g_loaded_archs.c_str(), arch)) {
+        return;
+    }
+    g_loaded_archs += std::string(" ") + arch;
+    int n_allow = 0;
+    for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
+        const bool allow = (!entries[k].exact || arch_in_models(entries[k].models, arch)) &&
+            g_model_allow[k].load(std::memory_order_relaxed);
+        g_model_allow[k].store(allow, std::memory_order_relaxed);
+        n_allow += (allow && entries[k].exact);
+    }
+    GGML_LOG_INFO("ggml_kperf: multiple architectures loaded (%s); process-wide fallback narrowed by intersection (%d exact entries; per-thread scope active during decode/encode)\n",
+        g_loaded_archs.c_str(), n_allow);
+}
+
+const char * ggml_kperf_set_thread_model(const char * arch) {
+    const char * prev = tl_model_active ? tl_model_ptr : nullptr;
+    if (!arch || !arch[0]) {
+        tl_model_active = false;
+        tl_model_ptr    = nullptr;
+        tl_model_arch.clear();
+        return prev;
+    }
+    if (!tl_model_active || tl_model_arch != arch) {
+        tl_model_arch = arch;
+        for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
+            tl_model_allow[k] = !entries[k].exact || arch_in_models(entries[k].models, arch);
         }
     }
-    g_model_filter_on.store(true, std::memory_order_release);
+    tl_model_ptr    = arch;
+    tl_model_active = true;
+    return prev;
 }
 
 size_t ggml_kperf_describe(const char * arch, char * buf, size_t size) {

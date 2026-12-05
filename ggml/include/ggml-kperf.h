@@ -9,8 +9,17 @@
 // Set a lossy variable per model (llama-server presets: the env key of the model section), not for all models: a lossy entry acts on every architecture that reaches its path.
 //   env = GGML_QWEN35_Q6K_MMQ=1
 // Each path keeps its own guards (device, architecture, shapes); an entry that is on only allows the path.
+// Model scope column ("models"):
+//   "*"        : by-construction general entry (hip.* / host.*); runs on any architecture whose runtime guards match.
+//   "<arch>..." : space-separated architecture names verified for this entry; gated by ggml_kperf_set_model() / ggml_kperf_set_thread_model().
 // The host family is CPU code of libllama and the server: it acts with any backend and for every architecture, as the hip family does for the HIP build.
 // Upstream variables that also keep paths off: GGML_CUDA_DISABLE_FUSION, GGML_CUDA_DISABLE_GRAPHS, GGML_CUDA_GRAPH_OPT (here any value but 0, upstream only 1), GGML_CUDA_ENABLE_UNIFIED_MEMORY, GGML_CUDA_CUBLAS_COMPUTE_TYPE, ROCBLAS_USE_HIPBLASLT, ROCBLAS_TENSILE_LIBPATH, ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH, LLAMA_KV_ROWS_DISABLE.
+// Defined gfx1103 reference paths for qwen4exp (exact = true, default on):
+//   Sparse FA : hip.sparse_wmma is the sparse FlashAttention MMA reference on gfx1103 (aligned with upstream NVIDIA/MFMA sparse FA,
+//               since dense masked FA over 100k+ cells accumulates in a different tile order); hip.fasparse_dec and qwen4.qsa_pfattn
+//               match this sparse reference bit-for-bit on all dispatched shapes.
+//   PLE conv  : qwen4.ple_conv accumulates in F32 (matching im2col + mul_mat(GGML_PREC_F32) / CPU / ggml_ssm_conv bit-for-bit at T > 8,
+//               avoiding RDNA3's CUBLAS_COMPUTE_16F v_wmma_f16 low-precision path on F16 ple_conv1d.weight).
 // Changes of this build with no entry are always on, also with GGML_KPERF_OFF=all:
 //   mmvq.cu: the RDNA2 parameter table and the gfx11-generic launch width for gfx1103
 //   mmq-vec-dot.cuh: the rolled k01 loop of Q8_0 at J 32 on RDNA3 and RDNA3.5
@@ -97,7 +106,7 @@ extern "C" {
     X(QWEN35MOE_FFNTAIL,     "qwen35moe.ffntail",     true,  "",                    "",                         "qwen35moe qwen4exp",  "prompt ubatches: the shared expert runs before the routed experts; the weighted sum of the experts, the gate of the shared expert and both adds in one kernel (not with an eval callback)") \
     X(QWEN35MOE_SHGLUQ8,     "qwen35moe.shgluq8",     true,  "",                    "",                         "qwen35moe qwen4exp",  "prompt ubatches: the SwiGLU of the shared expert writes the Q8_1 copy that its down product reads, with the expressions of the GLU and the quantize kernels, not its F32 output (not with an eval callback)") \
     X(QWEN35MOE_PFRES,       "qwen35moe.pfres",       true,  "",                    "",                         "qwen35moe",           "prompt ubatches: the residual add after the attention and the norm after it in one kernel that writes the sum, the norm and, with qwen35moe.pfq8, the Q8_1 copy of the norm (marked nodes: not with an eval callback)") \
-    X(QWEN35MOE_ACTQ8,       "qwen35moe.actq8",       true,  "qwen35moe.pfres",     "",                         "qwen35moe",           "inside pfres: the add and norm kernel also writes the Q8_1 blocks with sums of every token; the gate and up products of the routed experts on exptail (Q4_K / Q5_K weights) read the blocks of the token of a column, so the scatter quantize of 8 rows per token does not run") \
+    X(QWEN35MOE_ACTQ8,       "qwen35moe.actq8",       true,  "",                    "",                         "qwen35moe qwen4exp",  "pfres (qwen35moe) or qwen4.hc_fuse hc_pre (qwen4exp) also writes the Q8_1 blocks with sums of every token; the gate and up products of the routed experts on exptail (Q4_K / Q5_K weights) read the blocks of the token of a column, so the scatter quantize of 8 rows per token does not run") \
     X(QWEN35MOE_DECQ8,       "qwen35moe.decq8",       true,  "",                    "",                         "qwen35moe qwen4exp",  "decode batches of 1 to 8 tokens: the block norms, the gated norm of the delta net blocks and the gate of the attention blocks also write the Q8_1 copy that the next vector product reads, it does not quantize its input (marked nodes: not with an eval callback)") \
     X(QWEN35MOE_ADDNORM,     "qwen35moe.addnorm",     true,  "",                    "",                         "qwen35moe",           "decode batches of 1 to 8 tokens: the residual add after the attention and the norm after it in one kernel (marked nodes: not with an eval callback)") \
     X(QWEN35MOE_ATTNPRE,     "qwen35moe.attnpre",     true,  "",                    "",                         "qwen35moe qwen4exp",  "prompt ubatches of 64 or more tokens: the norm, the RoPE and the Hadamard product of 256 of the attention q and of k in one kernel each, with the statements of the stock kernels (marked nodes: not with an eval callback)") \
@@ -121,9 +130,11 @@ extern "C" {
     X(HOST_PCACHE_POOL,      "host.pcache_pool",      true,  "",                    "",                         "*",                   "server: the states of the prompt cache are blocks of 8 MiB; the blocks of a state that leaves the cache go to the next one, the free blocks and the states together stay within --cache-ram") \
     X(HOST_SLOT_IO_POOL,     "host.slot_io_pool",     true,  "",                    "",                         "*",                   "libllama, server: a slot file is read through the pinned staging buffer of the context instead of a temporary buffer per tensor, also its draft state; its context checkpoints take buffers of the checkpoint pool") \
     X(HOST_TOK_CACHE,        "host.tok_cache",        true,  "",                    "",                         "*",                   "libllama: a BPE tokenizer keeps the tokens of the raw text fragments between special tokens (64 bytes or more, up to 64 MiB), so the earlier messages of a chat prompt are not tokenized again") \
+    X(HIP_SPARSE_WMMA,       "hip.sparse_wmma",       true,  "",                    "",                         "*",                   "gfx1103: RDNA3 sparse FlashAttention MMA kernel (ncols1*ncols2 >= 16, ncols2 > 1, DKQ <= 256), sparse FA reference aligned with upstream NVIDIA/MFMA") \
     X(HIP_FASPARSE_DEC,      "hip.fasparse_dec",      true,  "",                    "",                         "*",                   "gfx1103: sparse FLASH_ATTN_EXT (n_kv_max > 0, no row list, D256, 8 query heads per KV head) for 1 to 4 tokens compacts the mask into a K/V row list and runs fagqa or fagqa4 directly on F16 or Q8_0 K/V") \
     X(QWEN4_QSA_PFATTN,      "qwen4.qsa_pfattn",      true,  "",                    "",                         "qwen4exp",            "gfx1103: direct tile-sparse QSA prefill attention (D256, 8 query heads per KV head, Q8_0 or F16 K/V) built directly from top_k/pool_idxs/tail_idxs without materializing the [n_kv, T] F16 mask or converting Q8_0 K/V to F16") \
-    X(QWEN4_QSA_INDEXER,     "qwen4.qsa_indexer",     true,  "",                    "",                         "qwen4exp",            "gfx1103: direct Q8_0/F16/BF16/F32 k-pool lightning indexer reading pooled keys via pool_cells without gather_pooled (exact F32 multi-token vec for decode, RDNA3 FP16 WMMA token-x-key tiles for prefill)") \
+    X(QWEN4_QSA_INDEXER,     "qwen4.qsa_indexer",     true,  "",                    "",                         "qwen4exp",            "gfx1103: direct exact F32 Q8_0/F16/BF16/F32 k-pool lightning indexer (T < 8) reading pooled keys via pool_cells without gather_pooled") \
+    X(QWEN4_QSA_INDEXER_WMMA,"qwen4.qsa_indexer_wmma",false, "",                    "GGML_QWEN4_INDEXER_WMMA",  "qwen4exp",            "gfx1103: lossy RDNA3 FP16 WMMA token-x-key tiled direct k-pool lightning indexer (T >= 8; converts Q/K to FP16, top-512 selection can shift ~0.13/512 vs exact F32)") \
     X(QWEN4_HC_FUSE,         "qwen4.hc_fuse",         true,  "",                    "",                         "qwen4exp",            "gfx1103: vectorized Hyper-Connections fusion: hc_post (sigmoid+scale+hc_post+grouped rms_norm+mul+Q8_1) and hc_pre (float4 gated hc_pre+pfq8/actq8/decq8 Q8_1 copies)") \
     X(QWEN4_PLE_CONV,        "qwen4.ple_conv",        true,  "",                    "",                         "qwen4exp",            "gfx1103: direct F32-accumulated dilated causal depthwise conv1d + SiLU for Layer 1 n-gram PLE, replacing concat/im2col/mul_mat/permute/cont/silu (bit-exact vs GGML_PREC_F32 at T > 8; avoids RDNA3 CUBLAS_COMPUTE_16F v_wmma_f16 rounding on F16 weights)")
 
@@ -136,7 +147,7 @@ enum ggml_kperf {
 
 // true if the path of the entry may run; the environment is read at the first call
 GGML_API bool ggml_kperf_on(enum ggml_kperf k);
-// true if the entry is on and its model scope covers arch (or it is a lossy entry explicitly enabled)
+// query helper (tests and context construction): true if the entry is on and its model scope covers arch (or it is a lossy entry explicitly enabled)
 GGML_API bool ggml_kperf_on_for(enum ggml_kperf k, const char * arch);
 // true if GGML_KPERF_TRACE names the entry
 GGML_API bool ggml_kperf_trace(enum ggml_kperf k);
@@ -144,9 +155,14 @@ GGML_API const char * ggml_kperf_name(enum ggml_kperf k);
 
 // the HIP backend calls this when it has a gfx1103 device with warp size 32 (for the log only)
 GGML_API void ggml_kperf_set_device_ok(bool ok);
-// libllama calls this when a model context is created; restricts ggml_kperf_on() to entries verified for the loaded architecture(s)
-// pass nullptr or "" to reset the filter (tests only)
+// libllama calls this when a model context is created; narrows the process-wide fallback scope by intersection
+// when multiple distinct architectures are loaded in one process (not undone on context destruction).
+// Pass nullptr or "" to disable the process-wide filter (tests only).
 GGML_API void ggml_kperf_set_model(const char * arch);
+// sets the thread-local active architecture scope for ggml_kperf_on() (overrides the process-wide intersection
+// on the calling thread while set); pass nullptr or "" to clear and fall back to the process-wide scope.
+// Returns the previous thread-local architecture pointer (for RAII restore).
+GGML_API const char * ggml_kperf_set_thread_model(const char * arch);
 
 // one line for a model architecture: the entries of its family that are on, the ones turned off, and the lossy entries of any family that are on
 // returns the length as snprintf does

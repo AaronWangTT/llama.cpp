@@ -3,6 +3,7 @@
 // across decode vec (0-ULP bit-exact) and prefill WMMA tiles (FP16 dot-product tolerance), plus guards and --bench.
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-kperf.h"
 #include "ggml-qwen4-qsa.h"
 
 #include <algorithm>
@@ -309,8 +310,27 @@ int main(int argc, char ** argv) {
         { "wmma64_q8_T48_s2",        GGML_TYPE_Q8_0, 4,   48, 2,  2048,   8192, false, 3e-2f, false, 307 },
     };
 
+    ggml_kperf_set_model("qwen4exp");
+    const bool wmma_on = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA);
+
     bool ok = true;
     for (const auto & tc : cases) {
+        if (tc.n_batch >= 8 && !wmma_on) {
+            // Confirm lossy WMMA path is refused when GGML_QWEN4_INDEXER_WMMA is not enabled.
+            ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, tc.n_head, tc.n_batch, tc.n_stream);
+            ggml_tensor * k     = ggml_new_tensor_2d(ctx, tc.k_type, 128, tc.n_cells);
+            ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tc.n_pool);
+            ggml_tensor * w     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, tc.n_head, tc.n_batch, 1, tc.n_stream);
+            ggml_tensor * m     = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, tc.n_pool, tc.n_batch, 1, tc.n_stream);
+            ggml_tensor * cand  = ggml_qwen4_try_qsa_indexer(ctx, q, k, cells, w, m);
+            const bool refused  = (cand == nullptr) || !ggml_backend_dev_supports_op(dev, cand);
+            printf("%s %-28s: %s (GGML_QWEN4_INDEXER_WMMA off)\n", refused ? "PASS" : "FAIL", tc.name, refused ? "refused cleanly" : "ACCEPTED UNEXPECTEDLY");
+            ggml_free(ctx);
+            ok &= refused;
+            continue;
+        }
         ok &= run_case(backend, dev, tc);
     }
     ok &= run_guards(dev);

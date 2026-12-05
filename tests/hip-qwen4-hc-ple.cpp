@@ -1,10 +1,11 @@
-// Fixture for qwen4.hc_fuse and qwen4.ple_conv:
+// Fixture for qwen4.hc_fuse and qwen4.ple_conv; run on ROCm upgrades (FMA bit-exact check):
 //   1. qwen4_hc_post (5-node SIGMOID+SCALE+DSV4_HC_POST+RMS_NORM+MUL + pfq8/decq8 Q8_1, and 3-node post-only)
 //      at T = 1, 4, 64, 128 with strided inject -> bit-exact vs stock.
 //   2. qwen4_hc_pre (float4 gated DSV4_HC_PRE + pfq8 + decq8)
-//      at T = 1, 4, 64, 128 -> verified against stock.
-//   3. qwen4_ple_conv (has_state=true and false; F16, BF16, F32 weights; n_seqs=1,2; T=1,4,64)
-//      -> bit-exact vs stock concat + im2col + mul_mat + permute + cont + silu.
+//      at T = 1, 4, 64, 128 -> bit-exact vs stock GGML_OP_DSV4_HC_PRE.
+//   3. qwen4_ple_conv (has_state=true and false; F16, BF16, F32 weights; n_seqs=1,2; T=1,4,16,64)
+//      -> bit-exact vs im2col + mul_mat(GGML_PREC_F32) + permute + cont + silu at T > 8
+//         (within 1-2 F32 ULPs at T <= 8 vs mmvf pairwise F32; avoids RDNA3 CUBLAS_COMPUTE_16F on F16 weights).
 // Usage:
 //   hip-qwen4-hc-ple ABS_LIBDIR
 #include "ggml.h"
@@ -165,24 +166,14 @@ static bool test_hc_pre(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok) {
     ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_tensor_set(tw, h_mm_q8.data(), 0, ggml_nbytes(tw));
 
-    auto run_one = [&](bool use_custom, std::vector<float> & y_mix, std::vector<float> & y_mm) {
+    auto run_one = [&](bool use_fused, std::vector<float> & y_mix, std::vector<float> & y_mm) {
+        const char * prev_arch = ggml_kperf_set_thread_model(use_fused ? "qwen4exp" : "gpt-oss");
         ggml_context * gctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
         ggml_cgraph * gf = ggml_new_graph(gctx);
         ggml_tensor * tx = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, n_embd, hc, n_tok); ggml_set_input(tx);
         ggml_tensor * tg = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, n_embd, hc, n_tok); ggml_set_input(tg);
 
-        ggml_tensor * mixed = nullptr;
-        if (use_custom) {
-            mixed = ggml_dsv4_hc_pre_gated(gctx, tx, tg, 1.0f / (float) hc);
-        } else {
-            // Unfused stock math sanity check (separate mul/add rounds differently by <= 1 ULP from fused dsv4_hc_pre_f32)
-            ggml_tensor * gated = ggml_mul(gctx, tx, ggml_sigmoid(gctx, tg));
-            mixed = ggml_cont(gctx, ggml_view_2d(gctx, gated, n_embd, n_tok, n_embd * hc * sizeof(float), 0));
-            for (int c = 1; c < hc; ++c) {
-                mixed = ggml_add(gctx, mixed, ggml_view_2d(gctx, gated, n_embd, n_tok, n_embd * hc * sizeof(float), c * n_embd * sizeof(float)));
-            }
-            mixed = ggml_scale(gctx, mixed, 1.0f / (float) hc);
-        }
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(gctx, tx, tg, 1.0f / (float) hc);
         ggml_tensor * mm = ggml_mul_mat(gctx, tw, mixed);
         ggml_set_output(mixed);
         ggml_set_output(mm);
@@ -202,6 +193,7 @@ static bool test_hc_pre(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok) {
 
         ggml_backend_sched_free(sched);
         ggml_free(gctx);
+        ggml_kperf_set_thread_model(prev_arch);
     };
 
     std::vector<float> rm, rmm, fm, fmm;
@@ -211,26 +203,12 @@ static bool test_hc_pre(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok) {
     ggml_backend_buffer_free(wbuf);
     ggml_free(wctx);
 
-    // Compute exact FNV-1a hash of (fm, fmm) for bit-exact ON vs GGML_KPERF_OFF=qwen4.hc_fuse comparison,
-    // AND assert unfused numerical agreement (1 ULP on F32 can shift a boundary Q8_1 int8 step by ~5e-4 on Q8_0 mm).
-    uint64_t h = 14695981039346656037ull;
-    for (const auto * vec : { &fm, &fmm }) {
-        for (float f : *vec) {
-            uint32_t u = 0;
-            memcpy(&u, &f, 4);
-            h ^= u;
-            h *= 1099511628211ull;
-        }
-    }
-    float max_dm = 0.0f, max_dmm = 0.0f;
-    for (size_t i = 0; i < rm.size(); ++i) max_dm = fmaxf(max_dm, fabsf(rm[i] - fm[i]));
-    for (size_t i = 0; i < rmm.size(); ++i) max_dmm = fmaxf(max_dmm, fabsf(rmm[i] - fmm[i]));
-    if (max_dm > 1e-6f || max_dmm > 1e-3f) {
-        fprintf(stderr, "FAIL hc_pre(T=%d): max_dm=%.3e max_dmm=%.3e\n", n_tok, max_dm, max_dmm);
-        return false;
-    }
-    printf("PASS hc_pre(T=%d) hash=%016llx max_dm=%.3e max_dmm=%.3e\n", n_tok, (unsigned long long) h, max_dm, max_dmm);
-    return true;
+    char tag1[64], tag2[64];
+    snprintf(tag1, sizeof(tag1), "hc_pre(T=%d).mixed", n_tok);
+    snprintf(tag2, sizeof(tag2), "hc_pre(T=%d).mm",    n_tok);
+    bool ok = bit_exact(tag1, fm, rm) & bit_exact(tag2, fmm, rmm);
+    if (ok) printf("PASS hc_pre(T=%d) bit-exact vs stock\n", n_tok);
+    return ok;
 }
 
 static bool test_ple_conv(ggml_backend_t rocm, ggml_backend_t cpu, ggml_type wtype, int n_tok, int n_seq, bool has_state) {

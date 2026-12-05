@@ -406,7 +406,7 @@ void qsa_indexer_cpu(ggml_tensor * dst, int ith, int, void *) {
 } // namespace
 
 bool ggml_qwen4_qsa_indexer_enabled() {
-    return ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER);
+    return ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER) || ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA);
 }
 
 ggml_tensor * ggml_qwen4_try_qsa_indexer(
