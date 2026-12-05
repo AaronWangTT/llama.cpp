@@ -1059,6 +1059,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (qwen4_hc_rms.ptr != nullptr) {
         CUDA_CHECK(cudaFree(qwen4_hc_rms.ptr));
     }
+    if (qwen4_hc_lo.q8 != nullptr) {
+        CUDA_CHECK(cudaFree(qwen4_hc_lo.q8));
+    }
     if (decq8.n_made > 0 && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_DECQ8)) {
         GGML_LOG_INFO("%s: qwen35moe.decq8: %llu producers wrote a Q8_1 copy, %llu products took one\n",
             __func__, (unsigned long long) decq8.n_made, (unsigned long long) decq8.n_taken);
@@ -4770,7 +4773,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
     // qwen35moe.attnpost, qwen35moe.pfattnpost: the rotation back of the attention output, the gate and the product
     // qwen35moe.pfmmn_ba: the beta and alpha products of a prompt ubatch
+    // qwen4.hc_down_q8 & qwen4.hc_up_pre MUST run BEFORE the takes_pfq8 short-circuit because hc_*_down_inject
+    // consumes ctx.qshare.q8 directly (and produces ctx.qwen4_hc_lo.q8 for hc_up_pre).
     if (node->op == GGML_OP_MUL_MAT) {
+        if (const int skip = qwen4_hc_down_q8_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+        if (const int skip = qwen4_hc_up_pre_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
         // qwen35moe.pfq8: a product that takes the Q8_1 copy of its producer runs as a node of its own, no fusion starts at it
         if (ggml_cuda_mul_mat_takes_pfq8(*cuda_ctx, node)) {
             return 0;
@@ -4795,12 +4806,6 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // qwen4.hc_fuse: sigmoid(inject) -> scale -> dsv4_hc_post (+ optional grouped rms_norm -> mul + Q8_1)
     if (node->op == GGML_OP_UNARY) {
         if (const int skip = qwen4_hc_post_try(*cuda_ctx, cgraph, i)) {
-            return skip;
-        }
-    }
-    // qwen4.hc_up_pre: MUL_MAT(w_up, lo) -> [views] -> DSV4_HC_PRE(gated) (+ optional pfq8/actq8 Q8_1)
-    if (node->op == GGML_OP_MUL_MAT) {
-        if (const int skip = qwen4_hc_up_pre_try(*cuda_ctx, cgraph, i)) {
             return skip;
         }
     }
@@ -5743,6 +5748,22 @@ static void ggml_cuda_qshare_reset(ggml_backend_cuda_context & ctx, const ggml_c
     hr.mm_down_done    = false;
     hr.n_made_graph    = 0;
     hr.n_taken_graph   = 0;
+
+    ggml_cuda_qwen4_hc_lo & hl = ctx.qwen4_hc_lo;
+    if (hl.n_made_graph != hl.n_taken_graph || hl.valid) {
+        GGML_ABORT("qwen4.hc_down_q8: unwritten lo Q8_1 count mismatch at graph end (made=%d taken=%d valid=%d)",
+            hl.n_made_graph, hl.n_taken_graph, (int) hl.valid);
+    }
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_DOWN_Q8) && hl.n_made_graph > 0) {
+        GGML_LOG_INFO("%s: qwen4.hc_down_q8: graph of %d nodes, %d hc_down wrote lo Q8_1, %d hc_up_pre consumed it\n",
+            __func__, cgraph->n_nodes, hl.n_made_graph, hl.n_taken_graph);
+    }
+    hl.valid         = false;
+    hl.silu          = nullptr;
+    hl.producer      = nullptr;
+    hl.gate          = nullptr;
+    hl.n_made_graph  = 0;
+    hl.n_taken_graph = 0;
 }
 
 // qwen35moe.qshare: the nodes first..last were computed. Drops the kept Q8_1 input if one of them may have written into the
@@ -5786,6 +5807,17 @@ static void ggml_cuda_qshare_written(ggml_backend_cuda_context & ctx, const ggml
         }
         if (qwen4_hc_rms_node_conflicts(node, first == last, hr.post_lo, hr.post_hi, hr.w_lo, hr.w_hi)) {
             GGML_ABORT("qwen4.hc_post_nof32: node %s conflicted with post/w_norm before unwritten xn was consumed", node->name);
+        }
+    }
+    // qwen4.hc_down_q8: enforce that no unexpected non-view node runs before the planned hc_up_pre consumes lo Q8_1.
+    ggml_cuda_qwen4_hc_lo & hl = ctx.qwen4_hc_lo;
+    const bool hl_producer = hl.producer != nullptr && cgraph->nodes[last] == hl.producer;
+    hl.producer = nullptr;
+    for (int i = first; i <= last && hl.valid && !hl_producer; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (!ggml_cuda_is_view_or_noop(node)) {
+            GGML_ABORT("qwen4.hc_down_q8: unexpected node %s ran before planned hc_up_pre %s consumed unwritten silu",
+                node->name, hl.gate ? hl.gate->name : "<null>");
         }
     }
 #endif

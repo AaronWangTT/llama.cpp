@@ -1521,6 +1521,22 @@ struct ggml_cuda_qwen4_hc_rms {
 
     int n_made_graph = 0, n_taken_graph = 0;
 };
+
+// qwen4.hc_down_q8 (qwen4-hc-ple.cuh): dedicated Q8_1(D4) buffer for SiLU(scale * lo) [n_lo, nt]
+// produced by qwen4_hc_down_q8_try and consumed directly by the matching qwen4_hc_up_pre_try
+// (kept strictly disjoint from ctx.qshare.q8 which hc_up_pre writes with mixed's Q8_1 copy).
+struct ggml_cuda_qwen4_hc_lo {
+    void *              q8       = nullptr;
+    size_t              size     = 0;
+    bool                valid    = false;
+    const ggml_tensor * silu     = nullptr; // unwritten SILU(lo) tensor
+    const ggml_tensor * producer = nullptr; // last node of hc_down_q8 until graph loop passes it
+    const ggml_tensor * gate     = nullptr; // planned hc_up_pre MUL_MAT(w_up, lo) consumer
+    int64_t             n_lo     = 0;
+    int64_t             n_tokens = 0;
+
+    int n_made_graph = 0, n_taken_graph = 0;
+};
 #endif
 
 struct ggml_backend_cuda_context {
@@ -1546,6 +1562,7 @@ struct ggml_backend_cuda_context {
     ggml_cuda_upq8 q35moe_upq8;
     ggml_cuda_actq8 q35moe_actq8;
     ggml_cuda_qwen4_hc_rms qwen4_hc_rms;
+    ggml_cuda_qwen4_hc_lo  qwen4_hc_lo;
 #endif
 
 #ifdef USE_CUDA_GRAPH

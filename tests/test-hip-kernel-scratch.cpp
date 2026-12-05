@@ -52,10 +52,11 @@ static const char * const DEFAULT_PATTERNS[] = {
     "qwen4_qsa_indexer_wmma_cert_v2",
     "qwen4_qsa_stream_topk_refine",
     "qwen4_qsa_exact_fallback_row",
-    // qwen4.hc_fuse, qwen4.hc_up_pre, qwen4.hc_post_nof32 & qwen4.ple_conv
+    // qwen4.hc_fuse, qwen4.hc_up_pre, qwen4.hc_post_nof32, qwen4.hc_down_q8 & qwen4.ple_conv
     "qwen4_hc_post_norm_q8",
     "qwen4_hc_pre_q8",
     "qwen4_hc_up_pre_q8",
+    "qwen4_hc_down_q8_kernel",
     "qwen4_ple_conv_f32",
 #endif
 };

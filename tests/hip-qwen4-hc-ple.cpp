@@ -25,7 +25,9 @@ static int g_pf_made           = 0;
 static int g_pf_taken          = 0;
 static int g_up_pre_hits       = 0;
 static int g_up_pre_inorm_hits = 0;
+static int g_up_pre_loq8_hits  = 0;
 static int g_post_nof32_hits   = 0;
+static int g_down_q8_hits      = 0;
 
 static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
@@ -38,9 +40,15 @@ static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_dat
         if (strstr(text, "inorm=1")) {
             g_up_pre_inorm_hits++;
         }
+        if (strstr(text, "loq8=1")) {
+            g_up_pre_loq8_hits++;
+        }
     }
     if (strstr(text, "QWEN4_HC_POST_NOF32_HIT ")) {
         g_post_nof32_hits++;
+    }
+    if (strstr(text, "QWEN4_HC_DOWN_Q8_HIT ")) {
+        g_down_q8_hits++;
     }
     const char * p = strstr(text, "qwen35moe.pfq8: graph of ");
     if (p) {
@@ -693,12 +701,153 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
     return ok;
 }
 
+static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_lo, int n_tok, bool with_post_nof32, bool sc_is_output = false) {
+    const int64_t n_embd = 2048;
+    const int64_t hc     = 4;
+    const int64_t hc_dim = hc * n_embd;
+
+    std::vector<float> h_x(n_embd * n_tok), h_res(hc_dim * n_tok), h_inj((n_lo + hc) * n_tok), h_wn(hc_dim);
+    std::vector<float> h_wdi_f(hc_dim * (n_lo + hc)), h_wup_f(n_lo * hc_dim);
+    fill_rand(h_x,     601 + n_tok + (uint32_t) n_lo, 0.5f);
+    fill_rand(h_res,   602 + n_tok + (uint32_t) n_lo, 0.5f);
+    fill_rand(h_inj,   603 + n_tok + (uint32_t) n_lo, 0.4f);
+    fill_rand(h_wn,    604 + n_tok + (uint32_t) n_lo, 0.3f);
+    fill_rand(h_wdi_f, 605 + n_tok + (uint32_t) n_lo, 0.2f);
+    fill_rand(h_wup_f, 606 + n_tok + (uint32_t) n_lo, 0.2f);
+
+    std::vector<uint8_t> h_wdi_q8(ggml_row_size(GGML_TYPE_Q8_0, hc_dim) * (n_lo + hc));
+    std::vector<uint8_t> h_wup_q8(ggml_row_size(GGML_TYPE_Q8_0, n_lo) * hc_dim);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, h_wdi_f.data(), h_wdi_q8.data(), 0, n_lo + hc, hc_dim, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, h_wup_f.data(), h_wup_q8.data(), 0, hc_dim, n_lo, nullptr);
+
+    ggml_context * wctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+    ggml_tensor * twn  = ggml_new_tensor_2d(wctx, GGML_TYPE_F32,  n_embd, hc);
+    ggml_tensor * twdi = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, hc_dim, n_lo + hc);
+    ggml_set_name(twdi, "blk.2.hc_attn_down_inject.weight");
+    ggml_tensor * twup = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, n_lo, hc_dim);
+    ggml_set_name(twup, "blk.2.hc_attn_up.weight");
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, rocm);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(twn,  h_wn.data(),     0, ggml_nbytes(twn));
+    ggml_backend_tensor_set(twdi, h_wdi_q8.data(), 0, ggml_nbytes(twdi));
+    ggml_backend_tensor_set(twup, h_wup_q8.data(), 0, ggml_nbytes(twup));
+
+    auto run_one = [&](bool mark, std::vector<float> & y_inj, std::vector<float> & y_mix) {
+        ggml_context * ictx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * tx        = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_tensor * tres      = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
+        ggml_tensor * tinj_full = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_lo + hc, n_tok);
+        ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, rocm);
+        ggml_backend_tensor_set(tx,        h_x.data(),   0, ggml_nbytes(tx));
+        ggml_backend_tensor_set(tres,      h_res.data(), 0, ggml_nbytes(tres));
+        ggml_backend_tensor_set(tinj_full, h_inj.data(), 0, ggml_nbytes(tinj_full));
+
+        ggml_context * gctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+
+        ggml_tensor * post = nullptr;
+        ggml_tensor * xnf  = nullptr;
+        if (with_post_nof32) {
+            ggml_tensor * inj0 = ggml_view_2d(gctx, tinj_full, hc, n_tok, tinj_full->nb[1], n_lo * sizeof(float));
+            ggml_tensor * sig  = ggml_sigmoid(gctx, inj0);
+            if (mark) {
+                ggml_q35moe_fuse_mark_entry(sig, GGML_KPERF_QWEN4_HC_FUSE);
+            }
+            ggml_tensor * sc0  = ggml_scale(gctx, sig, 2.0f);
+            post = ggml_dsv4_hc_post(gctx, tx, tres, sc0, nullptr);
+            ggml_set_output(post);
+            ggml_tensor * xn = ggml_mul(gctx, ggml_rms_norm(gctx, post, 1e-6f), twn);
+            xnf = ggml_reshape_2d(gctx, xn, hc_dim, n_tok);
+        } else {
+            // Layer-0 style input: xn is already materialized F32 (no pfq8 copy from hc_post).
+            xnf = ggml_reshape_2d(gctx, tres, hc_dim, n_tok);
+        }
+
+        ggml_tensor * mm_down = ggml_mul_mat(gctx, twdi, xnf);
+        if (mark) {
+            ggml_q35moe_fuse_mark_entry(mm_down, GGML_KPERF_QWEN4_HC_DOWN_Q8);
+        }
+        ggml_tensor * ldi  = ggml_scale(gctx, mm_down, 1.0f / (float) hc);
+        if (sc_is_output) {
+            ggml_set_output(ldi); // negative guard: must decline hc_down_q8 because lo rows of ldi are observed!
+        }
+        ggml_tensor * lo   = ggml_silu(gctx, ggml_view_2d(gctx, ldi, n_lo, n_tok, ldi->nb[1], 0));
+        ggml_tensor * inj1 = ggml_view_2d(gctx, ldi, hc, n_tok, ldi->nb[1], n_lo * sizeof(float));
+        ggml_tensor * gate = ggml_mul_mat(gctx, twup, lo);
+        if (mark) {
+            ggml_q35moe_fuse_mark_entry(gate, GGML_KPERF_QWEN4_HC_UP_PRE);
+        }
+        ggml_tensor * mix = ggml_dsv4_hc_pre_gated(gctx,
+                ggml_reshape_3d(gctx, xnf,  n_embd, hc, n_tok),
+                ggml_reshape_3d(gctx, gate, n_embd, hc, n_tok), 1.0f / (float) hc);
+        // Materialize inject through a contiguous copy so we read only the [n_lo..n_lo+hc) inject slice.
+        ggml_tensor * inj_out = ggml_cont(gctx, inj1);
+        ggml_set_output(inj_out);
+        if (post != nullptr) {
+            ggml_build_forward_expand(gf, post);
+        }
+        if (sc_is_output) {
+            ggml_build_forward_expand(gf, ldi);
+        }
+        ggml_build_forward_expand(gf, mix);
+        ggml_build_forward_expand(gf, inj_out);
+
+        ggml_backend_t backends[2] = { rocm, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
+        ggml_backend_sched_alloc_graph(sched, gf);
+        ggml_backend_sched_graph_compute(sched, gf);
+
+        y_inj.resize(ggml_nelements(inj_out));
+        y_mix.resize(ggml_nelements(mix));
+        ggml_backend_tensor_get(inj_out, y_inj.data(), 0, ggml_nbytes(inj_out));
+        ggml_backend_tensor_get(mix,     y_mix.data(), 0, ggml_nbytes(mix));
+
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(ibuf);
+        ggml_free(ictx);
+    };
+
+    std::vector<float> ri, rm, fi, fm;
+    run_one(false, ri, rm);
+    g_post_nof32_hits = 0;
+    g_down_q8_hits = 0;
+    g_up_pre_inorm_hits = 0;
+    g_up_pre_loq8_hits = 0;
+    run_one(true, fi, fm);
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+
+    char tag[128];
+    bool ok = true;
+    snprintf(tag, sizeof(tag), "hc_down_q8(nlo=%lld,T=%d,nf32=%d,out=%d).inj", (long long) n_lo, n_tok, int(with_post_nof32), int(sc_is_output));
+    ok &= bit_exact(tag, fi, ri);
+    snprintf(tag, sizeof(tag), "hc_down_q8(nlo=%lld,T=%d,nf32=%d,out=%d).mix", (long long) n_lo, n_tok, int(with_post_nof32), int(sc_is_output));
+    ok &= bit_exact(tag, fm, rm);
+    const int want_down = sc_is_output ? 0 : 1;
+    const int want_nf32 = with_post_nof32 ? 1 : 0;
+    if (g_down_q8_hits != want_down || g_up_pre_loq8_hits != want_down || g_post_nof32_hits != want_nf32 || g_up_pre_inorm_hits != want_nf32) {
+        fprintf(stderr, "FAIL hc_down_q8(nlo=%lld,T=%d,nf32=%d,out=%d): down=%d loq8=%d nf32=%d inorm=%d (want %d,%d,%d,%d)\n",
+                (long long) n_lo, n_tok, int(with_post_nof32), int(sc_is_output),
+                g_down_q8_hits, g_up_pre_loq8_hits, g_post_nof32_hits, g_up_pre_inorm_hits,
+                want_down, want_down, want_nf32, want_nf32);
+        ok = false;
+    }
+    if (ok) {
+        printf("PASS hc_down_q8(nlo=%lld,T=%d,nf32=%d,out=%d) bit-exact (down=%d loq8=%d nf32=%d inorm=%d)\n",
+               (long long) n_lo, n_tok, int(with_post_nof32), int(sc_is_output),
+               g_down_q8_hits, g_up_pre_loq8_hits, g_post_nof32_hits, g_up_pre_inorm_hits);
+    }
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
         return 2;
     }
-    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32,qwen4.hc_down_q8", 1);
     ggml_log_set(pfq8_log_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_load_all_from_path(argv[1]);
@@ -726,6 +875,12 @@ int main(int argc, char ** argv) {
         ok &= test_hc_post_nof32(rocm, cpu, t, false);
     }
     ok &= test_hc_post_nof32(rocm, cpu, 128, true);
+    for (int t : { 64, 65, 96, 128, 1024 }) {
+        ok &= test_hc_down_q8(rocm, cpu, 256, t, true, false);
+    }
+    ok &= test_hc_down_q8(rocm, cpu, 256, 128, false, false); // Layer-0 style non-pfq8 xn
+    ok &= test_hc_down_q8(rocm, cpu, 128, 128, true,  false); // general n_lo == 128
+    ok &= test_hc_down_q8(rocm, cpu, 256, 128, true,  true);  // negative guard: sc marked OUTPUT declines cleanly
     for (ggml_type wt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 }) {
         ok &= test_ple_conv(rocm, cpu, wt, 1,  1, false);
         ok &= test_ple_conv(rocm, cpu, wt, 4,  1, false);

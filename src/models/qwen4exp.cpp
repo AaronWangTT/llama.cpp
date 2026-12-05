@@ -398,6 +398,12 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
+#ifdef GGML_HIP_GFX1103_FAST
+        if (il >= 0 && lo_inject->op == GGML_OP_MUL_MAT && ggml_kperf_on(GGML_KPERF_QWEN4_HC_DOWN_Q8) &&
+                qwen4exp_rocm_dev(cparams, model, loras, il) != nullptr) {
+            ggml_q35moe_fuse_mark_entry(lo_inject, GGML_KPERF_QWEN4_HC_DOWN_Q8);
+        }
+#endif
         // scale the combined rows before the split; both lo and inject use 1/hc
         lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
@@ -1063,7 +1069,8 @@ static bool qwen4exp_use_pool_range(
 
     // Dry-run descriptor probe reusing qwen4exp_try_qsa_custom() + ggml_backend_dev_supports_op()
     // verbatim (zero duplicated predicates; guaranteed in sync with every supported() guard).
-    std::vector<uint8_t> scratch(ggml_tensor_overhead() * 16);
+    // 32 tensor slots give ample headroom over ~8 probe tensors (kpool access + 5 inputs + <=2 custom candidates).
+    std::vector<uint8_t> scratch(ggml_tensor_overhead() * 32);
     bool any_qsa = false;
     for (int il = il_begin; il < il_end; ++il) {
         if (hparams.is_recr(il) || hparams.dsv4_compress_ratios[il] == 0) {
