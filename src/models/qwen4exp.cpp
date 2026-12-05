@@ -11,6 +11,10 @@
 #include "ggml-qwen4-qsa.h"
 #include <cstring>
 #include <utility>
+
+static ggml_backend_dev_t qwen4exp_rocm_dev(
+        const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
+        const int il, const bool rs = false, const char ** why = nullptr);
 #endif
 
 #include <algorithm>
@@ -448,11 +452,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t nt = residual->ne[2];
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
-    ggml_tensor * w = ggml_sigmoid(ctx0, inject);
-    w = ggml_scale(ctx0, w, 2.0f);
+    ggml_tensor * w_sig = ggml_sigmoid(ctx0, inject);
+    ggml_tensor * w     = ggml_scale(ctx0, w_sig, 2.0f);
 
     ggml_tensor * cur = nullptr;
     if (cparams.fused_dsv4_hc_post && il >= 0) {
+#ifdef GGML_HIP_GFX1103_FAST
+        if (ggml_kperf_on(GGML_KPERF_QWEN4_HC_FUSE) && qwen4exp_rocm_dev(cparams, model, loras, il) != nullptr) {
+            ggml_q35moe_fuse_mark_entry(w_sig, GGML_KPERF_QWEN4_HC_FUSE);
+        }
+#endif
         // identity comb: every stream adds the same block output, scaled by its own weight
         cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
@@ -636,12 +645,6 @@ static void qwen4exp_log_rows_off(const char * why, const int64_t n_out, const i
     LLAMA_LOG_WARN("qwen4exp: an MTP graph with %lld outputs computes the whole output head, the logits row list (%lld rows, --spec-draft-shortlist) is not used there: %s\n",
             (long long) n_out, (long long) n_rows, why);
 }
-
-#ifdef GGML_HIP_GFX1103_FAST
-static ggml_backend_dev_t qwen4exp_rocm_dev(
-        const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
-        const int il, const bool rs = false, const char ** why = nullptr);
-#endif
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
@@ -2675,22 +2678,71 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
-    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
-            ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
-            hist, hc_dim, il);
+    ggml_tensor * w        = model.layers[il].ple_conv1d;
+    ggml_tensor * x3       = ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs);
+    ggml_tensor * conv_out = nullptr;
+    ggml_tensor * padded   = nullptr;
 
-    ggml_tensor * w = model.layers[il].ple_conv1d;
+#ifdef GGML_HIP_GFX1103_FAST
+    // qwen4.ple_conv: direct dilated causal depthwise conv1d + SiLU replacing concat/im2col/mul_mat/permute/cont/silu
+    if (ggml_qwen4_ple_conv_enabled()) {
+        if (ggml_backend_dev_t dev = qwen4exp_rocm_dev(cparams, model, loras, il)) {
+            ggml_tensor * p_states = inp->mctx->get_p_l(il);
+            const int64_t n_slots  = cparams.n_rs_seq == 0
+                ? 1 : std::min<int64_t>(n_seq_tokens, (int64_t) cparams.n_rs_seq + 1);
+            if (!cparams.rs_replay && n_seqs == 1 && n_seq_tokens >= (n_slots - 1) + hist) {
+                ggml_context_ptr probe{ggml_init({3*ggml_tensor_overhead(), nullptr, true})};
+                ggml_tensor * p_st = ggml_new_tensor_3d(probe.get(), GGML_TYPE_F32, hist, hc_dim, n_seqs);
+                ggml_tensor * cand = ggml_qwen4_try_ple_conv(probe.get(), x3, p_st, w, (int32_t) dil);
+                if (cand && ggml_backend_dev_supports_op(dev, cand)) {
+                    const int64_t row_total = p_states->ne[0];
+                    GGML_ASSERT(hist * hc_dim == row_total);
+                    auto it = rs_rows.find(p_states);
+                    if (it == rs_rows.end()) {
+                        it = rs_rows.emplace(p_states, build_rs(inp, p_states, row_total, n_seqs)).first;
+                    }
+                    ggml_tensor * state = ggml_reshape_3d(ctx0, it->second, hist, hc_dim, n_seqs);
+                    cb(state, "conv_state_at", il);
+                    conv_out = ggml_qwen4_try_ple_conv(ctx0, x3, state, w, (int32_t) dil);
+                    GGML_ASSERT(conv_out != nullptr);
+                    ggml_build_forward_expand(gf, conv_out);
+                    for (int64_t slot = 0; slot < n_slots; ++slot) {
+                        ggml_tensor * last = ggml_view_3d(ctx0, x3, hc_dim, hist, n_seqs,
+                                x3->nb[1], x3->nb[2], (n_seq_tokens - slot - hist) * x3->nb[1]);
+                        ggml_tensor * cell = ggml_view_2d(ctx0, p_states, hist * hc_dim, n_seqs,
+                                p_states->nb[1], (slot * inp->mctx->get_size() + inp->mctx->get_head()) * p_states->nb[1]);
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_transpose(ctx0, last), cell));
+                    }
+                }
+            }
+            if (conv_out == nullptr) {
+                // Short ubatch or replay mode: keep build_conv_state_at (preserves rollback planes) and fuse im2col+mm+permute+silu
+                padded = build_conv_state_at(inp, p_states, x3, hist, hc_dim, il);
+                ggml_context_ptr probe{ggml_init({2*ggml_tensor_overhead(), nullptr, true})};
+                ggml_tensor * cand = ggml_qwen4_try_ple_conv(probe.get(), padded, nullptr, w, (int32_t) dil);
+                if (cand && ggml_backend_dev_supports_op(dev, cand)) {
+                    conv_out = ggml_qwen4_try_ple_conv(ctx0, padded, nullptr, w, (int32_t) dil);
+                }
+            }
+        }
+    }
+#endif
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    if (conv_out == nullptr) {
+        if (padded == nullptr) {
+            // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
+            padded = build_conv_state_at(inp, inp->mctx->get_p_l(il), x3, hist, hc_dim, il);
+        }
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+        ggml_tensor * kshape  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        ggml_tensor * im      = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x       = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * y       = ggml_mul_mat(ctx0, w, x);
+        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+        conv_out = ggml_silu(ctx0, conv_out);
+    }
 
-    conv_out = ggml_silu(ctx0, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 

@@ -50,8 +50,28 @@ GGML_API ggml_tensor * ggml_qwen4_try_qsa_indexer(
         ggml_tensor  * weights,
         ggml_tensor  * pool_mask);
 GGML_API bool ggml_qwen4_is_qsa_indexer(const ggml_tensor * op);
+
+// Direct dilated causal depthwise conv1d + SiLU for n-gram PLE (replaces concat/im2col/mul_mat/permute/cont/silu).
+// Mode A (state != nullptr, 3 sources: x, state, w):
+//   src[0] x     : F32 [n_ch, n_seq_tokens, n_seqs] contiguous
+//   src[1] state : F32 [hist, n_ch, n_seqs] contiguous, hist = (kern - 1) * dil
+//   src[2] w     : F32 [kern, 1, n_ch] contiguous
+// Mode B (state == nullptr, 2 sources: padded, w):
+//   src[0] padded: F32 [hist + n_seq_tokens, n_ch, n_seqs] contiguous
+//   src[1] w     : F32 [kern, 1, n_ch] contiguous
+// Output:
+//   dst          : F32 [n_ch, n_seq_tokens, n_seqs]
+GGML_API bool ggml_qwen4_ple_conv_enabled();
+GGML_API ggml_tensor * ggml_qwen4_try_ple_conv(
+        ggml_context * ctx,
+        ggml_tensor  * x_or_padded,
+        ggml_tensor  * state,
+        ggml_tensor  * w,
+        int32_t        dil);
+GGML_API bool ggml_qwen4_is_ple_conv(const ggml_tensor * op);
 }
 
 // op_params slots after ggml_custom_op_params (24 bytes on 64-bit -> slots 0..5, reserve 0..7)
 constexpr int ggml_qwen4_qsa_pfattn_slot_n_sel = 8;
 constexpr int ggml_qwen4_qsa_pfattn_slot_scale = 9;
+constexpr int ggml_qwen4_ple_conv_slot_dil     = 8;

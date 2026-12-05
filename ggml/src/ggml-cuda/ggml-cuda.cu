@@ -89,6 +89,7 @@
 #include "ggml-cuda/q35moe-attnpre.cuh"
 #include "ggml-cuda/qwen4-qsa-pfattn.cuh"
 #include "ggml-cuda/qwen4-qsa-indexer.cuh"
+#include "ggml-cuda/qwen4-hc-ple.cuh"
 #endif
 #include "ggml.h"
 #include "ggml-kperf.h"
@@ -3131,6 +3132,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 qwen4_qsa_pfattn_launch(ctx, dst);
             } else if (qwen4_qsa_indexer_supported(ctx.device, dst)) {
                 qwen4_qsa_indexer_launch(ctx, dst);
+            } else if (qwen4_ple_conv_supported(ctx.device, dst)) {
+                qwen4_ple_conv_launch(ctx, dst);
             } else {
                 return false;
             }
@@ -4760,6 +4763,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return skip;
         }
     }
+    // qwen4.hc_fuse: sigmoid(inject) -> scale -> dsv4_hc_post (+ optional grouped rms_norm -> mul + Q8_1)
+    if (node->op == GGML_OP_UNARY) {
+        if (const int skip = qwen4_hc_post_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
 #endif
 #ifdef GGML_USE_HIP
     // qwen35moe.upq8: the up product of the routed experts, their SwiGLU and the down product that reads it
@@ -5929,8 +5938,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
-                // qwen35moe.decq8: the gated norm op of a decode batch also writes the Q8_1 copy that the next vector product reads
-                if (!ggml_cuda_fusion_disabled() && q35moe_lf_post1_try(*cuda_ctx, cgraph, i)) {
+                // qwen35moe.decq8 / qwen4.hc_fuse: single-node producers that also write Q8_1 copies
+                if (!ggml_cuda_fusion_disabled() && (q35moe_lf_post1_try(*cuda_ctx, cgraph, i) || qwen4_hc_pre_try(*cuda_ctx, cgraph, i))) {
                     ggml_cuda_qshare_written(*cuda_ctx, cgraph, i, i);
                     q35moe_lf_after(*cuda_ctx, cgraph, i, i);
                     if (!is_concurrent_event_active) {
@@ -7086,7 +7095,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 q35moe_mvfn_supported(dev_ctx->device, op) || q35moe_mvf_supported(dev_ctx->device, op) ||
                 qwen35_convpf_supported(dev_ctx->device, op) || q35moe_ffn1_supported(dev_ctx->device, op) ||
                 q35moe_ffnm_supported(dev_ctx->device, op) || qwen4_qsa_pfattn_supported(dev_ctx->device, op) ||
-                qwen4_qsa_indexer_supported(dev_ctx->device, op);
+                qwen4_qsa_indexer_supported(dev_ctx->device, op) || qwen4_ple_conv_supported(dev_ctx->device, op);
 #endif
         case GGML_OP_CONCAT:
             {

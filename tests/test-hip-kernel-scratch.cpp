@@ -43,6 +43,10 @@ static const char * const DEFAULT_PATTERNS[] = {
     // qwen4.qsa_indexer: direct k-pool lightning indexer (decode vec + prefill WMMA)
     "qwen4_qsa_indexer_vec",
     "qwen4_qsa_indexer_wmma",
+    // qwen4.hc_fuse & qwen4.ple_conv: HC post+norm+Q8, HC pre+Q8, PLE direct conv1d
+    "qwen4_hc_post_norm_q8",
+    "qwen4_hc_pre_q8",
+    "qwen4_ple_conv_f32",
 #endif
 };
 

@@ -434,3 +434,148 @@ bool ggml_qwen4_is_qsa_indexer(const ggml_tensor * op) {
     std::memcpy(&p, op->op_params, sizeof(p));
     return p.fun == qsa_indexer_cpu;
 }
+
+namespace {
+
+bool ple_conv_layout_ok(
+        const ggml_tensor * x_or_padded,
+        const ggml_tensor * state,
+        const ggml_tensor * w,
+        int32_t             dil,
+        int64_t           * n_ch_out  = nullptr,
+        int64_t           * n_tok_out = nullptr,
+        int64_t           * n_seq_out = nullptr) {
+    if (!x_or_padded || !w || dil < 1) {
+        return false;
+    }
+    if (x_or_padded->type != GGML_TYPE_F32 ||
+            (w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(x_or_padded) || !ggml_is_contiguous(w)) {
+        return false;
+    }
+    if (x_or_padded->ne[3] != 1 || w->ne[1] != 1 || w->ne[3] != 1 || w->ne[0] < 1 || w->ne[2] < 1) {
+        return false;
+    }
+    const int64_t kern = w->ne[0];
+    const int64_t n_ch = w->ne[2];
+    const int64_t hist = (kern - 1) * (int64_t) dil;
+    if (state != nullptr) {
+        if (state->type != GGML_TYPE_F32 || !ggml_is_contiguous(state) || state->ne[3] != 1) {
+            return false;
+        }
+        if (x_or_padded->ne[0] != n_ch || x_or_padded->ne[1] < 1 || x_or_padded->ne[2] < 1) {
+            return false;
+        }
+        if (state->ne[0] != hist || state->ne[1] != n_ch || state->ne[2] != x_or_padded->ne[2]) {
+            return false;
+        }
+        if (n_ch_out)  *n_ch_out  = n_ch;
+        if (n_tok_out) *n_tok_out = x_or_padded->ne[1];
+        if (n_seq_out) *n_seq_out = x_or_padded->ne[2];
+        return true;
+    }
+    // Mode B: padded [hist + n_seq_tokens, n_ch, n_seqs]
+    if (x_or_padded->ne[0] <= hist || x_or_padded->ne[1] != n_ch || x_or_padded->ne[2] < 1) {
+        return false;
+    }
+    if (n_ch_out)  *n_ch_out  = n_ch;
+    if (n_tok_out) *n_tok_out = x_or_padded->ne[0] - hist;
+    if (n_seq_out) *n_seq_out = x_or_padded->ne[2];
+    return true;
+}
+
+void ple_conv_cpu(ggml_tensor * dst, int ith, int, void *) {
+    if (ith != 0) {
+        return;
+    }
+    const bool has_state = dst->src[2] != nullptr;
+    const ggml_tensor * src0  = dst->src[0];
+    const ggml_tensor * state = has_state ? dst->src[1] : nullptr;
+    const ggml_tensor * w     = has_state ? dst->src[2] : dst->src[1];
+    const int32_t       dil   = ggml_get_op_params_i32(dst, ggml_qwen4_ple_conv_slot_dil);
+
+    const int64_t kern  = w->ne[0];
+    const int64_t n_ch  = dst->ne[0];
+    const int64_t n_tok = dst->ne[1];
+    const int64_t n_seq = dst->ne[2];
+    const int64_t hist  = (kern - 1) * (int64_t) dil;
+
+    const float * x_d   = static_cast<const float *>(src0->data);
+    const float * st_d  = state ? static_cast<const float *>(state->data) : nullptr;
+    float *       out_d = static_cast<float *>(dst->data);
+
+    auto read_w = [&](int64_t idx) -> float {
+        if (w->type == GGML_TYPE_F32) {
+            return static_cast<const float *>(w->data)[idx];
+        } else if (w->type == GGML_TYPE_F16) {
+            return GGML_FP16_TO_FP32(static_cast<const ggml_fp16_t *>(w->data)[idx]);
+        } else {
+            return GGML_BF16_TO_FP32(static_cast<const ggml_bf16_t *>(w->data)[idx]);
+        }
+    };
+
+    for (int64_t s = 0; s < n_seq; ++s) {
+        for (int64_t t = 0; t < n_tok; ++t) {
+            float * o_row = out_d + (s * n_tok + t) * n_ch;
+            for (int64_t c = 0; c < n_ch; ++c) {
+                float sum = 0.0f;
+                for (int64_t k = 0; k < kern; ++k) {
+                    const int64_t pos = t + k * dil;
+                    float v;
+                    if (has_state) {
+                        if (pos < hist) {
+                            v = st_d[(s * n_ch + c) * hist + pos];
+                        } else {
+                            v = x_d[(s * n_tok + (pos - hist)) * n_ch + c];
+                        }
+                    } else {
+                        v = x_d[(s * n_ch + c) * (hist + n_tok) + pos];
+                    }
+                    sum += read_w(c * kern + k) * v;
+                }
+                o_row[c] = sum / (1.0f + expf(-sum));
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool ggml_qwen4_ple_conv_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN4_PLE_CONV);
+}
+
+ggml_tensor * ggml_qwen4_try_ple_conv(
+        ggml_context * ctx,
+        ggml_tensor  * x_or_padded,
+        ggml_tensor  * state,
+        ggml_tensor  * w,
+        int32_t        dil) {
+    int64_t n_ch = 0, n_tok = 0, n_seq = 0;
+    if (!ggml_qwen4_ple_conv_enabled() || !ple_conv_layout_ok(x_or_padded, state, w, dil, &n_ch, &n_tok, &n_seq)) {
+        return nullptr;
+    }
+    ggml_tensor * args[3] = { x_or_padded, state ? state : w, state ? w : nullptr };
+    const int n_args = state ? 3 : 2;
+    ggml_tensor * op = ggml_custom_4d(ctx, GGML_TYPE_F32, n_ch, n_tok, n_seq, 1, args, n_args, ple_conv_cpu, 1, nullptr);
+    ggml_set_op_params_i32(op, ggml_qwen4_ple_conv_slot_dil, dil);
+    return op;
+}
+
+bool ggml_qwen4_is_ple_conv(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    ggml_custom_op_params p;
+    std::memcpy(&p, op->op_params, sizeof(p));
+    if (p.fun != ple_conv_cpu) {
+        return false;
+    }
+    const bool has_state = op->src[2] != nullptr;
+    const ggml_tensor * state = has_state ? op->src[1] : nullptr;
+    const ggml_tensor * w     = has_state ? op->src[2] : op->src[1];
+    const int32_t       dil   = ggml_get_op_params_i32(op, ggml_qwen4_ple_conv_slot_dil);
+    return ple_conv_layout_ok(op->src[0], state, w, dil);
+}
