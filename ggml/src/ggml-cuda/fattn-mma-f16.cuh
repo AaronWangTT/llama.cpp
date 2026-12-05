@@ -2186,9 +2186,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             const ggml_tensor * K       = KQV->src[1];
             const ggml_tensor * V       = KQV->src[2];
             const ggml_tensor * kv_rows = KQV->src[5];
-            // pfvalu loads the 4 row numbers of a warp at once: the row list of each sequence must start 16-byte aligned; its K/V row offsets must fit into 31 bits
-            const bool valu_ok = kv_rows != nullptr && uintptr_t(kv_rows->data) % 16 == 0 && kv_rows->ne[0] % 4 == 0 &&
-                qwen35_pf_offsets_fit(K) && qwen35_pf_offsets_fit(V);
+            const int64_t n_kv_rows = kv_rows ? kv_rows->ne[0] : K->ne[1];
+            // pfvalu loads the 4 row numbers of a warp at once (16-byte aligned row list) or uses identity rows (K->ne[1] % 64 == 0); K/V row offsets must fit into 31 bits
+            const bool rows_ok = kv_rows != nullptr
+                ? (uintptr_t(kv_rows->data) % 16 == 0 && kv_rows->ne[0] % 4 == 0)
+                : (K->ne[1] % 64 == 0);
+            const bool valu_ok = rows_ok && qwen35_pf_offsets_fit(K) && qwen35_pf_offsets_fit(V);
             // fa8q8: one tile of up to 8 tokens with Q8_0 K/V, the kernel reads the Q8_0 rows and launch_fattn makes no F16 copy
             const bool q8_ok = ncols2 == 8 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && KQV->src[0]->ne[1] <= ncols1 &&
                 K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && K->nb[3] % 4 == 0 && V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 && V->nb[3] % 4 == 0;
@@ -2201,10 +2204,10 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 keep_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE | QWEN35_PFX_KEEP>;
             }
             // pfslice: blocks of two output tiles, one instance (8 queries x 8 query heads per KV head), for one sequence.
-            // It needs QWEN35_PS_MIN_BLOCKS blocks on a row list of QWEN35_PS_MIN_ROWS rows to be faster than the pfkeep kernel: a block is twice as long and has a fixed part (the pool, the combine).
+            // It needs QWEN35_PS_MIN_BLOCKS blocks on QWEN35_PS_MIN_ROWS rows to be faster than the pfkeep kernel: a block is twice as long and has a fixed part (the pool, the combine).
             const ggml_tensor * Q = KQV->src[0];
             const int64_t slice_blocks = (((Q->ne[1] + ncols1 - 1) / ncols1 + 1) / 2) * K->ne[2];
-            const bool slice_ok = ncols1 == 8 && ncols2 == 8 && Q->ne[2] == 8*K->ne[2] && Q->ne[3] == 1 && kv_rows != nullptr && kv_rows->ne[0] >= QWEN35_PS_MIN_ROWS &&
+            const bool slice_ok = ncols1 == 8 && ncols2 == 8 && Q->ne[2] == 8*K->ne[2] && Q->ne[3] == 1 && n_kv_rows >= QWEN35_PS_MIN_ROWS &&
                 slice_blocks >= QWEN35_PS_MIN_BLOCKS;
             fattn_kernel_t slice_kernel = nullptr;
             if constexpr (ncols1 == 8 && ncols2 == 8) {
@@ -2242,7 +2245,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 run = i;
                 if (c.hit != nullptr && ggml_kperf_trace(c.entry)) {
                     GGML_LOG_INFO("%s_%s_HIT %s kv=%lld q=%lld s=%lld\n", q35 ? "QWEN35" : "Q35MOE", c.hit, KQV->name,
-                        (long long) kv_rows->ne[0], (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
+                        (long long) n_kv_rows, (long long) KQV->src[0]->ne[1], (long long) KQV->src[0]->ne[3]);
                 }
             }
             if (run >= 0) {

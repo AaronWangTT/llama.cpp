@@ -9,6 +9,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-kperf.h"
 #include "ggml-qwen4-qsa.h"
 #include "ggml-quants.h"
 
@@ -432,6 +433,160 @@ void run_guard_tests(ggml_backend_t backend) {
     ggml_free(ctx);
 }
 
+static int g_fa8q8_hits    = 0;
+static int g_pfkeep_hits   = 0;
+static int g_pfplanar_hits = 0;
+static int g_pfslice_hits  = 0;
+
+static void pfattn_trace_cb(ggml_log_level level, const char * text, void * user_data) {
+    (void) level;
+    (void) user_data;
+    if (!text) {
+        return;
+    }
+    if (strstr(text, "Q35MOE_FA8Q8_HIT "))    g_fa8q8_hits++;
+    if (strstr(text, "Q35MOE_PFKEEP_HIT "))   g_pfkeep_hits++;
+    if (strstr(text, "Q35MOE_PFPLANAR_HIT ")) g_pfplanar_hits++;
+    if (strstr(text, "Q35MOE_PFSLICE_HIT "))  g_pfslice_hits++;
+}
+
+void run_null_kv_rows_tests(ggml_backend_t backend, int & n_fail) {
+    // Verify kv_rows == nullptr (identity rows) is 0-ULP bit-exact against explicit identity kv_rows = [0..n_kv-1]
+    // across FA8Q8 (T=8), PFKEEP+PFPLANAR (T=64 causal and non-causal QSA-gap masks), PFSLICE+PFPLANAR (T=1024, n_kv=4096),
+    // and multi-sequence (n_seq=2).
+    struct NullCase {
+        const char * name;
+        int  T;
+        int  n_kv;
+        int  n_seq;
+        bool non_causal_gaps;
+        int  want_fa8q8;
+        int  want_pfkeep;
+        int  want_pfplanar;
+        int  want_pfslice;
+    };
+    const NullCase ncases[] = {
+        { "null_kvrows_fa8q8_T8",        8,    1024, 1, false, 1, 0, 0, 0 },
+        { "null_kvrows_pfkeep_causal",   64,   1024, 1, false, 0, 1, 1, 0 },
+        { "null_kvrows_pfkeep_qsa_gaps", 64,   3072, 1, true,  0, 1, 1, 0 },
+        { "null_kvrows_pfslice_qsa_4k",  1024, 4096, 1, true,  0, 1, 1, 1 },
+        { "null_kvrows_multiseq_s2",     64,   1024, 2, false, 0, 1, 0, 0 },
+    };
+
+    const int dkq = 256, n_head_kv = 2, n_head = 16;
+    const float scale = 1.0f / std::sqrt(float(dkq));
+    const size_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, dkq);
+
+    for (size_t ci = 0; ci < sizeof(ncases) / sizeof(ncases[0]); ++ci) {
+        const NullCase & c = ncases[ci];
+        std::mt19937 rng(7000 + uint32_t(ci));
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+        std::vector<float> q_h(size_t(dkq) * c.T * n_head * c.n_seq);
+        for (float & v : q_h) v = dist(rng);
+
+        // Store n_seq * n_kv rows per head: null-kv-rows views [dkq, n_kv, n_head_kv, n_seq],
+        // explicit-kv-rows views [dkq, n_seq * n_kv, n_head_kv, 1] with id_rows[s, k] = s * n_kv + k.
+        const size_t n_kv_rows_total = size_t(c.n_kv) * c.n_seq * n_head_kv;
+        std::vector<float> kf(dkq), vf(dkq);
+        std::vector<uint8_t> k_h(n_kv_rows_total * q8_row), v_h(n_kv_rows_total * q8_row);
+        for (size_t r = 0; r < n_kv_rows_total; ++r) {
+            for (int d = 0; d < dkq; ++d) { kf[d] = dist(rng); vf[d] = dist(rng); }
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, kf.data(), k_h.data() + r * q8_row, 0, 1, dkq, nullptr);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, vf.data(), v_h.data() + r * q8_row, 0, 1, dkq, nullptr);
+        }
+
+        const ggml_fp16_t h_zero = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t h_ninf = ggml_fp32_to_fp16(-INFINITY);
+        std::vector<ggml_fp16_t> mask_h(size_t(c.n_kv) * c.T * c.n_seq, h_ninf);
+        for (int s = 0; s < c.n_seq; ++s) {
+            for (int t = 0; t < c.T; ++t) {
+                ggml_fp16_t * row = mask_h.data() + (size_t(s) * c.T + t) * c.n_kv;
+                if (!c.non_causal_gaps) {
+                    const int max_k = std::min(c.n_kv - 1, (c.n_kv - c.T) + t - s * 32);
+                    for (int k = 0; k <= std::max(0, max_k); ++k) row[k] = h_zero;
+                } else {
+                    // Non-causal QSA-style sparse gaps: keep ~half of 4-cell blocks scattered across [0, n_kv)
+                    for (int blk = 0; blk < c.n_kv / 4; ++blk) {
+                        if (((blk * 2654435761u + uint32_t(t) * 40503u) & 3u) < 2u || blk == 0) {
+                            for (int o = 0; o < 4; ++o) row[blk * 4 + o] = h_zero;
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<int32_t> id_rows(size_t(c.n_kv) * c.n_seq);
+        for (int s = 0; s < c.n_seq; ++s) {
+            for (int k = 0; k < c.n_kv; ++k) id_rows[size_t(s) * c.n_kv + k] = s * c.n_kv + k;
+        }
+
+        auto eval = [&](bool use_null_rows) -> std::vector<float> {
+            ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(gp);
+            ggml_tensor * tq = ggml_new_tensor_4d(ctx, GGML_TYPE_F32,  dkq, c.T, n_head, c.n_seq);
+            // Match llama.cpp Q8_0 KV cache layout: contiguous rows per head (nb[2] = q8_row, nb[1] = n_head_kv*q8_row)
+            ggml_tensor * tk_raw = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, dkq, n_head_kv, c.n_kv * c.n_seq);
+            ggml_tensor * tv_raw = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, dkq, n_head_kv, c.n_kv * c.n_seq);
+            ggml_tensor * tk = use_null_rows
+                ? ggml_view_4d(ctx, tk_raw, dkq, c.n_kv, n_head_kv, c.n_seq, tk_raw->nb[2], tk_raw->nb[1], tk_raw->nb[2] * c.n_kv, 0)
+                : ggml_view_4d(ctx, tk_raw, dkq, c.n_kv * c.n_seq, n_head_kv, 1, tk_raw->nb[2], tk_raw->nb[1], tk_raw->nb[2] * c.n_kv * c.n_seq, 0);
+            ggml_tensor * tv = use_null_rows
+                ? ggml_view_4d(ctx, tv_raw, dkq, c.n_kv, n_head_kv, c.n_seq, tv_raw->nb[2], tv_raw->nb[1], tv_raw->nb[2] * c.n_kv, 0)
+                : ggml_view_4d(ctx, tv_raw, dkq, c.n_kv * c.n_seq, n_head_kv, 1, tv_raw->nb[2], tv_raw->nb[1], tv_raw->nb[2] * c.n_kv * c.n_seq, 0);
+            ggml_tensor * tm = ggml_new_tensor_4d(ctx, GGML_TYPE_F16,  c.n_kv, c.T, 1, c.n_seq);
+            ggml_tensor * tr = use_null_rows ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_kv, c.n_seq);
+
+            ggml_tensor * out = use_null_rows
+                ? ggml_flash_attn_ext(ctx, tq, tk, tv, tm, scale, 0.0f, 0.0f)
+                : ggml_flash_attn_ext_rows(ctx, tq, tk, tv, tm, tr, scale, 0.0f, 0.0f);
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            ggml_backend_tensor_set(tq, q_h.data(), 0, ggml_nbytes(tq));
+            ggml_backend_tensor_set(tk_raw, k_h.data(), 0, ggml_nbytes(tk_raw));
+            ggml_backend_tensor_set(tv_raw, v_h.data(), 0, ggml_nbytes(tv_raw));
+            ggml_backend_tensor_set(tm, mask_h.data(), 0, ggml_nbytes(tm));
+            if (tr) ggml_backend_tensor_set(tr, id_rows.data(), 0, ggml_nbytes(tr));
+
+            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_synchronize(backend);
+
+            std::vector<float> res(ggml_nelements(out));
+            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return res;
+        };
+
+        std::vector<float> ref = eval(false);
+        g_fa8q8_hits = g_pfkeep_hits = g_pfplanar_hits = g_pfslice_hits = 0;
+        std::vector<float> opt = eval(true);
+
+        size_t bit_diffs = 0;
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            uint32_t a, b;
+            std::memcpy(&a, &ref[i], 4);
+            std::memcpy(&b, &opt[i], 4);
+            if (a != b) {
+                ++bit_diffs;
+                max_abs = std::max(max_abs, std::fabs(ref[i] - opt[i]));
+            }
+        }
+        // Note: multi-seq with kv_rows==nullptr skips pfplanar only if K->ne[3]>1; here K->ne[3]==1 so pfplanar hits too.
+        const bool hits_ok = g_fa8q8_hits == c.want_fa8q8 && g_pfkeep_hits == c.want_pfkeep &&
+                             g_pfslice_hits == c.want_pfslice && (c.want_pfplanar == 0 || g_pfplanar_hits >= c.want_pfplanar);
+        const bool ok = bit_diffs == 0 && hits_ok;
+        printf("%s %-28s: bit_diffs=%zu max_abs=%.3e (fa8q8=%d pfkeep=%d pfplanar=%d pfslice=%d)\n",
+               ok ? "PASS" : "FAIL", c.name, bit_diffs, max_abs,
+               g_fa8q8_hits, g_pfkeep_hits, g_pfplanar_hits, g_pfslice_hits);
+        if (!ok) {
+            ++n_fail;
+        }
+    }
+}
+
 void run_bench_scan(ggml_backend_t backend) {
     printf("\n=== LATENCY SCAN: Layer 1 (TOP_K_MASK + AMD WMMA sparse/dense) vs Layer 2 (qwen4.qsa_pfattn) ===\n");
     printf("%8s %6s %5s | %9s %9s | %7s\n", "n_kv", "T", "KV", "L1 (ms)", "L2 (ms)", "Speedup");
@@ -469,6 +624,9 @@ int main(int argc, char ** argv) {
         return 2;
     }
     const bool do_bench = argc >= 3 && std::strcmp(argv[2], "--bench") == 0;
+    setenv("GGML_KPERF_TRACE", "qwen35moe.fa8q8,qwen35moe.pfkeep,qwen35moe.pfplanar,qwen35moe.pfslice", 1);
+    ggml_log_set(pfattn_trace_cb, nullptr);
+    ggml_kperf_set_model("qwen4exp");
     ggml_backend_t backend = open_hip(argv[1]);
 
     // Note: Layer 2 requires n_kv >= max(4096, 2*n_sel) and non-Stream-K occupancy (tiles_efficiency_percent >= 75),
@@ -505,12 +663,13 @@ int main(int argc, char ** argv) {
         run_case(backend, cfg, seed++, n_fail);
     }
     run_guard_tests(backend);
+    run_null_kv_rows_tests(backend, n_fail);
     if (n_fail > 0) {
         fprintf(stderr, "FAILED %d cases\n", n_fail);
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL %zu + 10 GUARD CASES PASSED\n", sizeof(cases) / sizeof(cases[0]));
+    printf("ALL %zu + 10 GUARD + 5 NULL-KV-ROWS CASES PASSED\n", sizeof(cases) / sizeof(cases[0]));
 
     if (do_bench) {
         run_bench_scan(backend);

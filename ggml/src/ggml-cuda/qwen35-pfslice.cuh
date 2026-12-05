@@ -21,11 +21,18 @@
 #define QWEN35_PS_NPOOL 66
 #define QWEN35_PS_POOL_F2_PER_BLOCK (8*QWEN35_PS_NPOOL*32*sizeof(float)/sizeof(float2))
 
-// Row numbers of the 4 rows of a warp from row0 on, in one 16-byte load (qwen35_pf_load_index for the pfvalu kernel takes the rows of the warp in a half tile). Not qwen35_pf_load_index<true> with the warp offset taken off row0: that gives the kernel another instruction text (2 instructions fewer), which was not measured.
+// Row numbers of the 4 rows of a warp from row0 on, in one 16-byte load when indices is set, or identity row0 + q when indices is null.
 static __device__ __forceinline__ void qwen35_ps_load_index(int32_t * const __restrict__ idx, const uint32_t row0, const int32_t * const __restrict__ indices) {
+    if (indices) {
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        idx[q] = indices[row0 + q];
+        for (int q = 0; q < 4; ++q) {
+            idx[q] = indices[row0 + q];
+        }
+    } else {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            idx[q] = int32_t(row0 + q);
+        }
     }
 }
 
@@ -121,7 +128,7 @@ static __global__ void qwen35_pfslice_f16(
     const char    * V_c     = V_ptr + (s23*sequence + int64_t(s22)*z_KV)*int64_t(sizeof(half2));
     const half    * mask_h  = mask_in + s33*(sequence % ne33) + s32*(zt_Q % ne32);
     float2        * dstk    = ((float2 *) dst_ptr) + (int64_t(sequence)*ne01.z*ne02 + zt_Q) * (DV/2);
-    const int32_t * indices = KV_rows_ptr + int64_t(sequence)*ne11;
+    const int32_t * indices = KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
     // K/V tiles of the two output tiles: tile 0 always, then the tiles below the stop of the output tile, as in qwen35_pfattn_f16. A missing second output tile only has tile 0. launch_fattn always has the mask scan for this kernel: the op only reaches the 8 x 8 instance with a row list of a multiple of 256 rows. Without it all tiles run, as in qwen35_pfattn_f16.
     int stop0 = iter_k;

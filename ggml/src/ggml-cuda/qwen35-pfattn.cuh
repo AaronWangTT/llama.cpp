@@ -13,14 +13,22 @@
 #define QWEN35_PF_NBYTES_SHARED ((64*QWEN35_PF_STRIDE + 128*QWEN35_PF_STRIDE_VT)*sizeof(half2) + 16*(64 + 8)*sizeof(half))
 
 // K/V row numbers of 4 rows of a half tile. Warp w takes the rows 4*w .. 4*w + 3 from row0.
-// valu (the pfvalu kernel): no branch, the compiler makes one 16-byte load of the 4 numbers; indices must be set and 16-byte aligned, and the row loads clamp the padding rows.
+// valu (the pfvalu kernel): when indices is set, one 16-byte load of the 4 numbers (16-byte aligned, row loads clamp padding rows);
+// when indices is null, identity row numbers row0 + 4*w .. row0 + 4*w + 3 (caller guarantees ne11 % 64 == 0).
 template<bool valu>
 static __device__ __forceinline__ void qwen35_pf_load_index(
         int32_t * const __restrict__ idx, const int row0, const int32_t * const __restrict__ indices) {
     if constexpr (valu) {
+        if (indices) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            idx[q] = indices[row0 + threadIdx.y*4 + q];
+            for (int q = 0; q < 4; ++q) {
+                idx[q] = indices[row0 + threadIdx.y*4 + q];
+            }
+        } else {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                idx[q] = row0 + threadIdx.y*4 + q;
+            }
         }
     } else {
 #pragma unroll
