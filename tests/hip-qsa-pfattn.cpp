@@ -419,15 +419,15 @@ void run_guard_tests(ggml_backend_t backend) {
     }
     printf("PASS guard  %-24s: refused cleanly\n", "shallow_nkv_4096");
 
-    // 7. Stream-K shapes (e.g. T=64 or T=100 on 12-CU gfx1103) must be refused by supports_op
-    for (int t_sk : { 8, 64, 100 }) {
-        ggml_tensor * sk = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, t_sk, 32768, 4, 512, 3);
-        if (sk != nullptr && ggml_backend_dev_supports_op(dev, sk)) {
-            fprintf(stderr, "FAIL guard_streamk_T%d: expected supports_op == false\n", t_sk);
+    // 7. Decode shapes (T <= 4) must be refused by supports_op so hip.fasparse_dec / fagqa handles them
+    for (int t_dec : { 1, 4 }) {
+        ggml_tensor * dec = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, t_dec, 32768, 4, 512, 3);
+        if (dec != nullptr && ggml_backend_dev_supports_op(dev, dec)) {
+            fprintf(stderr, "FAIL guard_decode_T%d: expected supports_op == false\n", t_dec);
             std::exit(1);
         }
         char nm[32];
-        snprintf(nm, sizeof(nm), "streamk_T%d", t_sk);
+        snprintf(nm, sizeof(nm), "decode_T%d", t_dec);
         printf("PASS guard  %-24s: refused cleanly\n", nm);
     }
 
@@ -650,7 +650,7 @@ int main(int argc, char ** argv) {
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_t backend = open_hip(argv[1]);
 
-    // Note: Layer 2 requires n_kv >= max(4096, 2*n_sel) and non-Stream-K occupancy (tiles_efficiency_percent >= 75),
+    // Note: Layer 2 requires n_kv >= max(4096, 2*n_sel) and T >= 5 (both whole-tile and Stream-K schedules),
     // so EVERY accepted case below MUST be 0-ULP bit-exact against Layer 1 (hip.sparse_wmma)!
     const CaseCfg cases[] = {
         // Real Qwen4 shapes (kpool=4, n_top=512, n_tail=3, n_sel=2051): 0-ULP bit-exact vs Layer 1!
@@ -659,6 +659,14 @@ int main(int argc, char ** argv) {
         { "q4_f16_32k_T96_exact",    96,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_F16,  true,  true,  false, false, false, false },
         { "q4_q8_105k_T192_exact",  192, 104960, 2, 1, 4, 26240, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
         { "q4_q8_200k_T96_exact",    96, 200704, 2, 1, 4, 50176, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
+        // Stream-K shapes (tiles_efficiency_percent < 75 on 12-CU gfx1103): uniform fixup (T=5,8,16), general fixup (T=64,100, s=2)
+        { "sk_q8_32k_T5_uniform",      5,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
+        { "sk_q8_32k_T8_uniform",      8,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
+        { "sk_f16_32k_T16_uniform",   16,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_F16,  true,  true,  false, false, false, false },
+        { "sk_q8_32k_T64_general",    64,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
+        { "sk_q8_105k_T100_general", 100, 104960, 2, 1, 4, 26240, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, true,  true  },
+        { "sk_q8_32k_T32_s2_general", 32,  32768, 2, 2, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
+        { "sk_q8_32k_T64_ovf_empty",  64,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  true,  true,  false, true  },
         // Partial last tile (T % 8 != 0) + shuffled/fragmented KV cache (T=92 -> 12*2=24 tiles, 100% eff -> 0-ULP bit-exact!)
         { "q4_q8_32k_T92_oob_exact", 92,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, true  },
         // Non-default n_head_kv = 4
