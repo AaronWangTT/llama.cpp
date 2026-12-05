@@ -143,6 +143,7 @@ template<int BLOCK_SIZE, int RADIX_BITS>
 static __global__ void top_k_radix_select(
         const int * __restrict__ block_histograms,
         top_k_radix_state * __restrict__ states,
+        uint32_t * __restrict__ out_thresholds,
         int blocks_per_row,
         int shift) {
     constexpr int NBINS = 1 << RADIX_BITS;
@@ -168,6 +169,9 @@ static __global__ void top_k_radix_select(
         state.prefix |= (uint32_t) bin << shift;
         state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
         states[row] = state;
+        if (shift == 0 && out_thresholds != nullptr) {
+            out_thresholds[row] = state.prefix;
+        }
     }
 }
 
@@ -248,9 +252,9 @@ static __global__ void top_k_radix_gather(
     }
 }
 
-static void top_k_radix_cuda(
+static void top_k_radix_cuda_impl(
         ggml_cuda_pool & pool,
-        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+        const float * src, int * dst, uint32_t * out_thresholds, int ncols, int64_t nrows, int k, cudaStream_t stream) {
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
@@ -272,12 +276,14 @@ static void top_k_radix_cuda(
         top_k_radix_init<<<(iter_nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, iter_nrows, k);
 
         const dim3 row_grid(blocks_per_row * iter_nrows);
+        uint32_t * iter_thresholds = out_thresholds ? (out_thresholds + i) : nullptr;
         for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
             top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
                     src, states, histograms, ncols, block_cols, blocks_per_row, shift);
             top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
-                <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
+                <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(
+                    histograms, states, iter_thresholds, blocks_per_row, shift);
         }
 
         top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>
@@ -287,6 +293,24 @@ static void top_k_radix_cuda(
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
     }
+}
+
+static void top_k_radix_cuda(
+        ggml_cuda_pool & pool,
+        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    top_k_radix_cuda_impl(pool, src, dst, nullptr, ncols, nrows, k, stream);
+}
+
+void ggml_cuda_top_k_radix_with_threshold(
+        ggml_cuda_pool & pool,
+        const float * src,
+        int * dst,
+        uint32_t * out_thresholds,
+        int ncols,
+        int64_t nrows,
+        int k,
+        cudaStream_t stream) {
+    top_k_radix_cuda_impl(pool, src, dst, out_thresholds, ncols, nrows, k, stream);
 }
 
 static void top_k_argsort_cuda(

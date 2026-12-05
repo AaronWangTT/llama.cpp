@@ -268,8 +268,8 @@ void build_inputs(
             }
             if (cfg.inject_sentinels_and_dups && cfg.n_top_pool >= 6) {
                 top_k[size_t(tok) * cfg.n_top_pool + 0] = top_k[size_t(tok) * cfg.n_top_pool + 1]; // duplicate pool pick
-                top_k[size_t(tok) * cfg.n_top_pool + 2] = tok % cfg.n_pool;                       // -inf score pool
-                top_k[size_t(tok) * cfg.n_top_pool + 3] = (tok + 3) % cfg.n_pool;                 // NaN score pool
+                top_k[size_t(tok) * cfg.n_top_pool + 2] = cfg.with_score ? (tok % cfg.n_pool) : -1;
+                top_k[size_t(tok) * cfg.n_top_pool + 3] = cfg.with_score ? ((tok + 3) % cfg.n_pool) : -1;
                 top_k[size_t(tok) * cfg.n_top_pool + 4] = cfg.n_pool;                             // OOB pool id
             }
         }
@@ -395,12 +395,21 @@ void run_guard_tests(ggml_backend_t backend) {
     }
     printf("PASS guard  %-24s: refused cleanly\n", "kv_q4_0");
 
-    // 5. score == nullptr must be refused
-    if (make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, 32768, 4, 512, 3, /*with_score=*/false) != nullptr) {
-        fprintf(stderr, "FAIL guard_null_score: expected nullptr\n");
-        std::exit(1);
+    // 5. Non-F32 score tensor must be refused (score == nullptr is valid when invisible top_k picks are pre-encoded as -1)
+    {
+        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 96, 16, 1);
+        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 256, 32768, 2, 1);
+        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 256, 32768, 2, 1);
+        ggml_tensor * pool = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 8192);
+        ggml_tensor * tail = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, 96);
+        ggml_tensor * topk = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 512, 96);
+        ggml_tensor * sc16 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 8192, 96);
+        if (ggml_qwen4_try_qsa_pfattn(ctx, q, k, v, pool, tail, topk, sc16, 4 * 512 + 3, 1.0f / 16.0f) != nullptr) {
+            fprintf(stderr, "FAIL guard_score_f16: expected nullptr\n");
+            std::exit(1);
+        }
     }
-    printf("PASS guard  %-24s: refused cleanly\n", "null_score");
+    printf("PASS guard  %-24s: refused cleanly\n", "score_f16");
 
     // 6. Shallow depth (n_kv < max(4096, 2*n_sel)) must be refused by device supports_op
     ggml_tensor * shallow = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, 4096, 4, 512, 3);
@@ -633,7 +642,8 @@ int main(int argc, char ** argv) {
     // so EVERY accepted case below MUST be 0-ULP bit-exact against Layer 1 (hip.sparse_wmma)!
     const CaseCfg cases[] = {
         // Real Qwen4 shapes (kpool=4, n_top=512, n_tail=3, n_sel=2051): 0-ULP bit-exact vs Layer 1!
-        { "q4_q8_32k_T96_exact",     96,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
+        { "q4_q8_32k_T96_exact",      96,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
+        { "q4_q8_32k_T96_null_score", 96,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, false, true,  false, false, true,  true  },
         { "q4_f16_32k_T96_exact",    96,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_F16,  true,  true,  false, false, false, false },
         { "q4_q8_105k_T192_exact",  192, 104960, 2, 1, 4, 26240, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
         { "q4_q8_200k_T96_exact",    96, 200704, 2, 1, 4, 50176, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },

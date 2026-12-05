@@ -1140,11 +1140,29 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
 
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+    ggml_tensor * top_k = nullptr;
     ggml_tensor * score = nullptr;
 #ifdef GGML_HIP_GFX1103_FAST
+    // qwen4.qsa_indexer_topk (certified coarse-to-exact FP16 WMMA + exact F32 boundary-band, T >= 8, n_pool >= max(2048, 4*n_top_pool)):
+    // requires fused_top_k_mask (TOP_K_MASK / qsa_pfattn consume score == nullptr with -1 invisible picks) and no eval callback.
+    // Respect explicit opt-in lossy qwen4.qsa_indexer_wmma when enabled.
+    if (cparams.fused_top_k_mask && cparams.cb_eval == nullptr &&
+            n_tokens >= 8 && n_pool >= std::max<int64_t>(2048, 4 * n_top_pool) &&
+            !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA) &&
+            ggml_qwen4_qsa_indexer_topk_enabled()) {
+        if (ggml_backend_dev_t dev = qwen4exp_rocm_dev(cparams, model, loras, il)) {
+            ggml_tensor * cand = ggml_qwen4_try_qsa_indexer_topk(
+                    ctx0, q, pooled_after, inp_kpool->pool_cells, weights, inp_kpool->pool_mask,
+                    static_cast<int32_t>(n_top_pool));
+            if (cand != nullptr && ggml_backend_dev_supports_op(dev, cand)) {
+                top_k = cand;
+            }
+        }
+    }
     // qwen4.qsa_indexer (exact F32 vec, T < 8) / qwen4.qsa_indexer_wmma (opt-in FP16 WMMA, T >= 8):
     // read pooled keys directly via pool_cells using pooled_after (carries DAG edge after scatter_pooled).
-    if (ggml_qwen4_qsa_indexer_enabled()) {
+    if (top_k == nullptr && ggml_qwen4_qsa_indexer_enabled()) {
         if (ggml_backend_dev_t dev = qwen4exp_rocm_dev(cparams, model, loras, il)) {
             ggml_tensor * cand = ggml_qwen4_try_qsa_indexer(
                     ctx0, q, pooled_after, inp_kpool->pool_cells, weights, inp_kpool->pool_mask);
@@ -1156,17 +1174,17 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
 #else
     GGML_UNUSED(pooled_after);
 #endif
-    if (score == nullptr) {
-        // gather all n_pool pooled keys by cell: the older pools come from the rows earlier ubatches wrote
-        ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
-        cb(pooled, "indexer_k", il);
-        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    if (top_k == nullptr) {
+        if (score == nullptr) {
+            // gather all n_pool pooled keys by cell: the older pools come from the rows earlier ubatches wrote
+            ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+            pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+            cb(pooled, "indexer_k", il);
+            score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+        }
+        cb(score, "indexer_score", il);
+        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     }
-    cb(score, "indexer_score", il);
-
-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
     return { top_k, score };

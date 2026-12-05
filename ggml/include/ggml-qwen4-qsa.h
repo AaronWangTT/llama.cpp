@@ -11,8 +11,8 @@
 //   src[2] v         : same type as k [DV, n_kv, n_head_kv, n_stream]
 //   src[3] pool_idxs : I32  [kpool, n_pool]
 //   src[4] tail_idxs : I32  [n_tail, n_tokens]   (n_tokens == n_seq_tokens * n_stream)
-//   src[5] top_k     : I32  [n_top_pool, n_tokens]
-//   src[6] score     : F32  [n_pool, n_tokens]   (required; filters invisible -inf pools)
+//   src[5] top_k     : I32  [n_top_pool, n_tokens] (invisible slots may be pre-encoded as -1 when score == nullptr)
+//   src[6] score     : F32  [n_pool, n_tokens]   (optional; if non-null, filters invisible -inf pools)
 // Output:
 //   dst              : F32  [DV, n_head, n_seq_tokens, n_stream] (same layout as ggml_flash_attn_ext)
 extern "C" {
@@ -51,6 +51,27 @@ GGML_API ggml_tensor * ggml_qwen4_try_qsa_indexer(
         ggml_tensor  * pool_mask);
 GGML_API bool ggml_qwen4_is_qsa_indexer(const ggml_tensor * op);
 
+// Certified coarse-to-exact RDNA3 FP16 WMMA + exact F32 boundary-band k-pool lightning indexer fused with top-k.
+// Inputs (no NULL holes in src[]):
+//   src[0] q          : F32  [128, n_head, n_batch, n_stream]
+//   src[1] k_table    : Q8_0/F16/BF16/F32 [128, n_cells] (pooled-key view into mem_idx)
+//   src[2] pool_cells : I32  [n_pool]
+//   src[3] weights    : F32  [n_head, n_batch, 1, n_stream]
+//   src[4] pool_mask  : F16  [n_pool, n_batch, 1, nem3]
+// Output:
+//   dst               : I32  [n_top_pool, n_batch, 1, n_stream] (unordered exact live top-k pool indices;
+//                       invisible -inf picks are encoded as -1 so downstream TOP_K_MASK / qsa_pfattn need no score tensor)
+GGML_API bool ggml_qwen4_qsa_indexer_topk_enabled();
+GGML_API ggml_tensor * ggml_qwen4_try_qsa_indexer_topk(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+        ggml_tensor  * k_table,
+        ggml_tensor  * pool_cells,
+        ggml_tensor  * weights,
+        ggml_tensor  * pool_mask,
+        int32_t        n_top_pool);
+GGML_API bool ggml_qwen4_is_qsa_indexer_topk(const ggml_tensor * op);
+
 // Direct dilated causal depthwise conv1d + SiLU for n-gram PLE (replaces concat/im2col/mul_mat/permute/cont/silu).
 // Mode A (state != nullptr, 3 sources: x, state, w):
 //   src[0] x     : F32 [n_ch, n_seq_tokens, n_seqs] contiguous
@@ -72,6 +93,7 @@ GGML_API bool ggml_qwen4_is_ple_conv(const ggml_tensor * op);
 }
 
 // op_params slots after ggml_custom_op_params (24 bytes on 64-bit -> slots 0..5, reserve 0..7)
-constexpr int ggml_qwen4_qsa_pfattn_slot_n_sel = 8;
-constexpr int ggml_qwen4_qsa_pfattn_slot_scale = 9;
-constexpr int ggml_qwen4_ple_conv_slot_dil     = 8;
+constexpr int ggml_qwen4_qsa_pfattn_slot_n_sel   = 8;
+constexpr int ggml_qwen4_qsa_pfattn_slot_scale   = 9;
+constexpr int ggml_qwen4_ple_conv_slot_dil       = 8;
+constexpr int ggml_qwen4_qsa_indexer_topk_slot_k = 8;

@@ -200,7 +200,257 @@ static bool run_guards(ggml_backend_dev_t dev) {
     check_refused("mask_f32",     128, GGML_TYPE_Q8_0, GGML_TYPE_F32, GGML_TYPE_I32);
     check_refused("cells_i64",    128, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_I64);
     check_refused("dim256",       256, GGML_TYPE_F16,  GGML_TYPE_F16, GGML_TYPE_I32);
+    const bool refused_dim64 = (ggml_qwen4_try_qsa_indexer_topk(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 512) == nullptr);
+    all_ok &= refused_dim64;
+    auto check_topk_refused = [&](const char * name, int64_t D, ggml_type kt, int64_t H, int64_t T, int64_t n_pool, int32_t k_top) {
+        ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, T, 1);
+        ggml_tensor * k     = ggml_new_tensor_2d(ctx, kt, D, std::max<int64_t>(n_pool, 128));
+        ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_tensor * w     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, H, T, 1, 1);
+        ggml_tensor * m     = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_pool, T, 1, 1);
+        ggml_tensor * cand  = ggml_qwen4_try_qsa_indexer_topk(ctx, q, k, cells, w, m, k_top);
+        const bool refused = (cand == nullptr) || !ggml_backend_dev_supports_op(dev, cand);
+        printf("%s guard %-24s: %s\n", refused ? "PASS" : "FAIL", name, refused ? "refused cleanly" : "ACCEPTED UNEXPECTEDLY");
+        ggml_free(ctx);
+        all_ok &= refused;
+    };
+    check_topk_refused("topk_T7",         128, GGML_TYPE_Q8_0, 4,  7, 2048, 512);
+    check_topk_refused("topk_pool1536",   128, GGML_TYPE_Q8_0, 4, 16, 1536, 512);
+    check_topk_refused("topk_pool_lt_4k", 128, GGML_TYPE_Q8_0, 4, 16, 2048, 600);
+    check_topk_refused("topk_H16",        128, GGML_TYPE_Q8_0, 16, 16, 2048, 512);
+    check_topk_refused("topk_k_q4_0",     128, GGML_TYPE_Q4_0, 4, 16, 2048, 512);
     return all_ok;
+}
+
+enum cert_stress_mode {
+    CERT_NORMAL = 0,
+    CERT_EXACT_TIES,        // 64 identical keys around boundary -> verify exact lowest-index tie-breaking
+    CERT_NEAR_TIES,         // clusters within 1e-5 around boundary -> force active boundary-band refinement
+    CERT_NV_LT_K,           // only 300 < 512 visible pools (rest -inf) -> verify -1 encoding & 0-ULP mask
+    CERT_SUBNORMAL,         // inputs ~1e-5 (< 2^-14 FP16 subnormals)
+    CERT_Q_OVERFLOW,        // 1 token has |q| > 65504 -> per-token exact F32 fallback
+    CERT_K_OVERFLOW,        // 1 key has |k| > 65504 (F32/BF16) -> global exact F32 fallback
+    CERT_BIG_BAND_FALLBACK, // 3000 identical keys -> |B| > 2048 -> per-token exact F32 fallback
+    CERT_OUTLIER_NK_MAX,    // 1 outlier key 500x norm -> cand_out overflow -> exact re-scan inside refine
+};
+
+struct cert_cfg {
+    const char *     name;
+    ggml_type        k_type;
+    int64_t          n_head;
+    int64_t          n_batch;
+    int64_t          n_stream;
+    int64_t          n_pool;
+    int64_t          n_cells;
+    int32_t          k_top;
+    bool             non_mono_cells;
+    cert_stress_mode stress;
+    uint32_t         seed;
+};
+
+static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const cert_cfg & tc) {
+    constexpr int64_t D = 128;
+    const int64_t k_storage_ne0 = 2 * D;
+    const int64_t n_rows = tc.n_batch * tc.n_stream;
+
+    std::mt19937 rng(tc.seed);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::uniform_real_distribution<float> wdist(0.05f, 0.25f);
+
+    std::vector<float> q_host(D * tc.n_head * n_rows);
+    for (float & v : q_host) v = dist(rng);
+
+    std::vector<float> k_f32(k_storage_ne0 * tc.n_cells);
+    for (float & v : k_f32) v = dist(rng);
+
+    std::vector<int32_t> cells_host(tc.n_pool);
+    if (tc.non_mono_cells) {
+        std::uniform_int_distribution<int32_t> cdist(0, int32_t(tc.n_cells - 1));
+        for (int64_t p = 0; p < tc.n_pool; ++p) cells_host[p] = cdist(rng);
+    } else {
+        for (int64_t p = 0; p < tc.n_pool; ++p) cells_host[p] = int32_t((p * 4 + 3) % tc.n_cells);
+    }
+
+    std::vector<float> w_host(tc.n_head * n_rows);
+    for (float & v : w_host) v = wdist(rng);
+
+    std::vector<ggml_fp16_t> m_host(tc.n_pool * tc.n_batch, ggml_fp32_to_fp16(0.0f));
+    for (int64_t t = 0; t < tc.n_batch; ++t) {
+        for (int64_t p = 0; p < tc.n_pool; ++p) {
+            bool masked = (p > tc.n_pool - 16) && ((p + t) % 3 == 0);
+            if (tc.stress == CERT_NV_LT_K) {
+                masked = (p >= 300);
+            }
+            m_host[t * tc.n_pool + p] = ggml_fp32_to_fp16(masked ? -INFINITY : 0.0f);
+        }
+    }
+
+    // Apply targeted stress perturbations on the pooled half [D..2D) of k_f32 and q_host.
+    auto pooled_row = [&](int64_t p) -> float * {
+        return k_f32.data() + size_t(cells_host[p]) * k_storage_ne0 + D;
+    };
+    if (tc.stress == CERT_EXACT_TIES) {
+        // Make 64 pools share the exact same key vector (and set 480 pools higher so ties straddle rank 512).
+        for (int64_t p = 0; p < 480 && p < tc.n_pool; ++p) {
+            float * kr = pooled_row(p);
+            for (int64_t d = 0; d < D; ++d) kr[d] = 2.0f;
+        }
+        std::vector<float> tie_k(D);
+        for (int64_t d = 0; d < D; ++d) tie_k[d] = 0.5f + 0.01f * float(d & 7);
+        for (int64_t p = 480; p < 544 && p < tc.n_pool; ++p) {
+            std::memcpy(pooled_row(p), tie_k.data(), D * sizeof(float));
+        }
+        for (int64_t p = 544; p < tc.n_pool; ++p) {
+            float * kr = pooled_row(p);
+            for (int64_t d = 0; d < D; ++d) kr[d] = -1.0f;
+        }
+        for (float & v : q_host) v = std::fabs(v) + 0.2f;
+    } else if (tc.stress == CERT_NEAR_TIES) {
+        for (int64_t p = 0; p < tc.n_pool; ++p) {
+            float * kr = pooled_row(p);
+            const float base = (p < tc.k_top - 40) ? 1.5f : ((p < tc.k_top + 40) ? (0.8f + 1e-5f * float((p * 17) % 80)) : 0.1f);
+            for (int64_t d = 0; d < D; ++d) kr[d] = base + 1e-4f * float(d & 3);
+        }
+        for (float & v : q_host) v = std::fabs(v) + 0.1f;
+    } else if (tc.stress == CERT_SUBNORMAL) {
+        for (float & v : q_host) v *= 1e-5f;
+        for (float & v : k_f32)  v *= 1e-5f;
+    } else if (tc.stress == CERT_Q_OVERFLOW) {
+        // Trigger per-token fallback on token 3 (and NaN on token 5).
+        q_host[3 * tc.n_head * D] = 1.0e5f;
+        if (n_rows > 5) {
+            q_host[5 * tc.n_head * D] = NAN;
+        }
+    } else if (tc.stress == CERT_K_OVERFLOW) {
+        pooled_row(17)[0] = 1.0e5f;
+    } else if (tc.stress == CERT_BIG_BAND_FALLBACK) {
+        // 3000 identical keys -> |B| >= 3000 > 2048 -> exercises device-side fallback seamlessly.
+        std::vector<float> flat_k(D, 0.5f);
+        for (int64_t p = 0; p < std::min<int64_t>(3000, tc.n_pool); ++p) {
+            std::memcpy(pooled_row(p), flat_k.data(), D * sizeof(float));
+        }
+        for (float & v : q_host) v = std::fabs(v) + 0.2f;
+    } else if (tc.stress == CERT_OUTLIER_NK_MAX) {
+        // Make 1 key huge (within FP16 normal range, ~1000x typical) so N_{k,max} overflows cand_out pre-filter.
+        float * kr = pooled_row(tc.n_pool - 1);
+        for (int64_t d = 0; d < D; ++d) kr[d] = (d & 1) ? -500.0f : 500.0f;
+    }
+
+    const size_t k_bytes = ggml_row_size(tc.k_type, k_storage_ne0) * tc.n_cells;
+    std::vector<uint8_t> k_raw(k_bytes);
+    if (tc.k_type == GGML_TYPE_F32) {
+        std::memcpy(k_raw.data(), k_f32.data(), k_bytes);
+    } else {
+        const auto * traits = ggml_get_type_traits(tc.k_type);
+        traits->from_float_ref(k_f32.data(), k_raw.data(), k_f32.size());
+    }
+
+    // Build Reference graph: gather_pooled + lightning_indexer -> score + ggml_top_k(score, k_top)
+    // Build Certified graph: ggml_qwen4_try_qsa_indexer_topk(..., k_top)
+    auto run_graph = [&](bool certified, std::vector<int32_t> & out_topk, std::vector<float> & out_score) -> bool {
+        ggml_init_params p = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * q       = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, tc.n_head, tc.n_batch, tc.n_stream);
+        ggml_tensor * k_store = ggml_new_tensor_2d(ctx, tc.k_type, k_storage_ne0, tc.n_cells);
+        ggml_tensor * k_pool  = ggml_view_2d(ctx, k_store, D, tc.n_cells, k_store->nb[1], ggml_row_size(tc.k_type, D));
+        ggml_tensor * cells   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tc.n_pool);
+        ggml_tensor * w       = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, tc.n_head, tc.n_batch, 1, tc.n_stream);
+        ggml_tensor * m       = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, tc.n_pool, tc.n_batch, 1, 1);
+
+        ggml_tensor * score_t = nullptr;
+        ggml_tensor * topk_t  = nullptr;
+        if (certified) {
+            topk_t = ggml_qwen4_try_qsa_indexer_topk(ctx, q, k_pool, cells, w, m, tc.k_top);
+            if (!topk_t || !ggml_backend_dev_supports_op(dev, topk_t)) {
+                fprintf(stderr, "FAIL %s: certified op refused!\n", tc.name);
+                ggml_free(ctx);
+                return false;
+            }
+        } else {
+            ggml_tensor * gathered = ggml_get_rows(ctx, k_pool, cells);
+            gathered = ggml_reshape_4d(ctx, gathered, D, 1, tc.n_pool, 1);
+            if (tc.n_stream > 1) {
+                gathered = ggml_repeat_4d(ctx, gathered, D, 1, tc.n_pool, tc.n_stream);
+            }
+            score_t = ggml_lightning_indexer(ctx, q, gathered, w, m);
+            topk_t  = ggml_top_k(ctx, score_t, tc.k_top);
+        }
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, topk_t);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+
+        ggml_backend_tensor_set(q,       q_host.data(),     0, ggml_nbytes(q));
+        ggml_backend_tensor_set(k_store, k_raw.data(),      0, k_bytes);
+        ggml_backend_tensor_set(cells,   cells_host.data(), 0, ggml_nbytes(cells));
+        ggml_backend_tensor_set(w,       w_host.data(),     0, ggml_nbytes(w));
+        ggml_backend_tensor_set(m,       m_host.data(),     0, ggml_nbytes(m));
+
+        ggml_backend_graph_compute(backend, gf);
+
+        out_topk.resize(size_t(tc.k_top) * n_rows);
+        ggml_backend_tensor_get(topk_t, out_topk.data(), 0, out_topk.size() * sizeof(int32_t));
+        if (score_t) {
+            out_score.resize(size_t(tc.n_pool) * n_rows);
+            ggml_backend_tensor_get(score_t, out_score.data(), 0, out_score.size() * sizeof(float));
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return true;
+    };
+
+    std::vector<int32_t> ref_topk, got_topk;
+    std::vector<float>   ref_score, dummy_score;
+    if (!run_graph(false, ref_topk, ref_score)) return false;
+    if (!run_graph(true,  got_topk, dummy_score)) return false;
+
+    // Compare sorted live top-k sets per row (filtering !(ref_score > -inf) on stock, and p == -1 on certified).
+    size_t set_mismatches = 0;
+    size_t dup_errors     = 0;
+    size_t inv_errors     = 0;
+    for (int64_t r = 0; r < n_rows; ++r) {
+        std::vector<int32_t> live_ref, live_got;
+        live_ref.reserve(tc.k_top);
+        live_got.reserve(tc.k_top);
+        for (int32_t i = 0; i < tc.k_top; ++i) {
+            const int32_t pr = ref_topk[size_t(r) * tc.k_top + i];
+            if (pr >= 0 && pr < tc.n_pool && (ref_score[size_t(r) * tc.n_pool + pr] > -INFINITY)) {
+                live_ref.push_back(pr);
+            }
+            const int32_t pg = got_topk[size_t(r) * tc.k_top + i];
+            if (pg == -1) {
+                continue;
+            }
+            if (pg < 0 || pg >= tc.n_pool) {
+                ++inv_errors;
+            } else {
+                live_got.push_back(pg);
+            }
+        }
+        std::sort(live_ref.begin(), live_ref.end());
+        std::sort(live_got.begin(), live_got.end());
+        for (size_t i = 1; i < live_got.size(); ++i) {
+            if (live_got[i] == live_got[i - 1]) {
+                ++dup_errors;
+            }
+        }
+        if (live_ref != live_got) {
+            ++set_mismatches;
+            if (set_mismatches == 1) {
+                fprintf(stderr, "  MISMATCH %s row=%ld: ref_live=%zu got_live=%zu\n",
+                        tc.name, long(r), live_ref.size(), live_got.size());
+            }
+        }
+    }
+
+    const bool ok = (set_mismatches == 0 && dup_errors == 0 && inv_errors == 0);
+    printf("%s %-28s: row_mis=%-4zu dup=%zu inv=%zu (rows=%ld k=%d pool=%ld)\n",
+           ok ? "PASS" : "FAIL", tc.name, set_mismatches, dup_errors, inv_errors, long(n_rows), tc.k_top, long(tc.n_pool));
+    return ok;
 }
 
 static void run_bench(ggml_backend_t backend, ggml_backend_dev_t dev) {
@@ -275,6 +525,97 @@ static void run_bench(ggml_backend_t backend, ggml_backend_dev_t dev) {
                long(bc.n_pool), long(bc.T), ggml_type_name(bc.kt), ms0, ms1, ms0 / ms1);
         fflush(stdout);
     }
+
+    printf("\n=== LATENCY SCAN: Stock (gather+indexer+top_k) vs Certified qwen4.qsa_indexer_topk ===\n");
+    printf("%8s %6s %5s | %9s %9s | %7s\n", "n_pool", "T", "K", "Stock(ms)", "Cert(ms)", "Speedup");
+    const bcfg cert_cfgs[] = {
+        {  1088,   16, GGML_TYPE_Q8_0 },
+        {  1088, 1024, GGML_TYPE_Q8_0 },
+        {  1536,   16, GGML_TYPE_Q8_0 },
+        {  1536, 1024, GGML_TYPE_Q8_0 },
+        {  2048,   16, GGML_TYPE_Q8_0 },
+        {  2048, 1024, GGML_TYPE_Q8_0 },
+        {  3072,   16, GGML_TYPE_Q8_0 },
+        {  3072, 1024, GGML_TYPE_Q8_0 },
+        {  4096,   16, GGML_TYPE_Q8_0 },
+        {  4096, 1024, GGML_TYPE_Q8_0 },
+        {  8192,   16, GGML_TYPE_Q8_0 },
+        {  8192,   64, GGML_TYPE_Q8_0 },
+        {  8192, 1024, GGML_TYPE_Q8_0 },
+        { 26240,   16, GGML_TYPE_Q8_0 },
+        { 26240,   64, GGML_TYPE_Q8_0 },
+        { 26240,  512, GGML_TYPE_Q8_0 },
+        { 26240, 1024, GGML_TYPE_Q8_0 },
+        { 50176,   16, GGML_TYPE_Q8_0 },
+        { 50176,   64, GGML_TYPE_Q8_0 },
+        { 50176,  512, GGML_TYPE_Q8_0 },
+        { 50176, 1024, GGML_TYPE_Q8_0 },
+        { 50176, 1024, GGML_TYPE_F16  },
+    };
+    for (const auto & bc : cert_cfgs) {
+        const int64_t n_cells = bc.n_pool * 4;
+        std::mt19937 rng(777);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        std::vector<float> q_h(D * 4 * bc.T);
+        for (float & v : q_h) v = nd(rng);
+        std::vector<float> k_f32(2 * D * n_cells);
+        for (float & v : k_f32) v = nd(rng);
+        const size_t k_bytes = ggml_row_size(bc.kt, 2 * D) * n_cells;
+        std::vector<uint8_t> k_raw(k_bytes);
+        ggml_get_type_traits(bc.kt)->from_float_ref(k_f32.data(), k_raw.data(), k_f32.size());
+        std::vector<int32_t> cells_h(bc.n_pool);
+        for (int64_t p = 0; p < bc.n_pool; ++p) cells_h[p] = int32_t(p * 4 + 3);
+        std::vector<float> w_h(4 * bc.T, 1.0f / std::sqrt(128.0f));
+        std::vector<ggml_fp16_t> m_h(bc.n_pool * bc.T, ggml_fp32_to_fp16(0.0f));
+
+        auto time_cert = [&](bool cert) -> double {
+            ggml_init_params p = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * q       = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, 4, bc.T, 1);
+            ggml_tensor * k_store = ggml_new_tensor_2d(ctx, bc.kt, 2 * D, n_cells);
+            ggml_tensor * k_pool  = ggml_view_2d(ctx, k_store, D, n_cells, k_store->nb[1], ggml_row_size(bc.kt, D));
+            ggml_tensor * cells   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, bc.n_pool);
+            ggml_tensor * w       = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, bc.T, 1, 1);
+            ggml_tensor * m       = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, bc.n_pool, bc.T, 1, 1);
+            ggml_tensor * dst = nullptr;
+            if (cert) {
+                dst = ggml_qwen4_try_qsa_indexer_topk(ctx, q, k_pool, cells, w, m, 512);
+                if (!dst || !ggml_backend_dev_supports_op(dev, dst)) {
+                    ggml_free(ctx);
+                    return -1.0;
+                }
+            } else {
+                ggml_tensor * sc = ggml_lightning_indexer(
+                    ctx, q, ggml_reshape_3d(ctx, ggml_get_rows(ctx, k_pool, cells), D, 1, bc.n_pool), w, m);
+                dst = ggml_top_k(ctx, sc, 512);
+            }
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, dst);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            ggml_backend_tensor_set(q,       q_h.data(),     0, ggml_nbytes(q));
+            ggml_backend_tensor_set(k_store, k_raw.data(),   0, k_bytes);
+            ggml_backend_tensor_set(cells,   cells_h.data(), 0, ggml_nbytes(cells));
+            ggml_backend_tensor_set(w,       w_h.data(),     0, ggml_nbytes(w));
+            ggml_backend_tensor_set(m,       m_h.data(),     0, ggml_nbytes(m));
+
+            for (int i = 0; i < 2; ++i) ggml_backend_graph_compute(backend, gf);
+            ggml_backend_synchronize(backend);
+            const int iters = (bc.T >= 512 && bc.n_pool >= 26240) ? 5 : 10;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) ggml_backend_graph_compute(backend, gf);
+            ggml_backend_synchronize(backend);
+            const auto t1 = std::chrono::steady_clock::now();
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+        };
+
+        const double ms0 = time_cert(false);
+        const double ms1 = time_cert(true);
+        printf("%8ld %6ld %5s | %9.3f %9.3f | %6.2fx\n",
+               long(bc.n_pool), long(bc.T), ggml_type_name(bc.kt), ms0, ms1, ms0 / ms1);
+        fflush(stdout);
+    }
 }
 
 int main(int argc, char ** argv) {
@@ -335,12 +676,37 @@ int main(int argc, char ** argv) {
     }
     ok &= run_guards(dev);
 
+    const cert_cfg cert_cases[] = {
+        { "cert_q8_T16_8k",           GGML_TYPE_Q8_0,  4,  16, 1,  8192,  32768, 512, false, CERT_NORMAL,            401 },
+        { "cert_q8_T31_nonmult",      GGML_TYPE_Q8_0,  4,  31, 1,  2053,   8192, 512, true,  CERT_NORMAL,            402 },
+        { "cert_q8_T64_26k_105k",     GGML_TYPE_Q8_0,  4,  64, 1, 26240, 104960, 512, false, CERT_NORMAL,            403 },
+        { "cert_q8_T96_50k_200k",     GGML_TYPE_Q8_0,  4,  96, 1, 50176, 200704, 512, false, CERT_NORMAL,            404 },
+        { "cert_f16_T64_8k",          GGML_TYPE_F16,   4,  64, 1,  8192,  32768, 512, true,  CERT_NORMAL,            405 },
+        { "cert_bf16_T65_4k",         GGML_TYPE_BF16,  4,  65, 1,  4099,  16384, 512, true,  CERT_NORMAL,            406 },
+        { "cert_f32_T48_4k",          GGML_TYPE_F32,   4,  48, 1,  4096,  16384, 512, false, CERT_NORMAL,            407 },
+        { "cert_q8_T48_k256_4k",      GGML_TYPE_Q8_0,  4,  48, 1,  4096,  16384, 256, true,  CERT_NORMAL,            408 },
+        { "cert_q8_T48_s2_4k",        GGML_TYPE_Q8_0,  4,  48, 2,  4096,  16384, 512, false, CERT_NORMAL,            409 },
+        { "cert_q8_exact_ties",       GGML_TYPE_Q8_0,  4,  32, 1,  4096,  16384, 512, false, CERT_EXACT_TIES,        410 },
+        { "cert_f32_near_ties",       GGML_TYPE_F32,   4,  64, 1,  4096,  16384, 512, false, CERT_NEAR_TIES,         411 },
+        { "cert_q8_nv_lt_k",          GGML_TYPE_Q8_0,  4,  32, 1,  4096,  16384, 512, false, CERT_NV_LT_K,           412 },
+        { "cert_f32_subnormal",       GGML_TYPE_F32,   4,  32, 1,  4096,  16384, 512, false, CERT_SUBNORMAL,         413 },
+        { "cert_q8_q_overflow_fb",    GGML_TYPE_Q8_0,  4,  32, 1,  4096,  16384, 512, false, CERT_Q_OVERFLOW,        414 },
+        { "cert_f32_k_overflow_fb",   GGML_TYPE_F32,   4,  32, 1,  4096,  16384, 512, false, CERT_K_OVERFLOW,        415 },
+        { "cert_q8_big_band_fb",      GGML_TYPE_Q8_0,  4,  16, 1,  4096,  16384, 512, false, CERT_BIG_BAND_FALLBACK, 416 },
+        { "cert_f32_outlier_nk_max",  GGML_TYPE_F32,   4,  32, 1,  4096,  16384, 512, false, CERT_OUTLIER_NK_MAX,    417 },
+    };
+    if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
+        for (const auto & cc : cert_cases) {
+            ok &= run_cert_case(backend, dev, cc);
+        }
+    }
+
     if (!ok) {
         fprintf(stderr, "SOME CASES FAILED\n");
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL 17 + 5 GUARD CASES PASSED\n");
+    printf("ALL 17 + 17 CERT + 10 GUARD CASES PASSED\n");
     if (do_bench) {
         run_bench(backend, dev);
     }

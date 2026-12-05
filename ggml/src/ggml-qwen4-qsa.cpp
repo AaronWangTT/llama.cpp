@@ -24,7 +24,7 @@ bool layout_ok(
         const ggml_tensor * top_k,
         const ggml_tensor * score,
         const int32_t       n_sel) {
-    if (!q || !k || !v || !pool_idxs || !tail_idxs || !top_k || !score) {
+    if (!q || !k || !v || !pool_idxs || !tail_idxs || !top_k) {
         return false;
     }
     if (q->type != GGML_TYPE_F32 || k->type != v->type ||
@@ -32,7 +32,7 @@ bool layout_ok(
         return false;
     }
     if (pool_idxs->type != GGML_TYPE_I32 || tail_idxs->type != GGML_TYPE_I32 || top_k->type != GGML_TYPE_I32 ||
-            score->type != GGML_TYPE_F32) {
+            (score != nullptr && score->type != GGML_TYPE_F32)) {
         return false;
     }
 
@@ -83,7 +83,8 @@ bool layout_ok(
     if (!ggml_is_contiguous(top_k) || top_k->ne[1] != n_tokens || top_k->ne[2] != 1 || top_k->ne[3] != 1) {
         return false;
     }
-    if (!ggml_is_contiguous(score) || score->ne[0] != n_pool || score->ne[1] != n_tokens || score->ne[2] != 1 || score->ne[3] != 1) {
+    if (score != nullptr && (!ggml_is_contiguous(score) || score->ne[0] != n_pool || score->ne[1] != n_tokens ||
+            score->ne[2] != 1 || score->ne[3] != 1)) {
         return false;
     }
 
@@ -239,9 +240,10 @@ ggml_tensor * ggml_qwen4_try_qsa_pfattn(
     }
 
     ggml_tensor * args[7] = { q, k, v, pool_idxs, tail_idxs, top_k, score };
+    const int n_args = score != nullptr ? 7 : 6;
     ggml_tensor * dst = ggml_custom_4d(
             ctx, GGML_TYPE_F32, v->ne[0], q->ne[2], q->ne[1], q->ne[3],
-            args, 7, qsa_pfattn_cpu, 1, nullptr);
+            args, n_args, qsa_pfattn_cpu, 1, nullptr);
 
     static_assert(sizeof(ggml_custom_op_params) <= ggml_qwen4_qsa_pfattn_slot_n_sel * sizeof(int32_t),
                   "op_params collides with ggml_custom_op_params");
@@ -399,6 +401,87 @@ void qsa_indexer_cpu(ggml_tensor * dst, int ith, int, void *) {
     }
 }
 
+// Reference CPU fallback matching qsa_indexer_cpu + exact top-k (descending score, ties broken by smallest pool index;
+// invisible picks with !(score > -INFINITY) encoded as -1).
+void qsa_indexer_topk_cpu(ggml_tensor * dst, int ith, int, void *) {
+    if (ith != 0) {
+        return;
+    }
+    const ggml_tensor * q          = dst->src[0];
+    const ggml_tensor * k_table    = dst->src[1];
+    const ggml_tensor * pool_cells = dst->src[2];
+    const ggml_tensor * weights    = dst->src[3];
+    const ggml_tensor * pool_mask  = dst->src[4];
+
+    const int64_t n_embd   = q->ne[0];
+    const int64_t n_head   = q->ne[1];
+    const int64_t n_batch  = q->ne[2];
+    const int64_t n_stream = q->ne[3];
+    const int64_t n_pool   = pool_cells->ne[0];
+    const int64_t nem3     = pool_mask->ne[3];
+    const int64_t k_top    = dst->ne[0];
+
+    const int32_t * cells = static_cast<const int32_t *>(pool_cells->data);
+    std::vector<float> k_all(size_t(n_pool) * n_embd);
+    for (int64_t p = 0; p < n_pool; ++p) {
+        dequant_idx_row_f32(k_table, cells[p], k_all.data() + size_t(p) * n_embd);
+    }
+
+    struct scored_pool {
+        uint32_t ord;
+        float    val;
+        int32_t  idx;
+    };
+    auto float_to_ordered = [](float v) -> uint32_t {
+        uint32_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        const uint32_t mask = uint32_t(-int32_t(bits >> 31)) | 0x80000000u;
+        return bits ^ mask;
+    };
+
+    std::vector<scored_pool> row_buf(n_pool);
+    for (int64_t s = 0; s < n_stream; ++s) {
+        for (int64_t t = 0; t < n_batch; ++t) {
+            const float * w_ptr = reinterpret_cast<const float *>(
+                    static_cast<const char *>(weights->data) + t * weights->nb[1] + s * weights->nb[3]);
+            const ggml_fp16_t * m_ptr = reinterpret_cast<const ggml_fp16_t *>(
+                    static_cast<const char *>(pool_mask->data) + t * pool_mask->nb[1] + (s % nem3) * pool_mask->nb[3]);
+            int32_t * dst_ptr = reinterpret_cast<int32_t *>(
+                    static_cast<char *>(dst->data) + t * dst->nb[1] + s * dst->nb[3]);
+
+            for (int64_t p = 0; p < n_pool; ++p) {
+                const float * k_row = k_all.data() + size_t(p) * n_embd;
+                float sc = 0.0f;
+                for (int64_t h = 0; h < n_head; ++h) {
+                    const float * q_ptr = reinterpret_cast<const float *>(
+                            static_cast<const char *>(q->data) + h * q->nb[1] + t * q->nb[2] + s * q->nb[3]);
+                    float dot = 0.0f;
+                    for (int64_t d = 0; d < n_embd; ++d) {
+                        dot += q_ptr[d] * k_row[d];
+                    }
+                    if (dot > 0.0f) {
+                        sc += dot * w_ptr[h];
+                    }
+                }
+                const float v = sc + GGML_FP16_TO_FP32(m_ptr[p]);
+                row_buf[p] = { float_to_ordered(v), v, int32_t(p) };
+            }
+
+            std::partial_sort(row_buf.begin(), row_buf.begin() + k_top, row_buf.end(),
+                [](const scored_pool & a, const scored_pool & b) {
+                    if (a.ord != b.ord) {
+                        return a.ord > b.ord;
+                    }
+                    return a.idx < b.idx;
+                });
+
+            for (int64_t i = 0; i < k_top; ++i) {
+                dst_ptr[i] = (row_buf[i].val > -INFINITY) ? row_buf[i].idx : -1;
+            }
+        }
+    }
+}
+
 } // namespace
 
 bool ggml_qwen4_qsa_indexer_enabled() {
@@ -429,6 +512,48 @@ bool ggml_qwen4_is_qsa_indexer(const ggml_tensor * op) {
     ggml_custom_op_params p;
     std::memcpy(&p, op->op_params, sizeof(p));
     return p.fun == qsa_indexer_cpu;
+}
+
+bool ggml_qwen4_qsa_indexer_topk_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK);
+}
+
+ggml_tensor * ggml_qwen4_try_qsa_indexer_topk(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+        ggml_tensor  * k_table,
+        ggml_tensor  * pool_cells,
+        ggml_tensor  * weights,
+        ggml_tensor  * pool_mask,
+        int32_t        n_top_pool) {
+    if (!ggml_qwen4_qsa_indexer_topk_enabled() || !indexer_layout_ok(q, k_table, pool_cells, weights, pool_mask)) {
+        return nullptr;
+    }
+    const int64_t n_pool = pool_cells->ne[0];
+    if (n_top_pool < 1 || int64_t(n_top_pool) > n_pool) {
+        return nullptr;
+    }
+
+    ggml_tensor * args[5] = { q, k_table, pool_cells, weights, pool_mask };
+    ggml_tensor * dst = ggml_custom_4d(
+            ctx, GGML_TYPE_I32, n_top_pool, q->ne[2], 1, q->ne[3],
+            args, 5, qsa_indexer_topk_cpu, 1, nullptr);
+
+    static_assert(sizeof(ggml_custom_op_params) <= ggml_qwen4_qsa_indexer_topk_slot_k * sizeof(int32_t),
+                  "op_params collides with ggml_custom_op_params");
+    static_assert((ggml_qwen4_qsa_indexer_topk_slot_k + 1) * sizeof(int32_t) <= GGML_MAX_OP_PARAMS,
+                  "op_params overflows GGML_MAX_OP_PARAMS");
+    ggml_set_op_params_i32(dst, ggml_qwen4_qsa_indexer_topk_slot_k, n_top_pool);
+    return dst;
+}
+
+bool ggml_qwen4_is_qsa_indexer_topk(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    ggml_custom_op_params p;
+    std::memcpy(&p, op->op_params, sizeof(p));
+    return p.fun == qsa_indexer_topk_cpu;
 }
 
 namespace {

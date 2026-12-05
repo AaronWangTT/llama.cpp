@@ -200,7 +200,7 @@ static __global__ void qwen4_qsa_build_tile_sparse(
             if (p < 0 || p >= n_pool) {
                 continue;
             }
-            if (!(score[int64_t(t_glob) * n_pool + p] > -INFINITY)) {
+            if (score != nullptr && !(score[int64_t(t_glob) * n_pool + p] > -INFINITY)) {
                 continue;
             }
             uint32_t slot = (uint32_t(p) * 2654435761u) & (QSA_HASH_CAP - 1u);
@@ -306,7 +306,7 @@ static __global__ void qwen4_qsa_build_tile_sparse(
             if (p < 0 || p >= n_pool) {
                 continue;
             }
-            if (!(score[int64_t(t_glob) * n_pool + p] > -INFINITY)) {
+            if (score != nullptr && !(score[int64_t(t_glob) * n_pool + p] > -INFINITY)) {
                 continue;
             }
             const int32_t c = pool_idxs[int64_t(p) * kpool + m];
@@ -1094,7 +1094,7 @@ bool qwen4_qsa_pfattn_supported(const int device, const ggml_tensor * dst) {
     const ggml_tensor * tail_idxs = dst->src[4];
     const ggml_tensor * top_k     = dst->src[5];
     const ggml_tensor * score     = dst->src[6];
-    if (!q || !k || !v || !pool_idxs || !tail_idxs || !top_k || !score) {
+    if (!q || !k || !v || !pool_idxs || !tail_idxs || !top_k) {
         return false;
     }
     if (q->type != GGML_TYPE_F32 || k->type != v->type || (k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_F16)) {
@@ -1117,7 +1117,7 @@ bool qwen4_qsa_pfattn_supported(const int device, const ggml_tensor * dst) {
             v->nb[1] % kv_align != 0 || v->nb[2] % kv_align != 0 || v->nb[3] % kv_align != 0) {
         return false;
     }
-    if (score->type != GGML_TYPE_F32 || !ggml_is_contiguous(score)) {
+    if (score != nullptr && (score->type != GGML_TYPE_F32 || !ggml_is_contiguous(score))) {
         return false;
     }
     const int64_t n_sel = ggml_get_op_params_i32(dst, ggml_qwen4_qsa_pfattn_slot_n_sel);
@@ -1205,7 +1205,7 @@ void qwen4_qsa_pfattn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             (const int32_t *) pool_idxs->data,
             (const int32_t *) tail_idxs->data,
             (const int32_t *) top_k->data,
-            (const float *) score->data,
+            score != nullptr ? (const float *) score->data : nullptr,
             tile_rows, tile_mask_eo, tile_counts, sort_tmp,
             n_seq_tokens, n_kv, kpool, n_pool, n_tail, n_top_pool,
             stride_rows, stride_k_tiles, sort_stride);
