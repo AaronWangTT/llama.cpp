@@ -60,21 +60,51 @@ static __device__ __forceinline__ mmq_dense_pipe_offsets mmq_dense_pipe_get_offs
 }
 
 // stage s: the blocks 4*s .. 4*s + 3 of the I rows from row0, and the y blocks of 128 values of the 128 columns of the tile
-template <int nwr, int nwc>
+template <int nwr, int nwc, bool check_rows>
 static __device__ __forceinline__ void mmq_dense_pipe_load(mmq_dense_pipe_regs<nwr, nwc> & r, const char * __restrict__ x,
-        const int * __restrict__ y, const mmq_dense_pipe_offsets & o, const int row0, const int stride_row_x, const int s, const int ncols_y) {
+        const int * __restrict__ y, const mmq_dense_pipe_offsets & o, const int row0, const int nrows, const int stride_row_x, const int s, const int ncols_y) {
     typedef mmq_dense_pipe_regs<nwr, nwc> R;
     const char * xs = x + (size_t) s*4*sizeof(block_q8_0);
-#pragma unroll
-    for (int p = 0; p < R::nxq; ++p) {
-        const char * xp = xs + (size_t) (row0 + p*nwr*nwc)*stride_row_x*sizeof(block_q8_0);
-        r.xq[p] = get_int_b2(xp + o.xq, 0);
+    bool full_rows = true;
+    if constexpr (check_rows) {
+        full_rows = row0 + R::I <= nrows;
     }
+    if (full_rows) {
 #pragma unroll
-    for (int p = 0; p < R::nxd; ++p) {
-        if (R::I*4 % R::nt == 0 || p*R::nt + (int) (threadIdx.y*32 + threadIdx.x) < R::I*4) {
-            const char * xp = xs + (size_t) (row0 + p*R::nt/4)*stride_row_x*sizeof(block_q8_0);
-            r.xd[p] = *(const half *) (xp + o.xd);
+        for (int p = 0; p < R::nxq; ++p) {
+            const char * xp = xs + (size_t) (row0 + p*nwr*nwc)*stride_row_x*sizeof(block_q8_0);
+            r.xq[p] = get_int_b2(xp + o.xq, 0);
+        }
+#pragma unroll
+        for (int p = 0; p < R::nxd; ++p) {
+            if (R::I*4 % R::nt == 0 || p*R::nt + (int) (threadIdx.y*32 + threadIdx.x) < R::I*4) {
+                const char * xp = xs + (size_t) (row0 + p*R::nt/4)*stride_row_x*sizeof(block_q8_0);
+                r.xd[p] = *(const half *) (xp + o.xd);
+            }
+        }
+    } else {
+        const int w = threadIdx.y;
+        const int t = w*32 + threadIdx.x;
+#pragma unroll
+        for (int p = 0; p < R::nxq; ++p) {
+            if (row0 + p*nwr*nwc + w < nrows) {
+                const char * xp = xs + (size_t) (row0 + p*nwr*nwc)*stride_row_x*sizeof(block_q8_0);
+                r.xq[p] = get_int_b2(xp + o.xq, 0);
+            } else {
+                r.xq[p] = 0;
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < R::nxd; ++p) {
+            const int e = p*R::nt + t;
+            if (R::I*4 % R::nt == 0 || e < R::I*4) {
+                if (row0 + e/4 < nrows) {
+                    const char * xp = xs + (size_t) (row0 + p*R::nt/4)*stride_row_x*sizeof(block_q8_0);
+                    r.xd[p] = *(const half *) (xp + o.xd);
+                } else {
+                    r.xd[p] = __float2half(0.0f);
+                }
+            }
         }
     }
     const char * ys = (const char *) (y + (size_t) s*ncols_y*mmq_dense_pipe_ys);
@@ -109,8 +139,9 @@ static __device__ __forceinline__ void mmq_dense_pipe_store(const mmq_dense_pipe
 }
 
 // The products of one stage (4 blocks of 32 in K order) for the 16 rows x 128/nwc columns of a warp.
-template <int nwr, int nwc>
-static __device__ __forceinline__ void mmq_dense_pipe_compute(const int * __restrict__ xs, const int * __restrict__ ys, float * __restrict__ sum) {
+template <int nwr, int nwc, bool check_rows>
+static __device__ __forceinline__ void mmq_dense_pipe_compute(const int * __restrict__ xs, const int * __restrict__ ys,
+        float * __restrict__ sum, const int row0, const int nrows) {
     typedef tile<16,  8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_A;
     typedef tile<16,  8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_B;
     typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR>          tile_C;
@@ -118,6 +149,13 @@ static __device__ __forceinline__ void mmq_dense_pipe_compute(const int * __rest
     constexpr int NJ = JW / tile_C::J;
 
     const int wr = threadIdx.y % nwr;
+    if constexpr (check_rows) {
+        if (row0 + wr*tile_A::I >= nrows) {
+            return;
+        }
+    } else {
+        GGML_UNUSED_VARS(row0, nrows);
+    }
     const int wc = threadIdx.y / nwr;
     const float * xf = (const float *) xs;
     const float * yf = (const float *) ys;
@@ -154,10 +192,10 @@ static __device__ __forceinline__ void mmq_dense_pipe_compute(const int * __rest
 }
 
 // grid (G, row tiles, column groups): block (x, y, z) takes column tile z*G + x and row tile y, see mmq_dense_col_group
-template <int nwr, int nwc, bool dbuf, int min_waves>
+template <int nwr, int nwc, bool dbuf, int min_waves, bool check_rows>
 __launch_bounds__(32*nwr*nwc, min_waves)
 static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * __restrict__ y, float * __restrict__ dst,
-        const int ncols, const int stride_row_x, const int ncols_y, const int stride_col_dst, const int nkb, const int ntj) {
+        const int nrows, const int ncols, const int stride_row_x, const int ncols_y, const int stride_col_dst, const int nkb, const int ntj) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
     typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR> tile_C;
     constexpr int I  = 16*nwr;
@@ -187,21 +225,21 @@ static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * _
     const mmq_dense_pipe_offsets o = mmq_dense_pipe_get_offsets<nwr, nwc>(stride_row_x);
 
     if constexpr (dbuf) {
-        mmq_dense_pipe_load(r, x, yt, o, row0, stride_row_x, 0, ncols_y);
+        mmq_dense_pipe_load<nwr, nwc, check_rows>(r, x, yt, o, row0, nrows, stride_row_x, 0, ncols_y);
         mmq_dense_pipe_store(r, xs0, ys0);
         __syncthreads();
         for (int s = 0; s < ns; ++s) {
             if (s + 1 < ns) {
-                mmq_dense_pipe_load(r, x, yt, o, row0, stride_row_x, s + 1, ncols_y);
+                mmq_dense_pipe_load<nwr, nwc, check_rows>(r, x, yt, o, row0, nrows, stride_row_x, s + 1, ncols_y);
             }
-            mmq_dense_pipe_compute<nwr, nwc>(s % 2 == 0 ? xs0 : xs1, s % 2 == 0 ? ys0 : ys1, sum);
+            mmq_dense_pipe_compute<nwr, nwc, check_rows>(s % 2 == 0 ? xs0 : xs1, s % 2 == 0 ? ys0 : ys1, sum, row0, nrows);
             if (s + 1 < ns) {
                 mmq_dense_pipe_store(r, s % 2 == 0 ? xs1 : xs0, s % 2 == 0 ? ys1 : ys0);
             }
             __syncthreads();
         }
     } else {
-        mmq_dense_pipe_load(r, x, yt, o, row0, stride_row_x, 0, ncols_y);
+        mmq_dense_pipe_load<nwr, nwc, check_rows>(r, x, yt, o, row0, nrows, stride_row_x, 0, ncols_y);
         for (int s = 0; s < ns; ++s) {
             if (s > 0) {
                 __syncthreads();
@@ -209,9 +247,9 @@ static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * _
             mmq_dense_pipe_store(r, xs0, ys0);
             __syncthreads();
             if (s + 1 < ns) {
-                mmq_dense_pipe_load(r, x, yt, o, row0, stride_row_x, s + 1, ncols_y);
+                mmq_dense_pipe_load<nwr, nwc, check_rows>(r, x, yt, o, row0, nrows, stride_row_x, s + 1, ncols_y);
             }
-            mmq_dense_pipe_compute<nwr, nwc>(xs0, ys0, sum);
+            mmq_dense_pipe_compute<nwr, nwc, check_rows>(xs0, ys0, sum, row0, nrows);
         }
     }
 
@@ -226,11 +264,16 @@ static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * _
                 continue;
             }
             const int i = row0 + wr*16 + tile_C::get_i(l);
+            if constexpr (check_rows) {
+                if (i >= nrows) {
+                    continue;
+                }
+            }
             dst[(col_low + j)*stride_col_dst + i] = sum[jj*tile_C::ne + l];
         }
     }
 #else
-    GGML_UNUSED_VARS(x, y, dst, ncols, stride_row_x, ncols_y, stride_col_dst, nkb, ntj);
+    GGML_UNUSED_VARS(x, y, dst, nrows, ncols, stride_row_x, ncols_y, stride_col_dst, nkb, ntj);
     NO_DEVICE_CODE;
 #endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
 }

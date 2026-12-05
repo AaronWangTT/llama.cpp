@@ -13508,10 +13508,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 2560, 512, 9216, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 2560, 512, 4096, {1, 1}, {1, 1}));
     // hip.mmq_dense_pipe on gfx1103 (K a multiple of 256, tiles of 128 columns): one buffer with a last tile of 44 columns, two buffers
-    // (up to 24 tiles) with the smallest K, one buffer with a last tile of 1 column, two buffers with a last tile of 44 columns;
+    // (up to 24 tiles) with the smallest K, one buffer with a last tile of 1 column, two buffers with a last tile of 44 columns,
+    // plus fallback-row shapes (rows % 128 != 0: whole 64-row tiles and partial check_rows tiles in both 1-buf and 2-buf modes);
     // K % 256 == 128 takes mul_mat_q. With 129 columns mul_mat_q takes tiles of 96 columns, so those cases do not reach the kernel.
     for (const auto & mnk : std::vector<std::array<int64_t, 3>>{{1024, 300, 1280}, {128, 256, 256}, {128, 1921, 256}, {256, 300, 768},
-            {1024, 300, 640}, {128, 256, 128}}) {
+            {1024, 300, 640}, {128, 256, 128}, {1, 128, 256}, {17, 128, 256}, {64, 300, 512}, {65, 300, 512}, {260, 300, 512},
+            {260, 640, 256}}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mnk[0], mnk[1], mnk[2], {1, 1}, {1, 1}));
     }
     // hip.mmq_kquant_xs on gfx1103 (dense K-quant products of 64 or more columns, rows % 128 == 0; Q4_K/Q5_K not for 65 to 99 columns; Q6_K needs
