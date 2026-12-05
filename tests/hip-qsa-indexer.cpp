@@ -28,6 +28,7 @@ struct test_cfg {
     float        max_tol;
     bool         non_mono_cells;
     uint32_t     seed;
+    bool         range_mask = false;
 };
 
 static ggml_backend_t open_hip(const char * search_dir, ggml_backend_dev_t * out_dev) {
@@ -72,10 +73,22 @@ static bool run_case(ggml_backend_t backend, ggml_backend_dev_t dev, const test_
     for (float & v : w_host) v = wdist(rng);
 
     std::vector<ggml_fp16_t> m_host(tc.n_pool * tc.n_batch);
+    std::vector<int32_t>     m_range(2 * tc.n_batch, 0);
     for (int64_t t = 0; t < tc.n_batch; ++t) {
-        for (int64_t p = 0; p < tc.n_pool; ++p) {
-            const bool masked = (p > tc.n_pool - 16) && ((p + t) % 3 == 0);
-            m_host[t * tc.n_pool + p] = ggml_fp32_to_fp16(masked ? -INFINITY : 0.0f);
+        if (tc.range_mask) {
+            const int32_t p0 = int32_t((t & 1) ? (tc.n_pool / 5) : 0);
+            const int32_t nv = int32_t(std::max<int64_t>(0, tc.n_pool - p0 - (t % 17)));
+            m_range[2 * t + 0] = p0;
+            m_range[2 * t + 1] = nv;
+            for (int64_t p = 0; p < tc.n_pool; ++p) {
+                const bool vis = (p >= p0 && p < p0 + nv);
+                m_host[t * tc.n_pool + p] = ggml_fp32_to_fp16(vis ? 0.0f : -INFINITY);
+            }
+        } else {
+            for (int64_t p = 0; p < tc.n_pool; ++p) {
+                const bool masked = (p > tc.n_pool - 16) && ((p + t) % 3 == 0);
+                m_host[t * tc.n_pool + p] = ggml_fp32_to_fp16(masked ? -INFINITY : 0.0f);
+            }
         }
     }
 
@@ -89,7 +102,9 @@ static bool run_case(ggml_backend_t backend, ggml_backend_dev_t dev, const test_
         ggml_tensor * k_pool  = ggml_view_2d(ctx, k_store, D, tc.n_cells, k_store->nb[1], ggml_row_size(tc.k_type, D));
         ggml_tensor * cells   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tc.n_pool);
         ggml_tensor * w       = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, tc.n_head, tc.n_batch, 1, tc.n_stream);
-        ggml_tensor * m       = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, tc.n_pool, tc.n_batch, 1, 1);
+        ggml_tensor * m       = (use_direct && tc.range_mask)
+            ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, tc.n_batch, 1, 1)
+            : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, tc.n_pool, tc.n_batch, 1, 1);
 
         ggml_tensor * dst = nullptr;
         if (use_direct) {
@@ -126,7 +141,11 @@ static bool run_case(ggml_backend_t backend, ggml_backend_dev_t dev, const test_
         ggml_backend_tensor_set(k_store, k_raw.data(),      0, k_bytes);
         ggml_backend_tensor_set(cells,   cells_host.data(), 0, ggml_nbytes(cells));
         ggml_backend_tensor_set(w,       w_host.data(),     0, ggml_nbytes(w));
-        ggml_backend_tensor_set(m,       m_host.data(),     0, ggml_nbytes(m));
+        if (use_direct && tc.range_mask) {
+            ggml_backend_tensor_set(m, m_range.data(), 0, ggml_nbytes(m));
+        } else {
+            ggml_backend_tensor_set(m, m_host.data(),  0, ggml_nbytes(m));
+        }
 
         *out_ctx = ctx;
         *out_buf = buf;
@@ -221,6 +240,35 @@ static bool run_guards(ggml_backend_dev_t dev) {
     check_topk_refused("topk_pool_lt_4k", 128, GGML_TYPE_Q8_0, 4, 16, 2048, 600);
     check_topk_refused("topk_H16",        128, GGML_TYPE_Q8_0, 16, 16, 2048, 512);
     check_topk_refused("topk_k_q4_0",     128, GGML_TYPE_Q4_0, 4, 16, 2048, 512);
+    // Range mask shape guards (I32 mask must have ne[0] == 2).
+    {
+        ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 4, 1);
+        ggml_tensor * k     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 128, 128);
+        ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 64);
+        ggml_tensor * w     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 4, 1, 1);
+        ggml_tensor * m     = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 3, 4, 1, 1);
+        ggml_tensor * cand  = ggml_qwen4_try_qsa_indexer(ctx, q, k, cells, w, m);
+        const bool refused = (cand == nullptr) || !ggml_backend_dev_supports_op(dev, cand);
+        printf("%s guard %-24s: %s\n", refused ? "PASS" : "FAIL", "range_i32_ne0_3", refused ? "refused cleanly" : "ACCEPTED UNEXPECTEDLY");
+        ggml_free(ctx);
+        all_ok &= refused;
+    }
+    {
+        ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 16, 1);
+        ggml_tensor * k     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 128, 2048);
+        ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2048);
+        ggml_tensor * w     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 16, 1, 1);
+        ggml_tensor * m     = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 3, 16, 1, 1);
+        ggml_tensor * cand  = ggml_qwen4_try_qsa_indexer_topk(ctx, q, k, cells, w, m, 512);
+        const bool refused = (cand == nullptr) || !ggml_backend_dev_supports_op(dev, cand);
+        printf("%s guard %-24s: %s\n", refused ? "PASS" : "FAIL", "topk_range_i32_ne0_3", refused ? "refused cleanly" : "ACCEPTED UNEXPECTEDLY");
+        ggml_free(ctx);
+        all_ok &= refused;
+    }
     return all_ok;
 }
 
@@ -248,6 +296,7 @@ struct cert_cfg {
     bool             non_mono_cells;
     cert_stress_mode stress;
     uint32_t         seed;
+    bool             range_mask = false;
 };
 
 static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const cert_cfg & tc) {
@@ -277,13 +326,32 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     for (float & v : w_host) v = wdist(rng);
 
     std::vector<ggml_fp16_t> m_host(tc.n_pool * tc.n_batch, ggml_fp32_to_fp16(0.0f));
+    std::vector<int32_t>     m_range(2 * tc.n_batch, 0);
     for (int64_t t = 0; t < tc.n_batch; ++t) {
-        for (int64_t p = 0; p < tc.n_pool; ++p) {
-            bool masked = (p > tc.n_pool - 16) && ((p + t) % 3 == 0);
+        if (tc.range_mask) {
+            int32_t p0 = 0;
+            int32_t nv = int32_t(tc.n_pool);
             if (tc.stress == CERT_NV_LT_K) {
-                masked = (p >= 300);
+                p0 = (t & 1) ? 100 : 0;
+                nv = (t == 0) ? 0 : ((t == 1) ? tc.k_top : 300);
+            } else {
+                p0 = (t & 1) ? int32_t(tc.n_pool / 6) : 0;
+                nv = int32_t(std::max<int64_t>(0, tc.n_pool - p0 - (t % 23)));
             }
-            m_host[t * tc.n_pool + p] = ggml_fp32_to_fp16(masked ? -INFINITY : 0.0f);
+            m_range[2 * t + 0] = p0;
+            m_range[2 * t + 1] = nv;
+            for (int64_t p = 0; p < tc.n_pool; ++p) {
+                const bool vis = (p >= p0 && p < p0 + nv);
+                m_host[t * tc.n_pool + p] = ggml_fp32_to_fp16(vis ? 0.0f : -INFINITY);
+            }
+        } else {
+            for (int64_t p = 0; p < tc.n_pool; ++p) {
+                bool masked = (p > tc.n_pool - 16) && ((p + t) % 3 == 0);
+                if (tc.stress == CERT_NV_LT_K) {
+                    masked = (p >= 300);
+                }
+                m_host[t * tc.n_pool + p] = ggml_fp32_to_fp16(masked ? -INFINITY : 0.0f);
+            }
         }
     }
 
@@ -358,7 +426,9 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
         ggml_tensor * k_pool  = ggml_view_2d(ctx, k_store, D, tc.n_cells, k_store->nb[1], ggml_row_size(tc.k_type, D));
         ggml_tensor * cells   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tc.n_pool);
         ggml_tensor * w       = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, tc.n_head, tc.n_batch, 1, tc.n_stream);
-        ggml_tensor * m       = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, tc.n_pool, tc.n_batch, 1, 1);
+        ggml_tensor * m       = (certified && tc.range_mask)
+            ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, tc.n_batch, 1, 1)
+            : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, tc.n_pool, tc.n_batch, 1, 1);
 
         ggml_tensor * score_t = nullptr;
         ggml_tensor * topk_t  = nullptr;
@@ -387,7 +457,11 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
         ggml_backend_tensor_set(k_store, k_raw.data(),      0, k_bytes);
         ggml_backend_tensor_set(cells,   cells_host.data(), 0, ggml_nbytes(cells));
         ggml_backend_tensor_set(w,       w_host.data(),     0, ggml_nbytes(w));
-        ggml_backend_tensor_set(m,       m_host.data(),     0, ggml_nbytes(m));
+        if (certified && tc.range_mask) {
+            ggml_backend_tensor_set(m, m_range.data(), 0, ggml_nbytes(m));
+        } else {
+            ggml_backend_tensor_set(m, m_host.data(),  0, ggml_nbytes(m));
+        }
 
         ggml_backend_graph_compute(backend, gf);
 
@@ -639,6 +713,8 @@ int main(int argc, char ** argv) {
         { "vec_f32_T7_4k_exact",     GGML_TYPE_F32,  4,    7, 1,  4096,  16384, true,  0.0f,  true,  105 },
         { "vec_q8_T15_1k_vs_tile",   GGML_TYPE_Q8_0, 4,   15, 1,  1024,   4096, false, 1e-2f, true,  106 },
         { "vec_q8_T4_s2_exact",      GGML_TYPE_Q8_0, 4,    4, 2,  2048,   8192, true,  0.0f,  false, 107 },
+        { "vec_q8_T4_range_exact",   GGML_TYPE_Q8_0, 4,    4, 1,  8192,  32768, true,  0.0f,  false, 108, true },
+        { "vec_f16_T1_range_exact",  GGML_TYPE_F16,  4,    1, 1, 26240, 104960, true,  0.0f,  true,  109, true },
         { "wmma32_q8_T16_8k",        GGML_TYPE_Q8_0, 4,   16, 1,  8192,  32768, false, 3e-2f, false, 201 },
         { "wmma32_q8_T31_nonmult",   GGML_TYPE_Q8_0, 4,   31, 1,  1013,   4096, false, 3e-2f, true,  202 },
         { "wmma32_f16_T47_4k",       GGML_TYPE_F16,  4,   47, 1,  4096,  16384, false, 3e-2f, false, 203 },
@@ -694,6 +770,10 @@ int main(int argc, char ** argv) {
         { "cert_f32_k_overflow_fb",   GGML_TYPE_F32,   4,  32, 1,  4096,  16384, 512, false, CERT_K_OVERFLOW,        415 },
         { "cert_q8_big_band_fb",      GGML_TYPE_Q8_0,  4,  16, 1,  4096,  16384, 512, false, CERT_BIG_BAND_FALLBACK, 416 },
         { "cert_f32_outlier_nk_max",  GGML_TYPE_F32,   4,  32, 1,  4096,  16384, 512, false, CERT_OUTLIER_NK_MAX,    417 },
+        { "cert_q8_T64_range_26k",    GGML_TYPE_Q8_0,  4,  64, 1, 26240, 104960, 512, false, CERT_NORMAL,            418, true },
+        { "cert_q8_T32_range_nv_lt_k",GGML_TYPE_Q8_0,  4,  32, 1,  4096,  16384, 512, false, CERT_NV_LT_K,           419, true },
+        { "cert_q8_T32_range_ties",   GGML_TYPE_Q8_0,  4,  32, 1,  4096,  16384, 512, false, CERT_EXACT_TIES,        420, true },
+        { "cert_q8_T32_range_q_ovf",  GGML_TYPE_Q8_0,  4,  32, 1,  4096,  16384, 512, false, CERT_Q_OVERFLOW,        421, true },
     };
     if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
         for (const auto & cc : cert_cases) {
@@ -706,7 +786,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL 17 + 17 CERT + 10 GUARD CASES PASSED\n");
+    printf("ALL 19 + 21 CERT + 12 GUARD CASES PASSED\n");
     if (do_bench) {
         run_bench(backend, dev);
     }

@@ -196,6 +196,7 @@ public:
     uint32_t get_n_kpool_ub () const; // Unpadded total complete pools across sequences present in the current ubatch.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     bool     kpool_ub_strict_pos() const; // True when every sequence in the current ubatch has strictly increasing 1D positions.
+    const ggml_tensor * get_idx_k_storage(int32_t il) const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time

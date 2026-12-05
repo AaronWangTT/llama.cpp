@@ -3241,7 +3241,9 @@ struct llama_model_qwen4exp : public llama_model_base {
         llm_graph_input_kpool * build_inp_kpool(
                 const llama_memory_hybrid_idx_context * mctx_hyb,
                 bool store_only = false,
-                bool track_dense_shallow = false);
+                bool track_dense_shallow = false,
+                int  il_begin = 0,
+                int  il_end   = -1);
 
         // QSA: store raw indexer keys and scatter newly pooled keys; returns the set_rows view of pooled keys
         ggml_tensor * build_qsa_store(

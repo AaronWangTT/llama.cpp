@@ -38,7 +38,7 @@ GGML_API bool ggml_qwen4_is_qsa_pfattn(const ggml_tensor * op);
 //   src[1] k_table    : Q8_0/F16/BF16/F32 [128, n_cells] (pooled-key view into mem_idx)
 //   src[2] pool_cells : I32  [n_pool]
 //   src[3] weights    : F32  [n_head, n_batch, 1, n_stream]
-//   src[4] pool_mask  : F16  [n_pool, n_batch, 1, nem3]
+//   src[4] pool_mask  : F16  [n_pool, n_batch, 1, nem3] or compact I32 [2, n_batch, 1, nem3] ({p0, nv})
 // Output:
 //   dst               : F32  [n_pool, n_batch, 1, n_stream] (same layout as ggml_lightning_indexer)
 GGML_API bool ggml_qwen4_qsa_indexer_enabled();
@@ -57,7 +57,7 @@ GGML_API bool ggml_qwen4_is_qsa_indexer(const ggml_tensor * op);
 //   src[1] k_table    : Q8_0/F16/BF16/F32 [128, n_cells] (pooled-key view into mem_idx)
 //   src[2] pool_cells : I32  [n_pool]
 //   src[3] weights    : F32  [n_head, n_batch, 1, n_stream]
-//   src[4] pool_mask  : F16  [n_pool, n_batch, 1, nem3]
+//   src[4] pool_mask  : F16  [n_pool, n_batch, 1, nem3] or compact I32 [2, n_batch, 1, nem3] ({p0, nv})
 // Output:
 //   dst               : I32  [n_top_pool, n_batch, 1, n_stream] (unordered exact live top-k pool indices;
 //                       invisible -inf picks are encoded as -1 so downstream TOP_K_MASK / qsa_pfattn need no score tensor)

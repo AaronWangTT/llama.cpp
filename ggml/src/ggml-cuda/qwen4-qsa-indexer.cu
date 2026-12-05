@@ -97,7 +97,7 @@ static __device__ __forceinline__ float qsa_score_tile_exact(
         const char    * __restrict__ K_table,
         const int32_t                cell,
         const float   * __restrict__ w_tok,
-        const half                   m_val,
+        const float                  m_val,
         const int                    n_head,
         const int                    n_cells,
         const size_t                 nbq1,
@@ -129,7 +129,7 @@ static __device__ __forceinline__ float qsa_score_tile_exact(
             }
         }
     }
-    return score + __half2float(m_val);
+    return score + m_val;
 }
 
 static __device__ __forceinline__ uint32_t qsa_float_to_ordered(float value) {
@@ -170,6 +170,16 @@ static __device__ __forceinline__ float qsa_cert_eps(float s, float delta) {
     return fmaf(1e-6f, fabsf(s), delta);
 }
 
+// Evaluate pool_mask entry for (token, pool): either compact I32 [2] range {p0, nv} or dense F16 [n_pool].
+static __device__ __forceinline__ float qsa_mask_val(
+        const char * __restrict__ m_row, const bool range_mask, const int i_kv) {
+    if (range_mask) {
+        const int2 pr = *reinterpret_cast<const int2 *>(m_row);
+        return (i_kv >= pr.x && i_kv < pr.x + pr.y) ? 0.0f : -INFINITY;
+    }
+    return __half2float(reinterpret_cast<const half *>(m_row)[i_kv]);
+}
+
 // Exact F32 multi-token direct indexer for decode/verify and small batches (T < 8).
 // Reads each pooled key from k_table via pool_cells ONCE across all T tokens (skipping gather_pooled
 // and eliminating T-fold key re-reads) while preserving 0-ULP bit-exactness with upstream
@@ -180,13 +190,14 @@ static __global__ void qwen4_qsa_indexer_vec(
         const char    * __restrict__ K_table,
         const int32_t * __restrict__ pool_cells,
         const float   * __restrict__ W,
-        const half    * __restrict__ M,
+        const char    * __restrict__ M,
         float         * __restrict__ dst,
         const int n_head,
         const int n_batch,
         const int n_pool,
         const int n_cells,
         const int nem3,
+        const bool range_mask,
         const size_t nb1,  const size_t nb3,
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
@@ -253,9 +264,9 @@ static __global__ void qwen4_qsa_indexer_vec(
         if (tid < K_VECS_PER_BLOCK) {
             const int i_kv = start_kv_block + tid;
             if (i_kv < n_pool) {
-                const half * m_row   = reinterpret_cast<const half *>(m_stream + i_batch * nbm1);
+                const char * m_row   = m_stream + i_batch * nbm1;
                 float      * dst_row = reinterpret_cast<float *>(dst_stream + i_batch * nb1);
-                dst_row[i_kv] = dst_shared[tid] + __half2float(m_row[i_kv]);
+                dst_row[i_kv] = dst_shared[tid] + qsa_mask_val(m_row, range_mask, i_kv);
             }
         }
         if (i_batch + 1 < n_batch) {
@@ -276,13 +287,14 @@ static __global__ void qwen4_qsa_indexer_wmma(
         const char    * __restrict__ K_table,
         const int32_t * __restrict__ pool_cells,
         const float   * __restrict__ W,
-        const half    * __restrict__ M,
+        const char    * __restrict__ M,
         float         * __restrict__ dst,
         const int n_head,
         const int n_batch,
         const int n_pool,
         const int n_cells,
         const int nem3,
+        const bool range_mask,
         const size_t nb1,  const size_t nb3,
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
@@ -492,14 +504,14 @@ static __global__ void qwen4_qsa_indexer_wmma(
             if (i_batch >= n_batch) {
                 continue;
             }
-            const half * m_row   = reinterpret_cast<const half *>(m_stream + i_batch * nbm1);
+            const char * m_row   = m_stream + i_batch * nbm1;
             float      * dst_row = reinterpret_cast<float *>(dst_stream + i_batch * nb1);
             const int    k_lane  = tile_qk::get_j(l);
 #pragma unroll
             for (int tn = 0; tn < TN; ++tn) {
                 const int i_kv = start_kv + (warp_n * TN + tn) * MMA_DIM + k_lane;
                 if (i_kv < n_pool) {
-                    dst_row[i_kv] = score[tn][tm].x[l] + __half2float(m_row[i_kv]);
+                    dst_row[i_kv] = score[tn][tm].x[l] + qsa_mask_val(m_row, range_mask, i_kv);
                 }
             }
         }
@@ -509,8 +521,9 @@ static __global__ void qwen4_qsa_indexer_wmma(
 template <ggml_type TYPE_K>
 void launch_typed(
         cudaStream_t stream,
-        const float * q_d, const char * k_d, const int32_t * cells_d, const float * w_d, const half * m_d, float * dst_d,
+        const float * q_d, const char * k_d, const int32_t * cells_d, const float * w_d, const char * m_d, float * dst_d,
         const int n_head, const int n_batch, const int n_pool, const int n_cells, const int n_stream, const int nem3,
+        const bool range_mask,
         const size_t nb1,  const size_t nb3,
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
@@ -525,7 +538,7 @@ void launch_typed(
         ggml_cuda_kernel_launch(qwen4_qsa_indexer_vec<WARPS, KV_W, TYPE_K>,
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, dst_d,
-            n_head, n_batch, n_pool, n_cells, nem3,
+            n_head, n_batch, n_pool, n_cells, nem3, range_mask,
             nb1, nb3, nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
     } else if (n_batch < 48) {
         constexpr int BM = 32, BN = 64, WM = 2, WN = 2;
@@ -534,7 +547,7 @@ void launch_typed(
         ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma<BM, BN, WM, WN, TYPE_K>,
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, dst_d,
-            n_head, n_batch, n_pool, n_cells, nem3,
+            n_head, n_batch, n_pool, n_cells, nem3, range_mask,
             nb1, nb3, nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
     } else {
         constexpr int BM = 64, BN = 128, WM = 2, WN = 4;
@@ -543,7 +556,7 @@ void launch_typed(
         ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma<BM, BN, WM, WN, TYPE_K>,
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, dst_d,
-            n_head, n_batch, n_pool, n_cells, nem3,
+            n_head, n_batch, n_pool, n_cells, nem3, range_mask,
             nb1, nb3, nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
     }
 }
@@ -572,8 +585,13 @@ bool qwen4_qsa_indexer_supported(int device, const ggml_tensor * dst) {
     if (use_wmma ? !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA) : !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER)) {
         return false;
     }
+    const bool range_mask = pool_mask->type == GGML_TYPE_I32;
     if (dst->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 ||
-            pool_cells->type != GGML_TYPE_I32 || weights->type != GGML_TYPE_F32 || pool_mask->type != GGML_TYPE_F16) {
+            pool_cells->type != GGML_TYPE_I32 || weights->type != GGML_TYPE_F32 ||
+            (pool_mask->type != GGML_TYPE_F16 && !range_mask)) {
+        return false;
+    }
+    if (range_mask && (pool_mask->ne[0] != 2 || (pool_mask->nb[1] % 8) != 0 || (pool_mask->nb[3] % 8) != 0)) {
         return false;
     }
     if (k_table->type != GGML_TYPE_Q8_0 && k_table->type != GGML_TYPE_F16 &&
@@ -584,7 +602,7 @@ bool qwen4_qsa_indexer_supported(int device, const ggml_tensor * dst) {
         return false;
     }
     if (dst->nb[0] != sizeof(float) || q->nb[0] != sizeof(float) ||
-            weights->nb[0] != sizeof(float) || pool_mask->nb[0] != sizeof(half)) {
+            weights->nb[0] != sizeof(float) || pool_mask->nb[0] != (range_mask ? sizeof(int32_t) : sizeof(half))) {
         return false;
     }
     if (q->nb[1] % 16 != 0 || q->nb[2] % 16 != 0 || q->nb[3] % 16 != 0) {
@@ -620,42 +638,44 @@ void qwen4_qsa_indexer_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const char    * k_d     = reinterpret_cast<const char *>(k_table->data);
     const int32_t * cells_d = reinterpret_cast<const int32_t *>(pool_cells->data);
     const float   * w_d     = reinterpret_cast<const float *>(weights->data);
-    const half    * m_d     = reinterpret_cast<const half *>(pool_mask->data);
+    const char    * m_d     = reinterpret_cast<const char *>(pool_mask->data);
     float         * dst_d   = reinterpret_cast<float *>(dst->data);
+    const bool      range_mask = pool_mask->type == GGML_TYPE_I32;
 
     const size_t k_align = (k_table->type == GGML_TYPE_Q8_0) ? 2 : 16;
     GGML_ASSERT((reinterpret_cast<uintptr_t>(q_d) % 16) == 0);
     GGML_ASSERT((reinterpret_cast<uintptr_t>(k_d) % k_align) == 0);
+    GGML_ASSERT(!range_mask || (reinterpret_cast<uintptr_t>(m_d) % 8) == 0);
 
     if (n_batch < 8 ? ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER) : ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA)) {
-        GGML_LOG_INFO("QWEN4_QSA_INDEXER_HIT %s T=%d H=%d pool=%d s=%d K %s mode=%s\n",
+        GGML_LOG_INFO("QWEN4_QSA_INDEXER_HIT %s T=%d H=%d pool=%d s=%d K %s mode=%s range=%d\n",
             dst->name, n_batch, n_head, n_pool, n_stream, ggml_type_name(k_table->type),
-            n_batch < 8 ? "vec" : (n_batch < 48 ? "wmma32x64" : "wmma64x128"));
+            n_batch < 8 ? "vec" : (n_batch < 48 ? "wmma32x64" : "wmma64x128"), int(range_mask));
     }
 
     cudaStream_t stream = ctx.stream();
     switch (k_table->type) {
         case GGML_TYPE_Q8_0:
             launch_typed<GGML_TYPE_Q8_0>(stream, q_d, k_d, cells_d, w_d, m_d, dst_d,
-                n_head, n_batch, n_pool, n_cells, n_stream, nem3,
+                n_head, n_batch, n_pool, n_cells, n_stream, nem3, range_mask,
                 dst->nb[1], dst->nb[3], q->nb[1], q->nb[2], q->nb[3],
                 k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
         case GGML_TYPE_F16:
             launch_typed<GGML_TYPE_F16>(stream, q_d, k_d, cells_d, w_d, m_d, dst_d,
-                n_head, n_batch, n_pool, n_cells, n_stream, nem3,
+                n_head, n_batch, n_pool, n_cells, n_stream, nem3, range_mask,
                 dst->nb[1], dst->nb[3], q->nb[1], q->nb[2], q->nb[3],
                 k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
         case GGML_TYPE_BF16:
             launch_typed<GGML_TYPE_BF16>(stream, q_d, k_d, cells_d, w_d, m_d, dst_d,
-                n_head, n_batch, n_pool, n_cells, n_stream, nem3,
+                n_head, n_batch, n_pool, n_cells, n_stream, nem3, range_mask,
                 dst->nb[1], dst->nb[3], q->nb[1], q->nb[2], q->nb[3],
                 k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
         case GGML_TYPE_F32:
             launch_typed<GGML_TYPE_F32>(stream, q_d, k_d, cells_d, w_d, m_d, dst_d,
-                n_head, n_batch, n_pool, n_cells, n_stream, nem3,
+                n_head, n_batch, n_pool, n_cells, n_stream, nem3, range_mask,
                 dst->nb[1], dst->nb[3], q->nb[1], q->nb[2], q->nb[3],
                 k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
@@ -693,7 +713,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert(
         const char    * __restrict__ K_table,
         const int32_t * __restrict__ pool_cells,
         const float   * __restrict__ W,
-        const half    * __restrict__ M,
+        const char    * __restrict__ M,
         float         * __restrict__ s_wmma,
         float2        * __restrict__ k_norm,
         uint32_t      * __restrict__ k_max_norms,
@@ -705,6 +725,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert(
         const int n_pool,
         const int n_cells,
         const int nem3,
+        const bool range_mask,
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
         const size_t nbw1, const size_t nbw3,
@@ -970,16 +991,19 @@ static __global__ void qwen4_qsa_indexer_wmma_cert(
             if (i_batch >= n_batch) {
                 continue;
             }
-            const int    row   = i_stream * n_batch + i_batch;
-            const half * m_row = reinterpret_cast<const half *>(m_stream + i_batch * nbm1);
-            float      * s_row = s_wmma + size_t(row) * n_pool;
+            const int    row    = i_stream * n_batch + i_batch;
+            const char * m_row  = m_stream + i_batch * nbm1;
+            const int2   pr     = range_mask ? *reinterpret_cast<const int2 *>(m_row) : make_int2(0, 0);
+            float      * s_row  = s_wmma + size_t(row) * n_pool;
             const int    k_lane = tile_qk::get_j(l);
 #pragma unroll
             for (int tn = 0; tn < TN; ++tn) {
                 const int i_kv = start_kv + (warp_n * TN + tn) * MMA_DIM + k_lane;
                 if (i_kv < n_pool) {
-                    const float mv = __half2float(m_row[i_kv]);
-                    if (!(mv == -INFINITY) && !isfinite(mv)) {
+                    const float mv = range_mask
+                        ? ((i_kv >= pr.x && i_kv < pr.x + pr.y) ? 0.0f : -INFINITY)
+                        : __half2float(reinterpret_cast<const half *>(m_row)[i_kv]);
+                    if (!range_mask && !(mv == -INFINITY) && !isfinite(mv)) {
                         fallback_tok[row] = 1;
                     }
                     s_row[i_kv] = score[tn][tm].x[l] + mv;
@@ -996,7 +1020,7 @@ static __global__ void qwen4_qsa_cert_refine(
         const char    * __restrict__ K_table,
         const int32_t * __restrict__ pool_cells,
         const float   * __restrict__ W,
-        const half    * __restrict__ M,
+        const char    * __restrict__ M,
         const float   * __restrict__ s_wmma,
         const float2  * __restrict__ k_norm,
         const uint32_t* __restrict__ k_max_norms,
@@ -1012,6 +1036,7 @@ static __global__ void qwen4_qsa_cert_refine(
         const int n_cells,
         const int nem3,
         const int k_top,
+        const bool range_mask,
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
         const size_t nbw1, const size_t nbw3,
@@ -1071,10 +1096,21 @@ static __global__ void qwen4_qsa_cert_refine(
     }
     __syncthreads();
 
-    // Phase A: 1-pass scan over s_row to compute exact (m_in, M_out) and pre-filter cand_out.
+    // Phase A: 1-pass scan over visible s_row range to compute exact (m_in, M_out) and pre-filter cand_out.
+    const char * m_row_a = M + (i_stream % nem3) * nbm3 + i_batch * nbm1;
+    int p_lo = 0;
+    int p_hi = n_pool;
+    if (range_mask) {
+        const int2 pr = *reinterpret_cast<const int2 *>(m_row_a);
+        const int64_t lo64 = pr.x > 0 ? int64_t(pr.x) : 0;
+        const int64_t hi64 = int64_t(pr.x) + (pr.y > 0 ? int64_t(pr.y) : 0);
+        p_lo = int(lo64 < n_pool ? lo64 : n_pool);
+        p_hi = int(hi64 < n_pool ? (hi64 > p_lo ? hi64 : p_lo) : n_pool);
+    }
+
     float th_min_in  =  INFINITY;
     float th_max_out = -INFINITY;
-    for (int p = tid; p < n_pool; p += 256) {
+    for (int p = p_lo + tid; p < p_hi; p += 256) {
         const float    s    = s_row[p];
         const uint32_t ord  = qsa_float_to_ordered(s);
         const bool     in_s = (ord > tau) || (ord == tau && p <= p_tie);
@@ -1184,7 +1220,7 @@ static __global__ void qwen4_qsa_cert_refine(
                 }
             }
         } else {
-            for (int p = tid; p < n_pool; p += 256) {
+            for (int p = p_lo + tid; p < p_hi; p += 256) {
                 const float    s    = s_row[p];
                 const uint32_t ord  = qsa_float_to_ordered(s);
                 const bool     in_s = (ord > tau) || (ord == tau && p <= p_tie);
@@ -1228,12 +1264,13 @@ static __global__ void qwen4_qsa_cert_refine(
     // lightning_indexer_kernel_tile instruction-for-instruction). sh.cand_out is dead after the barrier above.
     const char  * q_tok = reinterpret_cast<const char *>(Q) + i_stream * nbq3 + i_batch * nbq2;
     const float * w_tok = reinterpret_cast<const float *>(reinterpret_cast<const char *>(W) + i_stream * nbw3 + i_batch * nbw1);
-    const half  * m_row = reinterpret_cast<const half *>(reinterpret_cast<const char *>(M) + (i_stream % nem3) * nbm3 + i_batch * nbm1);
+    const char  * m_row = M + (i_stream % nem3) * nbm3 + i_batch * nbm1;
 
     for (int bi = tid; bi < n_band; bi += 256) {
         const int32_t  p       = sh_band_pool[bi];
+        const float    m_val   = qsa_mask_val(m_row, range_mask, p);
         const float    s_exact = qsa_score_tile_exact<TYPE_K>(
-            q_tok, K_table, pool_cells[p], w_tok, m_row[p], n_head, n_cells, nbq1, nbk1);
+            q_tok, K_table, pool_cells[p], w_tok, m_val, n_head, n_cells, nbq1, nbk1);
         const uint32_t ord     = qsa_float_to_ordered(s_exact);
         // Descending sort key: higher ord first; ties broken by smaller p (~uint32_t(p) larger).
         sh.sort_keys[bi] = (uint64_t(ord) << 32) | uint64_t(~uint32_t(p));
@@ -1284,7 +1321,7 @@ static __global__ void qwen4_qsa_indexer_tile_cond(
         const char    * __restrict__ K_table,
         const int32_t * __restrict__ pool_cells,
         const float   * __restrict__ W,
-        const half    * __restrict__ M,
+        const char    * __restrict__ M,
         const int32_t * __restrict__ global_k_overflow,
         const int32_t * __restrict__ fallback_tok,
         const int32_t * __restrict__ any_fallback,
@@ -1294,6 +1331,7 @@ static __global__ void qwen4_qsa_indexer_tile_cond(
         const int n_pool,
         const int n_cells,
         const int nem3,
+        const bool range_mask,
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
         const size_t nbw1, const size_t nbw3,
@@ -1311,7 +1349,7 @@ static __global__ void qwen4_qsa_indexer_tile_cond(
 
     const char * q_stream = reinterpret_cast<const char *>(Q) + i_stream * nbq3;
     const char * w_stream = reinterpret_cast<const char *>(W) + i_stream * nbw3;
-    const char * m_stream = reinterpret_cast<const char *>(M) + (i_stream % nem3) * nbm3;
+    const char * m_stream = M + (i_stream % nem3) * nbm3;
 
     for (int i_batch = 0; i_batch < n_batch; ++i_batch) {
         const int row = i_stream * n_batch + i_batch;
@@ -1320,9 +1358,9 @@ static __global__ void qwen4_qsa_indexer_tile_cond(
         }
         const char  * q_tok = q_stream + i_batch * nbq2;
         const float * w_tok = reinterpret_cast<const float *>(w_stream + i_batch * nbw1);
-        const half  * m_row = reinterpret_cast<const half *>(m_stream + i_batch * nbm1);
+        const char  * m_row = m_stream + i_batch * nbm1;
         s_out[size_t(row) * n_pool + i_kv] = qsa_score_tile_exact<TYPE_K>(
-            q_tok, K_table, cell, w_tok, m_row[i_kv], n_head, n_cells, nbq1, nbk1);
+            q_tok, K_table, cell, w_tok, qsa_mask_val(m_row, range_mask, i_kv), n_head, n_cells, nbq1, nbk1);
     }
 }
 
@@ -1432,9 +1470,10 @@ static __global__ void qwen4_qsa_fallback_topk(
 template <ggml_type TYPE_K>
 void launch_cert_typed(
         ggml_backend_cuda_context & ctx,
-        const float * q_d, const char * k_d, const int32_t * cells_d, const float * w_d, const half * m_d,
+        const float * q_d, const char * k_d, const int32_t * cells_d, const float * w_d, const char * m_d,
         int32_t * top_k_d,
         const int n_head, const int n_batch, const int n_pool, const int n_cells, const int n_stream, const int nem3, const int k_top,
+        const bool range_mask,
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
         const size_t nbw1, const size_t nbw3,
@@ -1472,7 +1511,7 @@ void launch_cert_typed(
         ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert<BM, BN, WM, WN, TYPE_K>,
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, s_wmma, k_norm, k_max_norms, tok_bound, global_k_overflow, fb_tok,
-            n_head, n_batch, n_pool, n_cells, nem3,
+            n_head, n_batch, n_pool, n_cells, nem3, range_mask,
             nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
     } else {
         constexpr int BM = 64, BN = 128, WM = 2, WN = 4;
@@ -1481,7 +1520,7 @@ void launch_cert_typed(
         ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert<BM, BN, WM, WN, TYPE_K>,
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, s_wmma, k_norm, k_max_norms, tok_bound, global_k_overflow, fb_tok,
-            n_head, n_batch, n_pool, n_cells, nem3,
+            n_head, n_batch, n_pool, n_cells, nem3, range_mask,
             nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1497,7 +1536,7 @@ void launch_cert_typed(
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, s_wmma, k_norm, k_max_norms, tok_bound, tau_wmma,
             global_k_overflow, fb_tok, any_fallback, top_k_d,
-            n_head, n_batch, n_pool, n_cells, nem3, k_top,
+            n_head, n_batch, n_pool, n_cells, nem3, k_top, range_mask,
             nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -1509,7 +1548,7 @@ void launch_cert_typed(
         ggml_cuda_kernel_launch(qwen4_qsa_indexer_tile_cond<TYPE_K>,
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, global_k_overflow, fb_tok, any_fallback, s_wmma,
-            n_head, n_batch, n_pool, n_cells, nem3,
+            n_head, n_batch, n_pool, n_cells, nem3, range_mask,
             nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -1546,8 +1585,12 @@ bool qwen4_qsa_indexer_topk_supported(int device, const ggml_tensor * dst) {
     if (dst->type != GGML_TYPE_I32 || !ggml_is_contiguous(dst)) {
         return false;
     }
+    const bool range_mask = pool_mask->type == GGML_TYPE_I32;
     if (q->type != GGML_TYPE_F32 || pool_cells->type != GGML_TYPE_I32 ||
-            weights->type != GGML_TYPE_F32 || pool_mask->type != GGML_TYPE_F16) {
+            weights->type != GGML_TYPE_F32 || (pool_mask->type != GGML_TYPE_F16 && !range_mask)) {
+        return false;
+    }
+    if (range_mask && (pool_mask->ne[0] != 2 || (pool_mask->nb[1] % 8) != 0 || (pool_mask->nb[3] % 8) != 0)) {
         return false;
     }
     if (k_table->type != GGML_TYPE_Q8_0 && k_table->type != GGML_TYPE_F16 &&
@@ -1575,7 +1618,8 @@ bool qwen4_qsa_indexer_topk_supported(int device, const ggml_tensor * dst) {
     if ((n_batch + bm - 1) / bm > 65535 || n_stream > 65535) {
         return false;
     }
-    if (q->nb[0] != sizeof(float) || weights->nb[0] != sizeof(float) || pool_mask->nb[0] != sizeof(half)) {
+    if (q->nb[0] != sizeof(float) || weights->nb[0] != sizeof(float) ||
+            pool_mask->nb[0] != (range_mask ? sizeof(int32_t) : sizeof(half))) {
         return false;
     }
     if (q->nb[1] % 16 != 0 || q->nb[2] % 16 != 0 || q->nb[3] % 16 != 0) {
@@ -1612,38 +1656,40 @@ void qwen4_qsa_indexer_topk_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     const char    * k_d     = reinterpret_cast<const char *>(k_table->data);
     const int32_t * cells_d = reinterpret_cast<const int32_t *>(pool_cells->data);
     const float   * w_d     = reinterpret_cast<const float *>(weights->data);
-    const half    * m_d     = reinterpret_cast<const half *>(pool_mask->data);
+    const char    * m_d     = reinterpret_cast<const char *>(pool_mask->data);
     int32_t       * top_k_d = reinterpret_cast<int32_t *>(dst->data);
+    const bool      range_mask = pool_mask->type == GGML_TYPE_I32;
 
     const size_t k_align = (k_table->type == GGML_TYPE_Q8_0) ? 2 : 16;
     GGML_ASSERT((reinterpret_cast<uintptr_t>(q_d) % 16) == 0);
     GGML_ASSERT((reinterpret_cast<uintptr_t>(k_d) % k_align) == 0);
+    GGML_ASSERT(!range_mask || (reinterpret_cast<uintptr_t>(m_d) % 8) == 0);
 
     if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
-        GGML_LOG_INFO("QWEN4_QSA_INDEXER_TOPK_HIT %s T=%d H=%d pool=%d k=%d s=%d K %s mode=%s\n",
+        GGML_LOG_INFO("QWEN4_QSA_INDEXER_TOPK_HIT %s T=%d H=%d pool=%d k=%d s=%d K %s mode=%s range=%d\n",
             dst->name, n_batch, n_head, n_pool, k_top, n_stream, ggml_type_name(k_table->type),
-            n_batch < 48 ? "cert_wmma32x64" : "cert_wmma64x128");
+            n_batch < 48 ? "cert_wmma32x64" : "cert_wmma64x128", int(range_mask));
     }
 
     switch (k_table->type) {
         case GGML_TYPE_Q8_0:
             launch_cert_typed<GGML_TYPE_Q8_0>(ctx, q_d, k_d, cells_d, w_d, m_d, top_k_d,
-                n_head, n_batch, n_pool, n_cells, n_stream, nem3, k_top,
+                n_head, n_batch, n_pool, n_cells, n_stream, nem3, k_top, range_mask,
                 q->nb[1], q->nb[2], q->nb[3], k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
         case GGML_TYPE_F16:
             launch_cert_typed<GGML_TYPE_F16>(ctx, q_d, k_d, cells_d, w_d, m_d, top_k_d,
-                n_head, n_batch, n_pool, n_cells, n_stream, nem3, k_top,
+                n_head, n_batch, n_pool, n_cells, n_stream, nem3, k_top, range_mask,
                 q->nb[1], q->nb[2], q->nb[3], k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
         case GGML_TYPE_BF16:
             launch_cert_typed<GGML_TYPE_BF16>(ctx, q_d, k_d, cells_d, w_d, m_d, top_k_d,
-                n_head, n_batch, n_pool, n_cells, n_stream, nem3, k_top,
+                n_head, n_batch, n_pool, n_cells, n_stream, nem3, k_top, range_mask,
                 q->nb[1], q->nb[2], q->nb[3], k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
         case GGML_TYPE_F32:
             launch_cert_typed<GGML_TYPE_F32>(ctx, q_d, k_d, cells_d, w_d, m_d, top_k_d,
-                n_head, n_batch, n_pool, n_cells, n_stream, nem3, k_top,
+                n_head, n_batch, n_pool, n_cells, n_stream, nem3, k_top, range_mask,
                 q->nb[1], q->nb[2], q->nb[3], k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
         default:

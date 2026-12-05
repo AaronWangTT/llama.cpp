@@ -277,8 +277,8 @@ bool indexer_layout_ok(
     if (!q || !k_table || !pool_cells || !weights || !pool_mask) {
         return false;
     }
-    if (q->type != GGML_TYPE_F32 || pool_cells->type != GGML_TYPE_I32 ||
-            weights->type != GGML_TYPE_F32 || pool_mask->type != GGML_TYPE_F16) {
+    if (q->type != GGML_TYPE_F32 || pool_cells->type != GGML_TYPE_I32 || weights->type != GGML_TYPE_F32 ||
+            (pool_mask->type != GGML_TYPE_F16 && pool_mask->type != GGML_TYPE_I32)) {
         return false;
     }
     if (k_table->type != GGML_TYPE_Q8_0 && k_table->type != GGML_TYPE_F16 &&
@@ -305,7 +305,9 @@ bool indexer_layout_ok(
     if (weights->ne[0] != n_head || weights->ne[1] != n_batch || weights->ne[2] != 1 || weights->ne[3] != n_stream) {
         return false;
     }
-    if (pool_mask->ne[0] != n_pool || pool_mask->ne[1] != n_batch || pool_mask->ne[2] != 1 ||
+    const bool range_mask = pool_mask->type == GGML_TYPE_I32;
+    if ((range_mask ? (pool_mask->ne[0] != 2) : (pool_mask->ne[0] != n_pool)) ||
+            pool_mask->ne[1] != n_batch || pool_mask->ne[2] != 1 ||
             pool_mask->ne[3] < 1 || (n_stream % pool_mask->ne[3]) != 0) {
         return false;
     }
@@ -314,7 +316,8 @@ bool indexer_layout_ok(
     if (q->nb[0] != sizeof(float) || q->nb[1] % 16 != 0 || q->nb[2] % 16 != 0 || q->nb[3] % 16 != 0) {
         return false;
     }
-    if (weights->nb[0] != sizeof(float) || pool_mask->nb[0] != sizeof(ggml_fp16_t)) {
+    if (weights->nb[0] != sizeof(float) ||
+            pool_mask->nb[0] != (range_mask ? sizeof(int32_t) : sizeof(ggml_fp16_t))) {
         return false;
     }
     if (k_table->nb[0] != ggml_type_size(k_table->type)) {
@@ -351,7 +354,9 @@ void dequant_idx_row_f32(const ggml_tensor * k_table, const int32_t cell, float 
     }
 }
 
-// Reference CPU fallback matching ggml_get_rows(k_table, pool_cells) + ggml_lightning_indexer.
+// CPU fallback for ggml_get_rows(k_table, pool_cells) + ggml_lightning_indexer (accumulates in full F32;
+// stock GPU lightning_indexer_kernel_tile stages K in half2, so this is a functional fallback rather than a
+// bit-exact reference for the GPU path).
 void qsa_indexer_cpu(ggml_tensor * dst, int ith, int, void *) {
     if (ith != 0) {
         return;
@@ -378,8 +383,14 @@ void qsa_indexer_cpu(ggml_tensor * dst, int ith, int, void *) {
             for (int64_t t = 0; t < n_batch; ++t) {
                 const float * w_ptr = reinterpret_cast<const float *>(
                         static_cast<const char *>(weights->data) + t * weights->nb[1] + s * weights->nb[3]);
-                const ggml_fp16_t * m_ptr = reinterpret_cast<const ggml_fp16_t *>(
-                        static_cast<const char *>(pool_mask->data) + t * pool_mask->nb[1] + (s % nem3) * pool_mask->nb[3]);
+                const char * m_raw = static_cast<const char *>(pool_mask->data) + t * pool_mask->nb[1] + (s % nem3) * pool_mask->nb[3];
+                float m_val = 0.0f;
+                if (pool_mask->type == GGML_TYPE_I32) {
+                    const int32_t * pr = reinterpret_cast<const int32_t *>(m_raw);
+                    m_val = (p >= pr[0] && p < pr[0] + pr[1]) ? 0.0f : -INFINITY;
+                } else {
+                    m_val = GGML_FP16_TO_FP32(reinterpret_cast<const ggml_fp16_t *>(m_raw)[p]);
+                }
                 float * dst_ptr = reinterpret_cast<float *>(
                         static_cast<char *>(dst->data) + t * dst->nb[1] + s * dst->nb[3]);
 
@@ -395,14 +406,14 @@ void qsa_indexer_cpu(ggml_tensor * dst, int ith, int, void *) {
                         sc += dot * w_ptr[h];
                     }
                 }
-                dst_ptr[p] = sc + GGML_FP16_TO_FP32(m_ptr[p]);
+                dst_ptr[p] = sc + m_val;
             }
         }
     }
 }
 
-// Reference CPU fallback matching qsa_indexer_cpu + exact top-k (descending score, ties broken by smallest pool index;
-// invisible picks with !(score > -INFINITY) encoded as -1).
+// CPU fallback for qsa_indexer_topk (full F32 dot products + exact top-k, ties broken by smallest pool index;
+// invisible picks with !(score > -INFINITY) encoded as -1; functional fallback, not the half2-staged GPU reference).
 void qsa_indexer_topk_cpu(ggml_tensor * dst, int ith, int, void *) {
     if (ith != 0) {
         return;
@@ -444,8 +455,10 @@ void qsa_indexer_topk_cpu(ggml_tensor * dst, int ith, int, void *) {
         for (int64_t t = 0; t < n_batch; ++t) {
             const float * w_ptr = reinterpret_cast<const float *>(
                     static_cast<const char *>(weights->data) + t * weights->nb[1] + s * weights->nb[3]);
-            const ggml_fp16_t * m_ptr = reinterpret_cast<const ggml_fp16_t *>(
-                    static_cast<const char *>(pool_mask->data) + t * pool_mask->nb[1] + (s % nem3) * pool_mask->nb[3]);
+            const char * m_raw = static_cast<const char *>(pool_mask->data) + t * pool_mask->nb[1] + (s % nem3) * pool_mask->nb[3];
+            const bool range_mask = pool_mask->type == GGML_TYPE_I32;
+            const int32_t * pr = range_mask ? reinterpret_cast<const int32_t *>(m_raw) : nullptr;
+            const ggml_fp16_t * m_ptr = range_mask ? nullptr : reinterpret_cast<const ggml_fp16_t *>(m_raw);
             int32_t * dst_ptr = reinterpret_cast<int32_t *>(
                     static_cast<char *>(dst->data) + t * dst->nb[1] + s * dst->nb[3]);
 
@@ -463,7 +476,10 @@ void qsa_indexer_topk_cpu(ggml_tensor * dst, int ith, int, void *) {
                         sc += dot * w_ptr[h];
                     }
                 }
-                const float v = sc + GGML_FP16_TO_FP32(m_ptr[p]);
+                const float m_val = range_mask
+                    ? ((p >= pr[0] && p < pr[0] + pr[1]) ? 0.0f : -INFINITY)
+                    : GGML_FP16_TO_FP32(m_ptr[p]);
+                const float v = sc + m_val;
                 row_buf[p] = { float_to_ordered(v), v, int32_t(p) };
             }
 
