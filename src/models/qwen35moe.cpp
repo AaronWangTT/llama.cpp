@@ -23,42 +23,12 @@
 // rs: the op reads or writes the recurrent state, it does not keep the copies for a rollback
 static ggml_backend_dev_t q35moe_rocm_dev(const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
         const int il, const bool rs, const char ** why) {
-    if (cparams.cb_eval) {
-        *why = "an eval callback is set";
-    } else if (cparams.optimizer_graph) {
-        *why = "the graph is for training";
-    } else if (!loras->empty()) {
-        *why = "a LoRA adapter is in use";
-    } else if (model.devices.size() != 1 || model.devices.front().is_meta) {
-        *why = "the model is not on one plain device";
-    } else if (model.has_tensor_overrides()) {
-        *why = "tensor overrides are set (-ot, --cpu-moe)";
-    } else if (model.split_mode() != LLAMA_SPLIT_MODE_NONE && model.split_mode() != LLAMA_SPLIT_MODE_LAYER) {
-        *why = "the split mode is not none or layer";
-    } else if (std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(model.devices.front().dev)), "ROCm") != 0) {
-        *why = "the device is not a ROCm device";
-    } else if (rs && cparams.n_rs_seq != 0) {
-        *why = "n_rs_seq > 0 (state rollback for speculative decoding)";
-    } else if (model.dev_layer(il) != model.devices.front().dev) {
-        *why = "the block is not on the device";
-    } else {
-        return model.devices.front().dev;
-    }
-    return nullptr;
+    return llm_build_delta_net_base::q35moe_rocm_dev_check(cparams, model, loras, il, rs, why);
 }
 
 // a kperf entry that is on but cannot act in this context goes to the log, once per entry and reason (both are string literals)
 static void q35moe_log_off(const char * switches, const char * why) {
-    static std::mutex mutex;
-    static std::vector<std::pair<const char *, const char *>> seen;
-    std::lock_guard<std::mutex> lock(mutex);
-    for (const auto & s : seen) {
-        if (s.first == switches && s.second == why) {
-            return;
-        }
-    }
-    seen.emplace_back(switches, why);
-    LLAMA_LOG_WARN("qwen35moe: no effect of %s: %s\n", switches, why);
+    llm_build_delta_net_base::q35moe_log_off_once("qwen35moe", switches, why);
 }
 
 // qwen35moe.gluq8: the backend may compute the SwiGLU of the routed experts inside the down product, which then never writes the F32

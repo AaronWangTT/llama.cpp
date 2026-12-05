@@ -1019,32 +1019,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_store(
 static ggml_backend_dev_t qwen4exp_rocm_dev(
         const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
         const int il, const bool rs, const char ** why) {
-    const char * reason = nullptr;
-    if (cparams.cb_eval) {
-        reason = "an eval callback is set";
-    } else if (cparams.optimizer_graph) {
-        reason = "the graph is for training";
-    } else if (!loras->empty()) {
-        reason = "a LoRA adapter is in use";
-    } else if (model.devices.size() != 1 || model.devices.front().is_meta) {
-        reason = "the model is not on one plain device";
-    } else if (model.has_tensor_overrides()) {
-        reason = "tensor overrides are set (-ot, --cpu-moe)";
-    } else if (model.split_mode() != LLAMA_SPLIT_MODE_NONE && model.split_mode() != LLAMA_SPLIT_MODE_LAYER) {
-        reason = "the split mode is not none or layer";
-    } else if (std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(model.devices.front().dev)), "ROCm") != 0) {
-        reason = "the device is not a ROCm device";
-    } else if (rs && cparams.n_rs_seq != 0) {
-        reason = "n_rs_seq > 0 (state rollback for speculative decoding)";
-    } else if (model.dev_layer(il) != model.devices.front().dev) {
-        reason = "the block is not on the device";
-    } else {
-        return model.devices.front().dev;
-    }
-    if (why != nullptr) {
-        *why = reason;
-    }
-    return nullptr;
+    return llm_build_delta_net_base::q35moe_rocm_dev_check(cparams, model, loras, il, rs, why);
 }
 
 static void qwen4exp_log_off(const char * switches, const char * why) {

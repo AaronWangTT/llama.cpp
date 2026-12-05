@@ -392,7 +392,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 }
 
 #ifdef GGML_HIP_GFX1103_FAST
-ggml_backend_dev_t llm_build_delta_net_base::q35moe_rocm_dev_for(const int il, const bool reject_rs, const char ** why) const {
+ggml_backend_dev_t llm_build_delta_net_base::q35moe_rocm_dev_check(
+        const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
+        const int il, const bool reject_rs, const char ** why) {
     const char * reason = nullptr;
     if (cparams.cb_eval) {
         reason = "an eval callback is set";
@@ -419,6 +421,10 @@ ggml_backend_dev_t llm_build_delta_net_base::q35moe_rocm_dev_for(const int il, c
         *why = reason;
     }
     return nullptr;
+}
+
+ggml_backend_dev_t llm_build_delta_net_base::q35moe_rocm_dev_for(const int il, const bool reject_rs, const char ** why) const {
+    return q35moe_rocm_dev_check(cparams, model, loras, il, reject_rs, why);
 }
 
 void llm_build_delta_net_base::q35moe_log_off_once(const char * arch_tag, const char * switches, const char * why) {

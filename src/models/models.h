@@ -113,6 +113,9 @@ struct llm_build_delta_net_base : public llm_graph_context {
 
 #ifdef GGML_HIP_GFX1103_FAST
     // Shared gfx1103 fast-path helpers for qwen35moe and qwen4exp.
+    static ggml_backend_dev_t q35moe_rocm_dev_check(
+            const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
+            int il, bool reject_rs, const char ** why = nullptr);
     ggml_backend_dev_t q35moe_rocm_dev_for(int il, bool reject_rs, const char ** why = nullptr) const;
     static void        q35moe_log_off_once(const char * arch_tag, const char * switches, const char * why);
 
