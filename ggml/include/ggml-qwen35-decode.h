@@ -31,10 +31,11 @@ GGML_API ggml_tensor * ggml_qwen35_try_gdn1(ggml_context * ctx, ggml_tensor * q,
         ggml_tensor * g, ggml_tensor * b, ggml_tensor * states, ggml_tensor * ids, ggml_tensor * cell);
 GGML_API bool ggml_qwen35_is_gdn1(const ggml_tensor * op);
 
-// qwen35.post1: gated norm of the delta net output, result: silu(z)*(rms_norm(x)*w) per head.
-// x, z: [head_dim, n_heads], w: head_dim; eps is the value of the stock RMS_NORM node; result: head_dim*n_heads
+// qwen35.post1: gated norm of the delta net output, result: gate(z)*(rms_norm(x)*w) per head (gate = silu or sigmoid).
+// x: [head_dim, n_heads, n_tokens], z: contiguous or [head_dim, n_heads, n_tokens] with token stride nb[2], w: head_dim; eps is the value of the stock RMS_NORM node; result: head_dim*n_heads*n_tokens
 GGML_API bool ggml_qwen35_post1_enabled();
 GGML_API ggml_tensor * ggml_qwen35_try_post1(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_tensor * z, float eps);
+GGML_API ggml_tensor * ggml_qwen35_try_post1_ex(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_tensor * z, float eps, bool use_sigmoid);
 GGML_API bool ggml_qwen35_is_post1(const ggml_tensor * op);
 
 // qwen35moe.mvshare, qwen35moe.prep1, qwen35moe.gdn1, qwen35moe.post1: the four ops above in the qwen35moe graph
@@ -158,6 +159,8 @@ constexpr int ggml_qwen35_prep1_slot_n_norm = 8;
 constexpr int ggml_qwen35_prep1_slot_eps    = 10;
 constexpr int ggml_qwen35_prep1_slot_scale  = 11;
 constexpr int ggml_qwen35_post1_slot_eps    = 8;
+constexpr int ggml_qwen35_post1_slot_flags  = 9;
+constexpr int32_t ggml_qwen35_post1_flag_sigmoid = 1;
 constexpr int ggml_q35moe_prepn_slot_slot_rows = 12;
 constexpr int ggml_q35moe_gdnn_slot_slot_rows  = 8;
 constexpr int ggml_q35moe_gdnr_slot_slot_rows  = 8;

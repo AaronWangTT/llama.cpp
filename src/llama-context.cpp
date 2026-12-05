@@ -211,8 +211,8 @@ llama_context::llama_context(
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
 #ifdef GGML_HIP_GFX1103_FAST
-    // gfx1103 build: the fused recurrent ops of qwen35 and qwen35moe read and write the rollback snapshots
-    if (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) {
+    // gfx1103 build: the fused recurrent ops of qwen35, qwen35moe and qwen4exp read and write the rollback snapshots
+    if (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
         cparams.rs_replay = false;
     }
 #endif

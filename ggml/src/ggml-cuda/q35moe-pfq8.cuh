@@ -227,12 +227,13 @@ static __global__ void q35moe_actq8_norm(const float * x, const float * b, float
 }
 
 // gated norm of the delta net blocks: the do_vec path of rms_norm_f32<32, 1, true, true> for one head of 128 values per warp, then
-// unary_gated_op_kernel<op_silu>: silu(z)*norm. x: [128, n_heads, n_seq_tokens, n_seqs] with row strides, z and dst contiguous.
+// unary_gated_op_kernel<op_silu / op_sigmoid>: gate(z)*norm. x, z: [128, n_heads, n_seq_tokens, n_seqs] with row strides, dst contiguous.
 // f32: the F32 output is written (not with qwen35moe.pfq8_nof32).
-template <bool f32>
+template <bool f32, bool use_sigmoid>
 static __global__ void q35moe_pfq8_gnorm(const float * x, const float * z, float * dst, const int ncols, const int n_heads, const int n_seq_tokens,
-        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, const float * mul,
-        block_q8_1_mmq * y, const int n_tokens) {
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
+        const int64_t z_stride_row, const int64_t z_stride_channel, const int64_t z_stride_sample,
+        const float eps, const float * mul, block_q8_1_mmq * y, const int n_tokens) {
     const int lane  = threadIdx.x % WARP_SIZE;
     const int head  = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
     const int token = blockIdx.y; // channel + sample*n_seq_tokens
@@ -243,6 +244,7 @@ static __global__ void q35moe_pfq8_gnorm(const float * x, const float * z, float
     const int sample  = token / n_seq_tokens;
 
     const float * xc   = x + sample*stride_sample + channel*stride_channel + head*stride_row;
+    const float * zc   = z + sample*z_stride_sample + channel*z_stride_channel + head*z_stride_row;
     const int64_t i_row = ((int64_t) token*n_heads + head)*ncols;
 
     const float4 * x4   = (const float4 *) xc;
@@ -269,12 +271,19 @@ static __global__ void q35moe_pfq8_gnorm(const float * x, const float * z, float
     r.z *= m.z;
     r.w *= m.w;
 
-    const float4 g = ((const float4 *) (z + i_row))[lane];
+    const float4 g = ((const float4 *) zc)[lane];
+    auto gate = [](const float v) {
+        if constexpr (use_sigmoid) {
+            return 1.0f / (1.0f + expf(-v));
+        } else {
+            return ggml_cuda_op_silu_single(v);
+        }
+    };
     float4 o;
-    o.x = ggml_cuda_op_silu_single(g.x) * r.x;
-    o.y = ggml_cuda_op_silu_single(g.y) * r.y;
-    o.z = ggml_cuda_op_silu_single(g.z) * r.z;
-    o.w = ggml_cuda_op_silu_single(g.w) * r.w;
+    o.x = gate(g.x) * r.x;
+    o.y = gate(g.y) * r.y;
+    o.z = gate(g.z) * r.z;
+    o.w = gate(g.w) * r.w;
     if constexpr (f32) {
         ((float4 *) (dst + i_row))[lane] = o;
     }
@@ -587,7 +596,7 @@ static bool q35moe_pfq8_norm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     return true;
 }
 
-// gated norm: nodes i, i + 1 = RMS_NORM(x), MUL(norm, ssm_norm), views, UNARY silu(z), MUL(norm, silu); returns the nodes to skip, 0 if not taken.
+// gated norm: nodes i, i + 1 = RMS_NORM(x), MUL(norm, ssm_norm), views, UNARY silu/sigmoid(z), MUL(norm, act); returns the nodes to skip, 0 if not taken.
 // With qwen35moe.pfq8_nof32 the skipped nodes include the product.
 static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     static const char * const suffixes[] = { ".ssm_out.weight" };
@@ -603,21 +612,24 @@ static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     if (k + 1 >= cgraph->n_nodes) {
         return 0;
     }
-    const ggml_tensor * silu = cgraph->nodes[k];
+    const ggml_tensor * act  = cgraph->nodes[k];
     const ggml_tensor * mul2 = cgraph->nodes[k + 1];
-    if (mul1->op != GGML_OP_MUL || silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || mul2->op != GGML_OP_MUL ||
-            !ggml_q35moe_fuse_marked(mul2) || mul1->src[0] != norm || mul2->src[0] != mul1 || mul2->src[1] != silu) {
+    const bool use_silu    = act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_SILU;
+    const bool use_sigmoid = act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_SIGMOID;
+    if (mul1->op != GGML_OP_MUL || (!use_silu && !use_sigmoid) || mul2->op != GGML_OP_MUL ||
+            !ggml_q35moe_fuse_marked(mul2) || mul1->src[0] != norm || mul2->src[0] != mul1 || mul2->src[1] != act) {
         return 0;
     }
     const ggml_tensor * x = norm->src[0];
     const ggml_tensor * w = mul1->src[1];
-    const ggml_tensor * z = silu->src[0];
+    const ggml_tensor * z = act->src[0];
     const int64_t n_tokens = x->ne[2]*x->ne[3];
     if (x->type != GGML_TYPE_F32 || x->ne[0] != 128 || x->ne[1] > 1024 || x->nb[0] != sizeof(float) ||
             x->nb[1] % 16 != 0 || x->nb[2] % 16 != 0 || x->nb[3] % 16 != 0 || !q35moe_pfq8_aligned(x->data) || n_tokens < q35moe_pfq8_min_tokens ||
             w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || ggml_nelements(w) != 128 || !q35moe_pfq8_aligned(w->data) ||
-            mul1->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 || mul2->type != GGML_TYPE_F32 ||
-            z->type != GGML_TYPE_F32 || !ggml_is_contiguous(z) || !ggml_are_same_shape(z, x) || !q35moe_pfq8_aligned(z->data) ||
+            mul1->type != GGML_TYPE_F32 || act->type != GGML_TYPE_F32 || mul2->type != GGML_TYPE_F32 ||
+            z->type != GGML_TYPE_F32 || z->nb[0] != sizeof(float) ||
+            z->nb[1] % 16 != 0 || z->nb[2] % 16 != 0 || z->nb[3] % 16 != 0 || !ggml_are_same_shape(z, x) || !q35moe_pfq8_aligned(z->data) ||
             !ggml_is_contiguous(mul2) || !ggml_are_same_shape(mul2, x) || !q35moe_pfq8_aligned(mul2->data) ||
             (x->ne[1]*128) % MATRIX_ROW_PADDING != 0) {
         return 0;
@@ -628,8 +640,8 @@ static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &out_idx, 1)) {
         return 0;
     }
-    // the norm frees x and the SiLU frees z before the output is made: a warp reads its head row of x and z before it writes that row
-    if (!q35moe_disjoint(mul2, x, true) || !q35moe_disjoint(mul2, z, true) || !q35moe_disjoint(mul2, w, false)) {
+    // the norm frees x and the gate op frees z before the output is made: a warp reads its head row of x and z before it writes that row
+    if (!q35moe_disjoint(mul2, x, true) || !q35moe_disjoint(mul2, z, ggml_is_contiguous(z)) || !q35moe_disjoint(mul2, w, false)) {
         return 0;
     }
     int k_prod = -1;
@@ -648,12 +660,21 @@ static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     constexpr int warps = 4;
     const dim3 grid((n_heads + warps - 1)/warps, n_tokens, 1);
     const bool nof32 = q35moe_pfq8_nof32(ctx, cgraph, k + 2, mul2, src1, k_prod);
+    auto launch = [&](auto f32_tag, auto sig_tag) {
+        constexpr bool F = decltype(f32_tag)::value;
+        constexpr bool S = decltype(sig_tag)::value;
+        q35moe_pfq8_gnorm<F, S><<<grid, warps*WARP_SIZE, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) z->data, F ? (float *) mul2->data : nullptr, 128,
+            n_heads, x->ne[2], x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), x->nb[3]/sizeof(float),
+            z->nb[1]/sizeof(float), z->nb[2]/sizeof(float), z->nb[3]/sizeof(float),
+            eps, (const float *) w->data, y, n_tokens);
+    };
     if (nof32) {
-        q35moe_pfq8_gnorm<false><<<grid, warps*WARP_SIZE, 0, ctx.stream()>>>((const float *) x->data, (const float *) z->data, nullptr, 128,
-            n_heads, x->ne[2], x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), x->nb[3]/sizeof(float), eps, (const float *) w->data, y, n_tokens);
+        if (use_sigmoid) { launch(std::false_type{}, std::true_type{}); }
+        else             { launch(std::false_type{}, std::false_type{}); }
     } else {
-        q35moe_pfq8_gnorm<true><<<grid, warps*WARP_SIZE, 0, ctx.stream()>>>((const float *) x->data, (const float *) z->data, (float *) mul2->data, 128,
-            n_heads, x->ne[2], x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), x->nb[3]/sizeof(float), eps, (const float *) w->data, y, n_tokens);
+        if (use_sigmoid) { launch(std::true_type{}, std::true_type{}); }
+        else             { launch(std::true_type{}, std::false_type{}); }
     }
     CUDA_CHECK(cudaGetLastError());
     if (nof32) {

@@ -86,8 +86,8 @@ llama_memory_recurrent::llama_memory_recurrent(
     rp_l.resize(n_layer);
 
 #ifdef GGML_HIP_GFX1103_FAST
-    // qwen35moe.gdn_replay: the pend rows of the replay form, for a qwen35moe state in device memory with rollback snapshots
-    const bool replay_rows = n_rs_seq > 0 && offload && model.arch == LLM_ARCH_QWEN35MOE && ggml_q35moe_gdn_replay_enabled() && type_s == GGML_TYPE_F32 &&
+    // qwen35moe.gdn_replay: the pend rows of the replay form, for a qwen35moe/qwen4exp state in device memory with rollback snapshots
+    const bool replay_rows = n_rs_seq > 0 && offload && (model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) && ggml_q35moe_gdn_replay_enabled() && type_s == GGML_TYPE_F32 &&
         hparams.ssm_d_state == ggml_qwen35_head_dim && hparams.ssm_dt_rank > 0 && hparams.ssm_n_group > 0 &&
         hparams.ssm_dt_rank % hparams.ssm_n_group == 0 && hparams.ssm_d_inner == (int64_t) ggml_qwen35_head_dim*hparams.ssm_dt_rank &&
         hparams.n_embd_s() == (int64_t) ggml_qwen35_head_dim*ggml_qwen35_head_dim*hparams.ssm_dt_rank;

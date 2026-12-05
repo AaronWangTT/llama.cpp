@@ -21,7 +21,8 @@ static bool q35moe_qshare_enabled() {
 // the dense weights that read the input of a block: [2048, n_out] Q8_0 of qwen35moe, [2560, n_out] Q4_K / Q5_K of qwen35
 static bool q35moe_qshare_weight(const ggml_tensor * w) {
     static const char * const suffixes_moe[] = {
-        ".attn_qkv.weight", ".attn_gate.weight", ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".ffn_up_shexp.weight", ".ffn_gate_shexp.weight",
+        ".attn_qkv.weight", ".attn_gate.weight", ".attn_qkv_gate.weight", ".ssm_beta_alpha.weight",
+        ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".ffn_up_shexp.weight", ".ffn_gate_shexp.weight",
     };
     static const char * const suffixes_qwen35[] = {
         ".attn_qkv.weight", ".attn_gate.weight", ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".ffn_up.weight", ".ffn_gate.weight",
@@ -35,7 +36,10 @@ static bool q35moe_qshare_weight(const ggml_tensor * w) {
         return false;
     }
     const size_t n = strlen(w->name);
-    for (const char * suffix : moe ? suffixes_moe : suffixes_qwen35) {
+    const char * const * suffixes = moe ? suffixes_moe : suffixes_qwen35;
+    const size_t n_suffixes = moe ? (sizeof(suffixes_moe) / sizeof(suffixes_moe[0])) : (sizeof(suffixes_qwen35) / sizeof(suffixes_qwen35[0]));
+    for (size_t i = 0; i < n_suffixes; ++i) {
+        const char * suffix = suffixes[i];
         const size_t m = strlen(suffix);
         if (n >= m && strcmp(w->name + n - m, suffix) == 0) {
             return true;

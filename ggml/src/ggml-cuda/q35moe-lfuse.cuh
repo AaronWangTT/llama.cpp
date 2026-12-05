@@ -355,9 +355,10 @@ static int q35moe_lf_addnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
 //
 
 // qwen35_post1 (one warp per head of 128 values, 4 values per lane) that also writes the Q8_1 copy of its output
+template <bool use_sigmoid>
 __launch_bounds__(WARP_SIZE, 1)
 static __global__ void q35moe_lf_post1(const float * x_ptr, const float * w_ptr, const float * z_ptr, float * dst_ptr, const int ncols, const float eps,
-        block_q8_1 * y) {
+        const int n_heads_tok, const int z_stride_tok, block_q8_1 * y) {
     constexpr int vec = ggml_qwen35_head_dim / WARP_SIZE;
     static_assert(vec == 4, "the norm reads one float4 per thread");
     const float * GGML_CUDA_RESTRICT x   = x_ptr;
@@ -365,7 +366,10 @@ static __global__ void q35moe_lf_post1(const float * x_ptr, const float * w_ptr,
     const float * GGML_CUDA_RESTRICT z   = z_ptr;
     float       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
-    const int i0 = blockIdx.x*ggml_qwen35_head_dim + threadIdx.x*vec;
+    const int i0  = blockIdx.x*ggml_qwen35_head_dim + threadIdx.x*vec;
+    const int tok = blockIdx.x / n_heads_tok;
+    const int hl  = blockIdx.x % n_heads_tok;
+    const int zi0 = tok*z_stride_tok + hl*ggml_qwen35_head_dim + threadIdx.x*vec;
 
     const float4 xs = make_float4(x[i0 + 0], x[i0 + 1], x[i0 + 2], x[i0 + 3]);
     float tmp = 0.0f;
@@ -380,11 +384,19 @@ static __global__ void q35moe_lf_post1(const float * x_ptr, const float * w_ptr,
     r.z *= m.z;
     r.w *= m.w;
 
+    auto gate = [](const float g) {
+        if constexpr (use_sigmoid) {
+            return 1.0f / (1.0f + expf(-g));
+        } else {
+            return ggml_cuda_op_silu_single(g);
+        }
+    };
+
     float4 o;
-    o.x = ggml_cuda_op_silu_single(z[i0 + 0]) * r.x;
-    o.y = ggml_cuda_op_silu_single(z[i0 + 1]) * r.y;
-    o.z = ggml_cuda_op_silu_single(z[i0 + 2]) * r.z;
-    o.w = ggml_cuda_op_silu_single(z[i0 + 3]) * r.w;
+    o.x = gate(z[zi0 + 0]) * r.x;
+    o.y = gate(z[zi0 + 1]) * r.y;
+    o.z = gate(z[zi0 + 2]) * r.z;
+    o.w = gate(z[zi0 + 3]) * r.w;
     dst[i0 + 0] = o.x;
     dst[i0 + 1] = o.y;
     dst[i0 + 2] = o.z;
@@ -415,10 +427,20 @@ static bool q35moe_lf_post1_try(ggml_backend_cuda_context & ctx, const ggml_cgra
         return false;
     }
     q35moe_lf_trace(GGML_KPERF_QWEN35MOE_DECQ8, "post1", op);
-    const int n = ggml_nelements(op->src[0]);
-    q35moe_lf_post1<<<n/ggml_qwen35_head_dim, WARP_SIZE, 0, ctx.stream()>>>(
-        static_cast<const float *>(op->src[0]->data), static_cast<const float *>(op->src[1]->data), static_cast<const float *>(op->src[2]->data),
-        static_cast<float *>(op->data), ggml_qwen35_head_dim, ggml_get_op_params_f32(op, ggml_qwen35_post1_slot_eps), y);
+    const int   n           = ggml_nelements(op->src[0]);
+    const float eps         = ggml_get_op_params_f32(op, ggml_qwen35_post1_slot_eps);
+    const bool  use_sigmoid = (ggml_get_op_params_i32(op, ggml_qwen35_post1_slot_flags) & ggml_qwen35_post1_flag_sigmoid) != 0;
+    int n_heads_tok = 0, z_stride_tok = 0;
+    qwen35_post1_z_strides(op->src[2], n, n_heads_tok, z_stride_tok);
+    if (use_sigmoid) {
+        q35moe_lf_post1<true><<<n/ggml_qwen35_head_dim, WARP_SIZE, 0, ctx.stream()>>>(
+            static_cast<const float *>(op->src[0]->data), static_cast<const float *>(op->src[1]->data), static_cast<const float *>(op->src[2]->data),
+            static_cast<float *>(op->data), ggml_qwen35_head_dim, eps, n_heads_tok, z_stride_tok, y);
+    } else {
+        q35moe_lf_post1<false><<<n/ggml_qwen35_head_dim, WARP_SIZE, 0, ctx.stream()>>>(
+            static_cast<const float *>(op->src[0]->data), static_cast<const float *>(op->src[1]->data), static_cast<const float *>(op->src[2]->data),
+            static_cast<float *>(op->data), ggml_qwen35_head_dim, eps, n_heads_tok, z_stride_tok, y);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

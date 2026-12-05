@@ -347,12 +347,33 @@ void gdn1_cpu(ggml_tensor * dst, int ith, int, void *) {
 // post1
 //
 
+// token stride of z in floats (0 if z cannot be taken); contiguous z uses n_heads_tok = n/head_dim, stride = n
+bool post1_z_layout(const ggml_tensor * z, int64_t n, int64_t * n_heads_tok_out = nullptr, int64_t * z_stride_tok_out = nullptr) {
+    if (!z || z->type != GGML_TYPE_F32 || ggml_nelements(z) != n) {
+        return false;
+    }
+    if (ggml_is_contiguous(z)) {
+        if (n_heads_tok_out)  { *n_heads_tok_out  = n / head_dim; }
+        if (z_stride_tok_out) { *z_stride_tok_out = n; }
+        return true;
+    }
+    if (z->ne[0] != head_dim || z->ne[1] <= 0 || z->ne[2] <= 0 || z->ne[3] != 1 ||
+            z->ne[0]*z->ne[1]*z->ne[2] != n ||
+            z->nb[0] != sizeof(float) || z->nb[1] != (size_t) head_dim*sizeof(float) ||
+            z->nb[2] < (size_t) (z->ne[1]*head_dim)*sizeof(float) || z->nb[2] % sizeof(float) != 0) {
+        return false;
+    }
+    if (n_heads_tok_out)  { *n_heads_tok_out  = z->ne[1]; }
+    if (z_stride_tok_out) { *z_stride_tok_out = (int64_t) (z->nb[2] / sizeof(float)); }
+    return true;
+}
+
 bool post1_layout(const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * z) {
     if (!x) {
         return false;
     }
     const int64_t n = ggml_nelements(x);
-    return n > 0 && n % head_dim == 0 && n <= INT32_MAX && f32_block(x, n) && f32_block(z, n) && f32_block(w, head_dim);
+    return n > 0 && n % head_dim == 0 && n <= INT32_MAX && f32_block(x, n) && post1_z_layout(z, n) && f32_block(w, head_dim);
 }
 
 // reference
@@ -360,12 +381,16 @@ void post1_cpu(ggml_tensor * dst, int ith, int, void *) {
     if (ith != 0) {
         return;
     }
-    const int64_t n   = ggml_nelements(dst->src[0]);
-    const float   eps = ggml_get_op_params_f32(dst, ggml_qwen35_post1_slot_eps);
-    const float * x   = static_cast<const float *>(dst->src[0]->data);
-    const float * w   = static_cast<const float *>(dst->src[1]->data);
-    const float * z   = static_cast<const float *>(dst->src[2]->data);
-    float *       out = static_cast<float *>(dst->data);
+    const int64_t n       = ggml_nelements(dst->src[0]);
+    const float   eps     = ggml_get_op_params_f32(dst, ggml_qwen35_post1_slot_eps);
+    const int32_t flags   = ggml_get_op_params_i32(dst, ggml_qwen35_post1_slot_flags);
+    const bool    sigmoid = (flags & ggml_qwen35_post1_flag_sigmoid) != 0;
+    const float * x       = static_cast<const float *>(dst->src[0]->data);
+    const float * w       = static_cast<const float *>(dst->src[1]->data);
+    const float * z       = static_cast<const float *>(dst->src[2]->data);
+    float *       out     = static_cast<float *>(dst->data);
+    int64_t n_heads_tok = 0, z_stride_tok = 0;
+    post1_z_layout(dst->src[2], n, &n_heads_tok, &z_stride_tok);
 
     for (int64_t h = 0; h < n/head_dim; ++h) {
         float sum = 0.0f;
@@ -373,9 +398,13 @@ void post1_cpu(ggml_tensor * dst, int ith, int, void *) {
             sum += x[h*head_dim + i]*x[h*head_dim + i];
         }
         const float norm = 1.0f/sqrtf(sum/head_dim + eps);
+        const int64_t tok  = h / n_heads_tok;
+        const int64_t hl   = h % n_heads_tok;
+        const float * zh   = z + tok*z_stride_tok + hl*head_dim;
         for (int i = 0; i < head_dim; ++i) {
-            const float g = z[h*head_dim + i];
-            out[h*head_dim + i] = g/(1.0f + expf(-g))*(norm*x[h*head_dim + i]*w[i]);
+            const float g   = zh[i];
+            const float act = sigmoid ? (1.0f/(1.0f + expf(-g))) : (g/(1.0f + expf(-g)));
+            out[h*head_dim + i] = act*(norm*x[h*head_dim + i]*w[i]);
         }
     }
 }
@@ -449,6 +478,33 @@ bool slot_rows_ok(const ggml_tensor * states, const ggml_tensor * cell, int64_t 
     return slot_rows >= 1 && slot_rows <= states->ne[1] && row < slot_rows && row + (n_t - 1)*slot_rows < states->ne[1];
 }
 
+// token stride in floats for a [n_h, n_t] or [1, n_h, n_t, 1] F32 tensor (contiguous or strided across tokens); 0 if invalid
+int64_t prepn_vec_stride(const ggml_tensor * x, int64_t n_h, int64_t n_t) {
+    if (!x || x->type != GGML_TYPE_F32 || ggml_nelements(x) != n_h*n_t) {
+        return 0;
+    }
+    if (ggml_is_contiguous(x)) {
+        return n_h;
+    }
+    if (x->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    if (x->ne[0] == n_h && x->ne[1] == n_t && x->ne[2] == 1 && x->ne[3] == 1 &&
+            x->nb[1] >= (size_t) n_h*sizeof(float) && x->nb[1] % sizeof(float) == 0) {
+        return (int64_t) (x->nb[1]/sizeof(float));
+    }
+    if (x->ne[0] == 1 && x->ne[1] == n_h && x->ne[2] == n_t && x->ne[3] == 1 &&
+            x->nb[1] == sizeof(float) && x->nb[2] >= (size_t) n_h*sizeof(float) && x->nb[2] % sizeof(float) == 0) {
+        return (int64_t) (x->nb[2]/sizeof(float));
+    }
+    return 0;
+}
+
+bool prepn_qkv_ok(const ggml_tensor * qkv, int64_t n, int64_t n_t) {
+    return qkv && qkv->type == GGML_TYPE_F32 && qkv->ne[0] == n && qkv->ne[1] == n_t && qkv->ne[2] == 1 && qkv->ne[3] == 1 &&
+        qkv->nb[0] == sizeof(float) && qkv->nb[1] >= (size_t) n*sizeof(float) && qkv->nb[1] % sizeof(float) == 0;
+}
+
 bool prepn_layout(const ggml_tensor * qkv, const ggml_tensor * beta, const ggml_tensor * alpha, const ggml_tensor * conv_w,
         const ggml_tensor * dt, const ggml_tensor * a, const ggml_tensor * states, const ggml_tensor * ids, const ggml_tensor * cell,
         int64_t n_norm, int64_t slot_rows) {
@@ -459,7 +515,8 @@ bool prepn_layout(const ggml_tensor * qkv, const ggml_tensor * beta, const ggml_
     const int64_t n_t = qkv->ne[1];
     const int64_t n_h = ggml_nelements(dt);
     return few_tokens(n_t) && n > 0 && n % head_dim == 0 && n <= INT32_MAX/(n_conv*ggml_q35moe_few_max) && n_norm >= 0 && n_norm <= n &&
-        n_norm % head_dim == 0 && n_h > 0 && n_h <= n && f32_block(qkv, n*n_t) && f32_block(beta, n_h*n_t) && f32_block(alpha, n_h*n_t) &&
+        n_norm % head_dim == 0 && n_h > 0 && n_h <= n && prepn_qkv_ok(qkv, n, n_t) &&
+        prepn_vec_stride(beta, n_h, n_t) > 0 && prepn_vec_stride(alpha, n_h, n_t) > 0 &&
         f32_block(dt, n_h) && f32_block(a, n_h) && f32_block(conv_w, n_conv*n) && conv_w->ne[0] == n_conv && conv_w->ne[1] == n &&
         state_rows(states, cell, (n_conv - 1)*n) && row_id(ids) && slot_rows_ok(states, cell, n_t, slot_rows);
 }
@@ -473,6 +530,9 @@ void prepn_cpu(ggml_tensor * dst, int ith, int, void *) {
     const int64_t n         = dst->src[0]->ne[0];
     const int64_t n_t       = dst->src[0]->ne[1];
     const int64_t n_h       = ggml_nelements(dst->src[4]);
+    const int64_t s_qkv     = (int64_t) (dst->src[0]->nb[1]/sizeof(float));
+    const int64_t s_beta    = prepn_vec_stride(dst->src[1], n_h, n_t);
+    const int64_t s_alpha   = prepn_vec_stride(dst->src[2], n_h, n_t);
     const int64_t n_norm    = ggml_get_op_params_i32(dst, ggml_qwen35_prep1_slot_n_norm);
     const float   eps       = ggml_get_op_params_f32(dst, ggml_qwen35_prep1_slot_eps);
     const float   scale     = ggml_get_op_params_f32(dst, ggml_qwen35_prep1_slot_scale);
@@ -493,7 +553,7 @@ void prepn_cpu(ggml_tensor * dst, int ith, int, void *) {
             x[j] = past[c*(n_conv - 1) + j];
         }
         for (int64_t t = 0; t < n_t; ++t) {
-            x[n_conv - 1 + t] = qkv[t*n + c];
+            x[n_conv - 1 + t] = qkv[t*s_qkv + c];
         }
         for (int64_t t = 0; t < n_t; ++t) {
             float sum = 0.0f;
@@ -521,8 +581,8 @@ void prepn_cpu(ggml_tensor * dst, int ith, int, void *) {
             }
         }
         for (int64_t h = 0; h < n_h; ++h) {
-            const float v = alpha[t*n_h + h] + dt[h];
-            out[n_t*n + t*n_h + h]           = 1.0f/(1.0f + expf(-beta[t*n_h + h]));
+            const float v = alpha[t*s_alpha + h] + dt[h];
+            out[n_t*n + t*n_h + h]           = 1.0f/(1.0f + expf(-beta[t*s_beta + h]));
             out[n_t*n + n_t*n_h + t*n_h + h] = (v > 20.0f ? v : log1pf(expf(v)))*a[h];
         }
     }
@@ -863,18 +923,25 @@ bool ggml_qwen35_post1_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35_POST1);
 }
 
-ggml_tensor * ggml_qwen35_try_post1(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_tensor * z, float eps) {
+ggml_tensor * ggml_qwen35_try_post1_ex(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_tensor * z, float eps, bool use_sigmoid) {
     if (!(ggml_qwen35_post1_enabled() || ggml_q35moe_post1_enabled() || ggml_q35moe_postn_enabled()) || !post1_layout(x, w, z)) {
         return nullptr;
     }
     ggml_tensor * args[] = { x, w, z };
     ggml_tensor * op = ggml_custom_4d(ctx, GGML_TYPE_F32, ggml_nelements(x), 1, 1, 1, args, 3, post1_cpu, 1, nullptr);
     ggml_set_op_params_f32(op, ggml_qwen35_post1_slot_eps, eps);
+    ggml_set_op_params_i32(op, ggml_qwen35_post1_slot_flags, use_sigmoid ? ggml_qwen35_post1_flag_sigmoid : 0);
     return op;
 }
 
+ggml_tensor * ggml_qwen35_try_post1(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_tensor * z, float eps) {
+    return ggml_qwen35_try_post1_ex(ctx, x, w, z, eps, false);
+}
+
 bool ggml_qwen35_is_post1(const ggml_tensor * op) {
+    const int32_t flags = op ? ggml_get_op_params_i32(op, ggml_qwen35_post1_slot_flags) : 0;
     return custom_op(op, post1_cpu, 3) && op->ne[1] == 1 && op->ne[2] == 1 && op->ne[3] == 1 &&
+        (flags & ~ggml_qwen35_post1_flag_sigmoid) == 0 &&
         post1_layout(op->src[0], op->src[1], op->src[2]) && op->ne[0] == ggml_nelements(op->src[0]);
 }
 

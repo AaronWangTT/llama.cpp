@@ -3175,6 +3175,30 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                             int   il);
 
+#ifdef GGML_HIP_GFX1103_FAST
+        bool build_mvsharen(
+              ggml_tensor * const * w,
+        const ggml_tensor * const * w_s,
+                              int   n_w,
+                    ggml_tensor *   cur,
+                              int   il,
+                   ggml_tensor **   out);
+
+        void build_rs_replay_settle(
+             llm_graph_input_rs * inp,
+                            int   il);
+
+        ggml_tensor * build_layer_attn_linear_one(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * cur,
+                            int   il);
+
+        ggml_tensor * build_layer_attn_linear_few(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * cur,
+                            int   il);
+#endif
+
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
                             int   il);
@@ -3195,7 +3219,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * x,
                         int64_t   state_cols,
                         int64_t   channels,
-                            int   il);
+                            int   il,
+                           bool   one_slot = false);
 
         ggml_tensor * build_inp_ple(
   const llama_memory_hybrid_idx_context * mctx_hyb);
