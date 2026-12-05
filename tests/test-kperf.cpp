@@ -6,11 +6,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -613,6 +615,29 @@ int main() {
             bad +=  ggml_kperf_on(GGML_KPERF_QWEN4_HC_FUSE);
             bad +=  ggml_kperf_on(GGML_KPERF_QWEN35_GDN1);
             bad += !ggml_kperf_on(GGML_KPERF_HIP_MOE_NCOLS32);
+
+            // concurrent threads with distinct thread-local model scopes (qwen35moe vs qwen4exp)
+            // after process-wide intersection must see only their own arch's entries with no cross-thread bleed.
+            ggml_kperf_set_model("qwen35moe");
+            std::atomic<int> tbad{0};
+            std::atomic<int> ready{0};
+            auto worker = [&](const char * arch, ggml_kperf want_on, ggml_kperf want_off) {
+                const char * p = ggml_kperf_set_thread_model(arch);
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (ready.load(std::memory_order_acquire) < 2) {}
+                int lb = 0;
+                for (int iter = 0; iter < 1000; ++iter) {
+                    lb += !ggml_kperf_on(want_on);
+                    lb +=  ggml_kperf_on(want_off);
+                }
+                ggml_kperf_set_thread_model(p);
+                tbad.fetch_add(lb, std::memory_order_relaxed);
+            };
+            std::thread t1(worker, "qwen35moe", GGML_KPERF_QWEN35MOE_FAGQA, GGML_KPERF_QWEN4_HC_FUSE);
+            std::thread t2(worker, "qwen4exp",  GGML_KPERF_QWEN4_HC_FUSE,  GGML_KPERF_QWEN35MOE_FAGQA);
+            t1.join();
+            t2.join();
+            bad += tbad.load();
             _exit(bad == 0 ? 0 : 1);
         }
         int status = 0;

@@ -19,6 +19,16 @@
 #include <cstring>
 #include <vector>
 
+static int g_ffntail_hits = 0;
+
+static void log_cb(ggml_log_level level, const char * text, void * user_data) {
+    (void) level;
+    (void) user_data;
+    if (text && strstr(text, "Q35MOE_FFNTAIL_HIT")) {
+        ++g_ffntail_hits;
+    }
+}
+
 static void fill_rand(std::vector<float> & v, uint32_t seed, float scale = 1.0f) {
     uint32_t x = seed;
     for (float & e : v) {
@@ -249,7 +259,8 @@ static bool test_ffntail_no_res(ggml_backend_t rocm, int n_tok) {
     fill_rand(h_sh,  3003 + n_tok, 0.5f);
     fill_rand(h_g,   3004 + n_tok, 0.8f);
 
-    auto run_one = [&](bool mark, std::vector<float> & out) {
+    // mode: 0 = unmarked stock, 1 = explicit no-res mark (qwen4exp, must fuse), 2 = standard mark without res add (must NOT fuse)
+    auto run_one = [&](int mode, std::vector<float> & out) {
         ggml_context * ictx = ggml_init({ 8 * 1024 * 1024, nullptr, true });
         ggml_tensor * t_exp = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, n_used, n_tok);
         ggml_tensor * t_w   = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, 1, n_used, n_tok);
@@ -276,7 +287,9 @@ static bool test_ffntail_no_res(ggml_backend_t rocm, int n_tok) {
         ggml_build_forward_expand(gf, moe);
 
         ggml_tensor * sig = ggml_sigmoid(gctx, t_g);
-        if (mark) {
+        if (mode == 1) {
+            ggml_q35moe_fuse_mark_no_res(sig);
+        } else if (mode == 2) {
             ggml_q35moe_fuse_mark(sig);
         }
         ggml_tensor * sh_g = ggml_mul(gctx, t_sh, sig);
@@ -296,13 +309,25 @@ static bool test_ffntail_no_res(ggml_backend_t rocm, int n_tok) {
         ggml_free(ictx);
     };
 
-    std::vector<float> ref, fused;
-    run_one(false, ref);
-    run_one(true,  fused);
+    std::vector<float> ref, fused, guard_std;
+    g_ffntail_hits = 0;
+    run_one(0, ref);
+    const int h0 = g_ffntail_hits;
+    g_ffntail_hits = 0;
+    run_one(1, fused);
+    const int h1 = g_ffntail_hits;
+    g_ffntail_hits = 0;
+    run_one(2, guard_std);
+    const int h2 = g_ffntail_hits;
     char tag[64];
     snprintf(tag, sizeof(tag), "ffntail_no_res(T=%d)", n_tok);
-    bool ok = bit_exact(tag, fused, ref);
-    if (ok) printf("PASS %s bit-exact\n", tag);
+    bool ok = (h0 == 0 && h1 == 1 && h2 == 0) &&
+              bit_exact(tag, fused, ref) && bit_exact("ffntail_std_mark_guard", guard_std, ref);
+    if (!ok) {
+        fprintf(stderr, "FAIL %s: hits h0=%d h1=%d h2=%d (want 0, 1, 0)\n", tag, h0, h1, h2);
+    } else {
+        printf("PASS %s bit-exact (hits: unmarked=%d no_res_mark=%d std_mark_guard=%d)\n", tag, h0, h1, h2);
+    }
     return ok;
 }
 
@@ -311,6 +336,8 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
         return 2;
     }
+    setenv("GGML_KPERF_TRACE", "qwen35moe.ffntail", 1);
+    ggml_log_set(log_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_t rocm = open_rocm(argv[1]);
     if (!rocm) return 1;

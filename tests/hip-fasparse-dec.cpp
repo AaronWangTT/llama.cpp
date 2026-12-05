@@ -313,6 +313,64 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
         }
     }
 
+    // Regression test for masked-tail stale-V invariance:
+    // On RDNA3, stock v_wmma_f16_16x16x16_f16 perturbs rounding by 1 FP16 ULP when masked-out (-inf) KV cells in a shared
+    // 16-row tile hold stale negative V values (left behind by llama_memory_seq_rm / MTP rollback).
+    // Verify hip.fasparse_dec (F32 scalar fagqa / fagqa4) is 0-ULP invariant to stale negative V in masked cells.
+    if (std::strcmp(mode, "fast") == 0) {
+        for (int n_tok : { 1, 4 }) {
+            for (ggml_type kv_t : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+                sparse_case sc = { "stale_v_tail", 256, 8, 2, 4096, n_tok, 1, 1, 1, 512, 400, kv_t, false, true, true };
+                std::mt19937 gen(9000u + uint32_t(n_tok * 31 + int(kv_t)));
+                std::uniform_real_distribution<float> qdis(-1.0f, 1.0f);
+                std::vector<float> q_data(sc.hs * sc.nh * sc.gqa * sc.n_tok);
+                for (float & x : q_data) x = qdis(gen);
+
+                const int64_t n_live = 400;
+                const int64_t row_el = sc.hs * sc.nh;
+                std::vector<float> kf(row_el * sc.n_kv, 0.0f), vf_zero(row_el * sc.n_kv, 0.0f), vf_neg(row_el * sc.n_kv, -10.0f);
+                for (int64_t r = 0; r < n_live; ++r) {
+                    for (int64_t j = 0; j < row_el; ++j) {
+                        kf[r * row_el + j] = 0.3f * qdis(gen);
+                        const float v = 0.3f * qdis(gen);
+                        vf_zero[r * row_el + j] = v;
+                        vf_neg [r * row_el + j] = v;
+                    }
+                }
+                auto pack_kv = [&](const std::vector<float> & src) {
+                    std::vector<uint8_t> out(ggml_row_size(kv_t, src.size()));
+                    if (kv_t == GGML_TYPE_F16) {
+                        ggml_fp32_to_fp16_row(src.data(), (ggml_fp16_t *) out.data(), src.size());
+                    } else {
+                        ggml_quantize_chunk(kv_t, src.data(), out.data(), 0, 1, src.size(), nullptr);
+                    }
+                    return out;
+                };
+                auto kb = pack_kv(kf);
+                auto vb0 = pack_kv(vf_zero);
+                auto vbn = pack_kv(vf_neg);
+
+                const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+                const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+                std::vector<ggml_fp16_t> mask_full(sc.n_kv * sc.n_tok, ninf);
+                for (int64_t t = 0; t < sc.n_tok; ++t) {
+                    for (int64_t r = 0; r < n_live; ++r) {
+                        mask_full[t * sc.n_kv + r] = zero;
+                    }
+                }
+
+                int hb = g_hits;
+                auto o0 = run_sparse_op(be, sc, q_data, kb, vb0, mask_full);
+                auto on = run_sparse_op(be, sc, q_data, kb, vbn, mask_full);
+                check(g_hits - hb == 2, "stale_v_tail must hit hip.fasparse_dec");
+                check(o0.size() == on.size() && std::memcmp(o0.data(), on.data(), o0.size() * sizeof(float)) == 0,
+                    "stale negative V in masked cells changed hip.fasparse_dec output");
+                std::printf("PASS stale_v_tail(T=%d,%s): 0 bit diffs vs zeroed masked tail\n", n_tok, ggml_type_name(kv_t));
+                expected_hits += 2;
+            }
+        }
+    }
+
     std::fclose(f);
     ggml_backend_free(be);
     if (std::strcmp(mode, "fast") == 0) {

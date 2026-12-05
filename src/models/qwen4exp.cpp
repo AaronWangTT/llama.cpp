@@ -1048,16 +1048,7 @@ static ggml_backend_dev_t qwen4exp_rocm_dev(
 }
 
 static void qwen4exp_log_off(const char * switches, const char * why) {
-    static std::mutex mutex;
-    static std::vector<std::pair<const char *, const char *>> seen;
-    std::lock_guard<std::mutex> lock(mutex);
-    for (const auto & s : seen) {
-        if (s.first == switches && s.second == why) {
-            return;
-        }
-    }
-    seen.emplace_back(switches, why);
-    LLAMA_LOG_WARN("qwen4exp: no effect of %s: %s\n", switches, why);
+    llm_build_delta_net_base::q35moe_log_off_once("qwen4exp", switches, why);
 }
 
 static bool qwen4exp_gdnpf(const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
@@ -1922,7 +1913,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(shared_gate, "shared_expert_gate_sigmoid", il);
 #ifdef GGML_HIP_GFX1103_FAST
         if (shexp_first) {
-            ggml_q35moe_fuse_mark(shared_gate);
+            ggml_q35moe_fuse_mark_no_res(shared_gate);
         }
 #endif
 

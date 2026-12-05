@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 // Fast paths of the native gfx1103 HIP build: one table for all of them.
-// A bit-exact entry is on by default. A lossy entry is off by default, its variable set to 1 turns it on.
+// A bit-exact entry is on by default (bit-exact against its defined reference below, or stock GGML_KPERF_OFF=all when no custom reference is noted). A lossy entry is off by default, its variable set to 1 turns it on.
 // Set a lossy variable per model (llama-server presets: the env key of the model section), not for all models: a lossy entry acts on every architecture that reaches its path.
 //   env = GGML_QWEN35_Q6K_MMQ=1
 // Each path keeps its own guards (device, architecture, shapes); an entry that is on only allows the path.
@@ -18,8 +18,9 @@
 //   Sparse FA : hip.sparse_wmma is the sparse FlashAttention MMA reference on gfx1103 (active for n_kv >= max(4096, 2*n_kv_max),
 //               aligned with upstream NVIDIA/MFMA sparse FA). qwen4.qsa_pfattn needs hip.sparse_wmma, shares the same shallow-depth
 //               floor, and refuses Stream-K shapes so it is bit-exact against hip.sparse_wmma on all dispatched shapes.
-//               hip.fasparse_dec shares the same n_kv >= max(4096, 2*n_kv_max) floor and is bit-exact against flash_attn_ext_f16
-//               over the compacted kv_rows (RDNA3 WMMA has no ncols=8 sparse kernel at T=1, so hip.fasparse_dec is the T=1 sparse path).
+//               hip.fasparse_dec shares the same n_kv >= max(4096, 2*n_kv_max) floor; its reference is "compacted kv_rows + stock
+//               flash_attn_ext_f16" (verified 0-ULP bit-exact by hip-fasparse-dec, up to 6.96e-4 vs dense GGML_KPERF_OFF=all; E2E A/B
+//               is judged by tolerance and acceptance rate rather than bit-equality with dense FA).
 //   PLE conv  : qwen4.ple_conv accumulates in F32 (matching im2col + mul_mat(GGML_PREC_F32) / CPU / ggml_ssm_conv bit-for-bit at T > 8,
 //               avoiding RDNA3's CUBLAS_COMPUTE_16F v_wmma_f16 low-precision path on F16 ple_conv1d.weight).
 // Changes of this build with no entry are always on, also with GGML_KPERF_OFF=all:
@@ -133,7 +134,7 @@ extern "C" {
     X(HOST_SLOT_IO_POOL,     "host.slot_io_pool",     true,  "",                    "",                         "*",                   "libllama, server: a slot file is read through the pinned staging buffer of the context instead of a temporary buffer per tensor, also its draft state; its context checkpoints take buffers of the checkpoint pool") \
     X(HOST_TOK_CACHE,        "host.tok_cache",        true,  "",                    "",                         "*",                   "libllama: a BPE tokenizer keeps the tokens of the raw text fragments between special tokens (64 bytes or more, up to 64 MiB), so the earlier messages of a chat prompt are not tokenized again") \
     X(HIP_SPARSE_WMMA,       "hip.sparse_wmma",       true,  "",                    "",                         "*",                   "gfx1103: RDNA3 sparse FlashAttention MMA kernel (ncols1*ncols2 >= 16, ncols2 > 1, DKQ <= 256), sparse FA reference aligned with upstream NVIDIA/MFMA") \
-    X(HIP_FASPARSE_DEC,      "hip.fasparse_dec",      true,  "",                    "",                         "*",                   "gfx1103: sparse FLASH_ATTN_EXT (n_kv_max > 0, no row list, D256, 8 query heads per KV head) for 1 to 4 tokens compacts the mask into a K/V row list and runs fagqa or fagqa4 directly on F16 or Q8_0 K/V") \
+    X(HIP_FASPARSE_DEC,      "hip.fasparse_dec",      true,  "",                    "",                         "*",                   "gfx1103: sparse FLASH_ATTN_EXT (n_kv_max > 0, no row list, D256, 8 query heads per KV head) for 1 to 4 tokens compacts the mask into a K/V row list and runs fagqa or fagqa4 directly on F16 or Q8_0 K/V (bit-exact vs compacted kv_rows + stock flash_attn_ext_f16; up to 6.96e-4 vs dense GGML_KPERF_OFF=all)") \
     X(QWEN4_QSA_PFATTN,      "qwen4.qsa_pfattn",      true,  "hip.sparse_wmma",     "",                         "qwen4exp",            "gfx1103: direct tile-sparse QSA prefill attention (D256, 8 query heads per KV head, Q8_0 or F16 K/V, non-Stream-K shapes with n_kv >= max(4096, 2*n_sel)) bit-exact against hip.sparse_wmma without materializing the [n_kv, T] F16 mask or converting Q8_0 K/V to F16") \
     X(QWEN4_QSA_INDEXER,     "qwen4.qsa_indexer",     true,  "",                    "",                         "qwen4exp",            "gfx1103: direct exact F32 Q8_0/F16/BF16/F32 k-pool lightning indexer (T < 8) reading pooled keys via pool_cells without gather_pooled") \
     X(QWEN4_QSA_INDEXER_WMMA,"qwen4.qsa_indexer_wmma",false, "",                    "GGML_QWEN4_INDEXER_WMMA",  "qwen4exp",            "gfx1103: lossy RDNA3 FP16 WMMA token-x-key tiled direct k-pool lightning indexer (T >= 8; converts Q/K to FP16, top-512 selection can shift ~0.13/512 vs exact F32)") \

@@ -226,17 +226,57 @@ static bool test_ple_conv(ggml_backend_t rocm, ggml_backend_t cpu, ggml_type wty
     ggml_tensor * tw = ggml_new_tensor_3d(wctx, wtype, kern, 1, n_ch);
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, rocm);
     ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::vector<float> h_w_deq(kern * n_ch);
     if (wtype == GGML_TYPE_F32) {
         ggml_backend_tensor_set(tw, h_wf.data(), 0, ggml_nbytes(tw));
+        h_w_deq = h_wf;
     } else if (wtype == GGML_TYPE_F16) {
         std::vector<ggml_fp16_t> h_wh(kern * n_ch);
         ggml_fp32_to_fp16_row(h_wf.data(), h_wh.data(), kern * n_ch);
         ggml_backend_tensor_set(tw, h_wh.data(), 0, ggml_nbytes(tw));
+        ggml_fp16_to_fp32_row(h_wh.data(), h_w_deq.data(), kern * n_ch);
     } else {
         std::vector<ggml_bf16_t> h_wb(kern * n_ch);
         ggml_fp32_to_bf16_row(h_wf.data(), h_wb.data(), kern * n_ch);
         ggml_backend_tensor_set(tw, h_wb.data(), 0, ggml_nbytes(tw));
+        ggml_bf16_to_fp32_row(h_wb.data(), h_w_deq.data(), kern * n_ch);
     }
+
+    // Exact sequential F32 FMA reference (matching CPU / ggml_ssm_conv order for ALL T >= 1, incl. T <= 8) + GPU ggml_silu.
+    auto run_seq_f32_ref = [&](std::vector<float> & out) {
+        std::vector<float> conv_host(n_ch * n_tok * n_seq);
+        for (int64_t s = 0; s < n_seq; ++s) {
+            for (int64_t t = 0; t < n_tok; ++t) {
+                for (int64_t c = 0; c < n_ch; ++c) {
+                    const float * wc = h_w_deq.data() + c * kern;
+                    float sum = 0.0f;
+                    for (int64_t k = 0; k < kern; ++k) {
+                        const int64_t pos = t + k * dil;
+                        const float v = pos < hist
+                            ? h_st[(s * n_ch + c) * hist + pos]
+                            : h_x[(s * n_tok + (pos - hist)) * n_ch + c];
+                        sum = std::fmaf(wc[k], v, sum);
+                    }
+                    conv_host[(s * n_tok + t) * n_ch + c] = sum;
+                }
+            }
+        }
+        ggml_context * gctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_tensor * tin = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, n_ch, n_tok, n_seq);
+        ggml_set_input(tin);
+        ggml_tensor * res = ggml_silu(gctx, tin);
+        ggml_set_output(res);
+        ggml_build_forward_expand(gf, res);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(rocm));
+        ggml_gallocr_alloc_graph(ga, gf);
+        ggml_backend_tensor_set(tin, conv_host.data(), 0, ggml_nbytes(tin));
+        ggml_backend_graph_compute(rocm, gf);
+        out.resize(ggml_nelements(res));
+        ggml_backend_tensor_get(res, out.data(), 0, ggml_nbytes(res));
+        ggml_gallocr_free(ga);
+        ggml_free(gctx);
+    };
 
     auto run_one = [&](bool fused, std::vector<float> & out) {
         ggml_context * gctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
@@ -281,8 +321,9 @@ static bool test_ple_conv(ggml_backend_t rocm, ggml_backend_t cpu, ggml_type wty
         ggml_free(gctx);
     };
 
-    std::vector<float> ref, fused;
+    std::vector<float> ref, ref_seq, fused;
     run_one(false, ref);
+    run_seq_f32_ref(ref_seq);
     run_one(true,  fused);
 
     ggml_backend_buffer_free(wbuf);
@@ -290,23 +331,24 @@ static bool test_ple_conv(ggml_backend_t rocm, ggml_backend_t cpu, ggml_type wty
 
     char tag[96];
     snprintf(tag, sizeof(tag), "ple_conv(%s,state=%d,T=%d,S=%d)", ggml_type_name(wtype), (int) has_state, n_tok, n_seq);
+    // 0-ULP bit-exact vs sequential F32 FMA reference for ALL T >= 1 (including T <= 8, no gap).
+    bool ok = bit_exact(tag, fused, ref_seq);
     if (n_tok > 8) {
-        // Against im2col + mul_mat(GGML_PREC_F32): sequential F32 FMA matches rocBLAS SGEMM bit-for-bit.
-        bool ok = bit_exact(tag, fused, ref);
-        if (ok) printf("PASS %s bit-exact vs F32-ref\n", tag);
-        return ok;
+        // Also bit-exact vs GPU im2col + mul_mat(GGML_PREC_F32) rocBLAS SGEMM at T > 8.
+        ok &= bit_exact(tag, fused, ref);
+    } else {
+        // At T <= 8 GPU stock mmvf accumulates pairwise float2 sums -> 1-2 F32 ULPs (~6e-8) vs sequential FMA.
+        float max_d = 0.0f;
+        for (size_t i = 0; i < fused.size(); ++i) {
+            max_d = fmaxf(max_d, fabsf(fused[i] - ref[i]));
+        }
+        if (max_d > 1e-6f) {
+            fprintf(stderr, "FAIL %s vs mmvf: max_diff=%.3e\n", tag, max_d);
+            return false;
+        }
     }
-    // At T <= 8 mmvf accumulates pairwise float2 sums -> 1-2 F32 ULPs (~6e-8) vs sequential FMA.
-    float max_d = 0.0f;
-    for (size_t i = 0; i < fused.size(); ++i) {
-        max_d = fmaxf(max_d, fabsf(fused[i] - ref[i]));
-    }
-    if (max_d > 1e-6f) {
-        fprintf(stderr, "FAIL %s: max_diff=%.3e\n", tag, max_d);
-        return false;
-    }
-    printf("PASS %s max_diff=%.3e vs F32-ref\n", tag, max_d);
-    return true;
+    if (ok) printf("PASS %s bit-exact vs seq-F32-ref\n", tag);
+    return ok;
 }
 
 static bool test_ple_conv_mode_ab_parity(ggml_backend_t rocm, ggml_backend_t cpu, ggml_type wtype, int n_tok) {

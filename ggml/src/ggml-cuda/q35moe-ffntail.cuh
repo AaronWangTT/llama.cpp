@@ -104,7 +104,9 @@ static bool q35moe_ffntail_match(const ggml_backend_cuda_context & ctx, const gg
     const ggml_tensor * sig  = cgraph->nodes[j];
     const ggml_tensor * mul  = cgraph->nodes[j + 1];
     ggml_tensor *       add1 = cgraph->nodes[j + 2];
-    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || !ggml_q35moe_fuse_marked(sig) || !q35moe_ffntail_f32_rows(sig, 1, n_tokens) ||
+    const bool want_no_res = ggml_q35moe_fuse_marked_no_res(sig);
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            (!want_no_res && !ggml_q35moe_fuse_marked(sig)) || !q35moe_ffntail_f32_rows(sig, 1, n_tokens) ||
             !q35moe_ffntail_f32_rows(sig->src[0], 1, n_tokens)) {
         return false;
     }
@@ -116,16 +118,18 @@ static bool q35moe_ffntail_match(const ggml_backend_cuda_context & ctx, const gg
         return false;
     }
 
-    // optional trailing residual add (qwen35moe has add2(add1, res); qwen4exp updates the residual in dsv4_hc_post).
-    // Restrict 3-node fusion to graphs with NO trailing residual ADD reading add1 so qwen35moe behavior is unchanged.
-    ggml_tensor *       dst         = nullptr;
-    const ggml_tensor * res         = nullptr;
-    int                 n           = 0;
-    const bool          has_res_add = j + 3 < cgraph->n_nodes &&
-        cgraph->nodes[j + 3]->op == GGML_OP_ADD && cgraph->nodes[j + 3]->src[0] == add1;
-    if (has_res_add) {
+    // Standard mark (qwen35moe) strictly requires the 4-node trailing residual ADD;
+    // explicit no-res mark (qwen4exp, residual updated later in dsv4_hc_post) takes only the 3-node path.
+    ggml_tensor *       dst = nullptr;
+    const ggml_tensor * res = nullptr;
+    int                 n   = 0;
+    if (!want_no_res) {
+        if (j + 3 >= cgraph->n_nodes) {
+            return false;
+        }
         ggml_tensor * add2 = cgraph->nodes[j + 3];
-        if (q35moe_ffntail_f32_rows(add2, n_embd, n_tokens) &&
+        if (add2->op == GGML_OP_ADD && add2->src[0] == add1 &&
+                q35moe_ffntail_f32_rows(add2, n_embd, n_tokens) &&
                 q35moe_ffntail_f32_rows(add2->src[1], n_embd, n_tokens)) {
             const int n4 = n_wr + 4;
             std::vector<ggml_op> ops4(n4);

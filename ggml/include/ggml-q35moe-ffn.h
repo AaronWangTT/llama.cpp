@@ -62,8 +62,9 @@ constexpr bool ggml_q35moe_ffn1_type(ggml_type type) {
 // Fused prompt kernels that do not write an intermediate F32 tensor (qwen35moe.gluq8: the SwiGLU output) take a node only if the graph
 // code marked it in this op_params word. src/models/qwen35moe.cpp marks it only where q35moe_rocm_dev() passes, i.e. never with an eval
 // callback, which may read any tensor of the node it asked for (llama-imatrix reads the input of every MUL_MAT_ID).
-constexpr int     ggml_q35moe_fuse_slot = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
-constexpr int32_t ggml_q35moe_fuse_tag  = 0x51384655;
+constexpr int     ggml_q35moe_fuse_slot       = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
+constexpr int32_t ggml_q35moe_fuse_tag        = 0x51384655;
+constexpr int32_t ggml_q35moe_fuse_tag_no_res = 0x51384656;
 
 static inline void ggml_q35moe_fuse_mark(ggml_tensor * node) {
     node->op_params[ggml_q35moe_fuse_slot] = ggml_q35moe_fuse_tag;
@@ -71,6 +72,17 @@ static inline void ggml_q35moe_fuse_mark(ggml_tensor * node) {
 
 static inline bool ggml_q35moe_fuse_marked(const ggml_tensor * node) {
     return node->op_params[ggml_q35moe_fuse_slot] == ggml_q35moe_fuse_tag;
+}
+
+// Explicit residual-less ffntail mark (qwen4exp updates the residual later in dsv4_hc_post):
+// keeps the 3-node (no trailing residual ADD) branch opt-in so standard ggml_q35moe_fuse_mark
+// graphs (qwen35moe) strictly require the 4-node residual-add pattern.
+static inline void ggml_q35moe_fuse_mark_no_res(ggml_tensor * node) {
+    node->op_params[ggml_q35moe_fuse_slot] = ggml_q35moe_fuse_tag_no_res;
+}
+
+static inline bool ggml_q35moe_fuse_marked_no_res(const ggml_tensor * node) {
+    return node->op_params[ggml_q35moe_fuse_slot] == ggml_q35moe_fuse_tag_no_res;
 }
 
 // A kernel that takes the nodes of more than one model reads the entry (ggml_kperf) of the model that marked the node from the word before.
