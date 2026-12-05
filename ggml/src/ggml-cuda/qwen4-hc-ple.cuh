@@ -304,6 +304,8 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
 
 //
 // 2. qwen4.hc_fuse: vectorized float4 DSV4_HC_PRE(gated) + pfq8/actq8/decq8 Q8_1 copies
+// Sync note: qwen4_hc_up_pre_q8() mirrors this exact fmaf + 1/(1+expf(-g)) + scale + pfq8/actq8
+// arithmetic for 0-ULP parity; keep both in sync and verify with hip-qwen4-hc-ple.
 //
 
 // Grid: (n_tokens, 1, 1), Block: 256 (each warp of 32 threads handles 128 consecutive floats = 1 block_q8_1_mmq).
@@ -437,7 +439,10 @@ static bool qwen4_hc_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
 // LDS: 27,648 bytes (27 KiB -> 4 blocks/WGP) when pin_y (n_lo == 256, both K stages pinned across all hc streams),
 //      23,040 bytes when !pin_y (general n_lo % 256 == 0).
 // Grid swizzle (G adjacent ie tiles x jt tiles per group) streams wider contiguous DDR5 bursts of x while keeping G*139 KB of w_up in L2.
-// Arithmetic order matches mmq_dense_pipe (K in blocks of 32, int32->float magic subtraction) and qwen4_hc_pre_q8 (fmaf over ih=0..hc-1, scale*sum).
+// Sync note: arithmetic order mirrors mmq_dense_pipe_compute() in mmq-dense-pipe.cuh (K in blocks of 32, int32->float magic subtraction)
+// and qwen4_hc_pre_q8() above (fmaf over ih=0..hc-1, scale*sum, pfq8/actq8). Keep all three in sync and verify with hip-qwen4-hc-ple.
+// Note: in a 40-layer Qwen4 prefill ubatch, 79 of 80 marked HC blocks hit this kernel; the 80th (blk.39 FFN) runs on n_outputs (1 < 64)
+// tokens after final-layer output slicing and falls through to qwen4_hc_pre_q8.
 //
 
 template <bool pin_y, bool pfq8, bool actq8>
@@ -757,12 +762,22 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     }
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
-    if (n_embd <= 0 || n_embd % 128 != 0 || (n_embd / 64) > 65535 || hc < 1 || x->ne[2] != nt || x->ne[3] != 1 ||
+    if (n_embd <= 0 || n_embd % 128 != 0 || hc < 1 || x->ne[2] != nt || x->ne[3] != 1 ||
             w_up->ne[1] != hc * n_embd || !ggml_are_same_shape(x, gate_3d) ||
             dst->ne[0] != n_embd || dst->ne[1] != nt || dst->ne[2] != 1 || dst->ne[3] != 1 ||
             !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) ||
             !q35moe_pfq8_aligned(x->data) || !q35moe_pfq8_aligned(dst->data) ||
             !q35moe_disjoint(dst, x, false)) {
+        return 0;
+    }
+
+    const int64_t n_ie      = n_embd / 128;
+    const int64_t n_jt      = (nt + 31) / 32;
+    // Keep G adjacent ie tiles of w_up within ~600 KiB (< 1/3 of 2 MiB L2) while widening contiguous DDR5 bursts of x.
+    const size_t ie_w_bytes = (size_t) hc * 128 * (size_t) (n_lo / QK8_0) * sizeof(block_q8_0);
+    const int64_t G         = std::max<int64_t>(1, std::min<int64_t>(n_ie, (int64_t) ((600 * 1024) / std::max<size_t>(1, ie_w_bytes))));
+    const int64_t n_ig      = (n_ie + G - 1) / G;
+    if (n_jt > 65535 || n_ig > 65535) {
         return 0;
     }
 
@@ -794,12 +809,7 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
 
     const int ns           = (int) (n_lo / 128);
     const int stride_row_x = (int) (w_up->nb[1] / ggml_type_size(w_up->type));
-    const int n_ie         = (int) (n_embd / 128);
-    const int n_jt         = (int) ((nt + 31) / 32);
-    // Keep G adjacent ie tiles of w_up within ~600 KiB (< 1/3 of 2 MiB L2) while widening contiguous DDR5 bursts of x.
-    const size_t ie_w_bytes = (size_t) hc * 128 * (size_t) (n_lo / QK8_0) * sizeof(block_q8_0);
-    const int G             = std::max(1, std::min(n_ie, (int) ((600 * 1024) / std::max<size_t>(1, ie_w_bytes))));
-    const dim3 grid((unsigned) G, (unsigned) n_jt, (unsigned) ((n_ie + G - 1) / G));
+    const dim3 grid((unsigned) G, (unsigned) n_jt, (unsigned) n_ig);
     const dim3 block(32, 8, 1);
     const bool pin_y = (ns == 2);
     const size_t smem = (size_t) ((pin_y ? 2 : 1) * 32 * MMQ_TILE_Y_K + 128 * 36) * sizeof(int);

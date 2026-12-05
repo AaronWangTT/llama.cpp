@@ -139,6 +139,8 @@ static __device__ __forceinline__ void mmq_dense_pipe_store(const mmq_dense_pipe
 }
 
 // The products of one stage (4 blocks of 32 in K order) for the 16 rows x 128/nwc columns of a warp.
+// Sync note: qwen4_hc_up_pre_q8() in qwen4-hc-ple.cuh mirrors this exact K-order + magic-subtraction arithmetic
+// for 0-ULP parity; keep both in sync and verify with hip-qwen4-hc-ple.
 template <int nwr, int nwc, bool check_rows>
 static __device__ __forceinline__ void mmq_dense_pipe_compute(const int * __restrict__ xs, const int * __restrict__ ys,
         float * __restrict__ sum, const int row0, const int nrows) {
