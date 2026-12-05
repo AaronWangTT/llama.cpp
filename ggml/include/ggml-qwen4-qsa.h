@@ -12,7 +12,7 @@
 //   src[3] pool_idxs : I32  [kpool, n_pool]
 //   src[4] tail_idxs : I32  [n_tail, n_tokens]   (n_tokens == n_seq_tokens * n_stream)
 //   src[5] top_k     : I32  [n_top_pool, n_tokens]
-//   src[6] score     : F32  [n_pool, n_tokens]   (optional; omit when nullptr -> 6 sources)
+//   src[6] score     : F32  [n_pool, n_tokens]   (required; filters invisible -inf pools)
 // Output:
 //   dst              : F32  [DV, n_head, n_seq_tokens, n_stream] (same layout as ggml_flash_attn_ext)
 extern "C" {

@@ -775,7 +775,7 @@ static q35moe_fagqa4_kernel_t q35moe_fagqa4_kernel(const bool q8, const bool bur
 // The plan of launch_fattn and the launches for flash_attn_ext_f16<256, 256, ncols1, ncols2, false, false, false>, with q35moe_fagqa4_wmma in its place.
 // name: the kperf entry, for the log. Q8_0 K/V only with ncols2 8. valu: the caller's entry of the pfvalu parts (qwen35moe.fa4valu) is on.
 template<int ncols1, int ncols2>
-static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool q8, const char * name, const bool valu_on) {
+static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool q8, const char * name, const bool valu_on, bool * logged_use_flag = nullptr) {
     constexpr int DKQ    = 256;
     constexpr int DV     = 256;
     constexpr int ncols  = ncols1*ncols2;
@@ -860,9 +860,14 @@ static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_cont
     const size_t nbytes_shared_total   = std::max(nbytes_shared_combine, std::max(nbytes_shared_Q, nbytes_shared_KV + nbytes_shared_mask));
 
     const fattn_kernel_t ref = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, false, false, GGML_TYPE_F16, GGML_TYPE_F16>;
-    int max_blocks_per_sm = 1;
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, ref, nthreads, nbytes_shared_total));
-    GGML_ASSERT(max_blocks_per_sm > 0);
+    static std::atomic<int> cached_occ[GGML_CUDA_MAX_DEVICES];
+    int max_blocks_per_sm = cached_occ[id].load(std::memory_order_relaxed);
+    if (max_blocks_per_sm <= 0) {
+        max_blocks_per_sm = 1;
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, ref, nthreads, nbytes_shared_total));
+        GGML_ASSERT(max_blocks_per_sm > 0);
+        cached_occ[id].store(max_blocks_per_sm, std::memory_order_relaxed);
+    }
 
     // Stream-K as in launch_fattn.
     const int max_blocks               = max_blocks_per_sm*nsm;
@@ -878,7 +883,8 @@ static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_cont
     const bool fixup_uniform = nblocks % ntiles_dst == 0 && nblocks > ntiles_dst; // Each block is in one KV head.
     const bool fixup_general = !fixup_uniform && ntiles_dst % nblocks != 0;
 
-    static bool logged_use = false;
+    static bool default_logged_use = false;
+    bool & logged_use = logged_use_flag ? *logged_use_flag : default_logged_use;
     if (!logged_use) {
         logged_use = true;
         GGML_LOG_INFO("%s: %s is used, K and V %s, kv = %lld, tokens = %lld, sequences = %lld, blocks = %d\n",
@@ -943,12 +949,28 @@ static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_cont
     CUDA_CHECK(cudaGetLastError());
 }
 
-// Core dispatcher shared by qwen35moe.fagqa4 (explicit row list) and hip.fasparse_dec (compacted sparse mask).
-static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16, const char * entry_name, const bool valu_on, const bool log_refusal) {
+struct q35moe_fagqa4_plan {
+    bool ok      = false;
+    bool q8      = false;
+    int  ncols1  = 0;
+    int  refusal = -1;
+    const char * why = nullptr;
+};
+
+// Single shared eligibility planner used by BOTH qwen35moe.fagqa4 and hip.fasparse_dec (get_alloc_size + runtime).
+static q35moe_fagqa4_plan q35moe_fagqa4_plan_rows(
+        const int id, const ggml_tensor * dst, const bool mma_f16, const int64_t n_kv_rows,
+        const bool require_rows_tensor, const bool check_ptrs) {
     constexpr int DKQ    = 256;
     constexpr int DV     = 256;
     constexpr int ncols2 = 8;
+
+    q35moe_fagqa4_plan p;
+    const auto fail = [&](const int reason, const char * why) {
+        p.refusal = reason;
+        p.why     = why;
+        return p;
+    };
 
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -956,55 +978,39 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * rows = dst->src[5];
 
-    // An op of this shape is the attention of the model for 2 to 4 tokens: each reason that sends it to the stock kernel goes to the log once.
-    // Ops of other shapes (other models, one token, prompt batches) come here too, they say nothing.
-    const bool   candidate = log_refusal && Q->ne[0] == DKQ && Q->ne[1] >= 2 && Q->ne[1] <= 4 && Q->ne[2] == ncols2*K->ne[2] && !dst->src[4];
-    const char * func      = __func__;
-    static bool  logged[10] = {false};
-    const auto stock = [&](const int reason, const char * why) {
-        if (candidate && !logged[reason]) {
-            logged[reason] = true;
-            GGML_LOG_WARN("%s: %s is not used: %s (tokens = %lld, sequences = %lld, K %s, V %s)\n",
-                func, entry_name, why, (long long) Q->ne[1], (long long) Q->ne[3], ggml_type_name(K->type), ggml_type_name(V->type));
-        }
-        return false;
-    };
-
-    // The op must be one that goes to flash_attn_ext_f16<256, 256, ncols1, 8, false, false, false> with its GQA path.
-    const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
     if (cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
-        return stock(0, "the device is not gfx1103");
+        return fail(0, "the device is not gfx1103");
     }
-    if (!mask || !rows) {
-        return stock(1, "no list of K/V rows (it needs --kv-unified, and LLAMA_KV_ROWS_DISABLE not set)");
+    if (!mask || (require_rows_tensor && !rows)) {
+        return fail(1, "no list of K/V rows (it needs --kv-unified, and LLAMA_KV_ROWS_DISABLE not set)");
     }
     if (!mma_f16 || dst->src[4]) {
-        return stock(2, "the op does not go to the WMMA kernel");
+        return fail(2, "the op does not go to the WMMA kernel");
     }
     const bool q8 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
     if (Q->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 || !(q8 || (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16))) {
-        return stock(3, "K and V must both be F16 or both be Q8_0");
+        return fail(3, "K and V must both be F16 or both be Q8_0");
     }
     if (Q->ne[0] != DKQ || K->ne[0] != DKQ || V->ne[0] != DV || Q->ne[1] < 2 || Q->ne[1] > 4 || Q->ne[2] != ncols2*K->ne[2] || V->ne[2] != K->ne[2]) {
-        return stock(4, "the shape of K or V");
+        return fail(4, "the shape of K or V");
     }
-    if (rows->ne[0] <= 0 || rows->ne[0] % FATTN_KQ_STRIDE != 0 || rows->ne[1] != Q->ne[3] || mask->ne[0] != rows->ne[0] || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1) {
-        return stock(5, "the shape of the row list or of the mask");
+    if (n_kv_rows <= 0 || n_kv_rows % FATTN_KQ_STRIDE != 0 || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 ||
+            (require_rows_tensor && (rows->ne[0] != n_kv_rows || rows->ne[1] != Q->ne[3] || mask->ne[0] != n_kv_rows))) {
+        return fail(5, "the shape of the row list or of the mask");
     }
     if (ggml_get_op_params_f32(dst, 1) != 0.0f || ggml_get_op_params_f32(dst, 2) != 0.0f) {
-        return stock(6, "max_bias or logit_softcap is set");
+        return fail(6, "max_bias or logit_softcap is set");
     }
-    // The kernel loads 16 bytes at a time. A Q8_0 row must be whole blocks, one after the other.
-    if (!ggml_cuda_is_aligned(Q, 16) || !ggml_cuda_is_aligned(K, 16) || !ggml_cuda_is_aligned(V, 16) || !ggml_cuda_is_aligned(mask, 16) ||
-            !ggml_cuda_is_aligned(rows, 16)) {
-        return stock(7, "a tensor is not aligned to 16 bytes");
+    if (!q35moe_fagqa_tensor_aligned_16(Q, check_ptrs) || !q35moe_fagqa_tensor_aligned_16(K, check_ptrs) ||
+            !q35moe_fagqa_tensor_aligned_16(V, check_ptrs) ||
+            (require_rows_tensor && (!q35moe_fagqa_tensor_aligned_16(mask, check_ptrs) || !q35moe_fagqa_tensor_aligned_16(rows, check_ptrs)))) {
+        return fail(7, "a tensor is not aligned to 16 bytes");
     }
     if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
-        return stock(8, "the strides of K or V");
+        return fail(8, "the strides of K or V");
     }
 
-    // The config of that kernel that q35moe_fagqa4_wmma_tile is made for.
     const int ncols1    = Q->ne[1] <= 2 ? 2 : 4;
     const int ncols     = ncols1*ncols2;
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
@@ -1012,13 +1018,45 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
     if (warp_size != WARP_SIZE || nwarps != (ncols1 == 2 ? 2 : 8) || ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols, cc) != 2*ncols ||
             !ggml_cuda_fattn_mma_get_Q_in_reg(DKQ, DV, ncols, cc) || ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, cc) > 1 ||
             ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols, cc)) {
-        return stock(9, "the configuration of the WMMA kernel");
+        return fail(9, "the configuration of the WMMA kernel");
     }
 
-    if (ncols1 == 2) {
-        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<2, ncols2>(ctx, dst, q8, entry_name, valu_on);
+    p.ok     = true;
+    p.q8     = q8;
+    p.ncols1 = ncols1;
+    return p;
+}
+
+// Core dispatcher shared by qwen35moe.fagqa4 (explicit row list) and hip.fasparse_dec (compacted sparse mask).
+static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16, const char * entry_name,
+        const bool valu_on, const bool log_refusal, bool * logged_use_flag = nullptr) {
+    constexpr int DKQ    = 256;
+    constexpr int ncols2 = 8;
+
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * rows = dst->src[5];
+
+    const int id = ggml_cuda_get_device();
+    const int64_t n_kv = rows ? rows->ne[0] : 0;
+    const q35moe_fagqa4_plan plan = q35moe_fagqa4_plan_rows(id, dst, mma_f16, n_kv, /*require_rows_tensor=*/ true, /*check_ptrs=*/ true);
+    if (!plan.ok) {
+        const bool candidate = log_refusal && Q->ne[0] == DKQ && Q->ne[1] >= 2 && Q->ne[1] <= 4 && Q->ne[2] == ncols2*K->ne[2] && !dst->src[4];
+        static bool logged[10] = {false};
+        if (candidate && plan.refusal >= 0 && plan.refusal < 10 && !logged[plan.refusal]) {
+            logged[plan.refusal] = true;
+            GGML_LOG_WARN("%s: %s is not used: %s (tokens = %lld, sequences = %lld, K %s, V %s)\n",
+                __func__, entry_name, plan.why, (long long) Q->ne[1], (long long) Q->ne[3], ggml_type_name(K->type), ggml_type_name(V->type));
+        }
+        return false;
+    }
+
+    if (plan.ncols1 == 2) {
+        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<2, ncols2>(ctx, dst, plan.q8, entry_name, valu_on, logged_use_flag);
     } else {
-        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<4, ncols2>(ctx, dst, q8, entry_name, valu_on);
+        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<4, ncols2>(ctx, dst, plan.q8, entry_name, valu_on, logged_use_flag);
     }
 
     return true;

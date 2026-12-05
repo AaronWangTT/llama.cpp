@@ -359,27 +359,9 @@ static void q35moe_fasparse_pack_launch(
     CUDA_CHECK(cudaGetLastError());
 }
 
-static bool q35moe_fasparse_tensor_aligned_16(const ggml_tensor * t, const bool check_ptrs) {
-    if (t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || t->nb[3] % 16 != 0) {
-        return false;
-    }
-    if (check_ptrs) {
-        return (reinterpret_cast<uintptr_t>(t->data) % 16) == 0;
-    }
-    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
-        if (cur->view_offs % 16 != 0) {
-            return false;
-        }
-        if (cur->data != nullptr && (reinterpret_cast<uintptr_t>(cur->data) % 16) != 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// Check static and runtime eligibility for hip.fasparse_dec.
-// When check_ptrs == false (called from ggml_cuda_flash_attn_ext_get_alloc_size before graph tensors are allocated),
-// validates view offsets and any already-allocated base pointers so that returning true guarantees execution at runtime.
+// Single shared eligibility & compaction planner for hip.fasparse_dec (called by both get_alloc_size with
+// check_ptrs=false and runtime dispatch with check_ptrs=true, delegating directly to q35moe_fagqa_plan_rows /
+// q35moe_fagqa4_plan_rows so eligibility and dispatch cannot drift).
 static bool ggml_cuda_flash_attn_ext_hip_fasparse_dec_eligible(
         const int id,
         const ggml_tensor * dst,
@@ -388,10 +370,6 @@ static bool ggml_cuda_flash_attn_ext_hip_fasparse_dec_eligible(
     if (!ggml_kperf_on(GGML_KPERF_HIP_FASPARSE_DEC)) {
         return false;
     }
-
-    constexpr int DKQ    = 256;
-    constexpr int DV     = 256;
-    constexpr int ncols2 = 8;
 
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -407,22 +385,8 @@ static bool ggml_cuda_flash_attn_ext_hip_fasparse_dec_eligible(
         return false;
     }
 
-    const int cc = ggml_cuda_info().devices[id].cc;
-    if (cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
-        return false;
-    }
-
     const int64_t T = Q->ne[1];
     if (T < 1 || T > 4) {
-        return false;
-    }
-
-    const bool q8 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
-    if (Q->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 || !(q8 || (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16))) {
-        return false;
-    }
-
-    if (Q->ne[0] != DKQ || K->ne[0] != DKQ || V->ne[0] != DV || Q->ne[2] != ncols2*K->ne[2] || V->ne[2] != K->ne[2]) {
         return false;
     }
 
@@ -432,81 +396,29 @@ static bool ggml_cuda_flash_attn_ext_hip_fasparse_dec_eligible(
     }
 
     const int64_t n_kv_full = mask->ne[0];
-    if (n_kv_full <= 0 || n_kv_full > INT32_MAX || K->ne[1] != n_kv_full || V->ne[1] != n_kv_full ||
+    // Share the shallow-depth threshold with hip.sparse_wmma (fattn.cu:166): below max(4096, 2*n_kv_max),
+    // the sparse reference itself is dense, so stay on the dense stock path.
+    if (n_kv_full < std::max<int64_t>(4096, 2LL * int64_t(n_kv_max)) || n_kv_full > INT32_MAX ||
+            K->ne[1] != n_kv_full || V->ne[1] != n_kv_full ||
             mask->ne[1] < T || mask->ne[2] != 1 || (mask->ne[3] != 1 && mask->ne[3] != Q->ne[3])) {
-        return false;
-    }
-
-    if (ggml_get_op_params_f32(dst, 1) != 0.0f || ggml_get_op_params_f32(dst, 2) != 0.0f) {
-        return false;
-    }
-
-    if (!q35moe_fasparse_tensor_aligned_16(Q, check_ptrs) ||
-            !q35moe_fasparse_tensor_aligned_16(K, check_ptrs) ||
-            !q35moe_fasparse_tensor_aligned_16(V, check_ptrs)) {
-        return false;
-    }
-    if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
         return false;
     }
     if (mask->nb[0] != sizeof(half) || mask->nb[1] % sizeof(half) != 0 || mask->nb[3] % sizeof(half) != 0) {
         return false;
     }
 
-    const int64_t n_union = std::min<int64_t>(n_kv_full, T*int64_t(n_kv_max));
+    const int64_t n_union = std::min<int64_t>(n_kv_full, T * int64_t(n_kv_max));
     const int64_t n_pack  = GGML_PAD(n_union, FATTN_KQ_STRIDE);
     if (n_pack <= 0 || n_pack > INT32_MAX) {
         return false;
     }
 
-    // Pre-check fagqa T == 1 Stream-K eligibility before launching compaction so we never pack and discard.
     if (T == 1) {
-        constexpr int ncols1 = 2;
-        constexpr int ncols  = ncols1*ncols2;
-        const int nsm        = ggml_cuda_info().devices[id].nsm;
-        const int warp_size  = ggml_cuda_info().devices[id].warp_size;
-        const int nthreads   = ggml_cuda_fattn_mma_get_nthreads (DKQ, DV, ncols, cc);
-        const int nbatch_fa  = ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols, cc);
-        const int nwarps     = nthreads / warp_size;
-        if (warp_size != WARP_SIZE || nwarps != 2 || nbatch_fa != 32 || !ggml_cuda_fattn_mma_get_Q_in_reg(DKQ, DV, ncols, cc) ||
-                ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, cc) > 1 || ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols, cc)) {
-            return false;
-        }
-        const int    nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
-        const int    nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
-        const int    nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
-        const size_t nbytes_shared_KV      = nbatch_fa                                     * std::max(nbatch_K2 + 4, nbatch_V2 + 4) * sizeof(half2);
-        const size_t nbytes_shared_Q       = ncols                                         * (DKQ/2 + 4)                            * sizeof(half2);
-        const size_t nbytes_shared_mask    = ncols1                                        * (nbatch_fa/2 + 4)                      * sizeof(half2);
-        const size_t nbytes_shared_combine = nwarps*std::min(ncols, get_cols_per_warp(cc)) * (nbatch_combine + 4)                   * sizeof(half2);
-        const size_t nbytes_shared_total   = std::max(nbytes_shared_combine, std::max(nbytes_shared_Q, nbytes_shared_KV + nbytes_shared_mask));
-
-        const fattn_kernel_t ref = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, false, false, GGML_TYPE_F16, GGML_TYPE_F16>;
-        int max_blocks_per_sm = 1;
-        ggml_cuda_set_device(id);
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, ref, nthreads, nbytes_shared_total));
-        const int ntiles_dst               = int(K->ne[2]*Q->ne[3]);
-        const int ntiles_KV                = int(n_pack / nbatch_fa);
-        const int max_blocks               = max_blocks_per_sm*nsm;
-        const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
-        const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
-        if (tiles_efficiency_percent >= 75) {
-            return false;
-        }
-        const int nblocks_raw     = std::min(max_blocks, ntiles_KV*ntiles_dst);
-        const int nblocks_rounded = (nblocks_raw / ntiles_dst) * ntiles_dst;
-        const int nblocks         = nblocks_rounded > 0 && 100 * (nblocks_raw - nblocks_rounded) / nblocks_raw <= 5 ? nblocks_rounded : nblocks_raw;
-        if (nblocks < 2*ntiles_dst) {
+        if (!q35moe_fagqa_plan_rows(id, dst, /*mma_f16=*/ true, n_pack, /*require_rows_tensor=*/ false, check_ptrs).ok) {
             return false;
         }
     } else {
-        const int ncols1    = T <= 2 ? 2 : 4;
-        const int ncols     = ncols1*ncols2;
-        const int warp_size = ggml_cuda_info().devices[id].warp_size;
-        const int nwarps    = ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols, cc) / warp_size;
-        if (warp_size != WARP_SIZE || nwarps != (ncols1 == 2 ? 2 : 8) || ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols, cc) != 2*ncols ||
-                !ggml_cuda_fattn_mma_get_Q_in_reg(DKQ, DV, ncols, cc) || ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, cc) > 1 ||
-                ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols, cc)) {
+        if (!q35moe_fagqa4_plan_rows(id, dst, /*mma_f16=*/ true, n_pack, /*require_rows_tensor=*/ false, check_ptrs).ok) {
             return false;
         }
     }
@@ -541,7 +453,7 @@ static bool ggml_cuda_flash_attn_ext_hip_fasparse_dec(ggml_backend_cuda_context 
         case 2: q35moe_fasparse_pack_launch<2>(ctx, mask, rows_buf.ptr, mask_buf.ptr, int(n_kv_full), int(n_pack), n_seq); break;
         case 3: q35moe_fasparse_pack_launch<3>(ctx, mask, rows_buf.ptr, mask_buf.ptr, int(n_kv_full), int(n_pack), n_seq); break;
         case 4: q35moe_fasparse_pack_launch<4>(ctx, mask, rows_buf.ptr, mask_buf.ptr, int(n_kv_full), int(n_pack), n_seq); break;
-        default: return false;
+        default: GGML_ABORT("hip.fasparse_dec: unexpected token count %lld", (long long) T);
     }
 
     ggml_tensor rows_tmp = {};
@@ -577,11 +489,19 @@ static bool ggml_cuda_flash_attn_ext_hip_fasparse_dec(ggml_backend_cuda_context 
             (long long) n_kv_full, (long long) n_pack, (long long) T, n_seq, ggml_type_name(K->type));
     }
 
-    if (T == 1) {
-        return ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(ctx, &dst_tmp, true, "hip.fasparse_dec", false);
+    static bool logged_use_t1 = false;
+    static bool logged_use_t4 = false;
+    const bool dispatched = (T == 1)
+        ? ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(ctx, &dst_tmp, true, "hip.fasparse_dec", false, &logged_use_t1)
+        : ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
+              ctx, &dst_tmp, true, "hip.fasparse_dec", ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4VALU), false, &logged_use_t4);
+    if (!dispatched) {
+        // get_alloc_size() skipped F16 K/V buffer allocation when _eligible() returned true;
+        // falling back to stock here would overwrite adjacent compute buffers.
+        GGML_ABORT("hip.fasparse_dec: eligible op refused at dispatch (T=%lld kv=%lld pack=%lld seq=%d)",
+            (long long) T, (long long) n_kv_full, (long long) n_pack, n_seq);
     }
-    return ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
-        ctx, &dst_tmp, true, "hip.fasparse_dec", ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4VALU), false);
+    return true;
 }
 
 #endif // defined(GGML_USE_HIP)

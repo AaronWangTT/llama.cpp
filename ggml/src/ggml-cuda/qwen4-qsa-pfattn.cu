@@ -19,10 +19,10 @@ namespace {
 //   Stage 1: hash_key[8192] (32 KB) + hash_qmask[2048] (8 KB) + u_pool[4096] (16 KB) + u_qmask[4096] (4 KB) = 60 KB.
 //   Stage 2 (LDS fast path, U_upper <= 7168): buf0[7168] (28 KB, disjoint from u_pool at [40 KB .. 60 KB]!) + buf1[7168] (28 KB) + warp_hist[8][16] (512 B) = 56.5 KB.
 //   Stage 3 (overflow path): qmask_u32[15360] (60 KB) when sorted keys reside in global sort_tmp0.
-constexpr int QSA_HASH_CAP  = 8192;
-constexpr int QSA_UPOOL_CAP = 4096;
-constexpr int QSA_LDS_CAP   = 7168;
-constexpr int QSA_QMASK_LDS = 61440; // bytes
+constexpr int QSA_HASH_CAP       = 8192;
+constexpr int QSA_UPOOL_CAP      = 4096;
+constexpr int QSA_LDS_CAP        = 7168;
+constexpr int QSA_QMASK_MAX_ROWS = 61440; // 1 byte per unique row -> 61440 bytes in LDS
 
 union qsa_build_lds_t {
     struct {
@@ -32,12 +32,12 @@ union qsa_build_lds_t {
         uint8_t  u_qmask[QSA_UPOOL_CAP];        // [57344 .. 61440)
     } s1;
     struct {
-        uint32_t buf0[QSA_LDS_CAP];             // [0     .. 28672) — strictly before s1.u_pool (40960)
+        uint32_t buf0[QSA_LDS_CAP];             // [0     .. 28672) -- strictly before s1.u_pool (40960)
         uint32_t buf1[QSA_LDS_CAP];             // [28672 .. 57344)
         int32_t  warp_hist[8][16];              // [57344 .. 57856)
     } s2;
     struct {
-        uint32_t qmask_u32[QSA_QMASK_LDS / 4];  // [0     .. 61440)
+        uint32_t qmask_u32[QSA_QMASK_MAX_ROWS / 4];  // [0     .. 61440)
     } s3_ovf;
 };
 
@@ -68,6 +68,8 @@ static __device__ __forceinline__ void qsa_radix_sort_4bit(
         if (lane < 16) {
             warp_hist[warp][lane] = 0;
         }
+        // RDNA wave32 executes LDS instructions in program order within a single wave;
+        // compiler barrier prevents hoisting reads of warp_hist[warp] above the zero-init.
         asm volatile("" ::: "memory");
 
         // Step 1: 4-ballot per-warp histogram (0 atomics).
@@ -198,7 +200,7 @@ static __global__ void qwen4_qsa_build_tile_sparse(
             if (p < 0 || p >= n_pool) {
                 continue;
             }
-            if (score != nullptr && !(score[int64_t(t_glob) * n_pool + p] > -INFINITY)) {
+            if (!(score[int64_t(t_glob) * n_pool + p] > -INFINITY)) {
                 continue;
             }
             uint32_t slot = (uint32_t(p) * 2654435761u) & (QSA_HASH_CAP - 1u);
@@ -304,7 +306,7 @@ static __global__ void qwen4_qsa_build_tile_sparse(
             if (p < 0 || p >= n_pool) {
                 continue;
             }
-            if (score != nullptr && !(score[int64_t(t_glob) * n_pool + p] > -INFINITY)) {
+            if (!(score[int64_t(t_glob) * n_pool + p] > -INFINITY)) {
                 continue;
             }
             const int32_t c = pool_idxs[int64_t(p) * kpool + m];
@@ -490,6 +492,8 @@ static __device__ __forceinline__ void qwen4_pf_sync_lds() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
+// Matches OCML expf on non-positive inputs bit-for-bit on ROCm 10.1 / gfx1103 (same polynomial as qwen35-pfattn.cuh).
+// Re-verify tests/hip-qsa-pfattn on any ROCm upgrade to confirm OCML expf parity.
 static __device__ __forceinline__ float qwen4_pf_expf_nonpos(const float x) {
 #pragma clang fp contract(off)
     const float ph = x * 0x1.715476p+0f;
@@ -1076,7 +1080,7 @@ __global__ void qwen4_qsa_pfattn_f16(
 }
 
 bool qwen4_qsa_pfattn_supported(const int device, const ggml_tensor * dst) {
-    if (!ggml_qwen4_is_qsa_pfattn(dst) || !ggml_qwen4_qsa_pfattn_enabled()) {
+    if (!ggml_qwen4_is_qsa_pfattn(dst) || !ggml_qwen4_qsa_pfattn_enabled() || !ggml_kperf_on(GGML_KPERF_HIP_SPARSE_WMMA)) {
         return false;
     }
     if (ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 ||
@@ -1090,7 +1094,7 @@ bool qwen4_qsa_pfattn_supported(const int device, const ggml_tensor * dst) {
     const ggml_tensor * tail_idxs = dst->src[4];
     const ggml_tensor * top_k     = dst->src[5];
     const ggml_tensor * score     = dst->src[6];
-    if (!q || !k || !v || !pool_idxs || !tail_idxs || !top_k) {
+    if (!q || !k || !v || !pool_idxs || !tail_idxs || !top_k || !score) {
         return false;
     }
     if (q->type != GGML_TYPE_F32 || k->type != v->type || (k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_F16)) {
@@ -1113,13 +1117,25 @@ bool qwen4_qsa_pfattn_supported(const int device, const ggml_tensor * dst) {
             v->nb[1] % kv_align != 0 || v->nb[2] % kv_align != 0 || v->nb[3] % kv_align != 0) {
         return false;
     }
-    if (score && (score->type != GGML_TYPE_F32 || !ggml_is_contiguous(score))) {
+    if (score->type != GGML_TYPE_F32 || !ggml_is_contiguous(score)) {
         return false;
     }
-    const int64_t n_sel        = ggml_get_op_params_i32(dst, ggml_qwen4_qsa_pfattn_slot_n_sel);
+    const int64_t n_sel = ggml_get_op_params_i32(dst, ggml_qwen4_qsa_pfattn_slot_n_sel);
+    // Match Layer 1 (hip.sparse_wmma) shallow-depth threshold: below max(4096, 2*n_sel), Layer 1 is dense.
+    if (k->ne[1] < std::max<int64_t>(4096, 2LL * n_sel)) {
+        return false;
+    }
+    // Match Layer 1 non-Stream-K schedule so Layer 2 is 0-ULP bit-exact vs Layer 1 on every dispatched shape.
+    const int max_blocks               = ggml_cuda_fattn_mma_sparse_256_8x8_max_blocks(device);
+    const int ntiles_dst               = int(((q->ne[1] + 7) / 8) * k->ne[2] * q->ne[3]);
+    const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
+    const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks * tiles_nwaves);
+    if (tiles_efficiency_percent < 75) {
+        return false;
+    }
     const int64_t max_raw_cand = 8 * n_sel;
     const int64_t stride_rows  = GGML_PAD(std::min<int64_t>(k->ne[1], max_raw_cand), 64);
-    if (stride_rows <= 0 || stride_rows > QSA_QMASK_LDS) {
+    if (stride_rows <= 0 || stride_rows > QSA_QMASK_MAX_ROWS) {
         return false;
     }
     return true;
@@ -1189,7 +1205,7 @@ void qwen4_qsa_pfattn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             (const int32_t *) pool_idxs->data,
             (const int32_t *) tail_idxs->data,
             (const int32_t *) top_k->data,
-            score ? (const float *) score->data : nullptr,
+            (const float *) score->data,
             tile_rows, tile_mask_eo, tile_counts, sort_tmp,
             n_seq_tokens, n_kv, kpool, n_pool, n_tail, n_top_pool,
             stride_rows, stride_k_tiles, sort_stride);

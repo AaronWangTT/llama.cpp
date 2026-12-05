@@ -691,9 +691,160 @@ static __global__ void q35moe_fagqa_wmma(
 #endif // defined(FLASH_ATTN_AVAILABLE) && defined(AMD_WMMA_256B_AVAILABLE)
 }
 
+struct q35moe_fagqa_plan {
+    bool    ok        = false;
+    bool    q8        = false;
+    int     nblocks   = 0;
+    int     ntiles_dst = 0;
+    int     ntiles_KV = 0;
+    int     nwarps    = 0;
+    int     warp_size = 0;
+    bool    uniform   = false;
+    int     refusal   = -1;
+    const char * why  = nullptr;
+};
+
+static int q35moe_fagqa_cached_max_blocks_per_sm(const int id, const int nthreads, const size_t nbytes_shared_total) {
+    static std::atomic<int> cached[GGML_CUDA_MAX_DEVICES];
+    int val = cached[id].load(std::memory_order_relaxed);
+    if (val > 0) {
+        return val;
+    }
+    const fattn_kernel_t ref = flash_attn_ext_f16<256, 256, 2, 8, false, false, false, GGML_TYPE_F16, GGML_TYPE_F16>;
+    int max_blocks_per_sm = 1;
+    ggml_cuda_set_device(id);
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, ref, nthreads, nbytes_shared_total));
+    GGML_ASSERT(max_blocks_per_sm > 0);
+    cached[id].store(max_blocks_per_sm, std::memory_order_relaxed);
+    return max_blocks_per_sm;
+}
+
+static bool q35moe_fagqa_tensor_aligned_16(const ggml_tensor * t, const bool check_ptrs) {
+    if (check_ptrs) {
+        return ggml_cuda_is_aligned(t, 16);
+    }
+    if (t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || t->nb[3] % 16 != 0) {
+        return false;
+    }
+    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+        if (cur->view_offs % 16 != 0) {
+            return false;
+        }
+        if (cur->data != nullptr && (reinterpret_cast<uintptr_t>(cur->data) % 16) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Single shared eligibility & Stream-K planner used by BOTH qwen35moe.fagqa (explicit row list)
+// and hip.fasparse_dec (get_alloc_size with check_ptrs=false and runtime dispatch with check_ptrs=true).
+static q35moe_fagqa_plan q35moe_fagqa_plan_rows(
+        const int id, const ggml_tensor * dst, const bool mma_f16, const int64_t n_kv_rows,
+        const bool require_rows_tensor, const bool check_ptrs) {
+    constexpr int DKQ    = 256;
+    constexpr int DV     = 256;
+    constexpr int ncols1 = 2;
+    constexpr int ncols2 = 8;
+    constexpr int ncols  = ncols1*ncols2;
+
+    q35moe_fagqa_plan p;
+    const auto fail = [&](const int reason, const char * why) {
+        p.refusal = reason;
+        p.why     = why;
+        return p;
+    };
+
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * rows = dst->src[5];
+
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if (cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
+        return fail(0, "the device is not gfx1103");
+    }
+    if (!mask || (require_rows_tensor && !rows)) {
+        return fail(1, "no list of K/V rows (it needs --kv-unified, and LLAMA_KV_ROWS_DISABLE not set)");
+    }
+    if (!mma_f16 || dst->src[4]) {
+        return fail(2, "the op does not go to the WMMA kernel");
+    }
+    const bool q8 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
+    if (Q->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 || !(q8 || (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16))) {
+        return fail(3, "K and V must both be F16 or both be Q8_0");
+    }
+    if (Q->ne[0] != DKQ || K->ne[0] != DKQ || V->ne[0] != DV || Q->ne[1] != 1 || Q->ne[2] != ncols2*K->ne[2] || V->ne[2] != K->ne[2]) {
+        return fail(4, "the shape of K or V");
+    }
+    if (n_kv_rows <= 0 || n_kv_rows % FATTN_KQ_STRIDE != 0 || mask->ne[2] != 1 ||
+            (require_rows_tensor && (rows->ne[0] != n_kv_rows || rows->ne[1] != Q->ne[3] || mask->ne[0] != n_kv_rows))) {
+        return fail(5, "the shape of the row list or of the mask");
+    }
+    if (ggml_get_op_params_f32(dst, 1) != 0.0f || ggml_get_op_params_f32(dst, 2) != 0.0f) {
+        return fail(6, "max_bias or logit_softcap is set");
+    }
+    if (!q35moe_fagqa_tensor_aligned_16(Q, check_ptrs) || !q35moe_fagqa_tensor_aligned_16(K, check_ptrs) ||
+            !q35moe_fagqa_tensor_aligned_16(V, check_ptrs) ||
+            (require_rows_tensor && (!q35moe_fagqa_tensor_aligned_16(mask, check_ptrs) || !q35moe_fagqa_tensor_aligned_16(rows, check_ptrs)))) {
+        return fail(7, "a tensor is not aligned to 16 bytes");
+    }
+    if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
+        return fail(8, "the strides of K or V");
+    }
+
+    const int nsm       = ggml_cuda_info().devices[id].nsm;
+    const int warp_size = ggml_cuda_info().devices[id].warp_size;
+    const int nthreads  = ggml_cuda_fattn_mma_get_nthreads (DKQ, DV, ncols, cc);
+    const int nbatch_fa = ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols, cc);
+    const int nwarps    = nthreads / warp_size;
+    if (warp_size != WARP_SIZE || nwarps != 2 || nbatch_fa != 32 || !ggml_cuda_fattn_mma_get_Q_in_reg(DKQ, DV, ncols, cc) ||
+            ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, cc) > 1 || ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols, cc)) {
+        return fail(9, "the configuration of the WMMA kernel");
+    }
+
+    const int ntiles_dst = int(K->ne[2]*Q->ne[3]);
+    const int ntiles_KV  = int(n_kv_rows / nbatch_fa);
+
+    const int    nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
+    const int    nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
+    const int    nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
+    const size_t nbytes_shared_KV      = nbatch_fa                                     * std::max(nbatch_K2 + 4, nbatch_V2 + 4) * sizeof(half2);
+    const size_t nbytes_shared_Q       = ncols                                         * (DKQ/2 + 4)                            * sizeof(half2);
+    const size_t nbytes_shared_mask    = ncols1                                        * (nbatch_fa/2 + 4)                      * sizeof(half2);
+    const size_t nbytes_shared_combine = nwarps*std::min(ncols, get_cols_per_warp(cc)) * (nbatch_combine + 4)                   * sizeof(half2);
+    const size_t nbytes_shared_total   = std::max(nbytes_shared_combine, std::max(nbytes_shared_Q, nbytes_shared_KV + nbytes_shared_mask));
+
+    const int max_blocks_per_sm = q35moe_fagqa_cached_max_blocks_per_sm(id, nthreads, nbytes_shared_total);
+    const int max_blocks               = max_blocks_per_sm*nsm;
+    const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
+    const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
+    if (tiles_efficiency_percent >= 75) {
+        return p; // No Stream-K (silent refusal)
+    }
+    const int nblocks_raw     = std::min(max_blocks, ntiles_KV*ntiles_dst);
+    const int nblocks_rounded = (nblocks_raw / ntiles_dst) * ntiles_dst;
+    const int nblocks         = nblocks_rounded > 0 && 100 * (nblocks_raw - nblocks_rounded) / nblocks_raw <= 5 ? nblocks_rounded : nblocks_raw;
+    if (nblocks < 2*ntiles_dst) {
+        return p; // A block can have a whole KV head (silent refusal)
+    }
+
+    p.ok         = true;
+    p.q8         = q8;
+    p.nblocks    = nblocks;
+    p.ntiles_dst = ntiles_dst;
+    p.ntiles_KV  = ntiles_KV;
+    p.nwarps     = nwarps;
+    p.warp_size  = warp_size;
+    p.uniform    = nblocks % ntiles_dst == 0;
+    return p;
+}
+
 // Core dispatcher shared by qwen35moe.fagqa (explicit row list) and hip.fasparse_dec (compacted sparse mask).
 static bool ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(
-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16, const char * entry_name, const bool log_refusal) {
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16, const char * entry_name,
+        const bool log_refusal, bool * logged_use_flag = nullptr) {
     constexpr int DKQ    = 256;
     constexpr int DV     = 256;
     constexpr int ncols1 = 2;
@@ -706,100 +857,30 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * rows = dst->src[5];
 
-    // An op of this shape is the one-token attention of the model: each reason that sends it to the stock kernel goes to the log once.
-    // Ops of other shapes (other models, prompt batches) come here too, they say nothing.
-    const bool   candidate = log_refusal && Q->ne[0] == DKQ && Q->ne[1] == 1 && Q->ne[2] == ncols2*K->ne[2] && !dst->src[4];
-    const char * func      = __func__;
-    static bool  logged[10] = {false};
-    const auto stock = [&](const int reason, const char * why) {
-        if (candidate && !logged[reason]) {
-            logged[reason] = true;
+    const int id = ggml_cuda_get_device();
+    const int64_t n_kv = rows ? rows->ne[0] : 0;
+    const q35moe_fagqa_plan plan = q35moe_fagqa_plan_rows(id, dst, mma_f16, n_kv, /*require_rows_tensor=*/ true, /*check_ptrs=*/ true);
+    if (!plan.ok) {
+        const bool candidate = log_refusal && Q->ne[0] == DKQ && Q->ne[1] == 1 && Q->ne[2] == ncols2*K->ne[2] && !dst->src[4];
+        static bool logged[10] = {false};
+        if (candidate && plan.refusal >= 0 && plan.refusal < 10 && !logged[plan.refusal]) {
+            logged[plan.refusal] = true;
             GGML_LOG_WARN("%s: %s is not used: %s (sequences = %lld, K %s, V %s)\n",
-                func, entry_name, why, (long long) Q->ne[3], ggml_type_name(K->type), ggml_type_name(V->type));
+                __func__, entry_name, plan.why, (long long) Q->ne[3], ggml_type_name(K->type), ggml_type_name(V->type));
         }
         return false;
-    };
-
-    // The op must be one that goes to flash_attn_ext_f16<256, 256, 2, 8, false, false, false> with its GQA path.
-    const int id = ggml_cuda_get_device();
-    const int cc = ggml_cuda_info().devices[id].cc;
-    if (cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
-        return stock(0, "the device is not gfx1103");
-    }
-    if (!mask || !rows) {
-        return stock(1, "no list of K/V rows (it needs --kv-unified, and LLAMA_KV_ROWS_DISABLE not set)");
-    }
-    if (!mma_f16 || dst->src[4]) {
-        return stock(2, "the op does not go to the WMMA kernel");
-    }
-    const bool q8 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
-    if (Q->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 || !(q8 || (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16))) {
-        return stock(3, "K and V must both be F16 or both be Q8_0");
-    }
-    if (Q->ne[0] != DKQ || K->ne[0] != DKQ || V->ne[0] != DV || Q->ne[1] != 1 || Q->ne[2] != ncols2*K->ne[2] || V->ne[2] != K->ne[2]) {
-        return stock(4, "the shape of K or V");
-    }
-    if (rows->ne[0] % FATTN_KQ_STRIDE != 0 || rows->ne[1] != Q->ne[3] || mask->ne[0] != rows->ne[0] || mask->ne[2] != 1) {
-        return stock(5, "the shape of the row list or of the mask");
-    }
-    if (ggml_get_op_params_f32(dst, 1) != 0.0f || ggml_get_op_params_f32(dst, 2) != 0.0f) {
-        return stock(6, "max_bias or logit_softcap is set");
-    }
-    // The kernel loads 16 bytes at a time. A Q8_0 row must be whole blocks, one after the other.
-    if (!ggml_cuda_is_aligned(Q, 16) || !ggml_cuda_is_aligned(K, 16) || !ggml_cuda_is_aligned(V, 16) || !ggml_cuda_is_aligned(mask, 16) ||
-            !ggml_cuda_is_aligned(rows, 16)) {
-        return stock(7, "a tensor is not aligned to 16 bytes");
-    }
-    if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
-        return stock(8, "the strides of K or V");
     }
 
-    // The plan of launch_fattn for that kernel.
-    const int nsm       = ggml_cuda_info().devices[id].nsm;
-    const int warp_size = ggml_cuda_info().devices[id].warp_size;
-    const int nthreads  = ggml_cuda_fattn_mma_get_nthreads (DKQ, DV, ncols, cc);
-    const int nbatch_fa = ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols, cc);
-    const int nwarps    = nthreads / warp_size;
-    if (warp_size != WARP_SIZE || nwarps != 2 || nbatch_fa != 32 || !ggml_cuda_fattn_mma_get_Q_in_reg(DKQ, DV, ncols, cc) ||
-            ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, cc) > 1 || ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols, cc)) {
-        return stock(9, "the configuration of the WMMA kernel");
-    }
+    const bool q8         = plan.q8;
+    const int  nblocks    = plan.nblocks;
+    const int  ntiles_dst = plan.ntiles_dst;
+    const int  ntiles_KV  = plan.ntiles_KV;
+    const int  nwarps     = plan.nwarps;
+    const int  warp_size  = plan.warp_size;
+    const bool uniform    = plan.uniform;
 
-    const int64_t n_kv       = rows->ne[0];
-    const int     ntiles_dst = K->ne[2]*Q->ne[3]; // One output tile is one KV head of one sequence.
-    const int     ntiles_KV  = n_kv / nbatch_fa;
-
-    // Shared memory of that kernel, as in ggml_cuda_flash_attn_ext_mma_f16_case. The number of blocks comes from it.
-    const int    nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
-    const int    nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
-    const int    nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
-    const size_t nbytes_shared_KV      = nbatch_fa                                     * std::max(nbatch_K2 + 4, nbatch_V2 + 4) * sizeof(half2);
-    const size_t nbytes_shared_Q       = ncols                                         * (DKQ/2 + 4)                            * sizeof(half2);
-    const size_t nbytes_shared_mask    = ncols1                                        * (nbatch_fa/2 + 4)                      * sizeof(half2);
-    const size_t nbytes_shared_combine = nwarps*std::min(ncols, get_cols_per_warp(cc)) * (nbatch_combine + 4)                   * sizeof(half2);
-    const size_t nbytes_shared_total   = std::max(nbytes_shared_combine, std::max(nbytes_shared_Q, nbytes_shared_KV + nbytes_shared_mask));
-
-    const fattn_kernel_t ref = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, false, false, GGML_TYPE_F16, GGML_TYPE_F16>;
-    int max_blocks_per_sm = 1;
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, ref, nthreads, nbytes_shared_total));
-    GGML_ASSERT(max_blocks_per_sm > 0);
-
-    // The two tests of the plan depend on the number of sequences in the batch, so they do not go to the log.
-    const int max_blocks               = max_blocks_per_sm*nsm;
-    const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
-    const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
-    if (tiles_efficiency_percent >= 75) {
-        return false; // No Stream-K.
-    }
-    const int nblocks_raw     = std::min(max_blocks, ntiles_KV*ntiles_dst);
-    const int nblocks_rounded = (nblocks_raw / ntiles_dst) * ntiles_dst;
-    const int nblocks         = nblocks_rounded > 0 && 100 * (nblocks_raw - nblocks_rounded) / nblocks_raw <= 5 ? nblocks_rounded : nblocks_raw;
-    if (nblocks < 2*ntiles_dst) {
-        return false; // A block of that plan can have a whole KV head.
-    }
-    const bool uniform = nblocks % ntiles_dst == 0; // Each block is in one KV head.
-
-    static bool logged_use = false;
+    static bool default_logged_use = false;
+    bool & logged_use = logged_use_flag ? *logged_use_flag : default_logged_use;
     if (!logged_use) {
         logged_use = true;
         GGML_LOG_INFO("%s: %s is used, K and V %s, kv = %lld, sequences = %lld, blocks = %d\n",

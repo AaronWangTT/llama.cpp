@@ -250,8 +250,11 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
     if (std::strcmp(mode, "fast") == 0) {
         unsetenv("GGML_KPERF_OFF");
         setenv("GGML_KPERF_TRACE", "hip.fasparse_dec", 1);
-    } else {
+    } else if (std::strcmp(mode, "rows_ref") == 0) {
         setenv("GGML_KPERF_OFF", "all", 1);
+        unsetenv("GGML_KPERF_TRACE");
+    } else {
+        setenv("GGML_KPERF_OFF", "hip.fasparse_dec", 1);
         unsetenv("GGML_KPERF_TRACE");
     }
 
@@ -339,12 +342,11 @@ int main(int argc, char ** argv) {
     const char * libdir = argv[1];
 
     const std::vector<sparse_case> cases = {
-        // 1-block compaction path (n_kv <= 4096)
-        { "t1_q8_256",       256, 8, 2,    256, 1, 1, 1, 1,  256,  120, GGML_TYPE_Q8_0, false, true,  true },
-        { "t1_q8_300_non256",256, 8, 2,    300, 1, 1, 1, 1,  200,  150, GGML_TYPE_Q8_0, true,  true,  true },
+        // 1-block compaction path (n_kv == 4096 >= max(4096, 2*n_kv_max))
+        { "t1_q8_4096_n512", 256, 8, 2,   4096, 1, 1, 1, 1,  512,  400, GGML_TYPE_Q8_0, false, true,  true },
         { "t2_f16_4096",     256, 8, 2,   4096, 2, 1, 1, 1,  512,  400, GGML_TYPE_F16,  true,  true,  true },
         { "t3_q8_4096",      256, 8, 2,   4096, 3, 1, 1, 1,  512,  450, GGML_TYPE_Q8_0, false, true,  true },
-        { "t4_q8_4096",      256, 8, 2,   4096, 4, 1, 1, 1, 2051, 1800, GGML_TYPE_Q8_0, false, true,  true },
+        { "t4_q8_4096_n1k",  256, 8, 2,   4096, 4, 1, 1, 1, 1024,  900, GGML_TYPE_Q8_0, false, true,  true },
         // Multi-CU compaction path (n_kv > 4096)
         { "t1_q8_32k",       256, 8, 2,  32768, 1, 1, 1, 1, 2051, 2048, GGML_TYPE_Q8_0, false, true,  true },
         { "t2_q8_32k",       256, 8, 2,  32768, 2, 1, 1, 1, 2051, 1500, GGML_TYPE_Q8_0, true,  true,  true },
@@ -354,15 +356,18 @@ int main(int argc, char ** argv) {
         { "t4_q8_200k",      256, 8, 2, 200704, 4, 1, 1, 1, 2051, 2051, GGML_TYPE_Q8_0, false, true,  true },
         { "t1_q8_32k_nh4",   256, 8, 4,  32768, 1, 1, 1, 1, 1024,  800, GGML_TYPE_Q8_0, false, true,  true },
         // Guard refusals (must NOT hit and must match stock bit-for-bit)
-        { "guard_nkvmax0",   256, 8, 2,   4096, 1, 1, 1, 1,    0,  512, GGML_TYPE_Q8_0, false, false, false },
-        { "guard_t5",        256, 8, 2,   4096, 5, 1, 1, 1,  512,  400, GGML_TYPE_Q8_0, false, false, false },
-        { "guard_kne3_2",    256, 8, 2,   4096, 2, 2, 2, 2,  512,  400, GGML_TYPE_Q8_0, false, false, false },
-        { "guard_dkq128",    128, 8, 2,   4096, 1, 1, 1, 1,  512,  400, GGML_TYPE_Q8_0, false, false, false },
+        { "guard_shallow_256",  256, 8, 2,  256, 1, 1, 1, 1,  256,  120, GGML_TYPE_Q8_0, false, false, false },
+        { "guard_shallow_2x",   256, 8, 2, 4096, 4, 1, 1, 1, 2051, 1800, GGML_TYPE_Q8_0, false, false, false },
+        { "guard_streamk_s12",  256, 8, 2, 8192, 1,12, 1,12,  512,  400, GGML_TYPE_Q8_0, false, false, false },
+        { "guard_nkvmax0",      256, 8, 2, 4096, 1, 1, 1, 1,    0,  512, GGML_TYPE_Q8_0, false, false, false },
+        { "guard_t5",           256, 8, 2, 8192, 5, 1, 1, 1,  512,  400, GGML_TYPE_Q8_0, false, false, false },
+        { "guard_kne3_2",       256, 8, 2, 8192, 2, 2, 2, 2,  512,  400, GGML_TYPE_Q8_0, false, false, false },
+        { "guard_dkq128",       128, 8, 2, 8192, 1, 1, 1, 1,  512,  400, GGML_TYPE_Q8_0, false, false, false },
     };
 
-    const std::string p_fast  = "/tmp/hip_fasparse_dec_fast.bin";
-    const std::string p_rows  = "/tmp/hip_fasparse_dec_rows.bin";
-    const std::string p_dense = "/tmp/hip_fasparse_dec_dense.bin";
+    const std::string p_fast  = std::string(libdir) + "/.hip_fasparse_dec_fast.bin";
+    const std::string p_rows  = std::string(libdir) + "/.hip_fasparse_dec_rows.bin";
+    const std::string p_dense = std::string(libdir) + "/.hip_fasparse_dec_dense.bin";
 
     for (const auto & item : std::vector<std::pair<const char *, const char *>>{
             {"fast", p_fast.c_str()}, {"rows_ref", p_rows.c_str()}, {"dense_ref", p_dense.c_str()}}) {

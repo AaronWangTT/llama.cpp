@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include <atomic>
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
@@ -825,6 +826,52 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
     return BEST_FATTN_KERNEL_TILE;
 }
+
+#ifdef GGML_USE_HIP
+// Exact Stream-K max_blocks for Layer 1 sparse MMA (DKQ=256, DV=256, ncols1=8, ncols2=8) on gfx1103,
+// shared with qwen4_qsa_pfattn_supported() so Layer 2 refuses every shape where Layer 1 uses Stream-K.
+int ggml_cuda_fattn_mma_sparse_256_8x8_max_blocks(const int device) {
+    static std::atomic<int> cached[GGML_CUDA_MAX_DEVICES];
+    int val = cached[device].load(std::memory_order_relaxed);
+    if (val > 0) {
+        return val;
+    }
+    constexpr int DKQ    = 256;
+    constexpr int DV     = 256;
+    constexpr int ncols1 = 8;
+    constexpr int ncols2 = 8;
+    constexpr int ncols  = ncols1 * ncols2;
+    const auto & info    = ggml_cuda_info().devices[device];
+    const int cc         = info.cc;
+    const int nthreads   = ggml_cuda_fattn_mma_get_nthreads      (DKQ, DV, ncols, cc);
+    const int nbatch_fa  = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols, cc);
+    const int nbatch_K2  = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
+    const int nbatch_V2  = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
+    const int nbatch_cb  = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
+    const bool Q_in_reg  = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols, cc);
+    const int nstages    = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, cc);
+    const bool swz       = ggml_cuda_fattn_mma_get_swizzled      (DKQ, DV, ncols, cc);
+    const int nwarps     = nthreads / info.warp_size;
+    const int cols_pw    = std::min(ncols, get_cols_per_warp(cc));
+    const int stride_K   = swz ? nbatch_K2 : nbatch_K2 + 4;
+    const int stride_V   = swz ? nbatch_V2 : nbatch_V2 + 4;
+    const size_t sh_KV   = (nstages <= 1 ? std::max(stride_K, stride_V) : (stride_K + stride_V)) * size_t(nbatch_fa) * sizeof(half2);
+    const size_t sh_Q    = size_t(ncols)  * (DKQ / 2 + 4)        * sizeof(half2);
+    const size_t sh_mask = size_t(ncols1) * (nbatch_fa / 2 + 4)  * sizeof(half2);
+    const size_t sh_comb = size_t(nwarps) * cols_pw * (nbatch_cb + 4) * sizeof(half2);
+    const size_t sh_tot  = std::max(sh_comb, Q_in_reg ? std::max(sh_Q, sh_KV + sh_mask) : (sh_Q + sh_KV + sh_mask));
+
+    const fattn_kernel_t k_sparse = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, false, true, GGML_TYPE_F16, GGML_TYPE_F16>;
+    int max_blocks_per_sm = 1;
+    ggml_cuda_set_device(device);
+    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void *>(k_sparse), cudaFuncAttributeMaxDynamicSharedMemorySize, sh_tot));
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, k_sparse, nthreads, sh_tot));
+    GGML_ASSERT(max_blocks_per_sm > 0);
+    val = max_blocks_per_sm * info.nsm;
+    cached[device].store(val, std::memory_order_relaxed);
+    return val;
+}
+#endif
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);

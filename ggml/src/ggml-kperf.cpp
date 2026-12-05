@@ -249,6 +249,10 @@ void ggml_kperf_set_device_ok(bool ok) {
     g_device_ok = ok;
 }
 
+bool ggml_kperf_device_ok(void) {
+    return g_device_ok.load(std::memory_order_relaxed);
+}
+
 void ggml_kperf_set_model(const char * arch) {
     std::lock_guard<std::mutex> lock(g_model_mu);
     if (!arch || !arch[0]) {

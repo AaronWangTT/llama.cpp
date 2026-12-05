@@ -24,17 +24,15 @@ bool layout_ok(
         const ggml_tensor * top_k,
         const ggml_tensor * score,
         const int32_t       n_sel) {
-    if (!q || !k || !v || !pool_idxs || !tail_idxs || !top_k) {
+    if (!q || !k || !v || !pool_idxs || !tail_idxs || !top_k || !score) {
         return false;
     }
     if (q->type != GGML_TYPE_F32 || k->type != v->type ||
             (k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_F16)) {
         return false;
     }
-    if (pool_idxs->type != GGML_TYPE_I32 || tail_idxs->type != GGML_TYPE_I32 || top_k->type != GGML_TYPE_I32) {
-        return false;
-    }
-    if (score && score->type != GGML_TYPE_F32) {
+    if (pool_idxs->type != GGML_TYPE_I32 || tail_idxs->type != GGML_TYPE_I32 || top_k->type != GGML_TYPE_I32 ||
+            score->type != GGML_TYPE_F32) {
         return false;
     }
 
@@ -85,7 +83,7 @@ bool layout_ok(
     if (!ggml_is_contiguous(top_k) || top_k->ne[1] != n_tokens || top_k->ne[2] != 1 || top_k->ne[3] != 1) {
         return false;
     }
-    if (score && (!ggml_is_contiguous(score) || score->ne[0] != n_pool || score->ne[1] != n_tokens || score->ne[2] != 1 || score->ne[3] != 1)) {
+    if (!ggml_is_contiguous(score) || score->ne[0] != n_pool || score->ne[1] != n_tokens || score->ne[2] != 1 || score->ne[3] != 1) {
         return false;
     }
 
@@ -241,11 +239,9 @@ ggml_tensor * ggml_qwen4_try_qsa_pfattn(
     }
 
     ggml_tensor * args[7] = { q, k, v, pool_idxs, tail_idxs, top_k, score };
-    const int n_args = score ? 7 : 6;
-
     ggml_tensor * dst = ggml_custom_4d(
             ctx, GGML_TYPE_F32, v->ne[0], q->ne[2], q->ne[1], q->ne[3],
-            args, n_args, qsa_pfattn_cpu, 1, nullptr);
+            args, 7, qsa_pfattn_cpu, 1, nullptr);
 
     static_assert(sizeof(ggml_custom_op_params) <= ggml_qwen4_qsa_pfattn_slot_n_sel * sizeof(int32_t),
                   "op_params collides with ggml_custom_op_params");

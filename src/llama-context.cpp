@@ -171,6 +171,14 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+namespace {
+struct kperf_model_scope {
+    const char * prev;
+    explicit kperf_model_scope(const char * arch) : prev(ggml_kperf_set_thread_model(arch)) {}
+    ~kperf_model_scope() { ggml_kperf_set_thread_model(prev); }
+};
+} // namespace
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -185,6 +193,7 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
     ggml_kperf_set_model(llm_arch_name(model.arch));
+    kperf_model_scope kperf_scope(llm_arch_name(model.arch));
 
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
@@ -1548,6 +1557,7 @@ llama_memory_recurrent * llama_context::rs_mem() const {
 }
 
 void llama_context::rs_replay_init() {
+    kperf_model_scope kperf_scope(llm_arch_name(model.arch));
 #ifdef GGML_HIP_GFX1103_FAST
     llama_memory_recurrent * mr = rs_mem();
     if (!mr || std::none_of(mr->rp_l.begin(), mr->rp_l.end(), [](const ggml_tensor * t) { return t != nullptr; })) {
@@ -1648,6 +1658,7 @@ void llama_context::rs_replay_init() {
 }
 
 bool llama_context::rs_replay_run(llama_memory_recurrent * mr) {
+    kperf_model_scope kperf_scope(llm_arch_name(model.arch));
 #ifdef GGML_HIP_GFX1103_FAST
     const auto & items = mr->rs_items;
     if (items.empty()) {
@@ -1913,6 +1924,7 @@ bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * row
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0 ? "the device is not a ROCm device" :
         backend_from_dev(dev) == nullptr                                     ? "the context has no backend for the device" :
         !head_type_ok                                                        ? "the output head is not a Q8_0 or Q6_K tensor" :
+        head->type == GGML_TYPE_Q6_K && !ggml_kperf_device_ok()              ? "Q6_K row list requires gfx1103 (rows_per_block == 1)" :
         rows == nullptr || n_rows < 256 || n_rows > n_vocab                  ? "the list must have 256 to n_vocab rows" :
         seq_id >= (llama_seq_id) cparams.n_seq_max                           ? "the sequence id is out of range" :
         seq_id >= 0 && (logits_rows == nullptr || logits_rows->ne[0] != n_rows) ? "no list of all sequences with this number of rows is set" : nullptr;
@@ -2200,14 +2212,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     return res;
 }
-
-namespace {
-struct kperf_model_scope {
-    const char * prev;
-    explicit kperf_model_scope(const char * arch) : prev(ggml_kperf_set_thread_model(arch)) {}
-    ~kperf_model_scope() { ggml_kperf_set_thread_model(prev); }
-};
-} // namespace
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
     kperf_model_scope kperf_scope(llm_arch_name(model.arch));
@@ -3433,6 +3437,7 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+    kperf_model_scope kperf_scope(llm_arch_name(model.arch));
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 

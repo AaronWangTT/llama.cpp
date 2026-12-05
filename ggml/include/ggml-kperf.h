@@ -15,9 +15,11 @@
 // The host family is CPU code of libllama and the server: it acts with any backend and for every architecture, as the hip family does for the HIP build.
 // Upstream variables that also keep paths off: GGML_CUDA_DISABLE_FUSION, GGML_CUDA_DISABLE_GRAPHS, GGML_CUDA_GRAPH_OPT (here any value but 0, upstream only 1), GGML_CUDA_ENABLE_UNIFIED_MEMORY, GGML_CUDA_CUBLAS_COMPUTE_TYPE, ROCBLAS_USE_HIPBLASLT, ROCBLAS_TENSILE_LIBPATH, ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH, LLAMA_KV_ROWS_DISABLE.
 // Defined gfx1103 reference paths for qwen4exp (exact = true, default on):
-//   Sparse FA : hip.sparse_wmma is the sparse FlashAttention MMA reference on gfx1103 (aligned with upstream NVIDIA/MFMA sparse FA,
-//               since dense masked FA over 100k+ cells accumulates in a different tile order); hip.fasparse_dec and qwen4.qsa_pfattn
-//               match this sparse reference bit-for-bit on all dispatched shapes.
+//   Sparse FA : hip.sparse_wmma is the sparse FlashAttention MMA reference on gfx1103 (active for n_kv >= max(4096, 2*n_kv_max),
+//               aligned with upstream NVIDIA/MFMA sparse FA). qwen4.qsa_pfattn needs hip.sparse_wmma, shares the same shallow-depth
+//               floor, and refuses Stream-K shapes so it is bit-exact against hip.sparse_wmma on all dispatched shapes.
+//               hip.fasparse_dec shares the same n_kv >= max(4096, 2*n_kv_max) floor and is bit-exact against flash_attn_ext_f16
+//               over the compacted kv_rows (RDNA3 WMMA has no ncols=8 sparse kernel at T=1, so hip.fasparse_dec is the T=1 sparse path).
 //   PLE conv  : qwen4.ple_conv accumulates in F32 (matching im2col + mul_mat(GGML_PREC_F32) / CPU / ggml_ssm_conv bit-for-bit at T > 8,
 //               avoiding RDNA3's CUBLAS_COMPUTE_16F v_wmma_f16 low-precision path on F16 ple_conv1d.weight).
 // Changes of this build with no entry are always on, also with GGML_KPERF_OFF=all:
@@ -132,7 +134,7 @@ extern "C" {
     X(HOST_TOK_CACHE,        "host.tok_cache",        true,  "",                    "",                         "*",                   "libllama: a BPE tokenizer keeps the tokens of the raw text fragments between special tokens (64 bytes or more, up to 64 MiB), so the earlier messages of a chat prompt are not tokenized again") \
     X(HIP_SPARSE_WMMA,       "hip.sparse_wmma",       true,  "",                    "",                         "*",                   "gfx1103: RDNA3 sparse FlashAttention MMA kernel (ncols1*ncols2 >= 16, ncols2 > 1, DKQ <= 256), sparse FA reference aligned with upstream NVIDIA/MFMA") \
     X(HIP_FASPARSE_DEC,      "hip.fasparse_dec",      true,  "",                    "",                         "*",                   "gfx1103: sparse FLASH_ATTN_EXT (n_kv_max > 0, no row list, D256, 8 query heads per KV head) for 1 to 4 tokens compacts the mask into a K/V row list and runs fagqa or fagqa4 directly on F16 or Q8_0 K/V") \
-    X(QWEN4_QSA_PFATTN,      "qwen4.qsa_pfattn",      true,  "",                    "",                         "qwen4exp",            "gfx1103: direct tile-sparse QSA prefill attention (D256, 8 query heads per KV head, Q8_0 or F16 K/V) built directly from top_k/pool_idxs/tail_idxs without materializing the [n_kv, T] F16 mask or converting Q8_0 K/V to F16") \
+    X(QWEN4_QSA_PFATTN,      "qwen4.qsa_pfattn",      true,  "hip.sparse_wmma",     "",                         "qwen4exp",            "gfx1103: direct tile-sparse QSA prefill attention (D256, 8 query heads per KV head, Q8_0 or F16 K/V, non-Stream-K shapes with n_kv >= max(4096, 2*n_sel)) bit-exact against hip.sparse_wmma without materializing the [n_kv, T] F16 mask or converting Q8_0 K/V to F16") \
     X(QWEN4_QSA_INDEXER,     "qwen4.qsa_indexer",     true,  "",                    "",                         "qwen4exp",            "gfx1103: direct exact F32 Q8_0/F16/BF16/F32 k-pool lightning indexer (T < 8) reading pooled keys via pool_cells without gather_pooled") \
     X(QWEN4_QSA_INDEXER_WMMA,"qwen4.qsa_indexer_wmma",false, "",                    "GGML_QWEN4_INDEXER_WMMA",  "qwen4exp",            "gfx1103: lossy RDNA3 FP16 WMMA token-x-key tiled direct k-pool lightning indexer (T >= 8; converts Q/K to FP16, top-512 selection can shift ~0.13/512 vs exact F32)") \
     X(QWEN4_HC_FUSE,         "qwen4.hc_fuse",         true,  "",                    "",                         "qwen4exp",            "gfx1103: vectorized Hyper-Connections fusion: hc_post (sigmoid+scale+hc_post+grouped rms_norm+mul+Q8_1) and hc_pre (float4 gated hc_pre+pfq8/actq8/decq8 Q8_1 copies)") \
@@ -153,8 +155,9 @@ GGML_API bool ggml_kperf_on_for(enum ggml_kperf k, const char * arch);
 GGML_API bool ggml_kperf_trace(enum ggml_kperf k);
 GGML_API const char * ggml_kperf_name(enum ggml_kperf k);
 
-// the HIP backend calls this when it has a gfx1103 device with warp size 32 (for the log only)
+// the HIP backend calls this when it has a gfx1103 device with warp size 32
 GGML_API void ggml_kperf_set_device_ok(bool ok);
+GGML_API bool ggml_kperf_device_ok(void);
 // libllama calls this when a model context is created; narrows the process-wide fallback scope by intersection
 // when multiple distinct architectures are loaded in one process (not undone on context destruction).
 // Pass nullptr or "" to disable the process-wide filter (tests only).

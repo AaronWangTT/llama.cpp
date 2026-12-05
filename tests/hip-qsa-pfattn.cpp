@@ -351,49 +351,78 @@ void run_case(ggml_backend_t backend, const CaseCfg & cfg, uint32_t seed, int & 
 
 void run_guard_tests(ggml_backend_t backend) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-    ggml_init_params p = { ggml_tensor_overhead() * 64, nullptr, true };
+    ggml_init_params p = { ggml_tensor_overhead() * 256, nullptr, true };
     ggml_context * ctx = ggml_init(p);
 
-    const auto make_op = [&](int dkq, int gqa, ggml_type tk, ggml_type tv, int n_kv, int kpool, int n_top, int n_tail) {
-        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dkq, 16, gqa * 2, 1);
+    const auto make_op = [&](int dkq, int gqa, ggml_type tk, ggml_type tv, int T, int n_kv, int kpool, int n_top, int n_tail, bool with_score = true) {
+        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dkq, T, gqa * 2, 1);
         ggml_tensor * k    = ggml_new_tensor_4d(ctx, tk,            dkq, n_kv, 2, 1);
         ggml_tensor * v    = ggml_new_tensor_4d(ctx, tv,            dkq, n_kv, 2, 1);
-        ggml_tensor * pool = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, std::max(1, n_kv / kpool));
-        ggml_tensor * tail = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tail, 16);
-        ggml_tensor * topk = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, 16);
-        return ggml_qwen4_try_qsa_pfattn(ctx, q, k, v, pool, tail, topk, nullptr, kpool * n_top + n_tail, 1.0f / std::sqrt(float(dkq)));
+        const int n_pool   = std::max(1, n_kv / kpool);
+        ggml_tensor * pool = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
+        ggml_tensor * tail = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tail, T);
+        ggml_tensor * topk = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, T);
+        ggml_tensor * sc   = with_score ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool, T) : nullptr;
+        return ggml_qwen4_try_qsa_pfattn(ctx, q, k, v, pool, tail, topk, sc, kpool * n_top + n_tail, 1.0f / std::sqrt(float(dkq)));
     };
 
     // 1. Mixed K=Q8_0, V=F16 must be refused
-    if (make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_F16, 4096, 4, 512, 3) != nullptr) {
+    if (make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_F16, 96, 8192, 4, 512, 3) != nullptr) {
         fprintf(stderr, "FAIL guard_mixed_kv: expected nullptr\n");
         std::exit(1);
     }
     printf("PASS guard  %-24s: refused cleanly\n", "mixed_q8_f16_kv");
 
     // 2. Unsupported DKQ=128 must be refused
-    if (make_op(128, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 4096, 4, 512, 3) != nullptr) {
+    if (make_op(128, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, 8192, 4, 512, 3) != nullptr) {
         fprintf(stderr, "FAIL guard_dkq128: expected nullptr\n");
         std::exit(1);
     }
     printf("PASS guard  %-24s: refused cleanly\n", "dkq128");
 
     // 3. Unsupported GQA=4 must be refused
-    if (make_op(256, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 4096, 4, 512, 3) != nullptr) {
+    if (make_op(256, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, 8192, 4, 512, 3) != nullptr) {
         fprintf(stderr, "FAIL guard_gqa4: expected nullptr\n");
         std::exit(1);
     }
     printf("PASS guard  %-24s: refused cleanly\n", "gqa4");
 
     // 4. Unsupported Q4_0 KV must be refused
-    if (make_op(256, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 4096, 4, 512, 3) != nullptr) {
+    if (make_op(256, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 96, 8192, 4, 512, 3) != nullptr) {
         fprintf(stderr, "FAIL guard_q4_0: expected nullptr\n");
         std::exit(1);
     }
     printf("PASS guard  %-24s: refused cleanly\n", "kv_q4_0");
 
-    // 5. stride_rows > QSA_QMASK_LDS (61440) must be refused by device supports_op
-    ggml_tensor * big = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 100000, 32, 256, 0); // 8 * 8192 = 65536 > 61440
+    // 5. score == nullptr must be refused
+    if (make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, 32768, 4, 512, 3, /*with_score=*/false) != nullptr) {
+        fprintf(stderr, "FAIL guard_null_score: expected nullptr\n");
+        std::exit(1);
+    }
+    printf("PASS guard  %-24s: refused cleanly\n", "null_score");
+
+    // 6. Shallow depth (n_kv < max(4096, 2*n_sel)) must be refused by device supports_op
+    ggml_tensor * shallow = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, 4096, 4, 512, 3);
+    if (shallow != nullptr && ggml_backend_dev_supports_op(dev, shallow)) {
+        fprintf(stderr, "FAIL guard_shallow_4096: expected supports_op == false\n");
+        std::exit(1);
+    }
+    printf("PASS guard  %-24s: refused cleanly\n", "shallow_nkv_4096");
+
+    // 7. Stream-K shapes (e.g. T=64 or T=100 on 12-CU gfx1103) must be refused by supports_op
+    for (int t_sk : { 8, 64, 100 }) {
+        ggml_tensor * sk = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, t_sk, 32768, 4, 512, 3);
+        if (sk != nullptr && ggml_backend_dev_supports_op(dev, sk)) {
+            fprintf(stderr, "FAIL guard_streamk_T%d: expected supports_op == false\n", t_sk);
+            std::exit(1);
+        }
+        char nm[32];
+        snprintf(nm, sizeof(nm), "streamk_T%d", t_sk);
+        printf("PASS guard  %-24s: refused cleanly\n", nm);
+    }
+
+    // 8. stride_rows > QSA_QMASK_MAX_ROWS (61440) must be refused by device supports_op
+    ggml_tensor * big = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, 100000, 32, 256, 0); // 8 * 8192 = 65536 > 61440
     if (big != nullptr && ggml_backend_dev_supports_op(dev, big)) {
         fprintf(stderr, "FAIL guard_stride_rows: expected supports_op == false\n");
         std::exit(1);
@@ -442,34 +471,25 @@ int main(int argc, char ** argv) {
     const bool do_bench = argc >= 3 && std::strcmp(argv[2], "--bench") == 0;
     ggml_backend_t backend = open_hip(argv[1]);
 
-    // Note: Layer 1 AMD WMMA sparse activates for n_kv >= max(4096, 2*n_sel) = 4102 and runs 1 block/tile
-    // when ntiles_dst = ceil(T/8)*n_head_kv*n_stream >= 12 (i.e. T >= 48 for nh=2, or T >= 96 safely avoiding Stream-K).
-    // For those 1-block-per-tile sparse shapes, Layer 2 MUST be 0-ULP bit-exact to Layer 1!
+    // Note: Layer 2 requires n_kv >= max(4096, 2*n_sel) and non-Stream-K occupancy (tiles_efficiency_percent >= 75),
+    // so EVERY accepted case below MUST be 0-ULP bit-exact against Layer 1 (hip.sparse_wmma)!
     const CaseCfg cases[] = {
         // Real Qwen4 shapes (kpool=4, n_top=512, n_tail=3, n_sel=2051): 0-ULP bit-exact vs Layer 1!
         { "q4_q8_32k_T96_exact",     96,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
         { "q4_f16_32k_T96_exact",    96,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_F16,  true,  true,  false, false, false, false },
-        { "q4_q8_105k_T128_exact",  128, 104960, 2, 1, 4, 26240, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
+        { "q4_q8_105k_T192_exact",  192, 104960, 2, 1, 4, 26240, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
         { "q4_q8_200k_T96_exact",    96, 200704, 2, 1, 4, 50176, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
-        // Partial last tile (T % 8 != 0) + shuffled/fragmented KV cache
-        // T=92 -> 12*2=24 tiles (100% >= 75% -> upstream runs 1 block/tile -> 0-ULP bit-exact!)
-        { "q4_q8_32k_T92_oob_exact",  92,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, true  },
-        // T=100 -> 13*2=26 tiles (72% < 75% -> upstream runs Stream-K -> numerical match < 2e-3)
-        { "q4_q8_32k_T100_streamk",  100,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  false, false, false, false, true  },
-        // Small T & small n_kv (L1 uses dense or Stream-K -> numerical match < 2e-3)
-        { "q4_q8_512_T5_small",       5,    512, 2, 1, 4,   128, 128, 3, GGML_TYPE_Q8_0, true,  false, false, false, false, false },
-        { "q4_q8_4096_T65_dense",    65,   4096, 2, 1, 4,  1024, 512, 3, GGML_TYPE_Q8_0, true,  false, false, false, false, false },
-        { "q4_q8_32k_T8_verify",      8,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  false, false, false, false, false },
-        { "q4_q8_32k_T64_streamk",   64,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  false, false, false, false, false },
+        // Partial last tile (T % 8 != 0) + shuffled/fragmented KV cache (T=92 -> 12*2=24 tiles, 100% eff -> 0-ULP bit-exact!)
+        { "q4_q8_32k_T92_oob_exact", 92,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, true  },
+        // Non-default n_head_kv = 4
+        { "q4_q8_32k_nh4_T48_exact", 48,  32768, 4, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
         // Multi-stream (n_stream = 2) -> tests stream * T offset in Kernel A!
         { "q4_q8_32k_T48_s2_exact",  48,  32768, 2, 2, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
-        // score == nullptr (6-arg path)
-        { "q4_q8_32k_T96_noscore",   96,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, false, true,  false, false, false, false },
         // Sentinels (-1, n_kv), duplicate top_k picks, pool/tail overlap, -inf & NaN scores
         { "edge_sentinels_dups",     96,  16384, 2, 1, 4,  4096, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, true,  true  },
         // Empty tile 0 (tile_counts[0] == 0 -> NaN matches upstream)
         { "edge_empty_tile0",        96,  16384, 2, 1, 4,  4096, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, true,  false, false },
-        // Global overflow radix sort (U_cand > 7168): 4-pass (n_kv <= 65536) AND 6-pass (n_kv > 65536, multiple of 256 for L1 GQA)
+        // Global overflow radix sort (U_cand > 7168): 4-pass (n_kv <= 65536) AND 6-pass (n_kv > 65536)
         { "edge_ovf_4pass_exact",    96,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  true,  false, false, true  },
         { "edge_ovf_6pass_exact",    96,  81920, 2, 1, 4, 20480, 512, 3, GGML_TYPE_Q8_0, true,  true,  true,  false, false, true  },
         { "edge_ovf_4pass_f16",      96,  32768, 2, 1, 4,  8192, 512, 3, GGML_TYPE_F16,  true,  true,  true,  false, false, true  },
@@ -490,7 +510,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL %zu + 5 GUARD CASES PASSED\n", sizeof(cases) / sizeof(cases[0]));
+    printf("ALL %zu + 10 GUARD CASES PASSED\n", sizeof(cases) / sizeof(cases[0]));
 
     if (do_bench) {
         run_bench_scan(backend);
