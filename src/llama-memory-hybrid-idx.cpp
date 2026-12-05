@@ -357,6 +357,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+    bool     strict_pos_ub = false; // every sequence in ubatch has strictly increasing 1D positions
 };
 
 namespace {
@@ -692,8 +693,20 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
 
     // the indexer scores only the pools of the ubatch's sequences
     st.n_pool_ub = 0;
+    st.strict_pos_ub = true;
     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
-        st.n_pool_ub += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
+        const auto & sq = lay.seqs[ubatch.seq_id_unq[i]];
+        st.n_pool_ub += (uint32_t) sq.pools.size();
+        if (st.strict_pos_ub && st.n_pool_ub <= 4096) {
+            for (size_t j = 1; j < sq.cells.size(); ++j) {
+                if (sq.cells[j].first <= sq.cells[j - 1].first) {
+                    st.strict_pos_ub = false;
+                    break;
+                }
+            }
+        } else if (st.n_pool_ub > 4096) {
+            st.strict_pos_ub = false;
+        }
     }
 
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
@@ -743,8 +756,16 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     return kpool_pad(kpool_cur().n_pool_ub);
 }
 
+uint32_t llama_memory_hybrid_idx_context::get_n_kpool_ub() const {
+    return kpool_cur().n_pool_ub;
+}
+
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
+}
+
+bool llama_memory_hybrid_idx_context::kpool_ub_strict_pos() const {
+    return kpool_cur().strict_pos_ub;
 }
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

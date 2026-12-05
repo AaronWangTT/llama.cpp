@@ -483,6 +483,39 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
+static bool qwen4exp_qsa_dense_shallow(
+        const llm_graph_params & params,
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        const llama_hparams & hparams) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN4_QSA_DENSE_SHALLOW)) {
+        return false;
+    }
+    const auto & cparams = params.cparams;
+    const auto & ubatch  = params.ubatch;
+    if (!mctx_hyb || !mctx_hyb->get_idx() || hparams.indexer_kpool == 0 ||
+            hparams.indexer_top_k < hparams.indexer_kpool) {
+        return false;
+    }
+    // In causal text prefill (T >= 5, no image embd, strictly increasing 1D positions per sequence,
+    // single-seq tokens, no eval callback), when total complete pools across sequences in this ubatch
+    // fit within the top-k pool budget (n_pool_ub <= indexer_top_k / kpool), every visible causal pool
+    // is guaranteed to be selected, so QSA selection is mathematically identical to dense causal attention
+    // (while build_qsa_store still populates mem_idx for deeper ubatches and decode).
+    if (!cparams.causal_attn || ubatch.embd != nullptr || cparams.cb_eval != nullptr ||
+            ubatch.n_tokens < 5 || !mctx_hyb->kpool_ub_strict_pos()) {
+        return false;
+    }
+    if (mctx_hyb->get_n_kpool_ub() > hparams.indexer_top_k / hparams.indexer_kpool) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -516,7 +549,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_idx && hparams.indexer_kpool > 0) {
-        inp_kpool = build_inp_kpool(mctx_hyb);
+        const bool dense_shallow = qwen4exp_qsa_dense_shallow(params, mctx_hyb, hparams);
+        inp_kpool = build_inp_kpool(mctx_hyb, dense_shallow, /*track_dense_shallow=*/ true);
+        if (dense_shallow && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_DENSE_SHALLOW)) {
+            LLAMA_LOG_INFO("QWEN4_QSA_DENSE_SHALLOW_HIT T=%u pools=%u budget=%u kv=%u\n",
+                    ubatch.n_tokens, mctx_hyb->get_n_kpool_ub(),
+                    hparams.indexer_top_k / hparams.indexer_kpool, mctx_idx->get_n_kv());
+        }
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
@@ -877,7 +916,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
-    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
+    llm_graph_input_kpool(
+            const llama_memory_hybrid_idx_context * mctx,
+            const llama_hparams & hparams,
+            uint32_t kpool,
+            bool track_dense_shallow,
+            bool dense_shallow)
+        : mctx(mctx), hparams(hparams), kpool(kpool),
+          track_dense_shallow(track_dense_shallow), dense_shallow(dense_shallow) {}
     virtual ~llm_graph_input_kpool() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
@@ -896,6 +942,9 @@ public:
 
         bool res = true;
 
+        if (track_dense_shallow) {
+            res &= dense_shallow == qwen4exp_qsa_dense_shallow(params, mctx, hparams);
+        }
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= n_new             == mctx->get_n_kpool_new();
         // both the scatter mask and the pooled-key cache views depend on n_kv
@@ -920,21 +969,24 @@ public:
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
 
     const llama_memory_hybrid_idx_context * mctx;
+    const llama_hparams & hparams;
     const uint32_t kpool;
+    const bool track_dense_shallow;
+    const bool dense_shallow;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(
-        const llama_memory_hybrid_idx_context * mctx_hyb, bool store_only) {
+        const llama_memory_hybrid_idx_context * mctx_hyb, bool store_only, bool track_dense_shallow) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
 
     const uint32_t kpool  = hparams.indexer_kpool;
     const uint32_t n_pool = mctx_hyb->get_n_kpool();
 
-    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
+    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, hparams, kpool, track_dense_shallow, track_dense_shallow && store_only);
 
     inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     if (!store_only) {
@@ -1410,7 +1462,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    const qsa_sel sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : qsa_sel{};
+    qsa_sel sel{};
+    if (qsa) {
+        if (inp_kpool->pool_cells != nullptr) {
+            sel = build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il);
+        } else {
+            // qwen4.qsa_dense_shallow: all visible causal pools fit in top-k budget; store indexer keys only
+            // and fall through to dense causal build_attn() below.
+            build_qsa_store(mctx_hyb, inp_kpool, cur, il);
+        }
+    }
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     ggml_tensor * Qcur_full = nullptr;
