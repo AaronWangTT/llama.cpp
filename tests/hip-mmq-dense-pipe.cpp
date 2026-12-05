@@ -61,7 +61,10 @@ static std::vector<PipeCase> make_cases() {
     cases.push_back({ 8192, 256,  1024, true });
     cases.push_back({ 2048, 64,   1024, true });
     cases.push_back({ 256,  8192, 512,  true });
-    // Negative guard cases: K % 256 == 128 and ncols where J_best != 128 (64, 96, 129, 130, 257 -> J=64/96) must fall back to mul_mat_q
+    // Negative guard cases:
+    //   - K=128 (K % 256 != 0): structural kernel guard (always falls back to mul_mat_q).
+    //   - T in {64, 96, 129, 130, 257}: depend on mmq_get_J_best() choosing J != 128
+    //     (J=64/96 under the current heuristic); update these expected hits if J_best is tuned.
     cases.push_back({ 128,  260,  128,  false });
     cases.push_back({ 256,  260,  64,   false });
     cases.push_back({ 256,  64,   96,   false });

@@ -442,10 +442,11 @@ void run_guard_tests(ggml_backend_t backend) {
     ggml_free(ctx);
 }
 
-static int g_fa8q8_hits    = 0;
-static int g_pfkeep_hits   = 0;
-static int g_pfplanar_hits = 0;
-static int g_pfslice_hits  = 0;
+static int g_fa8q8_hits      = 0;
+static int g_pfkeep_hits     = 0;
+static int g_pfplanar_hits   = 0;
+static int g_pfslice_hits    = 0;
+static int g_q35_pfqpre_hits = 0;
 
 static void pfattn_trace_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
@@ -457,14 +458,18 @@ static void pfattn_trace_cb(ggml_log_level level, const char * text, void * user
     if (strstr(text, "Q35MOE_PFKEEP_HIT "))   g_pfkeep_hits++;
     if (strstr(text, "Q35MOE_PFPLANAR_HIT ")) g_pfplanar_hits++;
     if (strstr(text, "Q35MOE_PFSLICE_HIT "))  g_pfslice_hits++;
+    if (strstr(text, "QWEN35_PFQPRE_HIT "))   g_q35_pfqpre_hits++;
 }
 
 void run_null_kv_rows_tests(ggml_backend_t backend, int & n_fail) {
     // Verify kv_rows == nullptr (identity rows) is 0-ULP bit-exact against explicit identity kv_rows = [0..n_kv-1]
-    // across FA8Q8 (T=8), PFKEEP+PFPLANAR (T=64 causal and non-causal QSA-gap masks), PFSLICE+PFPLANAR (T=1024, n_kv=4096),
-    // and multi-sequence (n_seq=2).
+    // across qwen35moe/qwen4exp (GQA=8: FA8Q8 T=8, PFKEEP+PFPLANAR causal & QSA-gap, PFSLICE+PFPLANAR 4k, s=2)
+    // and qwen35 (GQA=4, ncols1=16, ncols2=4: QWEN35_PFQPRE with kv_rows == nullptr).
     struct NullCase {
         const char * name;
+        const char * arch;
+        int  n_head_kv;
+        int  n_head;
         int  T;
         int  n_kv;
         int  n_seq;
@@ -473,21 +478,26 @@ void run_null_kv_rows_tests(ggml_backend_t backend, int & n_fail) {
         int  want_pfkeep;
         int  want_pfplanar;
         int  want_pfslice;
+        int  want_q35_pfqpre;
     };
     const NullCase ncases[] = {
-        { "null_kvrows_fa8q8_T8",        8,    1024, 1, false, 1, 0, 0, 0 },
-        { "null_kvrows_pfkeep_causal",   64,   1024, 1, false, 0, 1, 1, 0 },
-        { "null_kvrows_pfkeep_qsa_gaps", 64,   3072, 1, true,  0, 1, 1, 0 },
-        { "null_kvrows_pfslice_qsa_4k",  1024, 4096, 1, true,  0, 1, 1, 1 },
-        { "null_kvrows_multiseq_s2",     64,   1024, 2, false, 0, 1, 0, 0 },
+        { "null_kvrows_fa8q8_T8",        "qwen4exp", 2, 16,    8, 1024, 1, false, 1, 0, 0, 0, 0 },
+        { "null_kvrows_pfkeep_causal",   "qwen4exp", 2, 16,   64, 1024, 1, false, 0, 1, 1, 0, 0 },
+        { "null_kvrows_pfkeep_qsa_gaps", "qwen4exp", 2, 16,   64, 3072, 1, true,  0, 1, 1, 0, 0 },
+        { "null_kvrows_pfslice_qsa_4k",  "qwen4exp", 2, 16, 1024, 4096, 1, true,  0, 1, 1, 1, 0 },
+        { "null_kvrows_multiseq_s2",     "qwen4exp", 2, 16,   64, 1024, 2, false, 0, 1, 0, 0, 0 },
+        { "null_kvrows_qwen35_gqa4",     "qwen35",   4, 16,   64, 1024, 1, false, 0, 0, 0, 0, 1 },
     };
 
-    const int dkq = 256, n_head_kv = 2, n_head = 16;
+    const int dkq = 256;
     const float scale = 1.0f / std::sqrt(float(dkq));
     const size_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, dkq);
 
     for (size_t ci = 0; ci < sizeof(ncases) / sizeof(ncases[0]); ++ci) {
         const NullCase & c = ncases[ci];
+        ggml_kperf_set_thread_model(c.arch);
+        const int n_head_kv = c.n_head_kv;
+        const int n_head    = c.n_head;
         std::mt19937 rng(7000 + uint32_t(ci));
         std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
 
@@ -569,7 +579,7 @@ void run_null_kv_rows_tests(ggml_backend_t backend, int & n_fail) {
         };
 
         std::vector<float> ref = eval(false);
-        g_fa8q8_hits = g_pfkeep_hits = g_pfplanar_hits = g_pfslice_hits = 0;
+        g_fa8q8_hits = g_pfkeep_hits = g_pfplanar_hits = g_pfslice_hits = g_q35_pfqpre_hits = 0;
         std::vector<float> opt = eval(true);
 
         size_t bit_diffs = 0;
@@ -585,15 +595,17 @@ void run_null_kv_rows_tests(ggml_backend_t backend, int & n_fail) {
         }
         // Note: multi-seq with kv_rows==nullptr skips pfplanar only if K->ne[3]>1; here K->ne[3]==1 so pfplanar hits too.
         const bool hits_ok = g_fa8q8_hits == c.want_fa8q8 && g_pfkeep_hits == c.want_pfkeep &&
-                             g_pfslice_hits == c.want_pfslice && (c.want_pfplanar == 0 || g_pfplanar_hits >= c.want_pfplanar);
+                             g_pfslice_hits == c.want_pfslice && (c.want_pfplanar == 0 || g_pfplanar_hits >= c.want_pfplanar) &&
+                             g_q35_pfqpre_hits == c.want_q35_pfqpre;
         const bool ok = bit_diffs == 0 && hits_ok;
-        printf("%s %-28s: bit_diffs=%zu max_abs=%.3e (fa8q8=%d pfkeep=%d pfplanar=%d pfslice=%d)\n",
+        printf("%s %-28s: bit_diffs=%zu max_abs=%.3e (fa8q8=%d pfkeep=%d pfplanar=%d pfslice=%d q35_pfqpre=%d)\n",
                ok ? "PASS" : "FAIL", c.name, bit_diffs, max_abs,
-               g_fa8q8_hits, g_pfkeep_hits, g_pfplanar_hits, g_pfslice_hits);
+               g_fa8q8_hits, g_pfkeep_hits, g_pfplanar_hits, g_pfslice_hits, g_q35_pfqpre_hits);
         if (!ok) {
             ++n_fail;
         }
     }
+    ggml_kperf_set_thread_model(nullptr);
 }
 
 void run_bench_scan(ggml_backend_t backend) {
@@ -633,7 +645,7 @@ int main(int argc, char ** argv) {
         return 2;
     }
     const bool do_bench = argc >= 3 && std::strcmp(argv[2], "--bench") == 0;
-    setenv("GGML_KPERF_TRACE", "qwen35moe.fa8q8,qwen35moe.pfkeep,qwen35moe.pfplanar,qwen35moe.pfslice", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.fa8q8,qwen35moe.pfkeep,qwen35moe.pfplanar,qwen35moe.pfslice,qwen35.pfqpre", 1);
     ggml_log_set(pfattn_trace_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_t backend = open_hip(argv[1]);
@@ -679,7 +691,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL %zu + 10 GUARD + 5 NULL-KV-ROWS CASES PASSED\n", sizeof(cases) / sizeof(cases[0]));
+    printf("ALL %zu + 10 GUARD + 6 NULL-KV-ROWS CASES PASSED\n", sizeof(cases) / sizeof(cases[0]));
 
     if (do_bench) {
         run_bench_scan(backend);
