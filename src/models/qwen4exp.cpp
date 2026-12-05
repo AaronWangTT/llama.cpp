@@ -412,6 +412,11 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     ggml_tensor * mixed = nullptr;
     if (cparams.fused_dsv4_hc_pre && il >= 0) {
+#ifdef GGML_HIP_GFX1103_FAST
+        if (gate->op == GGML_OP_MUL_MAT && ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_PRE) && qwen4exp_rocm_dev(cparams, model, loras, il) != nullptr) {
+            ggml_q35moe_fuse_mark_entry(gate, GGML_KPERF_QWEN4_HC_UP_PRE);
+        }
+#endif
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),

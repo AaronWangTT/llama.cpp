@@ -4793,6 +4793,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return skip;
         }
     }
+    // qwen4.hc_up_pre: MUL_MAT(w_up, lo) -> [views] -> DSV4_HC_PRE(gated) (+ optional pfq8/actq8 Q8_1)
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (const int skip = qwen4_hc_up_pre_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
 #endif
 #ifdef GGML_USE_HIP
     // qwen35moe.upq8: the up product of the routed experts, their SwiGLU and the down product that reads it

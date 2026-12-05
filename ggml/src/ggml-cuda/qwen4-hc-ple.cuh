@@ -430,6 +430,412 @@ static bool qwen4_hc_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
 }
 
 //
+// 2b. qwen4.hc_up_pre: fused hc_*_up (Q8_0 MMQ [n_lo, hc*n_embd]) + DSV4_HC_PRE(gated) + pfq8/actq8 Q8_1 copies
+//
+// Eliminates writing and re-reading the [hc*n_embd, T] F32 gate tensor (~21.5 GB per 4096 tokens on Qwen4).
+// Tile: 128 embd channels (= 1 block_q8_1_mmq = 512B coalesced burst) x 32 tokens, 8 warps (nwr=8, nwc=1, 16x32 per warp, NJ=2).
+// LDS: 27,648 bytes (27 KiB -> 4 blocks/WGP) when pin_y (n_lo == 256, both K stages pinned across all hc streams),
+//      23,040 bytes when !pin_y (general n_lo % 256 == 0).
+// Grid swizzle (G adjacent ie tiles x jt tiles per group) streams wider contiguous DDR5 bursts of x while keeping G*139 KB of w_up in L2.
+// Arithmetic order matches mmq_dense_pipe (K in blocks of 32, int32->float magic subtraction) and qwen4_hc_pre_q8 (fmaf over ih=0..hc-1, scale*sum).
+//
+
+template <bool pin_y, bool pfq8, bool actq8>
+__launch_bounds__(256, 6)
+static __global__ void qwen4_hc_up_pre_q8(
+        const char * __restrict__ w_up,
+        const int * __restrict__ y_lo,
+        const float * __restrict__ x,
+        float * __restrict__ dst,
+        block_q8_1_mmq * __restrict__ y_pf,
+        block_q8_1_mmq * __restrict__ y_act,
+        const int64_t n_embd,
+        const int64_t hc,
+        const int64_t n_tokens,
+        const int     stride_row_x,
+        const int     ns,
+        const float   scale) {
+#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
+    using namespace ggml_cuda_mma;
+    typedef tile<16,  8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_A;
+    typedef tile<16,  8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_B;
+    typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR>          tile_C;
+
+    constexpr int   I         = 128;
+    constexpr int   J         = 32;
+    constexpr int   NJ        = J / tile_C::J; // 2
+    constexpr int   xs_stride = 36;            // 32 qs ints + 4 float scales
+    constexpr int   ys_stride = MMQ_TILE_Y_K;  // 4 float scales + 32 qs ints (36)
+    constexpr int   sm_stride = 132;           // 128 floats + 4 float pad (16-byte aligned for float4)
+    constexpr int   magic_i   = 0x4B400000;
+    constexpr float magic_f   = 12582912.0f;
+
+    const int     ie      = blockIdx.z * gridDim.x + blockIdx.x;
+    const int     jt      = blockIdx.y;
+    if (ie >= (int) (n_embd / I)) {
+        return;
+    }
+    const int     col_low = jt * J;
+    const int     j_sup   = min(J, (int) (n_tokens - col_low));
+    const int     e0      = ie * I;
+    const int64_t n_embd4 = n_embd / 4;
+    const int64_t e0_4    = e0 / 4;
+
+    const int w    = threadIdx.y; // 0..7 (= wr)
+    const int lane = threadIdx.x; // 0..31
+    const int t    = w * 32 + lane;
+
+    extern __shared__ int qwen4_hc_up_pre_smem[];
+    int * ys0     = qwen4_hc_up_pre_smem;
+    int * ys1     = ys0 + J * ys_stride;
+    int * scratch = pin_y ? (ys1 + J * ys_stride) : ys1; // 4608 ints = 18,432 bytes (>= 32*132 floats = 16,896 bytes)
+    float * sm    = (float *) scratch;
+
+    const int * yt = y_lo + (size_t) col_low * ys_stride;
+
+    auto load_ys_to_smem = [&](int * __restrict__ ys_dst, const int s) {
+        const int2 * ys_src = (const int2 *) (yt + (size_t) s * n_tokens * ys_stride);
+        int2 * ys_d2 = (int2 *) ys_dst;
+        ys_d2[t]       = ys_src[t];
+        ys_d2[256 + t] = ys_src[256 + t];
+        if (t < 64) {
+            ys_d2[512 + t] = ys_src[512 + t];
+        }
+    };
+
+    if constexpr (pin_y) {
+        load_ys_to_smem(ys0, 0);
+        load_ys_to_smem(ys1, 1);
+    }
+
+    const uint32_t o_xq = (w * stride_row_x + lane / QI8_0) * sizeof(block_q8_0) + offsetof(block_q8_0, qs) + (lane % QI8_0) * sizeof(int);
+    const uint32_t o_xd = ((t / 4) * stride_row_x + t % 4) * sizeof(block_q8_0) + offsetof(block_q8_0, d);
+
+    auto load_xs_regs = [&](int xq[16], half xd[2], const int row0, const int s) {
+        const char * xs_base = w_up + (size_t) s * 4 * sizeof(block_q8_0);
+#pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            const char * xp = xs_base + (size_t) (row0 + p * 8) * stride_row_x * sizeof(block_q8_0);
+            xq[p] = get_int_b2(xp + o_xq, 0);
+        }
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const char * xp = xs_base + (size_t) (row0 + p * 64) * stride_row_x * sizeof(block_q8_0);
+            xd[p] = *(const half *) (xp + o_xd);
+        }
+    };
+
+    auto store_xs_smem = [&](const int xq[16], const half xd[2], int * __restrict__ xs_dst) {
+#pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            xs_dst[(p * 8 + w) * xs_stride + lane] = xq[p];
+        }
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int e = p * 256 + t;
+            ((float *) xs_dst)[(e / 4) * xs_stride + 32 + e % 4] = __half2float(xd[p]);
+        }
+    };
+
+    auto compute_stage = [&](const int * __restrict__ xs_cur, const int * __restrict__ ys_cur, float gate_acc[NJ * tile_C::ne]) {
+        const float * xf = (const float *) xs_cur;
+        const float * yf = (const float *) ys_cur;
+#pragma unroll 1
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+            tile_A A;
+            load_ldmatrix(A, xs_cur + (w * tile_A::I) * xs_stride + k01, xs_stride);
+            float dA[tile_C::ne];
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                dA[l] = xf[(w * tile_A::I + tile_C::get_i(l)) * xs_stride + 32 + k01 / QI8_0];
+            }
+#pragma unroll
+            for (int jj = 0; jj < NJ; ++jj) {
+                const int j0 = jj * tile_C::J;
+                tile_B B;
+                load_ldmatrix(B, ys_cur + j0 * ys_stride + 4 + k01, ys_stride);
+                const float dB = yf[(j0 + tile_C::get_j(0)) * ys_stride + k01 / QI8_1];
+
+                tile_C C;
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    C.x[l] = magic_i;
+                }
+                mma(C, A, B);
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    const float c = __int_as_float(C.x[l]) - magic_f;
+                    gate_acc[jj * tile_C::ne + l] += c * dA[l] * dB;
+                }
+            }
+        }
+    };
+
+    const float4 * x4   = (const float4 *) x;
+    float4 *       dst4 = (float4 *) dst;
+
+    float mixed_acc[NJ * tile_C::ne] = { 0.0f };
+    int   xq[16];
+    half  xd[2];
+    float4 xr[4];
+
+    for (int ih = 0; ih < (int) hc; ++ih) {
+        const int row0 = ih * (int) n_embd + e0;
+        float gate_acc[NJ * tile_C::ne] = { 0.0f };
+
+        if constexpr (pin_y) {
+            load_xs_regs(xq, xd, row0, 0);
+            // Issue coalesced float4 x[ih] loads before stage 0 so DDR5 latency overlaps with BOTH WMMA stages!
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int tl = p * 8 + w;
+                if (tl < j_sup) {
+                    const int64_t x_idx4 = ((int64_t) (col_low + tl) * hc + ih) * n_embd4 + e0_4 + lane;
+                    xr[p] = x4[x_idx4];
+                } else {
+                    xr[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
+            if (ih > 0) {
+                __syncthreads();
+            }
+            store_xs_smem(xq, xd, scratch);
+            __syncthreads();
+            load_xs_regs(xq, xd, row0, 1);
+            compute_stage(scratch, ys0, gate_acc);
+            __syncthreads();
+            store_xs_smem(xq, xd, scratch);
+            __syncthreads();
+            compute_stage(scratch, ys1, gate_acc);
+        } else {
+            for (int s = 0; s < ns; ++s) {
+                load_xs_regs(xq, xd, row0, s);
+                int2 yv0, yv1, yv2;
+                const int2 * ys_src = (const int2 *) (yt + (size_t) s * n_tokens * ys_stride);
+                yv0 = ys_src[t];
+                yv1 = ys_src[256 + t];
+                if (t < 64) {
+                    yv2 = ys_src[512 + t];
+                }
+                if (s == 0) {
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const int tl = p * 8 + w;
+                        if (tl < j_sup) {
+                            const int64_t x_idx4 = ((int64_t) (col_low + tl) * hc + ih) * n_embd4 + e0_4 + lane;
+                            xr[p] = x4[x_idx4];
+                        } else {
+                            xr[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        }
+                    }
+                }
+                if (s > 0 || ih > 0) {
+                    __syncthreads();
+                }
+                store_xs_smem(xq, xd, scratch);
+                int2 * ys_d2 = (int2 *) ys0;
+                ys_d2[t]       = yv0;
+                ys_d2[256 + t] = yv1;
+                if (t < 64) {
+                    ys_d2[512 + t] = yv2;
+                }
+                __syncthreads();
+                compute_stage(scratch, ys0, gate_acc);
+            }
+        }
+
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int tl = p * 8 + w;
+            ((float4 *) (sm + tl * sm_stride))[lane] = xr[p];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int jj = 0; jj < NJ; ++jj) {
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int tl = jj * tile_C::J + tile_C::get_j(l);
+                const int ei = w * tile_A::I + tile_C::get_i(l);
+                const float xv = sm[tl * sm_stride + ei];
+                mixed_acc[jj * tile_C::ne + l] = fmaf(xv, 1.0f / (1.0f + expf(-gate_acc[jj * tile_C::ne + l])), mixed_acc[jj * tile_C::ne + l]);
+            }
+        }
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int jj = 0; jj < NJ; ++jj) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            const int tl = jj * tile_C::J + tile_C::get_j(l);
+            const int ei = w * tile_A::I + tile_C::get_i(l);
+            sm[tl * sm_stride + ei] = scale * mixed_acc[jj * tile_C::ne + l];
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int tl = p * 8 + w;
+        if (tl < j_sup) {
+            const int64_t it = col_low + tl;
+            const float4 out = ((const float4 *) (sm + tl * sm_stride))[lane];
+            dst4[it * n_embd4 + e0_4 + lane] = out;
+            if constexpr (actq8) {
+                const int64_t ib  = (int64_t) ie * n_tokens + it;
+                const int64_t ibs = it * (n_embd / QK8_1_MMQ) + ie;
+                q35moe_actq8_store(out, pfq8 ? y_pf : nullptr, ib, y_act, ibs, lane * 4);
+            } else if constexpr (pfq8) {
+                const int64_t ib = (int64_t) ie * n_tokens + it;
+                q35moe_pfq8_store(out, y_pf, ib, lane * 4);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w_up, y_lo, x, dst, y_pf, y_act, n_embd, hc, n_tokens, stride_row_x, ns, scale);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
+}
+
+// Match MUL_MAT(w_up, lo) -> [view/noop] -> DSV4_HC_PRE(gated) in prompt ubatches (>= 64 tokens).
+// Returns nodes_to_skip (> 0) if fused, else 0.
+static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    ggml_tensor * gate = cgraph->nodes[i];
+    if (gate->op != GGML_OP_MUL_MAT || !ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_PRE) || !qwen4_hc_device(ctx)) {
+        return 0;
+    }
+    if (ggml_q35moe_fuse_entry(gate) != GGML_KPERF_QWEN4_HC_UP_PRE) {
+        return 0;
+    }
+    if ((gate->flags & GGML_TENSOR_FLAG_OUTPUT) || gate->view_src != nullptr || q35moe_use_count(cgraph, gate) != 1) {
+        return 0;
+    }
+    const ggml_tensor * w_up = gate->src[0];
+    const ggml_tensor * lo   = gate->src[1];
+    if (w_up == nullptr || lo == nullptr || w_up->type != GGML_TYPE_Q8_0 || lo->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int64_t n_lo = w_up->ne[0];
+    const int64_t nt   = lo->ne[1];
+    if (nt < q35moe_pfq8_min_tokens || n_lo <= 0 || n_lo % MMQ_ITER_K != 0 || !ggml_cuda_should_use_mmq(w_up->type, cc, nt, 0)) {
+        return 0;
+    }
+    const ggml_prec prec1 = ggml_prec_get_src(gate, 1);
+    if (w_up->view_src != nullptr || !ggml_is_contiguous(w_up) || w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
+            !ggml_is_contiguous(lo) || lo->ne[0] != n_lo || lo->ne[2] != 1 || lo->ne[3] != 1 ||
+            (prec1 != GGML_PREC_UNDEFINED && prec1 != GGML_PREC_Q8)) {
+        return 0;
+    }
+    if (ggml_backend_buffer_get_usage(w_up->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return 0;
+    }
+
+    // Find the downstream DSV4_HC_PRE(gated) separated only by view/noop nodes (reshapes of xn and gate).
+    int k = i + 1;
+    const int k_max = std::min(cgraph->n_nodes, i + 8);
+    while (k < k_max && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+        ++k;
+    }
+    if (k >= k_max) {
+        return 0;
+    }
+    ggml_tensor * dst = cgraph->nodes[k];
+    if (dst->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(dst, 1) == 0) {
+        return 0;
+    }
+    const ggml_tensor * x       = dst->src[0];
+    const ggml_tensor * gate_3d = dst->src[1];
+    if (x == nullptr || gate_3d == nullptr || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (gate_3d->op != GGML_OP_RESHAPE || gate_3d->view_src != gate || gate_3d->view_offs != 0 ||
+            (gate_3d->flags & GGML_TENSOR_FLAG_OUTPUT) || q35moe_use_count(cgraph, gate_3d) != 1) {
+        return 0;
+    }
+    const int64_t n_embd = x->ne[0];
+    const int64_t hc     = x->ne[1];
+    if (n_embd <= 0 || n_embd % 128 != 0 || (n_embd / 64) > 65535 || hc < 1 || x->ne[2] != nt || x->ne[3] != 1 ||
+            w_up->ne[1] != hc * n_embd || !ggml_are_same_shape(x, gate_3d) ||
+            dst->ne[0] != n_embd || dst->ne[1] != nt || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) ||
+            !q35moe_pfq8_aligned(x->data) || !q35moe_pfq8_aligned(dst->data) ||
+            !q35moe_disjoint(dst, x, false)) {
+        return 0;
+    }
+
+    // Quantize lo [n_lo, nt] -> MMQ Q8_1 (D4) in pool buffer before writing dst (lo may alias dst via gallocr).
+    const size_t nbytes_y_q8 = (size_t) nt * (n_lo / QK8_1_MMQ) * sizeof(block_q8_1_mmq) + 32 * sizeof(block_q8_1_mmq);
+    ggml_cuda_pool_alloc<char> y_lo_q8(ctx.pool(), nbytes_y_q8);
+    const int64_t s11 = lo->nb[1] / ggml_type_size(lo->type);
+    const int64_t s12 = lo->nb[2] / ggml_type_size(lo->type);
+    const int64_t s13 = lo->nb[3] / ggml_type_size(lo->type);
+    quantize_mmq_q8_1_cuda((const float *) lo->data, nullptr, y_lo_q8.ptr, GGML_TYPE_Q8_0,
+            n_lo, s11, s12, s13, n_lo, nt, 1, 1, ctx.stream());
+
+    const float scale = ggml_get_op_params_f32(dst, 0);
+    block_q8_1_mmq * y_pf  = nullptr;
+    block_q8_1_mmq * y_act = nullptr;
+    if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8)) {
+        const ggml_tensor * src1 = qwen4_hc_pfq8_consumer(cgraph, k + 1, dst, true);
+        if (src1 == dst) {
+            y_pf = q35moe_pfq8_keep(ctx, dst, dst);
+        }
+    }
+    y_act = q35moe_actq8_keep(ctx, cgraph, k + 1, dst);
+
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_UP_PRE)) {
+        GGML_LOG_INFO("QWEN4_HC_UP_PRE_HIT %s k=%lld embd=%lld hc=%lld tokens=%lld pfq8=%d actq8=%d\n",
+                dst->name, (long long) n_lo, (long long) n_embd, (long long) hc, (long long) nt,
+                y_pf != nullptr, y_act != nullptr);
+    }
+
+    const int ns           = (int) (n_lo / 128);
+    const int stride_row_x = (int) (w_up->nb[1] / ggml_type_size(w_up->type));
+    const int n_ie         = (int) (n_embd / 128);
+    const int n_jt         = (int) ((nt + 31) / 32);
+    // Keep G adjacent ie tiles of w_up within ~600 KiB (< 1/3 of 2 MiB L2) while widening contiguous DDR5 bursts of x.
+    const size_t ie_w_bytes = (size_t) hc * 128 * (size_t) (n_lo / QK8_0) * sizeof(block_q8_0);
+    const int G             = std::max(1, std::min(n_ie, (int) ((600 * 1024) / std::max<size_t>(1, ie_w_bytes))));
+    const dim3 grid((unsigned) G, (unsigned) n_jt, (unsigned) ((n_ie + G - 1) / G));
+    const dim3 block(32, 8, 1);
+    const bool pin_y = (ns == 2);
+    const size_t smem = (size_t) ((pin_y ? 2 : 1) * 32 * MMQ_TILE_Y_K + 128 * 36) * sizeof(int);
+
+    auto launch = [&](auto tag_pin) {
+        constexpr bool P = decltype(tag_pin)::value;
+        if (y_act != nullptr) {
+            if (y_pf != nullptr) {
+                qwen4_hc_up_pre_q8<P, true, true><<<grid, block, smem, ctx.stream()>>>(
+                    (const char *) w_up->data, (const int *) y_lo_q8.ptr, (const float *) x->data, (float *) dst->data,
+                    y_pf, y_act, n_embd, hc, nt, stride_row_x, ns, scale);
+            } else {
+                qwen4_hc_up_pre_q8<P, false, true><<<grid, block, smem, ctx.stream()>>>(
+                    (const char *) w_up->data, (const int *) y_lo_q8.ptr, (const float *) x->data, (float *) dst->data,
+                    nullptr, y_act, n_embd, hc, nt, stride_row_x, ns, scale);
+            }
+        } else if (y_pf != nullptr) {
+            qwen4_hc_up_pre_q8<P, true, false><<<grid, block, smem, ctx.stream()>>>(
+                (const char *) w_up->data, (const int *) y_lo_q8.ptr, (const float *) x->data, (float *) dst->data,
+                y_pf, nullptr, n_embd, hc, nt, stride_row_x, ns, scale);
+        } else {
+            qwen4_hc_up_pre_q8<P, false, false><<<grid, block, smem, ctx.stream()>>>(
+                (const char *) w_up->data, (const int *) y_lo_q8.ptr, (const float *) x->data, (float *) dst->data,
+                nullptr, nullptr, n_embd, hc, nt, stride_row_x, ns, scale);
+        }
+    };
+    if (pin_y) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return k - i;
+}
+
+//
 // 3. qwen4.ple_conv: direct dilated causal depthwise conv1d + SiLU
 //
 
