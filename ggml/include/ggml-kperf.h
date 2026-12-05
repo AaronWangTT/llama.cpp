@@ -21,8 +21,10 @@
 //               hip.fasparse_dec shares the same n_kv >= max(4096, 2*n_kv_max) floor; its reference is "compacted kv_rows + stock
 //               flash_attn_ext_f16" (verified 0-ULP bit-exact by hip-fasparse-dec, up to 6.96e-4 vs dense GGML_KPERF_OFF=all; E2E A/B
 //               is judged by tolerance and acceptance rate rather than bit-equality with dense FA).
-//   PLE conv  : qwen4.ple_conv accumulates in F32 (matching im2col + mul_mat(GGML_PREC_F32) / CPU / ggml_ssm_conv bit-for-bit at T > 8,
-//               avoiding RDNA3's CUBLAS_COMPUTE_16F v_wmma_f16 low-precision path on F16 ple_conv1d.weight).
+//   PLE conv  : qwen4.ple_conv accumulates in sequential F32 FMA order; its reference is sequential F32 FMA + ggml_silu
+//               (matching CPU / ggml_ssm_conv / im2col + mul_mat(GGML_PREC_F32) 0-ULP bit-for-bit across all T >= 1 including
+//               T <= 8, verified by hip-qwen4-hc-ple; avoids RDNA3's CUBLAS_COMPUTE_16F v_wmma_f16 low-precision path on F16
+//               ple_conv1d.weight, which differs by up to 3.8e-4 single-op; E2E A/B vs default OFF is judged by PPL/tolerance).
 // Changes of this build with no entry are always on, also with GGML_KPERF_OFF=all:
 //   mmvq.cu: the RDNA2 parameter table and the gfx11-generic launch width for gfx1103
 //   mmq-vec-dot.cuh: the rolled k01 loop of Q8_0 at J 32 on RDNA3 and RDNA3.5
@@ -139,7 +141,7 @@ extern "C" {
     X(QWEN4_QSA_INDEXER,     "qwen4.qsa_indexer",     true,  "",                    "",                         "qwen4exp",            "gfx1103: direct exact F32 Q8_0/F16/BF16/F32 k-pool lightning indexer (T < 8) reading pooled keys via pool_cells without gather_pooled") \
     X(QWEN4_QSA_INDEXER_WMMA,"qwen4.qsa_indexer_wmma",false, "",                    "GGML_QWEN4_INDEXER_WMMA",  "qwen4exp",            "gfx1103: lossy RDNA3 FP16 WMMA token-x-key tiled direct k-pool lightning indexer (T >= 8; converts Q/K to FP16, top-512 selection can shift ~0.13/512 vs exact F32)") \
     X(QWEN4_HC_FUSE,         "qwen4.hc_fuse",         true,  "",                    "",                         "qwen4exp",            "gfx1103: vectorized Hyper-Connections fusion: hc_post (sigmoid+scale+hc_post+grouped rms_norm+mul+Q8_1) and hc_pre (float4 gated hc_pre+pfq8/actq8/decq8 Q8_1 copies)") \
-    X(QWEN4_PLE_CONV,        "qwen4.ple_conv",        true,  "",                    "",                         "qwen4exp",            "gfx1103: direct F32-accumulated dilated causal depthwise conv1d + SiLU for Layer 1 n-gram PLE, replacing concat/im2col/mul_mat/permute/cont/silu (bit-exact vs GGML_PREC_F32 at T > 8; avoids RDNA3 CUBLAS_COMPUTE_16F v_wmma_f16 rounding on F16 weights)")
+    X(QWEN4_PLE_CONV,        "qwen4.ple_conv",        true,  "",                    "",                         "qwen4exp",            "gfx1103: direct sequential F32 FMA dilated causal depthwise conv1d + SiLU for Layer 1 n-gram PLE, replacing concat/im2col/mul_mat/permute/cont/silu (0-ULP bit-exact vs sequential F32 FMA + ggml_silu across all T >= 1 incl. T <= 8; avoids RDNA3 CUBLAS_COMPUTE_16F v_wmma_f16 up to 3.8e-4 rounding on F16 weights)")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,
