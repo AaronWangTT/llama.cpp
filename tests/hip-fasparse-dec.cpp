@@ -371,11 +371,95 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
         }
     }
 
+    // stock-path proof under GGML_KPERF_OFF=all (rows_ref child) that RDNA3 stock
+    // flash_attn_ext_f16 (v_wmma_f16_16x16x16_f16) genuinely drifts by 1 FP16 ULP when a masked-out
+    // (-inf) KV row sharing the 16-row WMMA tile holds finite negative V (-1.0f -> (+0.0h)*(-1.0h) = -0.0),
+    // while +1.0f produces 0 bit diffs (all inputs and outputs strictly finite, zero NaN/Inf).
+    if (std::strcmp(mode, "rows_ref") == 0) {
+        const int n_q = 87, n_kv = 256, nh_q = 16, nh_kv = 4, hs = 256;
+        const int n_q_pad = GGML_PAD(n_q, 16);
+        std::vector<float> q_s(hs * n_q * nh_q);
+        std::vector<ggml_fp16_t> k_s(hs * n_kv * nh_kv, ggml_fp32_to_fp16(0.0f));
+        std::vector<ggml_fp16_t> v0(hs * n_kv * nh_kv, ggml_fp32_to_fp16(0.0f));
+        std::vector<ggml_fp16_t> m_s(n_kv * n_q_pad, ggml_fp32_to_fp16(-INFINITY));
+        for (size_t i = 0; i < q_s.size(); ++i) {
+            q_s[i] = 0.1f * std::sin(float(i * 13 + 7));
+        }
+        for (int h = 0; h < nh_kv; ++h) {
+            for (int r = 0; r < n_q; ++r) {
+                for (int d = 0; d < hs; ++d) {
+                    k_s[(h * n_kv + r) * hs + d] = ggml_fp32_to_fp16(0.2f * std::cos(float(h * 997 + r * 31 + d)));
+                    v0 [(h * n_kv + r) * hs + d] = ggml_fp32_to_fp16(0.2f * std::sin(float(h * 881 + r * 17 + d)));
+                }
+            }
+        }
+        for (int r = 0; r < n_q; ++r) {
+            for (int c = 0; c <= r; ++c) {
+                m_s[r * n_kv + c] = ggml_fp32_to_fp16(0.0f);
+            }
+        }
+        auto run_stock_fa = [&](const std::vector<ggml_fp16_t> & v_in) {
+            ggml_context * ctx = ggml_init({ 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
+            ggml_tensor * Q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, n_q,  nh_q,  1);
+            ggml_tensor * K = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, n_kv, nh_kv, 1);
+            ggml_tensor * V = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, n_kv, nh_kv, 1);
+            ggml_tensor * M = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q_pad, 1, 1);
+            ggml_tensor * O = ggml_flash_attn_ext(ctx, Q, K, V, M, 1.0f / std::sqrt(float(hs)), 0.0f, 0.0f);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, O);
+            ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+            check(ggml_gallocr_alloc_graph(ga, gf), "alloc stock_stale_v");
+            ggml_backend_tensor_set(Q, q_s.data(),  0, ggml_nbytes(Q));
+            ggml_backend_tensor_set(K, k_s.data(),  0, ggml_nbytes(K));
+            ggml_backend_tensor_set(V, v_in.data(), 0, ggml_nbytes(V));
+            ggml_backend_tensor_set(M, m_s.data(),  0, ggml_nbytes(M));
+            check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute stock_stale_v");
+            std::vector<float> out(ggml_nelements(O));
+            ggml_backend_tensor_get(O, out.data(), 0, ggml_nbytes(O));
+            ggml_gallocr_free(ga);
+            ggml_free(ctx);
+            return out;
+        };
+        auto vp = v0, vn = v0;
+        for (int h = 0; h < nh_kv; ++h) {
+            for (int d = 0; d < hs; ++d) {
+                vp[(h * n_kv + 87) * hs + d] = ggml_fp32_to_fp16( 1.0f);
+                vn[(h * n_kv + 87) * hs + d] = ggml_fp32_to_fp16(-1.0f);
+            }
+        }
+        auto o0 = run_stock_fa(v0);
+        auto op = run_stock_fa(vp);
+        auto on = run_stock_fa(vn);
+        check(std::memcmp(o0.data(), op.data(), o0.size() * sizeof(float)) == 0,
+              "stock RDNA3 FA masked r87=+1.0f unexpectedly differed from +0.0f");
+        size_t neg_diffs = 0;
+        float neg_max = 0.0f;
+        int q_min = n_q, q_max = -1;
+        for (size_t i = 0; i < o0.size(); ++i) {
+            check(std::isfinite(o0[i]) && std::isfinite(on[i]), "stock_stale_v finite");
+            uint32_t u0, un;
+            std::memcpy(&u0, &o0[i], 4);
+            std::memcpy(&un, &on[i], 4);
+            if (u0 != un) {
+                ++neg_diffs;
+                neg_max = std::max(neg_max, std::fabs(o0[i] - on[i]));
+                const int qi = int(i / (nh_q * hs));
+                q_min = std::min(q_min, qi);
+                q_max = std::max(q_max, qi);
+            }
+        }
+        // Confirms RDNA3 v_wmma_f16 signed-zero masked-tail drift occurs in stock OFF=all path on finite V=-1.0f
+        check(neg_diffs > 0 && q_min == 86 && q_max == 86, "expected RDNA3 stock v_wmma_f16 masked-tail signed-zero drift at q=86");
+        std::printf("PASS stock_rdna3_wmma_signed_zero(OFF=all,r87): +1.0f->0 diffs, -1.0f->%zu diffs (max=%.3e, q=[%d..%d], finite)\n",
+            neg_diffs, neg_max, q_min, q_max);
+    }
+
     std::fclose(f);
     ggml_backend_free(be);
     if (std::strcmp(mode, "fast") == 0) {
         std::printf("fast mode OK: %d/%d hits\n", g_hits, expected_hits);
     }
+    std::fflush(stdout);
     _exit(0);
 }
 
