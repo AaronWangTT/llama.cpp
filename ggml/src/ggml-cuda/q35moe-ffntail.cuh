@@ -116,13 +116,16 @@ static bool q35moe_ffntail_match(const ggml_backend_cuda_context & ctx, const gg
         return false;
     }
 
-    // optional trailing residual add (qwen35moe has add2(add1, res); qwen4exp updates the residual in dsv4_hc_post)
-    ggml_tensor *       dst = nullptr;
-    const ggml_tensor * res = nullptr;
-    int                 n   = 0;
-    if (j + 3 < cgraph->n_nodes) {
+    // optional trailing residual add (qwen35moe has add2(add1, res); qwen4exp updates the residual in dsv4_hc_post).
+    // Restrict 3-node fusion to graphs with NO trailing residual ADD reading add1 so qwen35moe behavior is unchanged.
+    ggml_tensor *       dst         = nullptr;
+    const ggml_tensor * res         = nullptr;
+    int                 n           = 0;
+    const bool          has_res_add = j + 3 < cgraph->n_nodes &&
+        cgraph->nodes[j + 3]->op == GGML_OP_ADD && cgraph->nodes[j + 3]->src[0] == add1;
+    if (has_res_add) {
         ggml_tensor * add2 = cgraph->nodes[j + 3];
-        if (add2->op == GGML_OP_ADD && add2->src[0] == add1 && q35moe_ffntail_f32_rows(add2, n_embd, n_tokens) &&
+        if (q35moe_ffntail_f32_rows(add2, n_embd, n_tokens) &&
                 q35moe_ffntail_f32_rows(add2->src[1], n_embd, n_tokens)) {
             const int n4 = n_wr + 4;
             std::vector<ggml_op> ops4(n4);
@@ -136,8 +139,10 @@ static bool q35moe_ffntail_match(const ggml_backend_cuda_context & ctx, const gg
                 n   = n4;
             }
         }
-    }
-    if (dst == nullptr) {
+        if (dst == nullptr) {
+            return false;
+        }
+    } else {
         const int n3 = n_wr + 3;
         std::vector<ggml_op> ops3(n3);
         for (int k = 0; k < n3; ++k) {

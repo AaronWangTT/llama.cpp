@@ -221,6 +221,7 @@ ggml_tensor * ggml_q35moe_try_ffn1(ggml_context * ctx, ggml_tensor * x, ggml_ten
 
 bool ggml_q35moe_is_ffn1(const ggml_tensor * op) {
     return custom_op(op, ffn1_cpu, GGML_Q35MOE_FFN1_N_SRC) && op->ne[0] == n_embd && op->ne[1] == 1 && op->ne[2] == 1 && op->ne[3] == 1 &&
+        (!ggml_q35moe_ffn_no_res(op) || op->src[GGML_Q35MOE_FFN1_RES] == op->src[GGML_Q35MOE_FFN1_X]) &&
         ffn1_layout(op->src);
 }
 
@@ -237,5 +238,6 @@ ggml_tensor * ggml_q35moe_try_ffnm(ggml_context * ctx, ggml_tensor * x, ggml_ten
 
 bool ggml_q35moe_is_ffnm(const ggml_tensor * op) {
     return custom_op(op, ffnm_cpu, GGML_Q35MOE_FFN1_N_SRC) && ffnm_layout(op->src) && op->ne[0] == n_embd &&
-        op->ne[1] == op->src[GGML_Q35MOE_FFN1_X]->ne[1] && op->ne[2] == 1 && op->ne[3] == 1;
+        op->ne[1] == op->src[GGML_Q35MOE_FFN1_X]->ne[1] && op->ne[2] == 1 && op->ne[3] == 1 &&
+        (!ggml_q35moe_ffn_no_res(op) || op->src[GGML_Q35MOE_FFN1_RES] == op->src[GGML_Q35MOE_FFN1_X]);
 }

@@ -110,6 +110,79 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        b,
             ggml_tensor *        s,
             int                  il);
+
+#ifdef GGML_HIP_GFX1103_FAST
+    // Shared gfx1103 fast-path helpers for qwen35moe and qwen4exp.
+    ggml_backend_dev_t q35moe_rocm_dev_for(int il, bool reject_rs, const char ** why = nullptr) const;
+    static void        q35moe_log_off_once(const char * arch_tag, const char * switches, const char * why);
+
+    // Unified mvshare (T == 1) / mvsharen (2 <= T <= mvsharen_ncols) builder across plain Q8_0 weights.
+    bool build_q35moe_mvshare(
+                  ggml_tensor * const * w,
+            const ggml_tensor * const * w_s,
+                                  int   n_w,
+                        ggml_tensor *   cur,
+                                  int   il,
+                       ggml_tensor **   out,
+                         const char *   arch_tag,
+                         const char *   cb_name_1 = "mvshare");
+
+    // qwen35moe.gdn_replay: settle pending replay rows on non-replay ubatches and move extra states.
+    void build_q35moe_rs_replay_settle(
+            llm_graph_input_rs * inp,
+                           int   il);
+
+    // qwen35moe.convpf + convl2: direct prefill conv1d + SiLU (+ optional L2 norm on q/k) without concat tensor.
+    // Returns conv_output_silu (or nullptr if not taken); sets did_l2 = true when q/k are already L2-normed.
+    ggml_tensor * build_q35moe_convpf(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        conv_states_all,
+            ggml_tensor *        qkv_mixed,
+            ggml_tensor *        conv_kernel,
+            int64_t              conv_channels,
+            int64_t              head_k_dim,
+            int64_t              num_k_heads,
+            float                eps_norm,
+            bool                 gdnpf,
+            int                  il,
+            const char *         arch_tag,
+            bool &               did_l2);
+
+    struct q35moe_gdn_hooks {
+        const char * arch_tag;
+        bool         gate_sigmoid; // false: silu (qwen35moe); true: sigmoid (qwen4exp)
+        bool         has_ba_f32;   // true: qwen35moe ba1/ban F32 beta/alpha; false: qwen4exp Q8_0 ssm_beta_alpha_cat
+        int64_t      head_v_dim;
+        // Project cur -> (qkv_mixed, z, beta, alpha) for n_t tokens (1 or 2..8).
+        std::function<void(ggml_tensor * cur, int il, int64_t n_t, ggml_backend_dev_t dev, bool parts,
+                           ggml_tensor * & qkv_mixed, ggml_tensor * & z, ggml_tensor * & beta, ggml_tensor * & alpha)> project;
+        // Build stock conv_input when prep1/prepn is not taken.
+        std::function<ggml_tensor *(llm_graph_input_rs * inp, ggml_tensor * conv_states_all, ggml_tensor * qkv_mixed,
+                                    int64_t conv_kernel_size, int64_t conv_channels, int il)> make_conv_state;
+        // Stock gated norm fallback when post1/postn is not taken.
+        std::function<ggml_tensor *(ggml_tensor * input, ggml_tensor * weights, ggml_tensor * gate, int il)> norm_gated;
+    };
+
+    ggml_tensor * build_q35moe_gdn_one(
+            llm_graph_input_rs *   inp,
+            ggml_tensor *          cur,
+            int                    il,
+            const q35moe_gdn_hooks & hooks);
+
+    ggml_tensor * build_q35moe_gdn_few(
+            llm_graph_input_rs *   inp,
+            ggml_tensor *          cur,
+            int                    il,
+            const q35moe_gdn_hooks & hooks);
+
+    // Shared MoE decode ffn1 (T == 1) / ffnm (2 <= T <= 4) builder (residual == nullptr -> no_res mode for qwen4exp).
+    ggml_tensor * build_q35moe_ffn_one(
+            ggml_tensor * cur,
+            ggml_tensor * residual,
+            int           il,
+            const char *  arch_tag,
+            bool          report_once);
+#endif
 };
 
 struct llm_build_lfm_base : public llm_graph_context {

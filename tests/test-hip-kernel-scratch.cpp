@@ -38,7 +38,12 @@ static const char * const DEFAULT_PATTERNS[] = {
     "q35moe_exptail_actIL9ggml_type12ELb1E",
     "q35moe_exptail_actIL9ggml_type13ELb0E",
     "q35moe_exptail_actIL9ggml_type13ELb1E",
-    // qwen4.qsa_pfattn: direct tile-sparse prefill attention (F16 and Q8_0 K/V)
+    // hip.fasparse_dec: sparse mask compaction kernels (1-block + 2-pass multi-CU)
+    "q35moe_fasparse_pack_1block",
+    "q35moe_fasparse_count_chunks",
+    "q35moe_fasparse_scatter_chunks",
+    // qwen4.qsa_pfattn: tile-sparse index builder + direct prefill attention (F16 and Q8_0 K/V)
+    "qwen4_qsa_build_tile_sparse",
     "qwen4_qsa_pfattn_f16ILi256ELi256ELi8ELi8E",
     // qwen4.qsa_indexer: direct k-pool lightning indexer (decode vec + prefill WMMA)
     "qwen4_qsa_indexer_vec",

@@ -393,6 +393,81 @@ static bool test_pfq8_sigmoid_gnorm(ggml_backend_t rocm, int n_t) {
     return ok;
 }
 
+// Test 5: mvshare (T=1) and mvsharen (T=4) on Qwen4 merged GDN weights [2048, 12288] + [2048, 64] Q8_0.
+static bool test_qwen4_mvshare(ggml_backend_t rocm, int n_t) {
+    const int64_t k = 2048;
+    const int64_t n0 = 12288;
+    const int64_t n1 = 64;
+    std::vector<float> h_x(k * n_t), h_w0f(k * n0), h_w1f(k * n1);
+    fill_rand(h_x,   901 + n_t, 0.5f);
+    fill_rand(h_w0f, 902 + n_t, 0.15f);
+    fill_rand(h_w1f, 903 + n_t, 0.15f);
+    std::vector<uint8_t> h_w0q(ggml_row_size(GGML_TYPE_Q8_0, k) * n0);
+    std::vector<uint8_t> h_w1q(ggml_row_size(GGML_TYPE_Q8_0, k) * n1);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, h_w0f.data(), h_w0q.data(), 0, n0, k, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, h_w1f.data(), h_w1q.data(), 0, n1, k, nullptr);
+
+    auto run_one = [&](bool fused, std::vector<float> & y0, std::vector<float> & y1) -> bool {
+        ggml_context * ctx = ggml_init({ 64 * 1024 * 1024, nullptr, true });
+        ggml_tensor * tx  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  k, n_t);
+        ggml_tensor * tw0 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n0);
+        ggml_tensor * tw1 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n1);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, rocm);
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(tx,  h_x.data(),   0, ggml_nbytes(tx));
+        ggml_backend_tensor_set(tw0, h_w0q.data(), 0, ggml_nbytes(tw0));
+        ggml_backend_tensor_set(tw1, h_w1q.data(), 0, ggml_nbytes(tw1));
+
+        ggml_context * gctx = ggml_init({ 64 * 1024 * 1024, nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_tensor * o0 = nullptr;
+        ggml_tensor * o1 = nullptr;
+        if (fused) {
+            ggml_tensor * ws[2] = { tw0, tw1 };
+            ggml_tensor * sh = (n_t == 1)
+                ? ggml_qwen35_try_mvshare(gctx, ws, 2, tx)
+                : ggml_q35moe_try_mvsharen(gctx, ws, 2, tx);
+            if (!sh) {
+                fprintf(stderr, "FAIL qwen4_mvshare(T=%d): try returned nullptr\n", n_t);
+                ggml_free(gctx); ggml_backend_buffer_free(buf); ggml_free(ctx);
+                return false;
+            }
+            o0 = ggml_view_2d(gctx, sh, n0, n_t, n0 * sizeof(float), 0);
+            o1 = ggml_view_2d(gctx, sh, n1, n_t, n1 * sizeof(float), n0 * n_t * sizeof(float));
+        } else {
+            o0 = ggml_mul_mat(gctx, tw0, tx);
+            o1 = ggml_mul_mat(gctx, tw1, tx);
+        }
+        ggml_build_forward_expand(gf, o0);
+        ggml_build_forward_expand(gf, o1);
+
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(rocm));
+        ggml_gallocr_alloc_graph(ga, gf);
+        ggml_backend_graph_compute(rocm, gf);
+
+        y0.resize(n0 * n_t);
+        y1.resize(n1 * n_t);
+        ggml_backend_tensor_get(o0, y0.data(), 0, n0 * n_t * sizeof(float));
+        ggml_backend_tensor_get(o1, y1.data(), 0, n1 * n_t * sizeof(float));
+
+        ggml_gallocr_free(ga);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return true;
+    };
+
+    std::vector<float> r0, r1, f0, f1;
+    if (!run_one(false, r0, r1)) return false;
+    if (!run_one(true,  f0, f1)) return false;
+    char t0[64], t1[64];
+    snprintf(t0, sizeof(t0), "qwen4_mvshare(T=%d).qkvz", n_t);
+    snprintf(t1, sizeof(t1), "qwen4_mvshare(T=%d).ba",   n_t);
+    bool ok = bit_exact(t0, f0, r0) & bit_exact(t1, f1, r1);
+    if (ok) printf("PASS qwen4 mvshare%s [2048,12288]+[2048,64] T=%d bit-exact\n", n_t == 1 ? "" : "n", n_t);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
@@ -411,6 +486,9 @@ int main(int argc, char ** argv) {
     }
     for (int t : { 64, 128 }) {
         ok &= test_pfq8_sigmoid_gnorm(rocm, t);
+    }
+    for (int t : { 1, 4 }) {
+        ok &= test_qwen4_mvshare(rocm, t);
     }
 
     ggml_backend_free(rocm);
