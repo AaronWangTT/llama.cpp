@@ -3508,12 +3508,36 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     bool use_cuda_graph = true;
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    const int cc_hip = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    // Prefill graphs (>= 64 tokens) benefit far more from qshare/pfq8/gluq8/shgluq8/actq8/idshare/mmids
+    // (which resize scratch buffers on demand and therefore disable themselves inside captured graphs)
+    // than from HIP graph capture. Keep capture enabled for decode / small batches (< 64 tokens).
+    const bool keep_qshare_prefill = cc_hip == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && (
+        ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8)    || ggml_kperf_on(GGML_KPERF_QWEN35MOE_QSHARE)  ||
+        ggml_kperf_on(GGML_KPERF_QWEN35_QSHARE)     || ggml_kperf_on(GGML_KPERF_QWEN35_GLUQ8)      ||
+        ggml_kperf_on(GGML_KPERF_QWEN35MOE_GLUQ8)   || ggml_kperf_on(GGML_KPERF_QWEN35MOE_SHGLUQ8) ||
+        ggml_kperf_on(GGML_KPERF_QWEN35MOE_ACTQ8)   || ggml_kperf_on(GGML_KPERF_QWEN35MOE_IDSHARE) ||
+        ggml_kperf_on(GGML_KPERF_QWEN35MOE_MMIDS));
+#endif
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
         }
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        if (keep_qshare_prefill && (
+                (node->op == GGML_OP_MUL_MAT    && ggml_is_quantized(node->src[0]->type) && node->src[1]->ne[1] >= q35moe_pfq8_min_tokens) ||
+                (node->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(node->src[0]->type) && node->src[1]->ne[2] >= q35moe_pfq8_min_tokens))) {
+            use_cuda_graph = false;
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: disabling HIP graph capture on prefill graph to preserve qshare/pfq8 fusions\n", __func__);
+            }
+        }
+#endif
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {

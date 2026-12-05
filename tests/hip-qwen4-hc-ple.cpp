@@ -139,7 +139,10 @@ static bool test_hc_post_norm(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok
         ggml_backend_t backends[2] = { rocm, cpu };
         ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
         ggml_backend_sched_alloc_graph(sched, gf);
-        ggml_backend_sched_graph_compute(sched, gf);
+        const int n_runs = (mark && with_norm && n_tok >= 64) ? 3 : 1;
+        for (int r = 0; r < n_runs; ++r) {
+            ggml_backend_sched_graph_compute(sched, gf);
+        }
 
         y_post.resize(ggml_nelements(post));
         ggml_backend_tensor_get(post, y_post.data(), 0, ggml_nbytes(post));
@@ -169,8 +172,8 @@ static bool test_hc_post_norm(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok
     if (with_norm) {
         snprintf(tag, sizeof(tag), "hc_post(norm=1,T=%d).mm", n_tok); ok &= bit_exact(tag, fm, rm);
         if (n_tok >= 64) {
-            if (g_pf_made != 1 || g_pf_taken != 1) {
-                fprintf(stderr, "FAIL hc_post(norm=1,T=%d) pfq8 fallback(N=260): made=%d taken=%d (want 1, 1)\n",
+            if (g_pf_made != 3 || g_pf_taken != 3) {
+                fprintf(stderr, "FAIL hc_post(norm=1,T=%d) pfq8 fallback(N=260, 3 runs): made=%d taken=%d (want 3, 3)\n",
                         n_tok, g_pf_made, g_pf_taken);
                 ok = false;
             }
