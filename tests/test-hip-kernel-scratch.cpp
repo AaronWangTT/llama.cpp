@@ -40,6 +40,9 @@ static const char * const DEFAULT_PATTERNS[] = {
     "q35moe_exptail_actIL9ggml_type13ELb1E",
     // qwen4.qsa_pfattn: direct tile-sparse prefill attention (F16 and Q8_0 K/V)
     "qwen4_qsa_pfattn_f16ILi256ELi256ELi8ELi8E",
+    // qwen4.qsa_indexer: direct k-pool lightning indexer (decode vec + prefill WMMA)
+    "qwen4_qsa_indexer_vec",
+    "qwen4_qsa_indexer_wmma",
 #endif
 };
 

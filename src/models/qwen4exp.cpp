@@ -1037,11 +1037,8 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
 
     build_qsa_store(mctx_hyb, inp_kpool, cur, il);
 
-    // gather all n_pool pooled keys by cell: the older pools come from the rows earlier ubatches wrote
+    // the raw keys and persistent pooled slots
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
-    cb(pooled, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
@@ -1052,7 +1049,28 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+
+    ggml_tensor * score = nullptr;
+#ifdef GGML_HIP_GFX1103_FAST
+    // qwen4.qsa_indexer: read pooled keys directly from mem_idx via pool_cells (Q8_0/F16/BF16/F32),
+    // bypassing gather_pooled and using multi-token vec (decode) or RDNA3 WMMA token-x-key tiles (prefill).
+    if (ggml_qwen4_qsa_indexer_enabled()) {
+        if (ggml_backend_dev_t dev = qwen4exp_rocm_dev(cparams, model, loras, il)) {
+            ggml_tensor * cand = ggml_qwen4_try_qsa_indexer(
+                    ctx0, q, kpool_cache.get_pooled(), inp_kpool->pool_cells, weights, inp_kpool->pool_mask);
+            if (cand != nullptr && ggml_backend_dev_supports_op(dev, cand)) {
+                score = cand;
+            }
+        }
+    }
+#endif
+    if (score == nullptr) {
+        // gather all n_pool pooled keys by cell: the older pools come from the rows earlier ubatches wrote
+        ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+        cb(pooled, "indexer_k", il);
+        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    }
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);

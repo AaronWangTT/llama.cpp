@@ -29,6 +29,27 @@ GGML_API ggml_tensor * ggml_qwen4_try_qsa_pfattn(
         int32_t        n_sel,
         float          scale);
 GGML_API bool ggml_qwen4_is_qsa_pfattn(const ggml_tensor * op);
+
+// Direct k-pool lightning indexer bypassing gather_pooled: reads pooled keys directly from
+// k_table via pool_cells (Q8_0, F16, BF16, or F32) and scores all n_head heads against Q.
+//
+// Inputs (no NULL holes in src[]):
+//   src[0] q          : F32  [128, n_head, n_batch, n_stream]
+//   src[1] k_table    : Q8_0/F16/BF16/F32 [128, n_cells] (pooled-key view into mem_idx)
+//   src[2] pool_cells : I32  [n_pool]
+//   src[3] weights    : F32  [n_head, n_batch, 1, n_stream]
+//   src[4] pool_mask  : F16  [n_pool, n_batch, 1, nem3]
+// Output:
+//   dst               : F32  [n_pool, n_batch, 1, n_stream] (same layout as ggml_lightning_indexer)
+GGML_API bool ggml_qwen4_qsa_indexer_enabled();
+GGML_API ggml_tensor * ggml_qwen4_try_qsa_indexer(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+        ggml_tensor  * k_table,
+        ggml_tensor  * pool_cells,
+        ggml_tensor  * weights,
+        ggml_tensor  * pool_mask);
+GGML_API bool ggml_qwen4_is_qsa_indexer(const ggml_tensor * op);
 }
 
 // op_params slots after ggml_custom_op_params (24 bytes on 64-bit -> slots 0..5, reserve 0..7)
