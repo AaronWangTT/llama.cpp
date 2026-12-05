@@ -314,9 +314,9 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
     }
 
     // Regression test for masked-tail stale-V invariance:
-    // On RDNA3, stock v_wmma_f16_16x16x16_f16 perturbs rounding by 1 FP16 ULP when masked-out (-inf) KV cells in a shared
-    // 16-row tile hold stale negative V values (left behind by llama_memory_seq_rm / MTP rollback).
-    // Verify hip.fasparse_dec (F32 scalar fagqa / fagqa4) is 0-ULP invariant to stale negative V in masked cells.
+    // On gfx1103, stock flash_attn_ext_f16 has been observed to change output slightly when masked-out (-inf) KV cells
+    // hold stale negative V values (left behind by llama_memory_seq_rm / MTP rollback) compared to zeroed memory.
+    // Verify hip.fasparse_dec (fagqa / fagqa4) is strictly 0-ULP invariant to stale negative V in masked cells.
     if (std::strcmp(mode, "fast") == 0) {
         for (int n_tok : { 1, 4 }) {
             for (ggml_type kv_t : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
@@ -371,10 +371,10 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
         }
     }
 
-    // stock-path proof under GGML_KPERF_OFF=all (rows_ref child) that RDNA3 stock
-    // flash_attn_ext_f16 (v_wmma_f16_16x16x16_f16) genuinely drifts by 1 FP16 ULP when a masked-out
-    // (-inf) KV row sharing the 16-row WMMA tile holds finite negative V (-1.0f -> (+0.0h)*(-1.0h) = -0.0),
-    // while +1.0f produces 0 bit diffs (all inputs and outputs strictly finite, zero NaN/Inf).
+    // Observational check under GGML_KPERF_OFF=all (rows_ref child) on stock ggml_flash_attn_ext
+    // (T=87, n_kv=256, F16 KV, causal mask with [87..255] = -inf): records whether setting finite V[87]
+    // to +1.0f or -1.0f changes output relative to +0.0f. Asserts finiteness only so future ROCm/compiler/
+    // upstream changes that eliminate the stock drift do not fail this test.
     if (std::strcmp(mode, "rows_ref") == 0) {
         const int n_q = 87, n_kv = 256, nh_q = 16, nh_kv = 4, hs = 256;
         const int n_q_pad = GGML_PAD(n_q, 16);
@@ -430,16 +430,19 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
         auto o0 = run_stock_fa(v0);
         auto op = run_stock_fa(vp);
         auto on = run_stock_fa(vn);
-        check(std::memcmp(o0.data(), op.data(), o0.size() * sizeof(float)) == 0,
-              "stock RDNA3 FA masked r87=+1.0f unexpectedly differed from +0.0f");
-        size_t neg_diffs = 0;
-        float neg_max = 0.0f;
+        size_t pos_diffs = 0, neg_diffs = 0;
+        float pos_max = 0.0f, neg_max = 0.0f;
         int q_min = n_q, q_max = -1;
         for (size_t i = 0; i < o0.size(); ++i) {
-            check(std::isfinite(o0[i]) && std::isfinite(on[i]), "stock_stale_v finite");
-            uint32_t u0, un;
+            check(std::isfinite(o0[i]) && std::isfinite(op[i]) && std::isfinite(on[i]), "stock_stale_v finite");
+            uint32_t u0, up, un;
             std::memcpy(&u0, &o0[i], 4);
+            std::memcpy(&up, &op[i], 4);
             std::memcpy(&un, &on[i], 4);
+            if (u0 != up) {
+                ++pos_diffs;
+                pos_max = std::max(pos_max, std::fabs(o0[i] - op[i]));
+            }
             if (u0 != un) {
                 ++neg_diffs;
                 neg_max = std::max(neg_max, std::fabs(o0[i] - on[i]));
@@ -448,10 +451,8 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
                 q_max = std::max(q_max, qi);
             }
         }
-        // Confirms RDNA3 v_wmma_f16 signed-zero masked-tail drift occurs in stock OFF=all path on finite V=-1.0f
-        check(neg_diffs > 0 && q_min == 86 && q_max == 86, "expected RDNA3 stock v_wmma_f16 masked-tail signed-zero drift at q=86");
-        std::printf("PASS stock_rdna3_wmma_signed_zero(OFF=all,r87): +1.0f->0 diffs, -1.0f->%zu diffs (max=%.3e, q=[%d..%d], finite)\n",
-            neg_diffs, neg_max, q_min, q_max);
+        std::printf("NOTE stock_rdna3_masked_v_obs(OFF=all,r87): +1.0f->%zu diffs (max=%.3e), -1.0f->%zu diffs (max=%.3e, q=[%d..%d], finite)\n",
+            pos_diffs, pos_max, neg_diffs, neg_max, q_min, q_max);
     }
 
     std::fclose(f);
