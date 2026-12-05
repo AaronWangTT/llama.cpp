@@ -387,6 +387,21 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
         }
+#if defined(RDNA3)
+        // Hoist per-row half2 (d, m) loads out of the j0 loop on Q4_K (avoids 4x LDS reads with only 8 VGPRs).
+        // Skip Q5_K to preserve q35moe_exptail_act<Q5_K, true>'s 255/256 VGPR zero-scratch budget.
+        half2 dmA_h[type == GGML_TYPE_Q4_K ? ntx : 1][type == GGML_TYPE_Q4_K ? tile_C::ne : 1];
+        if constexpr (type == GGML_TYPE_Q4_K) {
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                    dmA_h[n][l] = x_dm[i*sram_stride + k0/QI8_1];
+                }
+            }
+        }
+#endif
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
@@ -403,8 +418,18 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
+#if defined(RDNA3)
+                    float2 dmA;
+                    if constexpr (type == GGML_TYPE_Q4_K) {
+                        dmA = __half22float2(dmA_h[n][l]);
+                    } else {
+                        const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                        dmA = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
+                    }
+#else
                     const int i = i0 + n*tile_A::I + tile_C::get_i(l);
                     float2 dmA = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
+#endif
                     sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.x*dsB.x*C.x[l];
                     sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.y*dsB.y;
                 }
@@ -1077,6 +1102,24 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+#if defined(RDNA3)
+    // Hoist per-row Q6_K scale (df) and packed 8-byte subblock scales (sc0, sc1) out of the k01 and j0 loops
+    // (cuts LDS scale reads 32x / 16x while keeping exact 0-ULP C * sc * df * dB evaluation order).
+    float df_r[ntx][tile_C::ne];
+    int   sc0_r[ntx][tile_C::ne];
+    int   sc1_r[ntx][tile_C::ne];
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+            df_r[n][l]  = x_df[i*sram_stride];
+            sc0_r[n][l] = x_sc[i*sram_stride + k00/16 + 0];
+            sc1_r[n][l] = x_sc[i*sram_stride + k00/16 + 1];
+        }
+    }
+#endif
+
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
         const int k0 = k00 + k01;
 
@@ -1101,9 +1144,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
+#if defined(RDNA3)
+                    const int sc_w = (k01 < 16) ? sc0_r[n][l] : sc1_r[n][l];
+                    const int sc_k = int8_t(sc_w >> ((k01 & 12) * 2));
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc_k * df_r[n][l] * dB;
+#else
                     const int i = i0 + n*tile_C::I + tile_C::get_i(l);
                     const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
                     sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*sram_stride] * dB;
+#endif
                 }
             }
         }
