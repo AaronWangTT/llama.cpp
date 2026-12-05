@@ -2340,6 +2340,21 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
         }
     }
 
+    if (!by_order && n_tokens > 0) {
+        const llama_seq_id seq0 = ubatch.seq_id[0][0];
+        bool single_sorted = true;
+        for (uint32_t i = 1; i < n_tokens; ++i) {
+            if (ubatch.seq_id[i][0] != seq0 || ubatch.pos[i] < ubatch.pos[i - 1]) {
+                single_sorted = false;
+                break;
+            }
+        }
+        if (single_sorted) {
+            v_cells[seq_to_stream[seq0]].seq_pos_tok_le_sorted(seq0, ubatch.pos, n_tokens, n, res.data());
+            return;
+        }
+    }
+
     for (uint32_t i = 0; i < n_tokens; ++i) {
         // TODO: a token that belongs to more than one sequence has an ambiguous history.
         //       the n-gram architectures have to reject such batches

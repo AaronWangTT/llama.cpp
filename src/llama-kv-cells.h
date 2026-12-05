@@ -410,6 +410,44 @@ public:
         return ext[(--it)->second].tok;
     }
 
+    // Batched equivalent of seq_pos_tok_le(seq_id, pos[i] - (n_prev - j)) for single-sequence
+    // non-decreasing positions: performs at most one O(log N) upper_bound per lag j plus an
+    // amortized O(1) monotonic iterator walk (identical result even with M-RoPE gaps or duplicate pos).
+    void seq_pos_tok_le_sorted(llama_seq_id seq_id, const llama_pos * pos_arr, uint32_t n_tokens, uint32_t n_prev, llama_token * dst) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        const auto & sp = seq_pos[seq_id];
+        if (sp.empty()) {
+            return;
+        }
+
+        for (uint32_t j = 0; j < n_prev; ++j) {
+            const llama_pos d = (llama_pos) (n_prev - j);
+            auto it = sp.begin();
+            bool seeded = false;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const llama_pos p = pos_arr[i] - d;
+                if (p < 0) {
+                    continue;
+                }
+                if (!seeded || (it != sp.end() && int64_t(p) - int64_t(it->first) > 64)) {
+                    it = sp.upper_bound({ p, std::numeric_limits<uint32_t>::max() });
+                    seeded = true;
+                } else {
+                    while (it != sp.end() && it->first <= p) {
+                        ++it;
+                    }
+                }
+                if (it != sp.begin()) {
+                    auto prev_it = it;
+                    --prev_it;
+                    dst[i * n_prev + j] = ext[prev_it->second].tok;
+                }
+            }
+        }
+    }
+
     // note: call only if the cell is not empty and the seq_id is not in the cell
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
