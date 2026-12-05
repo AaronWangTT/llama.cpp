@@ -238,6 +238,7 @@ static bool run_guards(ggml_backend_dev_t dev) {
     check_topk_refused("topk_T7",         128, GGML_TYPE_Q8_0, 4,  7, 2048, 512);
     check_topk_refused("topk_pool1536",   128, GGML_TYPE_Q8_0, 4, 16, 1536, 512);
     check_topk_refused("topk_pool_lt_4k", 128, GGML_TYPE_Q8_0, 4, 16, 2048, 600);
+    check_topk_refused("topk_k513",       128, GGML_TYPE_Q8_0, 4, 16, 4096, 513);
     check_topk_refused("topk_H16",        128, GGML_TYPE_Q8_0, 16, 16, 2048, 512);
     check_topk_refused("topk_k_q4_0",     128, GGML_TYPE_Q4_0, 4, 16, 2048, 512);
     // Range mask shape guards (I32 mask must have ne[0] == 2).
@@ -282,6 +283,10 @@ enum cert_stress_mode {
     CERT_K_OVERFLOW,        // 1 key has |k| > 65504 (F32/BF16) -> global exact F32 fallback
     CERT_BIG_BAND_FALLBACK, // 3000 identical keys -> |B| > 2048 -> per-token exact F32 fallback
     CERT_OUTLIER_NK_MAX,    // 1 outlier key 500x norm -> cand_out overflow -> exact re-scan inside refine
+    CERT_MONO_INCREASING,   // score increases monotonically with age (older p has higher score) -> forces cand_out overflow & merges
+    CERT_HUGE_SCORE_OVF,    // |Q|,|K| <= 65504 but dot*w > 65504 -> forces FP16 s_coarse overflow fallback
+    CERT_CAUSAL_REAL,       // mirrors real Qwen4 causal ubatch (T=1024, nv = n_pool - 256 + t/4, large-norm real scale)
+    CERT_FMA_TIE_1ULP,      // boundary pools 511 vs 512 differ by 1 ULP between FMA and non-FMA head weighting
 };
 
 struct cert_cfg {
@@ -334,6 +339,9 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
             if (tc.stress == CERT_NV_LT_K) {
                 p0 = (t & 1) ? 100 : 0;
                 nv = (t == 0) ? 0 : ((t == 1) ? tc.k_top : 300);
+            } else if (tc.stress == CERT_CAUSAL_REAL) {
+                p0 = 0;
+                nv = int32_t(std::min<int64_t>(tc.n_pool, std::max<int64_t>(500, tc.n_pool - 320 + t / 4)));
             } else {
                 p0 = (t & 1) ? int32_t(tc.n_pool / 6) : 0;
                 nv = int32_t(std::max<int64_t>(0, tc.n_pool - p0 - (t % 23)));
@@ -404,6 +412,61 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
         // Make 1 key huge (within FP16 normal range, ~1000x typical) so N_{k,max} overflows cand_out pre-filter.
         float * kr = pooled_row(tc.n_pool - 1);
         for (int64_t d = 0; d < D; ++d) kr[d] = (d & 1) ? -500.0f : 500.0f;
+    } else if (tc.stress == CERT_MONO_INCREASING) {
+        // Monotonically increasing score with pool age (p=0 highest, p=n_pool-1 lowest): adversarial for reverse streaming,
+        // forcing repeated top-512 merges and cand_out overflow -> exact rescan fallback.
+        for (int64_t p = 0; p < tc.n_pool; ++p) {
+            float * kr = pooled_row(p);
+            const float amp = 0.05f + 2.0f * float(tc.n_pool - 1 - p) / float(tc.n_pool);
+            for (int64_t d = 0; d < D; ++d) kr[d] = amp;
+        }
+        for (float & v : q_host) v = 0.5f + 0.1f * std::fabs(v);
+    } else if (tc.stress == CERT_HUGE_SCORE_OVF) {
+        // Keep |Q|, |K| <= 65504 (normal FP16) while sum_h ReLU(Q.K)*W > 65504 to exercise FP16 s_coarse overflow fallback.
+        for (float & v : q_host) v = 20.0f;
+        for (int64_t p = 0; p < tc.n_pool; ++p) {
+            float * kr = pooled_row(p);
+            const float amp = (p < 600) ? 20.0f : 1.0f;
+            for (int64_t d = 0; d < D; ++d) kr[d] = amp;
+        }
+        for (float & v : w_host) v = 1.0f;
+    } else if (tc.stress == CERT_FMA_TIE_1ULP) {
+        // Craft rank 511 vs 512 pools whose 4-head weighted sum differs by 1 ULP between
+        // contracted FMA (lightning_indexer_kernel_tile) and separate mul+add.
+        std::fill(q_host.begin(), q_host.end(), 0.0f);
+        std::fill(k_f32.begin(), k_f32.end(), 0.0f);
+        // Use 4 disjoint dimensions (d=0,1,2,3) for heads h=0..3 so qk_h = Q[h,h] * K[h] is exact in FP16 K.
+        const float w_pat[4] = { 1.0f, 1.0f + 1.0f / 2048.0f, 1.0f + 3.0f / 2048.0f, 1.0f + 7.0f / 2048.0f };
+        const float q_pat[4] = { 1.0f, 1.0f + 1.0f / 1024.0f, 1.0f + 5.0f / 1024.0f, 1.0f + 9.0f / 1024.0f };
+        // Compute FMA vs mul+add for K[0..3] = {1, 1, 1, 1}:
+        float s_fma = 0.0f;
+        s_fma = std::fma(q_pat[0], w_pat[0], s_fma);
+        s_fma = std::fma(q_pat[1], w_pat[1], s_fma);
+        s_fma = std::fma(q_pat[2], w_pat[2], s_fma);
+        s_fma = std::fma(q_pat[3], w_pat[3], s_fma);
+        // Put q_pat on all rows and w_pat on all rows; for pool 511 use K={1,1,1,1} (hits 4-head FMA chain),
+        // and for pool 512..515 sweep exact 1-head targets around s_fma (s_fma - 1ulp, s_fma, s_fma + 1ulp) using d=4.
+        for (int64_t r = 0; r < n_rows; ++r) {
+            for (int h = 0; h < 4; ++h) {
+                w_host[r * 4 + h] = w_pat[h];
+                q_host[(r * 4 + h) * D + h] = q_pat[h];
+            }
+            // Head 0 dim 4 holds exact s_fma (or +-1 ULP depending on row) so K[4]=1 gives exact target without extra FMA.
+            const float target = (r % 3 == 0) ? s_fma : ((r % 3 == 1) ? std::nextafter(s_fma, 0.0f) : std::nextafter(s_fma, 100.0f));
+            q_host[(r * 4 + 0) * D + 4] = target;
+        }
+        for (int64_t p = 0; p < tc.n_pool; ++p) {
+            float * kr = pooled_row(p);
+            if (p < tc.k_top - 1) {
+                kr[0] = 10.0f; // strictly above boundary
+            } else if (p == tc.k_top - 1) {
+                kr[0] = 1.0f; kr[1] = 1.0f; kr[2] = 1.0f; kr[3] = 1.0f; // 4-head FMA chain
+            } else if (p == tc.k_top) {
+                kr[4] = 1.0f; // 1-head exact target within 0..1 ULP of s_fma
+            } else {
+                kr[0] = 0.25f;
+            }
+        }
     }
 
     const size_t k_bytes = ggml_row_size(tc.k_type, k_storage_ne0) * tc.n_cells;
@@ -774,10 +837,21 @@ int main(int argc, char ** argv) {
         { "cert_q8_T32_range_nv_lt_k",GGML_TYPE_Q8_0,  4,  32, 1,  4096,  16384, 512, false, CERT_NV_LT_K,           419, true },
         { "cert_q8_T32_range_ties",   GGML_TYPE_Q8_0,  4,  32, 1,  4096,  16384, 512, false, CERT_EXACT_TIES,        420, true },
         { "cert_q8_T32_range_q_ovf",  GGML_TYPE_Q8_0,  4,  32, 1,  4096,  16384, 512, false, CERT_Q_OVERFLOW,        421, true },
+        { "cert_q8_mono_increasing",  GGML_TYPE_Q8_0,  4,  64, 1,  8192,  32768, 512, false, CERT_MONO_INCREASING,   422, true },
+        { "cert_f16_huge_score_ovf",  GGML_TYPE_F16,   4,  32, 1,  4096,  16384, 512, false, CERT_HUGE_SCORE_OVF,    423, true },
+        { "cert_q8_s2_range_4k",      GGML_TYPE_Q8_0,  4,  48, 2,  4096,  16384, 512, false, CERT_NORMAL,            424, true },
+        { "cert_q8_causal_T1024_2k",  GGML_TYPE_Q8_0,  4,1024, 1,  2112,   8448, 512, false, CERT_CAUSAL_REAL,       425, true },
+        { "cert_q8_causal_T1024_8k",  GGML_TYPE_Q8_0,  4,1024, 1,  8192,  32768, 512, false, CERT_CAUSAL_REAL,       426, true },
+        { "cert_f32_fma_tie_1ulp",    GGML_TYPE_F32,   4,  24, 1,  2048,   8192, 512, false, CERT_FMA_TIE_1ULP,      427, true },
     };
     if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
         for (const auto & cc : cert_cases) {
             ok &= run_cert_case(backend, dev, cc);
+        }
+        // Determinism / timing-independence check: run same input 5 times and verify 0-ULP parity every run.
+        const cert_cfg det_cfg = { "cert_q8_determinism_5x", GGML_TYPE_Q8_0, 4, 64, 1, 8192, 32768, 512, false, CERT_NEAR_TIES, 499, true };
+        for (int rep = 0; rep < 5; ++rep) {
+            ok &= run_cert_case(backend, dev, det_cfg);
         }
     }
 
@@ -786,7 +860,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL 19 + 21 CERT + 12 GUARD CASES PASSED\n");
+    printf("ALL 19 + 27 CERT (+5x DET) + 13 GUARD CASES PASSED\n");
     if (do_bench) {
         run_bench(backend, dev);
     }

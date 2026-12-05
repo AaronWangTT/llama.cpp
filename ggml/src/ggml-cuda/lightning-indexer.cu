@@ -332,6 +332,10 @@ static __global__ void lightning_indexer_kernel_vec(
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
 // element is widened once for all heads, so no dot product needs a cross thread reduction
+//
+// Sync note: qwen4-qsa-indexer.cu (qwen4.qsa_indexer_topk) mirrors this kernel's
+// half2 key staging and sequential 128-element F32 FMA order for 0-ULP live top-k set parity on
+// n_embd == 128, n_head == 4, n_batch >= 8. Keep both in sync on rebase and verify with hip-qsa-indexer.
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_tile(
         const float * Q, const char * K, const float * W, const half * M, float * dst,

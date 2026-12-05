@@ -45,12 +45,13 @@ static const char * const DEFAULT_PATTERNS[] = {
     // qwen4.qsa_pfattn: tile-sparse index builder + direct prefill attention (F16 and Q8_0 K/V)
     "qwen4_qsa_build_tile_sparse",
     "qwen4_qsa_pfattn_f16ILi256ELi256ELi8ELi8E",
-    // qwen4.qsa_indexer & qwen4.qsa_indexer_topk: direct k-pool lightning indexer + certified coarse-to-exact top-k
+    // qwen4.qsa_indexer & qwen4.qsa_indexer_topk: direct k-pool lightning indexer + certified v2 persistent-K & 1-pass streaming top-k
     "qwen4_qsa_indexer_vec",
     "qwen4_qsa_indexer_wmma",
-    "qwen4_qsa_indexer_tile_cond",
-    "qwen4_qsa_cert_refine",
-    "qwen4_qsa_fallback_topk",
+    "qwen4_qsa_pack_q_f16_bound",
+    "qwen4_qsa_indexer_wmma_cert_v2",
+    "qwen4_qsa_stream_topk_refine",
+    "qwen4_qsa_exact_fallback_row",
     // qwen4.hc_fuse, qwen4.hc_up_pre, qwen4.hc_post_nof32 & qwen4.ple_conv
     "qwen4_hc_post_norm_q8",
     "qwen4_hc_pre_q8",
