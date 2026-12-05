@@ -83,9 +83,11 @@ static bool q35moe_qshare_not_captured(const ggml_backend_cuda_context & ctx) {
 }
 
 // a dense product of the architecture on the plain MMQ path
+// fallback (nrows % 128 != 0, e.g. qwen4exp ssm_beta_alpha [2048, 64]) uses the identical quantize_mmq_q8_1 D4 layout.
 static bool q35moe_qshare_dense_wanted(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * dst, const int cc, const bool fallback, const ggml_prec prec_src1, const bool has_fusion) {
-    if (!q35moe_qshare_node(ctx, src1, dst, cc) || has_fusion || fallback || prec_src1 != GGML_PREC_Q8) {
+    GGML_UNUSED(fallback);
+    if (!q35moe_qshare_node(ctx, src1, dst, cc) || has_fusion || prec_src1 != GGML_PREC_Q8) {
         return false;
     }
     if (dst->op != GGML_OP_MUL_MAT || dst->src[0] != src0 || !q35moe_qshare_weight(src0) || src1->ne[2] != 1) {
@@ -226,12 +228,14 @@ static bool q35moe_idshare_take(ggml_backend_cuda_context & ctx, const ggml_tens
 
 // qwen35moe.pfq8 (q35moe-pfq8.cuh): true if a dense Q8_0 product on the plain MMQ path takes the kept Q8_1 copy: it is the copy of its src1,
 // as a producer node writes it for the product after it. node: the node that the graph loop computes.
+// fallback (nrows % 128 != 0, e.g. qwen4exp hc_*_down_inject [8192, 260] and ssm_beta_alpha [2048, 64]) uses the identical D4 Q8_1 layout.
 static bool q35moe_pfq8_takes(const ggml_backend_cuda_context & ctx, const ggml_tensor * node, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * dst, const int cc, const bool fallback, const ggml_prec prec_src1, const bool has_fusion, const int64_t ne10_padded,
         const size_t nbytes_q8) {
+    GGML_UNUSED(fallback);
     const ggml_cuda_qshare & qs = ctx.qshare;
     if (!qs.valid || qs.n_made_graph == 0 || qs.captured || qs.src1 != src1 || !ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8) ||
-            cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || node != dst || ctx.curr_stream_no != 0 || has_fusion || fallback || prec_src1 != GGML_PREC_Q8) {
+            cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || node != dst || ctx.curr_stream_no != 0 || has_fusion || prec_src1 != GGML_PREC_Q8) {
         return false;
     }
     if (dst->op != GGML_OP_MUL_MAT || dst->src[0] != src0 || dst->src[1] != src1 || src0->type != GGML_TYPE_Q8_0 ||

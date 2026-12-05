@@ -21,6 +21,26 @@
 #include <cstring>
 #include <vector>
 
+static int g_pf_made  = 0;
+static int g_pf_taken = 0;
+
+static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    (void) level;
+    (void) user_data;
+    if (!text) {
+        return;
+    }
+    const char * p = strstr(text, "qwen35moe.pfq8: graph of ");
+    if (p) {
+        int nodes = 0, made = 0, taken = 0;
+        if (sscanf(p, "qwen35moe.pfq8: graph of %d nodes, %d producers wrote a Q8_1 copy, %d products took one",
+                   &nodes, &made, &taken) == 3) {
+            g_pf_made  += made;
+            g_pf_taken += taken;
+        }
+    }
+}
+
 static void fill_rand(std::vector<float> & v, uint32_t seed, float scale = 1.0f) {
     uint32_t x = seed;
     for (float & e : v) {
@@ -84,11 +104,17 @@ static bool test_hc_post_norm(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok
     ggml_backend_tensor_set(tw_down, h_mm_q8.data(), 0, ggml_nbytes(tw_down));
 
     auto run_one = [&](bool mark, std::vector<float> & y_post, std::vector<float> & y_mm) {
+        ggml_context * ictx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * tx   = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_tensor * tres = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
+        ggml_tensor * tli  = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, inj_s1, n_tok);
+        ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, rocm);
+        ggml_backend_tensor_set(tx,   h_x.data(),   0, ggml_nbytes(tx));
+        ggml_backend_tensor_set(tres, h_res.data(), 0, ggml_nbytes(tres));
+        ggml_backend_tensor_set(tli,  h_li.data(),  0, ggml_nbytes(tli));
+
         ggml_context * gctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
         ggml_cgraph * gf = ggml_new_graph(gctx);
-        ggml_tensor * tx   = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_embd, n_tok); ggml_set_input(tx);
-        ggml_tensor * tres = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, n_embd, hc, n_tok); ggml_set_input(tres);
-        ggml_tensor * tli  = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, inj_s1, n_tok); ggml_set_input(tli);
 
         ggml_tensor * inj  = ggml_view_2d(gctx, tli, hc, n_tok, tli->nb[1], 256 * sizeof(float));
         ggml_tensor * wsig = ggml_sigmoid(gctx, inj);
@@ -113,9 +139,6 @@ static bool test_hc_post_norm(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok
         ggml_backend_t backends[2] = { rocm, cpu };
         ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
         ggml_backend_sched_alloc_graph(sched, gf);
-        ggml_backend_tensor_set(tx,   h_x.data(),   0, ggml_nbytes(tx));
-        ggml_backend_tensor_set(tres, h_res.data(), 0, ggml_nbytes(tres));
-        ggml_backend_tensor_set(tli,  h_li.data(),  0, ggml_nbytes(tli));
         ggml_backend_sched_graph_compute(sched, gf);
 
         y_post.resize(ggml_nelements(post));
@@ -127,10 +150,14 @@ static bool test_hc_post_norm(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok
 
         ggml_backend_sched_free(sched);
         ggml_free(gctx);
+        ggml_backend_buffer_free(ibuf);
+        ggml_free(ictx);
     };
 
     std::vector<float> rp, rm, fp, fm;
     run_one(false, rp, rm);
+    g_pf_made = 0;
+    g_pf_taken = 0;
     run_one(true,  fp, fm);
 
     ggml_backend_buffer_free(wbuf);
@@ -141,27 +168,33 @@ static bool test_hc_post_norm(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok
     snprintf(tag, sizeof(tag), "hc_post(norm=%d,T=%d).post", (int) with_norm, n_tok); ok &= bit_exact(tag, fp, rp);
     if (with_norm) {
         snprintf(tag, sizeof(tag), "hc_post(norm=1,T=%d).mm", n_tok); ok &= bit_exact(tag, fm, rm);
+        if (n_tok >= 64) {
+            if (g_pf_made != 1 || g_pf_taken != 1) {
+                fprintf(stderr, "FAIL hc_post(norm=1,T=%d) pfq8 fallback(N=260): made=%d taken=%d (want 1, 1)\n",
+                        n_tok, g_pf_made, g_pf_taken);
+                ok = false;
+            }
+        }
     }
-    if (ok) printf("PASS hc_post(norm=%d, T=%d) bit-exact\n", (int) with_norm, n_tok);
+    if (ok) printf("PASS hc_post(norm=%d, T=%d) bit-exact (pfq8 made=%d taken=%d)\n", (int) with_norm, n_tok, g_pf_made, g_pf_taken);
     return ok;
 }
 
-static bool test_hc_pre(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok) {
+static bool test_hc_pre(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, int64_t n_out = 512, const char * wname = "blk.0.ffn_up_shexp.weight") {
     const int64_t n_embd = 2048;
     const int64_t hc     = 4;
-    const int64_t n_out  = 512;
 
     std::vector<float> h_x(n_embd * hc * n_tok), h_g(n_embd * hc * n_tok), h_mm_f(n_embd * n_out);
     fill_rand(h_x, 201 + n_tok, 0.5f);
     fill_rand(h_g, 202 + n_tok, 0.8f);
-    fill_rand(h_mm_f, 203 + n_tok, 0.2f);
+    fill_rand(h_mm_f, 203 + n_tok + (uint32_t) n_out, 0.2f);
 
     std::vector<uint8_t> h_mm_q8(ggml_row_size(GGML_TYPE_Q8_0, n_embd) * n_out);
     ggml_quantize_chunk(GGML_TYPE_Q8_0, h_mm_f.data(), h_mm_q8.data(), 0, n_out, n_embd, nullptr);
 
     ggml_context * wctx = ggml_init({ 8 * 1024 * 1024, nullptr, true });
     ggml_tensor * tw = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, n_embd, n_out);
-    ggml_set_name(tw, "blk.0.ffn_up_shexp.weight");
+    ggml_set_name(tw, wname);
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, rocm);
     ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_tensor_set(tw, h_mm_q8.data(), 0, ggml_nbytes(tw));
@@ -198,16 +231,24 @@ static bool test_hc_pre(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok) {
 
     std::vector<float> rm, rmm, fm, fmm;
     run_one(false, rm, rmm);
+    g_pf_made = 0;
+    g_pf_taken = 0;
     run_one(true,  fm, fmm);
 
     ggml_backend_buffer_free(wbuf);
     ggml_free(wctx);
 
     char tag1[64], tag2[64];
-    snprintf(tag1, sizeof(tag1), "hc_pre(T=%d).mixed", n_tok);
-    snprintf(tag2, sizeof(tag2), "hc_pre(T=%d).mm",    n_tok);
+    snprintf(tag1, sizeof(tag1), "hc_pre(T=%d,N=%lld).mixed", n_tok, (long long) n_out);
+    snprintf(tag2, sizeof(tag2), "hc_pre(T=%d,N=%lld).mm",    n_tok, (long long) n_out);
     bool ok = bit_exact(tag1, fm, rm) & bit_exact(tag2, fmm, rmm);
-    if (ok) printf("PASS hc_pre(T=%d) bit-exact vs stock\n", n_tok);
+    if (n_tok >= 64 && (g_pf_made != 1 || g_pf_taken != 1)) {
+        fprintf(stderr, "FAIL hc_pre(T=%d,N=%lld) pfq8: made=%d taken=%d (want 1, 1)\n",
+                n_tok, (long long) n_out, g_pf_made, g_pf_taken);
+        ok = false;
+    }
+    if (ok) printf("PASS hc_pre(T=%d,N=%lld) bit-exact vs stock (pfq8 made=%d taken=%d)\n",
+                   n_tok, (long long) n_out, g_pf_made, g_pf_taken);
     return ok;
 }
 
@@ -410,6 +451,8 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
         return 2;
     }
+    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8", 1);
+    ggml_log_set(pfq8_log_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_load_all_from_path(argv[1]);
     ggml_backend_t rocm = ggml_backend_init_by_name("ROCm0", nullptr);
@@ -423,7 +466,8 @@ int main(int argc, char ** argv) {
     for (int t : { 1, 4, 64, 128 }) {
         ok &= test_hc_post_norm(rocm, cpu, t, false);
         ok &= test_hc_post_norm(rocm, cpu, t, true);
-        ok &= test_hc_pre(rocm, cpu, t);
+        ok &= test_hc_pre(rocm, cpu, t, 512, "blk.0.ffn_up_shexp.weight");
+        ok &= test_hc_pre(rocm, cpu, t, 64,  "blk.0.ssm_beta_alpha.weight");
     }
     for (ggml_type wt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 }) {
         ok &= test_ple_conv(rocm, cpu, wt, 1,  1, false);
