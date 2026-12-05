@@ -60,6 +60,8 @@ static const char * const DEFAULT_PATTERNS[] = {
     "qwen4_hc_up_pre_q8",
     "qwen4_hc_down_q8_kernel",
     "qwen4_ple_conv_f32",
+    // gfx1103 multi-warp MMVQ stack
+    "mul_mat_vec_q_stack",
 #endif
 };
 

@@ -5,6 +5,11 @@
 #include <cstdint>
 
 static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32) {
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    int x32;
+    __builtin_memcpy(&x32, (const char *) x + 4 * i32, sizeof(int));
+    return x32;
+#else
     const uint8_t * x8 = (const uint8_t *) x;
 
     int x32  = x8[4*i32 + 0] <<  0;
@@ -13,15 +18,22 @@ static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32
     x32     |= x8[4*i32 + 3] << 24;
 
     return x32;
+#endif
 }
 
 static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    int x32;
+    __builtin_memcpy(&x32, (const char *) x + 4 * i32, sizeof(int));
+    return x32;
+#else
     const uint16_t * x16 = (const uint16_t *) x; // assume at least 2 byte alignment
 
     int x32  = x16[2*i32 + 0] <<  0;
     x32     |= x16[2*i32 + 1] << 16;
 
     return x32;
+#endif
 }
 
 static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32) {
@@ -882,11 +894,20 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
     int v[VDR_Q8_0_Q8_1_MMVQ];
     int u[VDR_Q8_0_Q8_1_MMVQ];
 
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    static_assert(VDR_Q8_0_Q8_1_MMVQ == 2, "expected VDR_Q8_0_Q8_1_MMVQ == 2");
+    int2 v2, u2;
+    __builtin_memcpy(&v2, (const char *) bq8_0->qs + 4 * iqs, sizeof(int2));
+    __builtin_memcpy(&u2, (const char *) bq8_1->qs + 4 * iqs, sizeof(int2));
+    v[0] = v2.x; v[1] = v2.y;
+    u[0] = u2.x; u[1] = u2.y;
+#else
 #pragma unroll
     for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
         v[i] = get_int_b2(bq8_0->qs, iqs + i);
         u[i] = get_int_b4(bq8_1->qs, iqs + i);
     }
+#endif
 
     return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, u, bq8_0->d, __low2half(bq8_1->ds));
 }
@@ -1082,11 +1103,20 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 
     int vl[VDR_Q6_K_Q8_1_MMVQ];
     int vh[VDR_Q6_K_Q8_1_MMVQ];
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    static_assert(VDR_Q6_K_Q8_1_MMVQ == 2, "expected VDR_Q6_K_Q8_1_MMVQ == 2");
+    int2 vl2, vh2;
+    __builtin_memcpy(&vl2, (const char *) bq6_K->ql + 4 * iqs, sizeof(int2));
+    __builtin_memcpy(&vh2, (const char *) bq6_K->qh + 4 * ((QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)), sizeof(int2));
+    vl[0] = vl2.x; vl[1] = vl2.y;
+    vh[0] = vh2.x >> vh_shift; vh[1] = vh2.y >> vh_shift;
+#else
 #pragma unroll
     for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
         vl[j] = get_int_b2(bq6_K->ql, iqs + j);
         vh[j] = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4) + j) >> vh_shift;
     }
+#endif
 
     const int8_t * scales = bq6_K->scales + scale_offset;
 
@@ -1095,10 +1125,17 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 
 #pragma unroll
     for (int i = 0; i < QR6_K; ++i) {
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+        int2 u2;
+        __builtin_memcpy(&u2, (const char *) bq8_1[bq8_offset + 2*i].qs + 4 * (iqs % QI8_1), sizeof(int2));
+        u[VDR_Q6_K_Q8_1_MMVQ*i + 0] = u2.x;
+        u[VDR_Q6_K_Q8_1_MMVQ*i + 1] = u2.y;
+#else
 #pragma unroll
         for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
             u[VDR_Q6_K_Q8_1_MMVQ*i + j] = get_int_b4(bq8_1[bq8_offset + 2*i].qs, iqs % QI8_1 + j);
         }
+#endif
         d8[i] = __low2float(bq8_1[bq8_offset + 2*i].ds);
     }
 
