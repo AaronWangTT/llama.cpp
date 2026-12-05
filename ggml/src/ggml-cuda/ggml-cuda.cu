@@ -5726,15 +5726,23 @@ static void ggml_cuda_qshare_reset(ggml_backend_cuda_context & ctx, const ggml_c
     aq.n_taken_graph = 0;
 
     ggml_cuda_qwen4_hc_rms & hr = ctx.qwen4_hc_rms;
+    if (hr.n_made_graph != hr.n_taken_graph || hr.valid) {
+        GGML_ABORT("qwen4.hc_post_nof32: unwritten xn count mismatch at graph end (made=%d taken=%d valid=%d)",
+            hr.n_made_graph, hr.n_taken_graph, (int) hr.valid);
+    }
     if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_POST_NOF32) && hr.n_made_graph > 0) {
         GGML_LOG_INFO("%s: qwen4.hc_post_nof32: graph of %d nodes, %d hc_post skipped dst_norm, %d hc_up_pre consumed inv_rms\n",
             __func__, cgraph->n_nodes, hr.n_made_graph, hr.n_taken_graph);
     }
-    hr.valid         = false;
-    hr.mul           = nullptr;
-    hr.producer      = nullptr;
-    hr.n_made_graph  = 0;
-    hr.n_taken_graph = 0;
+    hr.valid           = false;
+    hr.mul             = nullptr;
+    hr.producer        = nullptr;
+    hr.mm_down         = nullptr;
+    hr.pre_gate        = nullptr;
+    hr.pf_taken_before = 0;
+    hr.mm_down_done    = false;
+    hr.n_made_graph    = 0;
+    hr.n_taken_graph   = 0;
 }
 
 // qwen35moe.qshare: the nodes first..last were computed. Drops the kept Q8_1 input if one of them may have written into the
@@ -5759,27 +5767,28 @@ static void ggml_cuda_qshare_written(ggml_backend_cuda_context & ctx, const ggml
             }
         }
     }
-    // qwen4.hc_post_nof32: drop deferred inv_rms if any intervening node may have written into post or w_norm
+#ifdef GGML_HIP_GFX1103_FAST
+    // qwen4.hc_post_nof32: enforce that every planned consumer runs cleanly and no intervening node
+    // conflicts with post or w_norm (same predicate as qwen4_hc_post_can_nof32) while xn is unwritten.
     ggml_cuda_qwen4_hc_rms & hr = ctx.qwen4_hc_rms;
     const bool hr_producer = hr.producer != nullptr && cgraph->nodes[last] == hr.producer;
     hr.producer = nullptr;
     for (int i = first; i <= last && hr.valid && !hr_producer; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
-        if (ggml_cuda_is_view_or_noop(node)) {
-            continue;
-        }
-        const bool output_only = first == last && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->view_src == nullptr;
-        for (int j = -1; j < (output_only ? 0 : GGML_MAX_SRC) && hr.valid; ++j) {
-            const ggml_tensor * t = j < 0 ? node : node->src[j];
-            if (t != nullptr && t->data != nullptr) {
-                const char * lo = (const char *) t->data;
-                const char * hi = lo + ggml_nbytes(t);
-                if ((lo < hr.post_hi && hr.post_lo < hi) || (lo < hr.w_hi && hr.w_lo < hi)) {
-                    hr.valid = false;
-                }
+        if (!hr.mm_down_done && node == hr.mm_down) {
+            if (ctx.qshare.n_pf_taken_graph <= hr.pf_taken_before) {
+                GGML_ABORT("qwen4.hc_post_nof32: mm_down %s did not consume pfq8 copy of unwritten xn", node->name);
             }
+            hr.mm_down_done = true;
+        }
+        if (node == hr.pre_gate) {
+            GGML_ABORT("qwen4.hc_post_nof32: pre_gate %s did not fuse/consume inv_rms of unwritten xn", node->name);
+        }
+        if (qwen4_hc_rms_node_conflicts(node, first == last, hr.post_lo, hr.post_hi, hr.w_lo, hr.w_hi)) {
+            GGML_ABORT("qwen4.hc_post_nof32: node %s conflicted with post/w_norm before unwritten xn was consumed", node->name);
         }
     }
+#endif
     // qwen35moe.pfq8: the nodes of the producer wrote the kept copy and its input together
     const bool producer = qs.producer != nullptr && cgraph->nodes[last] == qs.producer;
     qs.producer = nullptr;

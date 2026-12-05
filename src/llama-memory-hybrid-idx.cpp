@@ -696,19 +696,20 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     GGML_ASSERT(ip == st.is_new.size());
 
     // the indexer scores only the pools of the ubatch's sequences
+    const uint32_t pool_budget = mem->get_kpool_budget();
     st.n_pool_ub = 0;
     st.strict_pos_ub = true;
     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
         const auto & sq = lay.seqs[ubatch.seq_id_unq[i]];
         st.n_pool_ub += (uint32_t) sq.pools.size();
-        if (st.strict_pos_ub && st.n_pool_ub <= 4096) {
+        if (st.strict_pos_ub && st.n_pool_ub <= pool_budget) {
             for (size_t j = 1; j < sq.cells.size(); ++j) {
                 if (sq.cells[j].first <= sq.cells[j - 1].first) {
                     st.strict_pos_ub = false;
                     break;
                 }
             }
-        } else if (st.n_pool_ub > 4096) {
+        } else if (st.n_pool_ub > pool_budget) {
             st.strict_pos_ub = false;
         }
     }

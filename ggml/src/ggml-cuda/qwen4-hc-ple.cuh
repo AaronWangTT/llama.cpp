@@ -131,10 +131,35 @@ static __global__ void qwen4_hc_post_norm_q8(
 
 static int qwen4_hc_up_pre_match(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i);
 
+// Shared alias check used by BOTH decision time (qwen4_hc_post_can_nof32) and runtime
+// (ggml_cuda_qshare_written): returns true if node may write into [post_lo, post_hi) or [w_lo, w_hi).
+static bool qwen4_hc_rms_node_conflicts(
+        const ggml_tensor * node, const bool is_single_node,
+        const char * post_lo, const char * post_hi,
+        const char * w_lo, const char * w_hi) {
+    if (ggml_cuda_is_view_or_noop(node)) {
+        return false;
+    }
+    const bool output_only = is_single_node &&
+        (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->view_src == nullptr;
+    for (int j = -1; j < (output_only ? 0 : GGML_MAX_SRC); ++j) {
+        const ggml_tensor * t = j < 0 ? node : node->src[j];
+        if (t != nullptr && t->data != nullptr) {
+            const char * lo = (const char *) t->data;
+            const char * hi = lo + ggml_nbytes(t);
+            if ((lo < post_hi && post_lo < hi) || (lo < w_hi && w_lo < hi)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool qwen4_hc_post_can_nof32(
         ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i_mul,
-        const ggml_tensor * post, const ggml_tensor * mul, const ggml_tensor * w, const ggml_tensor * src1_down) {
-    if (!ggml_kperf_on(GGML_KPERF_QWEN4_HC_POST_NOF32) || ctx.qshare.captured || src1_down == nullptr) {
+        const ggml_tensor * post, const ggml_tensor * mul, const ggml_tensor * w, const ggml_tensor * src1_down,
+        const ggml_tensor ** out_mm_down, const ggml_tensor ** out_pre_gate) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN4_HC_POST_NOF32) || ctx.qshare.captured || src1_down == nullptr || ctx.qwen4_hc_rms.valid) {
         return false;
     }
     if ((mul->flags & GGML_TENSOR_FLAG_OUTPUT) || mul->view_src != nullptr) {
@@ -156,6 +181,11 @@ static bool qwen4_hc_post_can_nof32(
             (src1_down->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
+    const char * post_lo = (const char *) post->data;
+    const char * post_hi = post_lo + ggml_nbytes(post);
+    const char * w_lo    = (const char *) w->data;
+    const char * w_hi    = w_lo + ggml_nbytes(w);
+
     // Consumer #1: immediately following views, mm_down = MUL_MAT(w_down_inject, src1_down) must take ctx.qshare.q8.
     int k_down = i_mul + 1;
     while (k_down < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k_down])) {
@@ -168,11 +198,11 @@ static bool qwen4_hc_post_can_nof32(
     if (mm_down->op != GGML_OP_MUL_MAT || (mm_down->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
             mm_down->src[1] != src1_down || mm_down->view_src != nullptr ||
             !ggml_cuda_mul_mat_takes_pfq8(ctx, mm_down) ||
-            !q35moe_disjoint(mm_down, post, false) || !q35moe_disjoint(mm_down, w, false)) {
+            qwen4_hc_rms_node_conflicts(mm_down, true, post_lo, post_hi, w_lo, w_hi)) {
         return false;
     }
-    // Consumer #2: scan forward to the matching hc_up_pre site, confirming no intervening node writes post or w_norm
-    // (or causes ggml_cuda_qshare_written to invalidate qwen4_hc_rms).
+    // Consumer #2: scan forward to the matching hc_up_pre site, confirming no intervening node conflicts
+    // with post or w_norm using the exact same qwen4_hc_rms_node_conflicts() check as runtime.
     const int k_max = std::min(cgraph->n_nodes, k_down + 24);
     for (int k = k_down + 1; k < k_max; ++k) {
         const ggml_tensor * node = cgraph->nodes[k];
@@ -191,23 +221,15 @@ static bool qwen4_hc_post_can_nof32(
                        !(pre_x->flags & GGML_TENSOR_FLAG_OUTPUT) && q35moe_use_count(cgraph, pre_x) == 1);
                 if (x_ok &&
                         q35moe_disjoint(dst_pre, post, false) && q35moe_disjoint(dst_pre, w, false)) {
+                    *out_mm_down  = mm_down;
+                    *out_pre_gate = node;
                     return true;
                 }
             }
             return false;
         }
-        // Match ggml_cuda_qshare_written: non-MUL_MAT ops check output and all sources against post and w_norm.
-        if (!q35moe_disjoint(node, post, false) || !q35moe_disjoint(node, w, false)) {
+        if (qwen4_hc_rms_node_conflicts(node, true, post_lo, post_hi, w_lo, w_hi)) {
             return false;
-        }
-        const bool output_only = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->view_src == nullptr;
-        if (!output_only) {
-            for (int j = 0; j < GGML_MAX_SRC; ++j) {
-                const ggml_tensor * s = node->src[j];
-                if (s != nullptr && (!q35moe_disjoint(s, post, false) || !q35moe_disjoint(s, w, false))) {
-                    return false;
-                }
-            }
         }
     }
     return false;
@@ -215,8 +237,10 @@ static bool qwen4_hc_post_can_nof32(
 
 static float * qwen4_hc_rms_keep(
         ggml_backend_cuda_context & ctx, const ggml_tensor * post, const ggml_tensor * mul, const ggml_tensor * w,
+        const ggml_tensor * mm_down, const ggml_tensor * pre_gate,
         const int64_t hc, const int64_t nt) {
     ggml_cuda_qwen4_hc_rms & hr = ctx.qwen4_hc_rms;
+    GGML_ASSERT(!hr.valid && "qwen4.hc_post_nof32: previous unwritten xn was never consumed");
     const size_t need = (size_t) hc * (size_t) nt * sizeof(float);
     if (need > hr.size) {
         if (hr.ptr != nullptr) {
@@ -227,15 +251,19 @@ static float * qwen4_hc_rms_keep(
         CUDA_CHECK(cudaMalloc(&hr.ptr, need));
         hr.size = need;
     }
-    hr.valid    = true;
-    hr.mul      = mul;
-    hr.producer = mul;
-    hr.post_lo  = (const char *) post->data;
-    hr.post_hi  = hr.post_lo + ggml_nbytes(post);
-    hr.w_lo     = (const char *) w->data;
-    hr.w_hi     = hr.w_lo + ggml_nbytes(w);
-    hr.hc       = hc;
-    hr.n_tokens = nt;
+    hr.valid           = true;
+    hr.mul             = mul;
+    hr.producer        = mul;
+    hr.mm_down         = mm_down;
+    hr.pre_gate        = pre_gate;
+    hr.post_lo         = (const char *) post->data;
+    hr.post_hi         = hr.post_lo + ggml_nbytes(post);
+    hr.w_lo            = (const char *) w->data;
+    hr.w_hi            = hr.w_lo + ggml_nbytes(w);
+    hr.hc              = hc;
+    hr.n_tokens        = nt;
+    hr.pf_taken_before = ctx.qshare.n_pf_taken_graph;
+    hr.mm_down_done    = false;
     hr.n_made_graph++;
     return (float *) hr.ptr;
 }
@@ -367,8 +395,10 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
                         const ggml_tensor * src1 = qwen4_hc_pfq8_consumer(cgraph, i + 5, mul, false);
                         if (src1 != nullptr && src1->ne[0] == hc * n_embd && src1->ne[1] == nt) {
                             y_pf = q35moe_pfq8_keep(ctx, src1, mul);
-                            if (y_pf != nullptr && qwen4_hc_post_can_nof32(ctx, cgraph, i + 4, post, mul, w, src1)) {
-                                inv_rms = qwen4_hc_rms_keep(ctx, post, mul, w, hc, nt);
+                            const ggml_tensor * mm_down  = nullptr;
+                            const ggml_tensor * pre_gate = nullptr;
+                            if (y_pf != nullptr && qwen4_hc_post_can_nof32(ctx, cgraph, i + 4, post, mul, w, src1, &mm_down, &pre_gate)) {
+                                inv_rms = qwen4_hc_rms_keep(ctx, post, mul, w, mm_down, pre_gate, hc, nt);
                             }
                         }
                     } else if (nt >= 1 && nt <= q35moe_lf_max_rows && ggml_kperf_on(GGML_KPERF_QWEN35MOE_DECQ8)) {
@@ -962,12 +992,21 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     ggml_cuda_qwen4_hc_rms & hr = ctx.qwen4_hc_rms;
     const bool x_matches_hr = (x == hr.mul) || (x->view_src == hr.mul && x->view_offs == 0);
     const bool use_inline_norm = hr.valid && x_matches_hr && hr.hc == hc && hr.n_tokens == nt;
+    if (hr.valid && (gate == hr.pre_gate || x_matches_hr)) {
+        if (!use_inline_norm || !hr.mm_down_done) {
+            GGML_ABORT("qwen4.hc_post_nof32: hc_up_pre %s failed to consume deferred inv_rms cleanly (inline=%d mm_down_done=%d)",
+                gate->name, (int) use_inline_norm, (int) hr.mm_down_done);
+        }
+    }
     const float * x_src_ptr = use_inline_norm ? (const float *) hr.post_lo : (const float *) x->data;
     const float * w_n_ptr   = use_inline_norm ? (const float *) hr.w_lo    : nullptr;
     const float * rms_ptr   = use_inline_norm ? (const float *) hr.ptr     : nullptr;
     if (use_inline_norm) {
-        hr.valid = false;
-        hr.mul   = nullptr;
+        hr.valid        = false;
+        hr.mul          = nullptr;
+        hr.mm_down      = nullptr;
+        hr.pre_gate     = nullptr;
+        hr.mm_down_done = false;
         hr.n_taken_graph++;
     }
 

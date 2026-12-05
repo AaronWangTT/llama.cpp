@@ -1506,14 +1506,18 @@ struct ggml_cuda_qwen4_hc_rms {
     size_t size  = 0;
     bool   valid = false;
 
-    const ggml_tensor * mul      = nullptr; // the unwritten xn (MUL) tensor
-    const ggml_tensor * producer = nullptr; // last node of hc_post_norm_q8 until graph loop passes it
-    const char *        post_lo  = nullptr;
-    const char *        post_hi  = nullptr;
-    const char *        w_lo     = nullptr;
-    const char *        w_hi     = nullptr;
-    int64_t             hc       = 0;
-    int64_t             n_tokens = 0;
+    const ggml_tensor * mul             = nullptr; // the unwritten xn (MUL) tensor
+    const ggml_tensor * producer        = nullptr; // last node of hc_post_norm_q8 until graph loop passes it
+    const ggml_tensor * mm_down         = nullptr; // planned Consumer #1: must consume pfq8 copy of xn
+    const ggml_tensor * pre_gate        = nullptr; // planned Consumer #2: hc_up_pre MUL_MAT gate
+    const char *        post_lo         = nullptr;
+    const char *        post_hi         = nullptr;
+    const char *        w_lo            = nullptr;
+    const char *        w_hi            = nullptr;
+    int64_t             hc              = 0;
+    int64_t             n_tokens        = 0;
+    int                 pf_taken_before = 0;       // ctx.qshare.n_pf_taken_graph before mm_down runs
+    bool                mm_down_done    = false;
 
     int n_made_graph = 0, n_taken_graph = 0;
 };

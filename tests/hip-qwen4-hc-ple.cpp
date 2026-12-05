@@ -566,7 +566,7 @@ static bool test_hc_up_pre(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_lo
     return ok;
 }
 
-static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok) {
+static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bool inject_conflict = false) {
     const int64_t n_embd = 2048;
     const int64_t hc     = 4;
     const int64_t n_lo   = 256;
@@ -624,6 +624,13 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
         ggml_tensor * ldi  = ggml_scale(gctx, ggml_mul_mat(gctx, twdi, xnf), 1.0f / (float) hc);
         ggml_tensor * lo   = ggml_silu(gctx, ggml_view_2d(gctx, ldi, n_lo, n_tok, ldi->nb[1], 0));
         ggml_tensor * inj1 = ggml_view_2d(gctx, ldi, hc, n_tok, ldi->nb[1], n_lo * sizeof(float));
+        ggml_tensor * post_touch = nullptr;
+        if (inject_conflict) {
+            // Intervening non-MUL_MAT op referencing post between mm_down and hc_up_pre must cause
+            // qwen4_hc_post_can_nof32 (shared qwen4_hc_rms_node_conflicts) to decline cleanly.
+            post_touch = ggml_scale(gctx, post, 1.0f);
+            ggml_set_output(post_touch);
+        }
         ggml_tensor * gate = ggml_mul_mat(gctx, twup, lo);
         if (mark) {
             ggml_q35moe_fuse_mark_entry(gate, GGML_KPERF_QWEN4_HC_UP_PRE);
@@ -633,6 +640,9 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
                 ggml_reshape_3d(gctx, gate, n_embd, hc, n_tok), 1.0f / (float) hc);
         ggml_build_forward_expand(gf, post);
         ggml_build_forward_expand(gf, inj1);
+        if (post_touch != nullptr) {
+            ggml_build_forward_expand(gf, post_touch);
+        }
         ggml_build_forward_expand(gf, mix);
 
         ggml_backend_t backends[2] = { rocm, cpu };
@@ -670,14 +680,15 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
     ok &= bit_exact(tag, fi, ri);
     snprintf(tag, sizeof(tag), "hc_post_nof32(T=%d).mixed", n_tok);
     ok &= bit_exact(tag, fm, rm);
-    if (g_post_nof32_hits != 1 || g_up_pre_inorm_hits != 1) {
-        fprintf(stderr, "FAIL hc_post_nof32(T=%d): nof32_hits=%d inorm_hits=%d (want 1, 1)\n",
-                n_tok, g_post_nof32_hits, g_up_pre_inorm_hits);
+    const int want_hits = inject_conflict ? 0 : 1;
+    if (g_post_nof32_hits != want_hits || g_up_pre_inorm_hits != want_hits) {
+        fprintf(stderr, "FAIL hc_post_nof32(T=%d conflict=%d): nof32_hits=%d inorm_hits=%d (want %d, %d)\n",
+                n_tok, int(inject_conflict), g_post_nof32_hits, g_up_pre_inorm_hits, want_hits, want_hits);
         ok = false;
     }
     if (ok) {
-        printf("PASS hc_post_nof32(T=%d) bit-exact (nof32_hits=%d inorm_hits=%d)\n",
-               n_tok, g_post_nof32_hits, g_up_pre_inorm_hits);
+        printf("PASS hc_post_nof32(T=%d conflict=%d) bit-exact (nof32_hits=%d inorm_hits=%d)\n",
+               n_tok, int(inject_conflict), g_post_nof32_hits, g_up_pre_inorm_hits);
     }
     return ok;
 }
@@ -712,8 +723,9 @@ int main(int argc, char ** argv) {
     ok &= test_hc_up_pre(rocm, cpu, 512, 65,  true);
     ok &= test_hc_up_pre(rocm, cpu, 512, 128, false);
     for (int t : { 64, 65, 128, 256 }) {
-        ok &= test_hc_post_nof32(rocm, cpu, t);
+        ok &= test_hc_post_nof32(rocm, cpu, t, false);
     }
+    ok &= test_hc_post_nof32(rocm, cpu, 128, true);
     for (ggml_type wt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 }) {
         ok &= test_ple_conv(rocm, cpu, wt, 1,  1, false);
         ok &= test_ple_conv(rocm, cpu, wt, 4,  1, false);
