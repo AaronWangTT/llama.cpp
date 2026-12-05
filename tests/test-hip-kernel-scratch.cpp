@@ -51,9 +51,10 @@ static const char * const DEFAULT_PATTERNS[] = {
     "qwen4_qsa_indexer_tile_cond",
     "qwen4_qsa_cert_refine",
     "qwen4_qsa_fallback_topk",
-    // qwen4.hc_fuse & qwen4.ple_conv: HC post+norm+Q8, HC pre+Q8, PLE direct conv1d
+    // qwen4.hc_fuse, qwen4.hc_up_pre, qwen4.hc_post_nof32 & qwen4.ple_conv
     "qwen4_hc_post_norm_q8",
     "qwen4_hc_pre_q8",
+    "qwen4_hc_up_pre_q8",
     "qwen4_ple_conv_f32",
 #endif
 };

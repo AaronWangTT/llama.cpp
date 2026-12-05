@@ -1497,6 +1497,26 @@ struct ggml_cuda_upq8 {
     int                 ds_layout = -1;      // layout of the copy, the one of the down weight
     bool                made      = false;   // the up product wrote the copy
 };
+
+// qwen4.hc_post_nof32 (qwen4-hc-ple.cuh): per-(token, hc_stream) inv_rms scales saved by qwen4_hc_post_norm_q8
+// when skipping the [n_embd, hc, T] F32 dst_norm (xn) write; consumed by the matching qwen4_hc_up_pre_q8 which
+// computes (inv_rms * post) * w_norm inline (0-ULP bit-exact). Dropped at graph start and on any write into post or w_norm.
+struct ggml_cuda_qwen4_hc_rms {
+    void * ptr   = nullptr;
+    size_t size  = 0;
+    bool   valid = false;
+
+    const ggml_tensor * mul      = nullptr; // the unwritten xn (MUL) tensor
+    const ggml_tensor * producer = nullptr; // last node of hc_post_norm_q8 until graph loop passes it
+    const char *        post_lo  = nullptr;
+    const char *        post_hi  = nullptr;
+    const char *        w_lo     = nullptr;
+    const char *        w_hi     = nullptr;
+    int64_t             hc       = 0;
+    int64_t             n_tokens = 0;
+
+    int n_made_graph = 0, n_taken_graph = 0;
+};
 #endif
 
 struct ggml_backend_cuda_context {
@@ -1521,6 +1541,7 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * q35moe_glu = nullptr;
     ggml_cuda_upq8 q35moe_upq8;
     ggml_cuda_actq8 q35moe_actq8;
+    ggml_cuda_qwen4_hc_rms qwen4_hc_rms;
 #endif
 
 #ifdef USE_CUDA_GRAPH

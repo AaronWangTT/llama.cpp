@@ -21,9 +21,11 @@
 #include <cstring>
 #include <vector>
 
-static int g_pf_made  = 0;
-static int g_pf_taken = 0;
-static int g_up_pre_hits = 0;
+static int g_pf_made           = 0;
+static int g_pf_taken          = 0;
+static int g_up_pre_hits       = 0;
+static int g_up_pre_inorm_hits = 0;
+static int g_post_nof32_hits   = 0;
 
 static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
@@ -33,6 +35,12 @@ static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_dat
     }
     if (strstr(text, "QWEN4_HC_UP_PRE_HIT ")) {
         g_up_pre_hits++;
+        if (strstr(text, "inorm=1")) {
+            g_up_pre_inorm_hits++;
+        }
+    }
+    if (strstr(text, "QWEN4_HC_POST_NOF32_HIT ")) {
+        g_post_nof32_hits++;
     }
     const char * p = strstr(text, "qwen35moe.pfq8: graph of ");
     if (p) {
@@ -558,12 +566,128 @@ static bool test_hc_up_pre(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_lo
     return ok;
 }
 
+static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok) {
+    const int64_t n_embd = 2048;
+    const int64_t hc     = 4;
+    const int64_t n_lo   = 256;
+    const int64_t hc_dim = hc * n_embd;
+
+    std::vector<float> h_x(n_embd * n_tok), h_res(hc_dim * n_tok), h_inj((n_lo + hc) * n_tok), h_wn(hc_dim);
+    std::vector<float> h_wdi_f(hc_dim * (n_lo + hc)), h_wup_f(n_lo * hc_dim);
+    fill_rand(h_x,     501 + n_tok, 0.5f);
+    fill_rand(h_res,   502 + n_tok, 0.5f);
+    fill_rand(h_inj,   503 + n_tok, 0.4f);
+    fill_rand(h_wn,    504 + n_tok, 0.3f);
+    fill_rand(h_wdi_f, 505 + n_tok, 0.2f);
+    fill_rand(h_wup_f, 506 + n_tok, 0.2f);
+
+    std::vector<uint8_t> h_wdi_q8(ggml_row_size(GGML_TYPE_Q8_0, hc_dim) * (n_lo + hc));
+    std::vector<uint8_t> h_wup_q8(ggml_row_size(GGML_TYPE_Q8_0, n_lo) * hc_dim);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, h_wdi_f.data(), h_wdi_q8.data(), 0, n_lo + hc, hc_dim, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, h_wup_f.data(), h_wup_q8.data(), 0, hc_dim, n_lo, nullptr);
+
+    ggml_context * wctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+    ggml_tensor * twn  = ggml_new_tensor_2d(wctx, GGML_TYPE_F32,  n_embd, hc);
+    ggml_tensor * twdi = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, hc_dim, n_lo + hc);
+    ggml_set_name(twdi, "blk.1.hc_attn_down_inject.weight");
+    ggml_tensor * twup = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, n_lo, hc_dim);
+    ggml_set_name(twup, "blk.1.hc_attn_up.weight");
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, rocm);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(twn,  h_wn.data(),     0, ggml_nbytes(twn));
+    ggml_backend_tensor_set(twdi, h_wdi_q8.data(), 0, ggml_nbytes(twdi));
+    ggml_backend_tensor_set(twup, h_wup_q8.data(), 0, ggml_nbytes(twup));
+
+    auto run_one = [&](bool mark, std::vector<float> & y_post, std::vector<float> & y_inj, std::vector<float> & y_mix) {
+        ggml_context * ictx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * tx   = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_tensor * tres = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
+        ggml_tensor * tinj_full = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_lo + hc, n_tok);
+        ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, rocm);
+        ggml_backend_tensor_set(tx,        h_x.data(),   0, ggml_nbytes(tx));
+        ggml_backend_tensor_set(tres,      h_res.data(), 0, ggml_nbytes(tres));
+        ggml_backend_tensor_set(tinj_full, h_inj.data(), 0, ggml_nbytes(tinj_full));
+
+        ggml_context * gctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+
+        ggml_tensor * inj0 = ggml_view_2d(gctx, tinj_full, hc, n_tok, tinj_full->nb[1], n_lo * sizeof(float));
+        ggml_tensor * sig  = ggml_sigmoid(gctx, inj0);
+        if (mark) {
+            ggml_q35moe_fuse_mark_entry(sig, GGML_KPERF_QWEN4_HC_FUSE);
+        }
+        ggml_tensor * sc   = ggml_scale(gctx, sig, 2.0f);
+        ggml_tensor * post = ggml_dsv4_hc_post(gctx, tx, tres, sc, nullptr);
+        ggml_set_output(post); // mirrors real qwen4exp where res_hc (post) stays live until the next build_hc_combine
+        ggml_tensor * xn   = ggml_mul(gctx, ggml_rms_norm(gctx, post, 1e-6f), twn);
+        ggml_tensor * xnf  = ggml_reshape_2d(gctx, xn, hc_dim, n_tok);
+        ggml_tensor * ldi  = ggml_scale(gctx, ggml_mul_mat(gctx, twdi, xnf), 1.0f / (float) hc);
+        ggml_tensor * lo   = ggml_silu(gctx, ggml_view_2d(gctx, ldi, n_lo, n_tok, ldi->nb[1], 0));
+        ggml_tensor * inj1 = ggml_view_2d(gctx, ldi, hc, n_tok, ldi->nb[1], n_lo * sizeof(float));
+        ggml_tensor * gate = ggml_mul_mat(gctx, twup, lo);
+        if (mark) {
+            ggml_q35moe_fuse_mark_entry(gate, GGML_KPERF_QWEN4_HC_UP_PRE);
+        }
+        ggml_tensor * mix  = ggml_dsv4_hc_pre_gated(gctx,
+                ggml_reshape_3d(gctx, xnf,  n_embd, hc, n_tok),
+                ggml_reshape_3d(gctx, gate, n_embd, hc, n_tok), 1.0f / (float) hc);
+        ggml_build_forward_expand(gf, post);
+        ggml_build_forward_expand(gf, inj1);
+        ggml_build_forward_expand(gf, mix);
+
+        ggml_backend_t backends[2] = { rocm, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
+        ggml_backend_sched_alloc_graph(sched, gf);
+        ggml_backend_sched_graph_compute(sched, gf);
+
+        y_post.resize(ggml_nelements(post));
+        y_inj.resize(ggml_nelements(ldi));
+        y_mix.resize(ggml_nelements(mix));
+        ggml_backend_tensor_get(post, y_post.data(), 0, ggml_nbytes(post));
+        ggml_backend_tensor_get(ldi,  y_inj.data(),  0, ggml_nbytes(ldi));
+        ggml_backend_tensor_get(mix,  y_mix.data(),  0, ggml_nbytes(mix));
+
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(ibuf);
+        ggml_free(ictx);
+    };
+
+    std::vector<float> rp, ri, rm, fp, fi, fm;
+    run_one(false, rp, ri, rm);
+    g_post_nof32_hits = 0;
+    g_up_pre_inorm_hits = 0;
+    run_one(true,  fp, fi, fm);
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+
+    char tag[96];
+    bool ok = true;
+    snprintf(tag, sizeof(tag), "hc_post_nof32(T=%d).post", n_tok);
+    ok &= bit_exact(tag, fp, rp);
+    snprintf(tag, sizeof(tag), "hc_post_nof32(T=%d).lo_inj", n_tok);
+    ok &= bit_exact(tag, fi, ri);
+    snprintf(tag, sizeof(tag), "hc_post_nof32(T=%d).mixed", n_tok);
+    ok &= bit_exact(tag, fm, rm);
+    if (g_post_nof32_hits != 1 || g_up_pre_inorm_hits != 1) {
+        fprintf(stderr, "FAIL hc_post_nof32(T=%d): nof32_hits=%d inorm_hits=%d (want 1, 1)\n",
+                n_tok, g_post_nof32_hits, g_up_pre_inorm_hits);
+        ok = false;
+    }
+    if (ok) {
+        printf("PASS hc_post_nof32(T=%d) bit-exact (nof32_hits=%d inorm_hits=%d)\n",
+               n_tok, g_post_nof32_hits, g_up_pre_inorm_hits);
+    }
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
         return 2;
     }
-    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32", 1);
     ggml_log_set(pfq8_log_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_load_all_from_path(argv[1]);
@@ -587,6 +711,9 @@ int main(int argc, char ** argv) {
     ok &= test_hc_up_pre(rocm, cpu, 256, 64,  false);
     ok &= test_hc_up_pre(rocm, cpu, 512, 65,  true);
     ok &= test_hc_up_pre(rocm, cpu, 512, 128, false);
+    for (int t : { 64, 65, 128, 256 }) {
+        ok &= test_hc_post_nof32(rocm, cpu, t);
+    }
     for (ggml_type wt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 }) {
         ok &= test_ple_conv(rocm, cpu, wt, 1,  1, false);
         ok &= test_ple_conv(rocm, cpu, wt, 4,  1, false);

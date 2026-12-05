@@ -58,9 +58,11 @@ static __global__ void qwen4_hc_post_only_f32(
 
 // Fused SIGMOID(inject) -> SCALE(scale_out) -> DSV4_HC_POST (no comb) -> grouped RMS_NORM -> MUL(w_norm)
 // + optional Q8_1 copy of xn reshaped as [hc * n_embd, n_tokens] (pfq8 D4 for prefill or decq8 for decode).
+// When nof32 == true (qwen4.hc_post_nof32), skips the [n_embd, hc, T] F32 dst_norm write and writes only
+// inv_rms[it * hc + ih] = scale so the matching qwen4_hc_up_pre_q8 applies (scale * post) * w_norm inline (0-ULP).
 // Matches rms_norm_f32<float, 512, 1, true, true> bit-for-bit for n_embd == 2048.
 // Grid: (hc, n_tokens, 1), Block: 512.
-template <bool pfq8, bool decq8>
+template <bool pfq8, bool decq8, bool nof32 = false>
 __launch_bounds__(512, 1)
 static __global__ void qwen4_hc_post_norm_q8(
         const float * __restrict__ x,
@@ -69,6 +71,7 @@ static __global__ void qwen4_hc_post_norm_q8(
         const float * __restrict__ w_norm,
         float * __restrict__ dst_post,
         float * __restrict__ dst_norm,
+        float * __restrict__ inv_rms,
         block_q8_1_mmq * __restrict__ y_pf,
         block_q8_1 * __restrict__ y_dec,
         const int64_t n_embd,
@@ -108,7 +111,13 @@ static __global__ void qwen4_hc_post_norm_q8(
     r.y *= m.y;
     r.z *= m.z;
     r.w *= m.w;
-    ((float4 *) dst_norm)[(it * hc + ih) * n_embd4 + tid] = r;
+    if constexpr (nof32) {
+        if (tid == 0) {
+            inv_rms[it * hc + ih] = scale;
+        }
+    } else {
+        ((float4 *) dst_norm)[(it * hc + ih) * n_embd4 + tid] = r;
+    }
 
     if constexpr (pfq8) {
         const int64_t col = ih * n_embd + 4 * tid;
@@ -118,6 +127,117 @@ static __global__ void qwen4_hc_post_norm_q8(
         const int64_t col = ih * n_embd + 4 * tid;
         q35moe_decq8_store4(r, y_dec, (it * hc * n_embd + col) / QK8_1, (int) ((col % QK8_1) / 4));
     }
+}
+
+static int qwen4_hc_up_pre_match(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i);
+
+static bool qwen4_hc_post_can_nof32(
+        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i_mul,
+        const ggml_tensor * post, const ggml_tensor * mul, const ggml_tensor * w, const ggml_tensor * src1_down) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN4_HC_POST_NOF32) || ctx.qshare.captured || src1_down == nullptr) {
+        return false;
+    }
+    if ((mul->flags & GGML_TENSOR_FLAG_OUTPUT) || mul->view_src != nullptr) {
+        return false;
+    }
+    // Graph topology in build_hc_mix():
+    //   mul [n_embd, hc, nt] (use_count == 1) -> src1_down = RESHAPE [hc*n_embd, nt] (use_count == 2)
+    //     -> Consumer #1: mm_down = MUL_MAT(w_down_inject, src1_down) (takes ctx.qshare.q8)
+    //     -> Consumer #2: xn_3d = RESHAPE(src1_down) [n_embd, hc, nt] (use_count == 1) -> dst_pre = DSV4_HC_PRE(xn_3d, ...)
+    // Also accept direct mul (use_count == 2) -> { src1_down (use_count == 1), dst_pre(mul, ...) }.
+    const int mul_uses  = q35moe_use_count(cgraph, mul);
+    const int flat_uses = q35moe_use_count(cgraph, src1_down);
+    const bool chained_3d = (mul_uses == 1 && flat_uses == 2);
+    const bool direct_2u  = (mul_uses == 2 && flat_uses == 1);
+    if (!chained_3d && !direct_2u) {
+        return false;
+    }
+    if (src1_down->op != GGML_OP_RESHAPE || src1_down->view_src != mul || src1_down->view_offs != 0 ||
+            (src1_down->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    // Consumer #1: immediately following views, mm_down = MUL_MAT(w_down_inject, src1_down) must take ctx.qshare.q8.
+    int k_down = i_mul + 1;
+    while (k_down < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k_down])) {
+        ++k_down;
+    }
+    if (k_down >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * mm_down = cgraph->nodes[k_down];
+    if (mm_down->op != GGML_OP_MUL_MAT || (mm_down->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            mm_down->src[1] != src1_down || mm_down->view_src != nullptr ||
+            !ggml_cuda_mul_mat_takes_pfq8(ctx, mm_down) ||
+            !q35moe_disjoint(mm_down, post, false) || !q35moe_disjoint(mm_down, w, false)) {
+        return false;
+    }
+    // Consumer #2: scan forward to the matching hc_up_pre site, confirming no intervening node writes post or w_norm
+    // (or causes ggml_cuda_qshare_written to invalidate qwen4_hc_rms).
+    const int k_max = std::min(cgraph->n_nodes, k_down + 24);
+    for (int k = k_down + 1; k < k_max; ++k) {
+        const ggml_tensor * node = cgraph->nodes[k];
+        if (ggml_cuda_is_view_or_noop(node)) {
+            continue;
+        }
+        if (node->op == GGML_OP_MUL_MAT && ggml_q35moe_fuse_entry(node) == GGML_KPERF_QWEN4_HC_UP_PRE) {
+            const int k_pre = qwen4_hc_up_pre_match(ctx, cgraph, k);
+            if (k_pre > k) {
+                const ggml_tensor * dst_pre = cgraph->nodes[k_pre];
+                const ggml_tensor * pre_x   = dst_pre->src[0];
+                const bool x_ok = direct_2u
+                    ? (pre_x == mul)
+                    : (pre_x != nullptr && pre_x->op == GGML_OP_RESHAPE && pre_x->src[0] == src1_down &&
+                       pre_x->view_src == mul && pre_x->view_offs == 0 &&
+                       !(pre_x->flags & GGML_TENSOR_FLAG_OUTPUT) && q35moe_use_count(cgraph, pre_x) == 1);
+                if (x_ok &&
+                        q35moe_disjoint(dst_pre, post, false) && q35moe_disjoint(dst_pre, w, false)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Match ggml_cuda_qshare_written: non-MUL_MAT ops check output and all sources against post and w_norm.
+        if (!q35moe_disjoint(node, post, false) || !q35moe_disjoint(node, w, false)) {
+            return false;
+        }
+        const bool output_only = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->view_src == nullptr;
+        if (!output_only) {
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                const ggml_tensor * s = node->src[j];
+                if (s != nullptr && (!q35moe_disjoint(s, post, false) || !q35moe_disjoint(s, w, false))) {
+                    return false;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static float * qwen4_hc_rms_keep(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * post, const ggml_tensor * mul, const ggml_tensor * w,
+        const int64_t hc, const int64_t nt) {
+    ggml_cuda_qwen4_hc_rms & hr = ctx.qwen4_hc_rms;
+    const size_t need = (size_t) hc * (size_t) nt * sizeof(float);
+    if (need > hr.size) {
+        if (hr.ptr != nullptr) {
+            CUDA_CHECK(cudaFree(hr.ptr));
+            hr.ptr  = nullptr;
+            hr.size = 0;
+        }
+        CUDA_CHECK(cudaMalloc(&hr.ptr, need));
+        hr.size = need;
+    }
+    hr.valid    = true;
+    hr.mul      = mul;
+    hr.producer = mul;
+    hr.post_lo  = (const char *) post->data;
+    hr.post_hi  = hr.post_lo + ggml_nbytes(post);
+    hr.w_lo     = (const char *) w->data;
+    hr.w_hi     = hr.w_lo + ggml_nbytes(w);
+    hr.hc       = hc;
+    hr.n_tokens = nt;
+    hr.n_made_graph++;
+    return (float *) hr.ptr;
 }
 
 // Find the first dense Q8_0 MUL_MAT consuming out (or a contiguous reshape of out) for pfq8.
@@ -242,10 +362,14 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
 
                     block_q8_1_mmq * y_pf  = nullptr;
                     block_q8_1 *     y_dec = nullptr;
+                    float *          inv_rms = nullptr;
                     if (nt >= q35moe_pfq8_min_tokens && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8)) {
                         const ggml_tensor * src1 = qwen4_hc_pfq8_consumer(cgraph, i + 5, mul, false);
                         if (src1 != nullptr && src1->ne[0] == hc * n_embd && src1->ne[1] == nt) {
                             y_pf = q35moe_pfq8_keep(ctx, src1, mul);
+                            if (y_pf != nullptr && qwen4_hc_post_can_nof32(ctx, cgraph, i + 4, post, mul, w, src1)) {
+                                inv_rms = qwen4_hc_rms_keep(ctx, post, mul, w, hc, nt);
+                            }
                         }
                     } else if (nt >= 1 && nt <= q35moe_lf_max_rows && ggml_kperf_on(GGML_KPERF_QWEN35MOE_DECQ8)) {
                         const ggml_tensor * src1 = q35moe_decq8_consumer(cgraph, i + 5, mul);
@@ -255,25 +379,34 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
                     }
 
                     if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_FUSE)) {
-                        GGML_LOG_INFO("QWEN4_HC_POST_NORM_HIT %s hc=%lld tokens=%lld pfq8=%d decq8=%d\n",
-                                mul->name, (long long) hc, (long long) nt, y_pf != nullptr, y_dec != nullptr);
+                        GGML_LOG_INFO("QWEN4_HC_POST_NORM_HIT %s hc=%lld tokens=%lld pfq8=%d decq8=%d nof32=%d\n",
+                                mul->name, (long long) hc, (long long) nt, y_pf != nullptr, y_dec != nullptr, inv_rms != nullptr);
+                    }
+                    if (inv_rms != nullptr && ggml_kperf_trace(GGML_KPERF_QWEN4_HC_POST_NOF32)) {
+                        GGML_LOG_INFO("QWEN4_HC_POST_NOF32_HIT %s hc=%lld tokens=%lld\n",
+                                mul->name, (long long) hc, (long long) nt);
                     }
                     const dim3 grid((unsigned) hc, (unsigned) nt, 1);
                     const size_t smem = 32 * sizeof(float);
-                    if (y_pf != nullptr) {
-                        qwen4_hc_post_norm_q8<true, false><<<grid, 512, smem, ctx.stream()>>>(
+                    if (inv_rms != nullptr) {
+                        qwen4_hc_post_norm_q8<true, false, true><<<grid, 512, smem, ctx.stream()>>>(
                             (const float *) x->data, (const float *) res->data, (const float *) inj->data, (const float *) w->data,
-                            (float *) post->data, (float *) mul->data, y_pf, nullptr,
+                            (float *) post->data, nullptr, inv_rms, y_pf, nullptr,
+                            n_embd, hc, nt, sp0, sp1, scale_out, eps);
+                    } else if (y_pf != nullptr) {
+                        qwen4_hc_post_norm_q8<true, false, false><<<grid, 512, smem, ctx.stream()>>>(
+                            (const float *) x->data, (const float *) res->data, (const float *) inj->data, (const float *) w->data,
+                            (float *) post->data, (float *) mul->data, nullptr, y_pf, nullptr,
                             n_embd, hc, nt, sp0, sp1, scale_out, eps);
                     } else if (y_dec != nullptr) {
-                        qwen4_hc_post_norm_q8<false, true><<<grid, 512, smem, ctx.stream()>>>(
+                        qwen4_hc_post_norm_q8<false, true, false><<<grid, 512, smem, ctx.stream()>>>(
                             (const float *) x->data, (const float *) res->data, (const float *) inj->data, (const float *) w->data,
-                            (float *) post->data, (float *) mul->data, nullptr, y_dec,
+                            (float *) post->data, (float *) mul->data, nullptr, nullptr, y_dec,
                             n_embd, hc, nt, sp0, sp1, scale_out, eps);
                     } else {
-                        qwen4_hc_post_norm_q8<false, false><<<grid, 512, smem, ctx.stream()>>>(
+                        qwen4_hc_post_norm_q8<false, false, false><<<grid, 512, smem, ctx.stream()>>>(
                             (const float *) x->data, (const float *) res->data, (const float *) inj->data, (const float *) w->data,
-                            (float *) post->data, (float *) mul->data, nullptr, nullptr,
+                            (float *) post->data, (float *) mul->data, nullptr, nullptr, nullptr,
                             n_embd, hc, nt, sp0, sp1, scale_out, eps);
                     }
                     CUDA_CHECK(cudaGetLastError());
@@ -445,12 +578,14 @@ static bool qwen4_hc_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
 // tokens after final-layer output slicing and falls through to qwen4_hc_pre_q8.
 //
 
-template <bool pin_y, bool pfq8, bool actq8>
-__launch_bounds__(256, 6)
+template <bool pin_y, bool pfq8, bool actq8, bool inline_norm = false>
+__launch_bounds__(256, 4)
 static __global__ void qwen4_hc_up_pre_q8(
         const char * __restrict__ w_up,
         const int * __restrict__ y_lo,
         const float * __restrict__ x,
+        const float * __restrict__ w_norm,
+        const float * __restrict__ inv_rms,
         float * __restrict__ dst,
         block_q8_1_mmq * __restrict__ y_pf,
         block_q8_1_mmq * __restrict__ y_act,
@@ -650,10 +785,28 @@ static __global__ void qwen4_hc_up_pre_q8(
         }
 
         __syncthreads();
+        if constexpr (inline_norm) {
+            // Exact 2-mul order matching qwen4_hc_post_norm_q8 lines 106-110: (scale * res_v) * w_norm (0-ULP).
+            const float4 w4 = ((const float4 *) w_norm)[ih * n_embd4 + e0_4 + lane];
 #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int tl = p * 8 + w;
-            ((float4 *) (sm + tl * sm_stride))[lane] = xr[p];
+            for (int p = 0; p < 4; ++p) {
+                const int tl = p * 8 + w;
+                float4 xv = xr[p];
+                if (tl < j_sup) {
+                    const float sc = inv_rms[(int64_t) (col_low + tl) * hc + ih];
+                    xv.x = (sc * xv.x) * w4.x;
+                    xv.y = (sc * xv.y) * w4.y;
+                    xv.z = (sc * xv.z) * w4.z;
+                    xv.w = (sc * xv.w) * w4.w;
+                }
+                ((float4 *) (sm + tl * sm_stride))[lane] = xv;
+            }
+        } else {
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int tl = p * 8 + w;
+                ((float4 *) (sm + tl * sm_stride))[lane] = xr[p];
+            }
         }
         __syncthreads();
 
@@ -699,43 +852,43 @@ static __global__ void qwen4_hc_up_pre_q8(
         }
     }
 #else
-    GGML_UNUSED_VARS(w_up, y_lo, x, dst, y_pf, y_act, n_embd, hc, n_tokens, stride_row_x, ns, scale);
+    GGML_UNUSED_VARS(w_up, y_lo, x, w_norm, inv_rms, dst, y_pf, y_act, n_embd, hc, n_tokens, stride_row_x, ns, scale);
     NO_DEVICE_CODE;
 #endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
 }
 
-// Match MUL_MAT(w_up, lo) -> [view/noop] -> DSV4_HC_PRE(gated) in prompt ubatches (>= 64 tokens).
-// Returns nodes_to_skip (> 0) if fused, else 0.
-static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+// Shared eligibility check for MUL_MAT(w_up, lo) -> [view/noop] -> DSV4_HC_PRE(gated).
+// Returns index k of the DSV4_HC_PRE node if fusable, else -1.
+static int qwen4_hc_up_pre_match(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     ggml_tensor * gate = cgraph->nodes[i];
     if (gate->op != GGML_OP_MUL_MAT || !ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_PRE) || !qwen4_hc_device(ctx)) {
-        return 0;
+        return -1;
     }
     if (ggml_q35moe_fuse_entry(gate) != GGML_KPERF_QWEN4_HC_UP_PRE) {
-        return 0;
+        return -1;
     }
     if ((gate->flags & GGML_TENSOR_FLAG_OUTPUT) || gate->view_src != nullptr || q35moe_use_count(cgraph, gate) != 1) {
-        return 0;
+        return -1;
     }
     const ggml_tensor * w_up = gate->src[0];
     const ggml_tensor * lo   = gate->src[1];
     if (w_up == nullptr || lo == nullptr || w_up->type != GGML_TYPE_Q8_0 || lo->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32) {
-        return 0;
+        return -1;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const int64_t n_lo = w_up->ne[0];
     const int64_t nt   = lo->ne[1];
     if (nt < q35moe_pfq8_min_tokens || n_lo <= 0 || n_lo % MMQ_ITER_K != 0 || !ggml_cuda_should_use_mmq(w_up->type, cc, nt, 0)) {
-        return 0;
+        return -1;
     }
     const ggml_prec prec1 = ggml_prec_get_src(gate, 1);
     if (w_up->view_src != nullptr || !ggml_is_contiguous(w_up) || w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
             !ggml_is_contiguous(lo) || lo->ne[0] != n_lo || lo->ne[2] != 1 || lo->ne[3] != 1 ||
             (prec1 != GGML_PREC_UNDEFINED && prec1 != GGML_PREC_Q8)) {
-        return 0;
+        return -1;
     }
     if (ggml_backend_buffer_get_usage(w_up->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-        return 0;
+        return -1;
     }
 
     // Find the downstream DSV4_HC_PRE(gated) separated only by view/noop nodes (reshapes of xn and gate).
@@ -745,20 +898,20 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
         ++k;
     }
     if (k >= k_max) {
-        return 0;
+        return -1;
     }
     ggml_tensor * dst = cgraph->nodes[k];
     if (dst->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(dst, 1) == 0) {
-        return 0;
+        return -1;
     }
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * gate_3d = dst->src[1];
     if (x == nullptr || gate_3d == nullptr || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return 0;
+        return -1;
     }
     if (gate_3d->op != GGML_OP_RESHAPE || gate_3d->view_src != gate || gate_3d->view_offs != 0 ||
             (gate_3d->flags & GGML_TENSOR_FLAG_OUTPUT) || q35moe_use_count(cgraph, gate_3d) != 1) {
-        return 0;
+        return -1;
     }
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
@@ -768,8 +921,35 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
             !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) ||
             !q35moe_pfq8_aligned(x->data) || !q35moe_pfq8_aligned(dst->data) ||
             !q35moe_disjoint(dst, x, false)) {
+        return -1;
+    }
+    const int64_t n_ie      = n_embd / 128;
+    const int64_t n_jt      = (nt + 31) / 32;
+    const size_t ie_w_bytes = (size_t) hc * 128 * (size_t) (n_lo / QK8_0) * sizeof(block_q8_0);
+    const int64_t G         = std::max<int64_t>(1, std::min<int64_t>(n_ie, (int64_t) ((600 * 1024) / std::max<size_t>(1, ie_w_bytes))));
+    const int64_t n_ig      = (n_ie + G - 1) / G;
+    if (n_jt > 65535 || n_ig > 65535) {
+        return -1;
+    }
+    return k;
+}
+
+// Match MUL_MAT(w_up, lo) -> [view/noop] -> DSV4_HC_PRE(gated) in prompt ubatches (>= 64 tokens).
+// Returns nodes_to_skip (> 0) if fused, else 0.
+static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    const int k = qwen4_hc_up_pre_match(ctx, cgraph, i);
+    if (k < 0) {
         return 0;
     }
+    ggml_tensor *       gate   = cgraph->nodes[i];
+    const ggml_tensor * w_up   = gate->src[0];
+    const ggml_tensor * lo     = gate->src[1];
+    ggml_tensor *       dst    = cgraph->nodes[k];
+    const ggml_tensor * x      = dst->src[0];
+    const int64_t       n_lo   = w_up->ne[0];
+    const int64_t       nt     = lo->ne[1];
+    const int64_t       n_embd = x->ne[0];
+    const int64_t       hc     = x->ne[1];
 
     const int64_t n_ie      = n_embd / 128;
     const int64_t n_jt      = (nt + 31) / 32;
@@ -777,8 +957,18 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     const size_t ie_w_bytes = (size_t) hc * 128 * (size_t) (n_lo / QK8_0) * sizeof(block_q8_0);
     const int64_t G         = std::max<int64_t>(1, std::min<int64_t>(n_ie, (int64_t) ((600 * 1024) / std::max<size_t>(1, ie_w_bytes))));
     const int64_t n_ig      = (n_ie + G - 1) / G;
-    if (n_jt > 65535 || n_ig > 65535) {
-        return 0;
+
+    // Consume deferred inv_rms from qwen4_hc_post_norm_q8 (qwen4.hc_post_nof32) if present for this x (xn).
+    ggml_cuda_qwen4_hc_rms & hr = ctx.qwen4_hc_rms;
+    const bool x_matches_hr = (x == hr.mul) || (x->view_src == hr.mul && x->view_offs == 0);
+    const bool use_inline_norm = hr.valid && x_matches_hr && hr.hc == hc && hr.n_tokens == nt;
+    const float * x_src_ptr = use_inline_norm ? (const float *) hr.post_lo : (const float *) x->data;
+    const float * w_n_ptr   = use_inline_norm ? (const float *) hr.w_lo    : nullptr;
+    const float * rms_ptr   = use_inline_norm ? (const float *) hr.ptr     : nullptr;
+    if (use_inline_norm) {
+        hr.valid = false;
+        hr.mul   = nullptr;
+        hr.n_taken_graph++;
     }
 
     // Quantize lo [n_lo, nt] -> MMQ Q8_1 (D4) in pool buffer before writing dst (lo may alias dst via gallocr).
@@ -802,9 +992,9 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     y_act = q35moe_actq8_keep(ctx, cgraph, k + 1, dst);
 
     if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_UP_PRE)) {
-        GGML_LOG_INFO("QWEN4_HC_UP_PRE_HIT %s k=%lld embd=%lld hc=%lld tokens=%lld pfq8=%d actq8=%d\n",
+        GGML_LOG_INFO("QWEN4_HC_UP_PRE_HIT %s k=%lld embd=%lld hc=%lld tokens=%lld pfq8=%d actq8=%d inorm=%d\n",
                 dst->name, (long long) n_lo, (long long) n_embd, (long long) hc, (long long) nt,
-                y_pf != nullptr, y_act != nullptr);
+                y_pf != nullptr, y_act != nullptr, use_inline_norm);
     }
 
     const int ns           = (int) (n_lo / 128);
@@ -814,32 +1004,35 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     const bool pin_y = (ns == 2);
     const size_t smem = (size_t) ((pin_y ? 2 : 1) * 32 * MMQ_TILE_Y_K + 128 * 36) * sizeof(int);
 
-    auto launch = [&](auto tag_pin) {
+    auto launch = [&](auto tag_pin, auto tag_inorm) {
         constexpr bool P = decltype(tag_pin)::value;
+        constexpr bool N = decltype(tag_inorm)::value;
         if (y_act != nullptr) {
             if (y_pf != nullptr) {
-                qwen4_hc_up_pre_q8<P, true, true><<<grid, block, smem, ctx.stream()>>>(
-                    (const char *) w_up->data, (const int *) y_lo_q8.ptr, (const float *) x->data, (float *) dst->data,
+                qwen4_hc_up_pre_q8<P, true, true, N><<<grid, block, smem, ctx.stream()>>>(
+                    (const char *) w_up->data, (const int *) y_lo_q8.ptr, x_src_ptr, w_n_ptr, rms_ptr, (float *) dst->data,
                     y_pf, y_act, n_embd, hc, nt, stride_row_x, ns, scale);
             } else {
-                qwen4_hc_up_pre_q8<P, false, true><<<grid, block, smem, ctx.stream()>>>(
-                    (const char *) w_up->data, (const int *) y_lo_q8.ptr, (const float *) x->data, (float *) dst->data,
+                qwen4_hc_up_pre_q8<P, false, true, N><<<grid, block, smem, ctx.stream()>>>(
+                    (const char *) w_up->data, (const int *) y_lo_q8.ptr, x_src_ptr, w_n_ptr, rms_ptr, (float *) dst->data,
                     nullptr, y_act, n_embd, hc, nt, stride_row_x, ns, scale);
             }
         } else if (y_pf != nullptr) {
-            qwen4_hc_up_pre_q8<P, true, false><<<grid, block, smem, ctx.stream()>>>(
-                (const char *) w_up->data, (const int *) y_lo_q8.ptr, (const float *) x->data, (float *) dst->data,
+            qwen4_hc_up_pre_q8<P, true, false, N><<<grid, block, smem, ctx.stream()>>>(
+                (const char *) w_up->data, (const int *) y_lo_q8.ptr, x_src_ptr, w_n_ptr, rms_ptr, (float *) dst->data,
                 y_pf, nullptr, n_embd, hc, nt, stride_row_x, ns, scale);
         } else {
-            qwen4_hc_up_pre_q8<P, false, false><<<grid, block, smem, ctx.stream()>>>(
-                (const char *) w_up->data, (const int *) y_lo_q8.ptr, (const float *) x->data, (float *) dst->data,
+            qwen4_hc_up_pre_q8<P, false, false, N><<<grid, block, smem, ctx.stream()>>>(
+                (const char *) w_up->data, (const int *) y_lo_q8.ptr, x_src_ptr, w_n_ptr, rms_ptr, (float *) dst->data,
                 nullptr, nullptr, n_embd, hc, nt, stride_row_x, ns, scale);
         }
     };
     if (pin_y) {
-        launch(std::true_type{});
+        if (use_inline_norm) { launch(std::true_type{}, std::true_type{});  }
+        else                 { launch(std::true_type{}, std::false_type{}); }
     } else {
-        launch(std::false_type{});
+        if (use_inline_norm) { launch(std::false_type{}, std::true_type{});  }
+        else                 { launch(std::false_type{}, std::false_type{}); }
     }
     CUDA_CHECK(cudaGetLastError());
     return k - i;
