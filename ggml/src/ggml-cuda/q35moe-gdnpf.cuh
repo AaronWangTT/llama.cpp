@@ -270,6 +270,245 @@ static __global__ void q35moe_gdnpf_sync(
     }
 }
 
+// qwen35moe.gdnpf_lds: each lane runs the rows of q35moe_gdnpf_sync for two state columns (c and c + 4 of the 8 columns of its warp),
+// so the 32 k and q values that a lane reads per token serve twice the products. A block of 8 warps takes 64 columns of a value head
+// (2 slices per head instead of 4). The block loads the q, k and v rows, beta and expf(g) of 8 tokens once into shared memory (float4
+// loads; the loads of the next 8 tokens run during the products). In shared memory the 16 k (q) values of a lane are one row of 20
+// floats: 4 reads of 16 bytes, the 8 rows of a warp in different banks. Each column gets the operations of q35moe_gdnpf_sync on the
+// same words in the same order (the same rows per lane, the same lane sums): the same bits.
+constexpr int q35moe_gdnpf_lds_tokens = 8;
+constexpr int q35moe_gdnpf_lds_cols   = 2;                                    // state columns per lane
+constexpr int q35moe_gdnpf_lds_bcols  = q35moe_gdnpf_lds_cols * q35moe_gdnpf_cols_per_warp * q35moe_gdnpf_sync_warps; // 64 per block
+constexpr int q35moe_gdnpf_lds_row    = 20;                                   // floats per k or q row of a lane: 16 + 4
+constexpr int q35moe_gdnpf_lds_kq     = 8 * q35moe_gdnpf_lds_row;              // floats of k (or q) of one token
+constexpr int q35moe_gdnpf_lds_tok    = 2 * q35moe_gdnpf_lds_kq + q35moe_gdnpf_lds_bcols + 4; // k, q, v of the block columns, beta, expf(g), 2 pad
+
+__launch_bounds__(ggml_cuda_get_physical_warp_size() * q35moe_gdnpf_sync_warps, 2)
+static __global__ void q35moe_gdnpf_lds(
+        const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const float * curr_state, float * dst, float * state,
+        int64_t H, int64_t n_tokens,
+        int64_t sq1, int64_t sq2, int64_t sq3,
+        int64_t sv1, int64_t sv2, int64_t sv3,
+        int64_t sb1, int64_t sb2, int64_t sb3,
+        const uint3 neqk1_magic, const uint3 rq3_magic,
+        float scale) {
+    constexpr int S_v           = q35moe_gdnpf_S_v;
+    constexpr int cols_per_warp = q35moe_gdnpf_cols_per_warp;
+    constexpr int warp_size     = ggml_cuda_get_physical_warp_size();
+    static_assert(warp_size == 32, "the lane exchange is written for warps of 32 lanes");
+    constexpr int lanes_per_col = warp_size / cols_per_warp;
+    constexpr int rows_per_lane = S_v / lanes_per_col;
+    constexpr int n_warps       = q35moe_gdnpf_sync_warps;
+    constexpr int n_thr         = warp_size * n_warps;
+    constexpr int NC            = q35moe_gdnpf_lds_cols;
+    constexpr int BC            = q35moe_gdnpf_lds_bcols;
+    constexpr uint32_t n_slices = S_v / BC;
+    constexpr int NT            = q35moe_gdnpf_lds_tokens;
+    constexpr int ROW           = q35moe_gdnpf_lds_row;
+    constexpr int KQ            = q35moe_gdnpf_lds_kq;
+    constexpr int TOK           = q35moe_gdnpf_lds_tok;
+    constexpr int n_kq4         = NT * 2 * S_v / 4 / n_thr; // float4 loads of q and k per thread and stage
+    constexpr int n_v4          = NT * BC / 4;
+    static_assert(lanes_per_col == 8 && rows_per_lane == 16, "q35moe_gdnpf_reduce8 takes 8 lanes, a lane row is 16 floats");
+    static_assert(n_kq4 * 4 * n_thr == NT * 2 * S_v && n_v4 <= n_thr && NT <= n_thr && S_v % BC == 0, "load map");
+    static_assert(TOK % 4 == 0 && ROW % 4 == 0, "16-byte reads");
+
+    __shared__ float4 smem4[NT * TOK / 4];
+    float * sm = (float *) smem4;
+
+    // the head map of q35moe_gdnpf<true>, 2 column slices per head
+    const uint32_t sequence = blockIdx.y;
+    const uint32_t grp      = blockIdx.z / n_slices;
+    const uint32_t half     = gridDim.x / 2;
+    const uint32_t slice    = blockIdx.z % n_slices;
+    const uint32_t h_idx    = grp * half + blockIdx.x % half + (blockIdx.x / half) * neqk1_magic.z;
+
+    const int lane        = threadIdx.x;
+    const int tid         = threadIdx.y * warp_size + lane;
+    const int col_in_warp = lane / lanes_per_col;
+    const int lane_in_col = lane - col_in_warp * lanes_per_col;
+    // column c of the lane: col_blk[c] = 8*warp + col_in_warp + 4*c
+    int col_blk[NC];
+    int col[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        col_blk[c] = threadIdx.y * (NC * cols_per_warp) + col_in_warp + c * cols_per_warp;
+        col[c]     = slice * BC + col_blk[c];
+    }
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const float * q_h  = q + iq3 * sq3 + iq1 * sq1;
+    const float * k_h  = k + iq3 * sq3 + iq1 * sq1;
+    const float * v_h  = v + sequence * sv3 + h_idx * sv1 + slice * BC;
+    const int64_t gb_h = sequence * sb3 + h_idx * sb1;
+
+    state      += (sequence * H + h_idx) * S_v * S_v;
+    curr_state += (sequence * H + h_idx) * S_v * S_v;
+    float * attn_data = dst + (sequence * n_tokens * H + h_idx) * S_v;
+
+    float s_shard[NC][rows_per_lane];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * lanes_per_col + lane_in_col;
+            s_shard[c][r] = curr_state[col[c] * S_v + i];
+        }
+    }
+
+    // stage registers: float4 j of q/k is token f >> 6 of the stage, k for (f >> 5) even, values 4*(f & 31) .. + 3
+    float4 kq_r[n_kq4];
+    float4 v_r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  b_r = 0.0f;
+    float  g_r = 0.0f;
+
+    const auto load_stage = [&](const int t0) {
+        const int nt = min(NT, (int) n_tokens - t0);
+#pragma unroll
+        for (int j = 0; j < n_kq4; ++j) {
+            const int f  = j * n_thr + tid;
+            const int tt = f >> 6;
+            if (tt < nt) {
+                const float * src = ((f >> 5) & 1) ? q_h : k_h;
+                kq_r[j] = *(const float4 *) (src + (t0 + tt) * sq2 + 4 * (f & 31));
+            }
+        }
+        if (tid < n_v4) {
+            const int tt = tid / (BC / 4);
+            if (tt < nt) {
+                v_r = *(const float4 *) (v_h + (t0 + tt) * sv2 + 4 * (tid % (BC / 4)));
+            }
+        }
+        if (tid < nt) {
+            const int64_t gb_offset = gb_h + (t0 + tid) * sb2;
+            b_r = beta[gb_offset];
+            g_r = g[gb_offset];
+        }
+    };
+
+    const auto store_stage = [&](const int t0) {
+        const int nt = min(NT, (int) n_tokens - t0);
+#pragma unroll
+        for (int j = 0; j < n_kq4; ++j) {
+            const int f  = j * n_thr + tid;
+            const int tt = f >> 6;
+            if (tt < nt) {
+                // value e = 4*(f & 31) + c is row r = e / 8 of lane e % 8
+                const int e0 = 4 * (f & 31);
+                float * dst_row = sm + tt * TOK + ((f >> 5) & 1) * KQ + (e0 & 7) * ROW + (e0 >> 3);
+                dst_row[0 * ROW] = kq_r[j].x;
+                dst_row[1 * ROW] = kq_r[j].y;
+                dst_row[2 * ROW] = kq_r[j].z;
+                dst_row[3 * ROW] = kq_r[j].w;
+            }
+        }
+        if (tid < n_v4) {
+            const int tt = tid / (BC / 4);
+            if (tt < nt) {
+                *(float4 *) (sm + tt * TOK + 2 * KQ + 4 * (tid % (BC / 4))) = v_r;
+            }
+        }
+        if (tid < nt) {
+            sm[tid * TOK + 2 * KQ + BC]     = b_r;
+            sm[tid * TOK + 2 * KQ + BC + 1] = expf(g_r);
+        }
+    };
+
+    const auto token = [&](const int tt, const int t) {
+        const float * row = sm + tt * TOK;
+
+        const float beta_val = row[2 * KQ + BC];
+
+        float k_reg[rows_per_lane];
+        float q_reg[rows_per_lane];
+#pragma unroll
+        for (int r4 = 0; r4 < rows_per_lane / 4; r4++) {
+            const float4 k4 = *(const float4 *) (row + lane_in_col * ROW + 4 * r4);
+            const float4 q4 = *(const float4 *) (row + KQ + lane_in_col * ROW + 4 * r4);
+            k_reg[4 * r4 + 0] = k4.x; k_reg[4 * r4 + 1] = k4.y; k_reg[4 * r4 + 2] = k4.z; k_reg[4 * r4 + 3] = k4.w;
+            q_reg[4 * r4 + 0] = q4.x; q_reg[4 * r4 + 1] = q4.y; q_reg[4 * r4 + 2] = q4.z; q_reg[4 * r4 + 3] = q4.w;
+        }
+
+        const float g_val = row[2 * KQ + BC + 1];
+
+        float kv_shard[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            kv_shard[c] = 0.0f;
+        }
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                kv_shard[c] = fmaf(s_shard[c][r], k_reg[r], kv_shard[c]);
+            }
+        }
+        float delta_col[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float kv_col = q35moe_gdnpf_reduce8(kv_shard[c]);
+            delta_col[c] = fmaf(-g_val, kv_col, row[2 * KQ + col_blk[c]]) * beta_val;
+        }
+
+        float attn_partial[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            attn_partial[c] = 0.0f;
+        }
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                s_shard[c][r]   = fmaf(g_val, s_shard[c][r], k_reg[r] * delta_col[c]);
+                attn_partial[c] = fmaf(s_shard[c][r], q_reg[r], attn_partial[c]);
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float attn_col = q35moe_gdnpf_reduce8(attn_partial[c]);
+            if (lane_in_col == 0) {
+                attn_data[t * S_v * H + col[c]] = attn_col * scale;
+            }
+        }
+    };
+
+    load_stage(0);
+    for (int t0 = 0; t0 < n_tokens; t0 += NT) {
+        if (t0 > 0) {
+            __syncthreads();
+        }
+        store_stage(t0);
+        __syncthreads();
+        if (t0 + NT < n_tokens) {
+            load_stage(t0 + NT);
+        }
+        if (t0 + NT <= n_tokens) {
+#pragma unroll
+            for (int tt = 0; tt < NT; ++tt) {
+                token(tt, t0 + tt);
+            }
+        } else {
+            for (int tt = 0; tt < (int) n_tokens - t0; ++tt) {
+                token(tt, t0 + tt);
+            }
+        }
+    }
+
+    // one slot: the state after the last token
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * lanes_per_col + lane_in_col;
+            state[col[c] * S_v + i] = s_shard[c][r];
+        }
+    }
+}
+
 // the model of the mark (ggml_gdnpf_model_*) if the node takes the kernel, else 0
 static int32_t q35moe_gdnpf_supported(const int device, const ggml_tensor * gdn) {
     const auto & info = ggml_cuda_info().devices[device];
@@ -325,8 +564,20 @@ static void q35moe_gdnpf_launch(
         }
         const dim3 grid_sync(8, n_seqs, (S_v / (cols_per_warp * q35moe_gdnpf_sync_warps)) * (H / 8));
         const dim3 block_sync(32, q35moe_gdnpf_sync_warps, 1);
-        q35moe_gdnpf_sync<<<grid_sync, block_sync, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
-            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale);
+        // gdnpf_lds: float4 loads of q, k and v rows
+        const bool a16 = (((uintptr_t) q_d | (uintptr_t) k_d | (uintptr_t) v_d) % 16) == 0 &&
+            (sq1 | sq2 | sq3 | sv1 | sv2 | sv3) % 4 == 0;
+        if (!qwen35 && a16 && ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS)) {
+            if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_LDS)) {
+                GGML_LOG_INFO("Q35MOE_GDNPF_LDS_HIT heads=%lld tokens=%lld sequences=%lld\n", (long long) H, (long long) n_tokens, (long long) n_seqs);
+            }
+            const dim3 grid_lds(8, n_seqs, (S_v / q35moe_gdnpf_lds_bcols) * (H / 8));
+            q35moe_gdnpf_lds<<<grid_lds, block_sync, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale);
+        } else {
+            q35moe_gdnpf_sync<<<grid_sync, block_sync, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale);
+        }
     } else if (qk_groups) {
         const dim3 grid_groups(8, n_seqs, grid_dims.z * (H / 8));
         q35moe_gdnpf<true><<<grid_groups, block_dims, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,

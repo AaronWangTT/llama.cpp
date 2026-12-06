@@ -1,11 +1,13 @@
 // Fixture for qwen35moe.gdnpf_sync and qwen35.gdnpf_sync (ggml/src/ggml-cuda/q35moe-gdnpf.cuh): the delta net node of a prompt batch with the mark of the qwen35moe or qwen35 graph against the node without the mark (the stock kernel of one slot). The attention output and the state must have the same bits.
 // Cases: token counts around the barrier period (128) and its multiples, odd counts, batches below the 512 tokens that the kernel needs, 1 to 8 sequences, q and k as tensors and as views of the conv output, the state as the tail of the node and through the copy into a state cache, gates at and below the range limit of expf, and head counts that the order map does not take (these must run the kernel of before).
 // The fixture sets GGML_KPERF_TRACE and counts the Q35MOE_GDNPF_SYNC_HIT and QWEN35_GDNPF_SYNC_HIT lines apart: one line with the prefix of its model per marked node that the kernel takes while its entry is on, none else. "hash" covers all results; it must be the same in all runs.
+// qwen35moe.gdnpf_lds (inside qwen35moe.gdnpf_sync, qwen35moe marks only) prints Q35MOE_GDNPF_LDS_HIT: one line per sync launch of a qwen35moe node whose q, k and v rows allow float4 loads; the cases with a pad of the conv row that is not a multiple of 4 floats must keep the kernel of before.
 // q35moe_gdnpf_sync writes its fused multiply-adds out, q35moe_gdnpf and the stock kernel leave them to the compiler: this fixture is the check that the three agree. Run it for every release build and after a change of the compiler: with the entries on, with both off, and with each one off alone (the other model must keep its launches).
 //   q35moe-hip-gdnpf ABS_LIBDIR
 //   GGML_KPERF_OFF=qwen35moe.gdnpf_sync,qwen35.gdnpf_sync q35moe-hip-gdnpf ABS_LIBDIR
 //   GGML_KPERF_OFF=qwen35moe.gdnpf_sync q35moe-hip-gdnpf ABS_LIBDIR
 //   GGML_KPERF_OFF=qwen35.gdnpf_sync q35moe-hip-gdnpf ABS_LIBDIR
+//   GGML_KPERF_OFF=qwen35moe.gdnpf_lds q35moe-hip-gdnpf ABS_LIBDIR
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -29,9 +31,12 @@ static void check(bool ok, const char * what) {
 
 // launches of the kernel by the prefix of the trace line: Q35MOE, QWEN35
 static int sync_hits[2] = { 0, 0 };
+static int lds_hits     = 0;
 
 static void log_callback(enum ggml_log_level, const char * text, void *) {
-    if (std::strstr(text, "Q35MOE_GDNPF_SYNC_HIT")) {
+    if (std::strstr(text, "Q35MOE_GDNPF_LDS_HIT")) {
+        lds_hits++;
+    } else if (std::strstr(text, "Q35MOE_GDNPF_SYNC_HIT")) {
         sync_hits[0]++;
     } else if (std::strstr(text, "QWEN35_GDNPF_SYNC_HIT")) {
         sync_hits[1]++;
@@ -51,6 +56,7 @@ struct tcase {
     int  n_t, n_seqs; // tokens per sequence, sequences
     int  cell;        // state cache row of the first sequence, -1: no cache, the state is read from the tail of the node
     bool qk_view;     // q and k are views of the conv output (row stride C)
+    int  pad = 0;     // floats after each conv row (row stride C + pad)
 };
 
 struct inputs {
@@ -61,7 +67,7 @@ struct inputs {
 // gets the mark of that graph. Returns the attention output followed by the state (the whole cache, or the tail of the node)
 static std::vector<float> run_gdn(ggml_backend_t be, const tcase & tc, const int32_t model, const inputs & in) {
     const size_t  fs  = sizeof(float);
-    const int     KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL;
+    const int     KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL + tc.pad;
     const int64_t D_S = (int64_t) S*S*tc.h;
     ggml_context * c  = ggml_init({64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
     ggml_cgraph *  gf = ggml_new_graph(c);
@@ -124,9 +130,10 @@ static std::vector<float> run_gdn(ggml_backend_t be, const tcase & tc, const int
 
 int main(int argc, char ** argv) {
     check(argc == 2, "usage: q35moe-hip-gdnpf ABS_LIBDIR");
-    setenv("GGML_KPERF_TRACE", "qwen35moe.gdnpf_sync,qwen35.gdnpf_sync", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.gdnpf_sync,qwen35.gdnpf_sync,qwen35moe.gdnpf_lds", 1);
     const bool on_moe = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_SYNC);
     const bool on_q35 = ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_SYNC);
+    const bool on_lds = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS);
     ggml_backend_load_all_from_path(argv[1]);
     ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
     check(hip != nullptr, "backend ROCm0");
@@ -149,6 +156,9 @@ int main(int argc, char ** argv) {
         {  2,  4,  600, 1,  1, true  }, {  8,  8,  600, 1,  2, true  }, {  6, 12,  515, 1, -1, false },
         // more than 4 sequences, shorter than the barrier period: 512 tokens of all sequences take the kernel, 504 do not
         { 16, 32,   64, 8, -1, true  }, { 16, 32,  103, 5,  0, false }, { 16, 32,   63, 8, -1, false },
+        // gdnpf_lds: token counts around its stage of 8 tokens, and conv rows with a pad (q, k and v rows not 16-byte aligned: the kernel of before)
+        { 16, 32,  520, 1,  0, true  }, { 16, 32,  519, 1, -1, true  }, { 16, 32,  521, 1,  1, false }, { 16, 32,  263, 2,  2, true  },
+        { 16, 32,  600, 1,  0, true, 4 }, { 16, 32,  600, 1, -1, true, 1 }, { 16, 32,  600, 1,  1, false, 2 }, { 16, 32,  300, 2,  0, true, 3 },
     };
     std::mt19937 rng(8192);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -157,7 +167,7 @@ int main(int argc, char ** argv) {
     long     n_bad   = 0;
     int      n_cases = 0;
     for (const tcase & tc : cases) {
-        const int    KEY  = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL;
+        const int    KEY  = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL + tc.pad;
         const size_t rows = (size_t) tc.n_t*tc.n_seqs;
         const size_t n_qk = KEY*rows;
         inputs in;
@@ -187,30 +197,33 @@ int main(int argc, char ** argv) {
             const bool q35 = model == ggml_gdnpf_model_qwen35;
             const bool on  = q35 ? on_q35 : on_moe;
             const int h0 = sync_hits[0] + sync_hits[1];
+            const int l0 = lds_hits;
             const std::vector<float> ref = run_gdn(hip, tc, 0, in);
             const int h1[2] = { sync_hits[0], sync_hits[1] };
+            const int l1 = lds_hits;
             const std::vector<float> got = run_gdn(hip, tc, model, in);
             // the line must have the prefix of the model of the mark
             const int hits = sync_hits[q35] - h1[q35], other = sync_hits[!q35] - h1[!q35], want = on && shape_ok ? 1 : 0;
+            const int lds = lds_hits - l1, want_lds = want && !q35 && on_lds && tc.pad % 4 == 0 ? 1 : 0;
             check(ref.size() == got.size(), "result sizes");
             long diff = 0, not_finite = 0;
             for (size_t i = 0; i < ref.size(); ++i) {
                 diff       += std::memcmp(&ref[i], &got[i], sizeof(float)) != 0;
                 not_finite += !std::isfinite(got[i]);
             }
-            const bool bad = diff != 0 || not_finite != 0 || h1[0] + h1[1] != h0 || hits != want || other != 0;
+            const bool bad = diff != 0 || not_finite != 0 || h1[0] + h1[1] != h0 || hits != want || other != 0 || l1 != l0 || lds != want_lds;
             n_bad   += bad;
             n_cases++;
             hash = fnv(hash, got);
-            std::printf("%s heads %d/%d tokens %d sequences %d %s %s: %ld/%zu differ, %ld not finite, sync launches %d (expected %d), with the prefix of the other model %d, stock node %d%s\n",
+            std::printf("%s heads %d/%d tokens %d sequences %d %s %s pad %d: %ld/%zu differ, %ld not finite, sync launches %d (expected %d), lds %d (expected %d), with the prefix of the other model %d, stock node %d%s\n",
                 q35 ? "qwen35" : "qwen35moe", tc.h_k, tc.h, tc.n_t, tc.n_seqs, tc.qk_view ? "q/k views" : "q/k tensors",
-                tc.cell >= 0 ? "state cache" : "state tail", diff, ref.size(), not_finite, hits, want, other, h1[0] + h1[1] - h0, bad ? " BAD" : "");
+                tc.cell >= 0 ? "state cache" : "state tail", tc.pad, diff, ref.size(), not_finite, hits, want, lds, want_lds, other, h1[0] + h1[1] - h0 + l1 - l0, bad ? " BAD" : "");
         }
     }
     ggml_log_set(nullptr, nullptr);
     std::printf("hash %016llx\n", (unsigned long long) hash);
-    std::printf("%s %d cases, %ld bad, sync launches %d (Q35MOE %d, QWEN35 %d), qwen35moe.gdnpf_sync %s, qwen35.gdnpf_sync %s\n", n_bad == 0 ? "PASS" : "FAIL",
-        n_cases, n_bad, sync_hits[0] + sync_hits[1], sync_hits[0], sync_hits[1], on_moe ? "on" : "off", on_q35 ? "on" : "off");
+    std::printf("%s %d cases, %ld bad, sync launches %d (Q35MOE %d, QWEN35 %d), lds launches %d, qwen35moe.gdnpf_sync %s, qwen35.gdnpf_sync %s, qwen35moe.gdnpf_lds %s\n", n_bad == 0 ? "PASS" : "FAIL",
+        n_cases, n_bad, sync_hits[0] + sync_hits[1], sync_hits[0], sync_hits[1], lds_hits, on_moe ? "on" : "off", on_q35 ? "on" : "off", on_lds ? "on" : "off");
     ggml_backend_free(hip);
     return n_bad == 0 ? 0 : 1;
 }
