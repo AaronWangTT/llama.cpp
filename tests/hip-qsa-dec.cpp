@@ -362,6 +362,10 @@ int main(int argc, char ** argv) {
         { "t4_q8_32k_empty",       4, 32768,  2,   Q8,  4, 8192,  512,  3,   layout::two_seq,   false, 512,  false, true  },
         { "t4_q8_300003_2pass",    4, 300003, 2,   Q8,  4, 75000, 512,  3,   layout::two_seq,   true,  512,  true,  false },
         { "t4_q8_32k_ntop1100",    4, 32768,  2,   Q8,  4, 8191,  1100, 3,   layout::shuffled,  true,  1100, true,  false }, // 4412 jobs: some not kept in registers
+        // T = 4 through three bitmap passes, and no tail cells
+        { "t4_q8_600000_3pass",    4, 600000, 2,   Q8,  4, 149999, 512, 3,   layout::two_seq,   true,  512,  true,  false },
+        { "t1_q8_32k_ntail0",      1, 32768,  2,   Q8,  4, 8192,  512,  0,   layout::ordered,   true,  512,  false, false },
+        { "t4_q8_32k_ntail0",      4, 32768,  2,   Q8,  4, 8192,  512,  0,   layout::shuffled,  true,  512,  true,  false },
     };
 
     int n_case = 0;

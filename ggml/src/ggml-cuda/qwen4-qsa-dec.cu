@@ -325,6 +325,11 @@ bool qwen4_qsa_dec_supported(const int device, const ggml_tensor * dst) {
             (score && !ggml_is_contiguous(score))) {
         return false;
     }
+    // the row build reads ne[0] x ne[1] of each index input
+    if (pool_idxs->ne[2] != 1 || pool_idxs->ne[3] != 1 || tail_idxs->ne[2] != 1 || tail_idxs->ne[3] != 1 ||
+            top_k->ne[2] != 1 || top_k->ne[3] != 1 || (score && (score->ne[2] != 1 || score->ne[3] != 1))) {
+        return false;
+    }
     const int64_t kpool  = pool_idxs->ne[0];
     const int64_t n_pool = pool_idxs->ne[1];
     const int64_t n_top  = top_k->ne[0];

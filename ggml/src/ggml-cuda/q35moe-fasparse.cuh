@@ -467,12 +467,13 @@ static void ggml_cuda_flash_attn_ext_hip_fasparse_dec_rows(
     dst_tmp.src[3] = &mask_tmp;
     dst_tmp.src[5] = &rows_tmp;
 
-    static bool logged_use_t1 = false;
-    static bool logged_use_t4 = false;
+    // one "use" log per entry and token class: hip.fasparse_dec and qwen4.qsa_dec_direct share this tail
+    static bool logged_use[2][2] = {};
+    const int   i_entry = (entry_name != nullptr && strcmp(entry_name, "hip.fasparse_dec") == 0) ? 0 : 1;
     const bool dispatched = (T == 1)
-        ? ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(ctx, &dst_tmp, true, entry_name, false, &logged_use_t1, KV_max)
+        ? ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(ctx, &dst_tmp, true, entry_name, false, &logged_use[i_entry][0], KV_max)
         : ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
-              ctx, &dst_tmp, true, entry_name, ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4VALU), false, &logged_use_t4, KV_max);
+              ctx, &dst_tmp, true, entry_name, ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4VALU), false, &logged_use[i_entry][1], KV_max);
     if (!dispatched) {
         // get_alloc_size() skipped F16 K/V buffer allocation when _eligible() returned true;
         // falling back to stock here would overwrite adjacent compute buffers.

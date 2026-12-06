@@ -1521,7 +1521,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // qwen4.qsa_pfattn: direct tile-sparse prefill attention skipping [n_kv, T] top_k_mask and F16 KV copy.
     // Shares the n_kv >= max(4096, 2*n_sel) floor with Layer 1 (hip.sparse_wmma) and defers the exact Stream-K
     // occupancy check to ggml_backend_dev_supports_op() so every dispatched shape is 0-ULP bit-exact vs Layer 1.
-    // Decode/verify T_seq <= 4 stays on hip.fasparse_dec (Stream-K across all CUs).
+    // Decode/verify T_seq <= 4 goes to qwen4.qsa_dec_direct below (hip.fasparse_dec rows built from the picks; with that entry
+    // off, to the fill + top_k_mask + hip.fasparse_dec graph).
     const int64_t t_seq = n_stream > 0 ? q->ne[2] / n_stream : 0;
     if (cparams.flash_attn && cparams.offload_kqv && cparams.fused_top_k_mask &&
             hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap &&

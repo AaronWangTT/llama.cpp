@@ -499,10 +499,10 @@ int main() {
         while (true) {
             const size_t ea = ref.find('\n', a);
             const std::string la = ref.substr(a, ea == std::string::npos ? std::string::npos : ea - a);
-            const std::string lb = inc.substr(a, la.size());
+            const std::string lb = a < inc.size() ? inc.substr(a, la.size()) : std::string();
             if (la != lb || ea == std::string::npos) {
-                fprintf(stderr, "FAIL at line %zu:\n  ref: %s\n  inc: %s\n", line, la.c_str(),
-                    inc.substr(a, inc.find('\n', a) - a).c_str());
+                const std::string lb_line = a < inc.size() ? inc.substr(a, inc.find('\n', a) - a) : std::string("<end of inc>");
+                fprintf(stderr, "FAIL at line %zu:\n  ref: %s\n  inc: %s\n", line, la.c_str(), lb_line.c_str());
                 break;
             }
             a = ea + 1;
