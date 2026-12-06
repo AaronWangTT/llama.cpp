@@ -64,6 +64,8 @@ static const char * const DEFAULT_PATTERNS[] = {
     "qwen4_hc_up_pre_q8",
     "qwen4_hc_down_q8_kernel",
     "qwen4_ple_conv_f32",
+    // hip.topk_rows: the row of a block in registers (64 values per thread at 65536 columns)
+    "top_k_rows_kernel",
     // gfx1103 multi-warp MMVQ and stack (hip.mmvq_rdna3)
     "mul_mat_vec_q_stack",
     "mul_mat_vec_qIL9ggml_type2E",

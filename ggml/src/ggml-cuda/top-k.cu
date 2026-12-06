@@ -1,5 +1,6 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "top-k-rows.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -377,6 +378,13 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             return;
         }
     }
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // HIP has no CUB: the radix path from here on
+    if (ggml_cuda_top_k_rows(ctx, src0_d, dst_d, ncols, nrows, k)) {
+        return;
+    }
+#endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);

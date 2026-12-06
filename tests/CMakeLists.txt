@@ -370,7 +370,7 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
             # Standalone gfx1103 HIP GPU kernel fixtures: always built so compile regressions are caught;
             # opt-in for ctest (LLAMA_CTEST_HIP_GFX1103=ON, run via ctest -L hip-gfx1103) so plain ctest does not grab the GPU.
             option(LLAMA_CTEST_HIP_GFX1103 "Register gfx1103 GPU hip-* kernel fixtures with ctest (claims the GPU)" OFF)
-            foreach(hip_fixture hip-fasparse-dec hip-qsa-dec hip-qsa-pfattn hip-qsa-indexer hip-qwen4-gdn hip-qwen4-ffn hip-qwen4-hc-ple hip-mmq-dense-pipe)
+            foreach(hip_fixture hip-fasparse-dec hip-qsa-dec hip-qsa-pfattn hip-qsa-indexer hip-qwen4-gdn hip-qwen4-ffn hip-qwen4-hc-ple hip-mmq-dense-pipe hip-topk-rows)
                 add_executable(${hip_fixture} ${hip_fixture}.cpp)
                 target_compile_features(${hip_fixture} PRIVATE cxx_std_17)
                 target_include_directories(${hip_fixture} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
