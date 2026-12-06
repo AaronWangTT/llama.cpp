@@ -797,7 +797,8 @@ static __global__ void q35moe_gdnpf_conv(
 }
 
 // qwen35moe.gdnpf_conv: the op of ggml_q35moe_try_gdnpf_conv; the guards of gdnpf_lds4 (2 value heads per q/k head, q/k heads in fours,
-// 512 or more tokens, rows in float4), the entry of gdnpf_lds4 (the kernel is its body with the conv staging)
+// 512 or more tokens, rows in float4), the entry of gdnpf_lds4 (the kernel is its body with the conv staging); the conv weight in float4
+// (16-byte aligned view, rows of 4 floats), the blocks of the value heads within gridDim.z (65535)
 static bool q35moe_gdnpf_conv_supported(const int device, const ggml_tensor * op) {
     const auto & info = ggml_cuda_info().devices[device];
     if (info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || info.warp_size != 32 || !ggml_q35moe_is_gdnpf_conv(op) ||
@@ -807,8 +808,9 @@ static bool q35moe_gdnpf_conv_supported(const int device, const ggml_tensor * op
     const ggml_tensor * cur = op->src[0];
     const int64_t n_k = ggml_get_op_params_i32(op, ggml_q35moe_gdnpf_conv_slot_n_k_heads);
     const int64_t H   = op->src[5]->ne[2];
+    const int64_t n_z = (q35moe_gdnpf_S_v / q35moe_gdnpf_lds_bcols<q35moe_gdnpf_lds4_cols>()) * (H / 8);
     return H == 2*n_k && n_k % 4 == 0 && H % 8 == 0 && cur->ne[1] >= q35moe_gdnpf_sync_min_tokens && cur->nb[1] % 16 == 0 &&
-        cur->view_offs % 16 == 0 && H*q35moe_gdnpf_S_v <= INT32_MAX/4;
+        cur->view_offs % 16 == 0 && op->src[2]->view_offs % 16 == 0 && n_z <= 65535 && H*q35moe_gdnpf_S_v <= INT32_MAX/4;
 }
 
 static void q35moe_gdnpf_conv_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op, float * state_dst) {

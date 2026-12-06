@@ -15,7 +15,10 @@
 // against the graph of the model without it, the convl2 op and the delta net node with the qwen35moe mark, from the qkv rows of qkvz rows
 // (stride 3 x 4096 floats), the conv state and the weights; one Q35MOE_GDNPF_CONV_HIT line per op that the kernel takes. Below 512 tokens
 // and for head counts outside the order map the backend must refuse the op. One small case also runs the op on the CPU backend (the
-// reference of the op, close to the device result, not bit-exact).
+// reference of the op, close to the device result, not bit-exact). The state goes to the tail of the op, or through the cpy into a row of a
+// state cache that the backend fuses into the op (ggml_cuda_try_gdnpf_conv_cache_fusion, the graph of the model: one
+// Q35MOE_GDNPF_CONV_HIT line with state=cache), also in place (the old state read from the row that the new one goes to). A cur view
+// that is not 16-byte aligned must be refused.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -44,6 +47,7 @@ static int sync_hits[2] = { 0, 0 };
 static int lds_hits     = 0;
 static int lds4_hits    = 0;
 static int conv_hits    = 0;
+static int conv_cache   = 0; // conv hits with state=cache (the cpy into the cache fused into the op)
 
 static void log_callback(enum ggml_log_level, const char * text, void *) {
     if (std::strstr(text, "Q35MOE_GDNPF_LDS_HIT")) {
@@ -52,6 +56,7 @@ static void log_callback(enum ggml_log_level, const char * text, void *) {
         lds4_hits++;
     } else if (std::strstr(text, "Q35MOE_GDNPF_CONV_HIT")) {
         conv_hits++;
+        conv_cache += std::strstr(text, "state=cache") != nullptr;
     } else if (std::strstr(text, "Q35MOE_GDNPF_SYNC_HIT")) {
         sync_hits[0]++;
     } else if (std::strstr(text, "QWEN35_GDNPF_SYNC_HIT")) {
@@ -146,11 +151,14 @@ static std::vector<float> run_gdn(ggml_backend_t be, const tcase & tc, const int
 
 // gdnpf_conv: one sequence, q/k/v from the conv of the qkv part of rows of C + 128*h floats (the qkvz rows of the model)
 struct ccase {
-    int h_k, h, n_t;
+    int  h_k, h, n_t;
+    int  cell  = -1;    // state cache row, -1: no cache, the state is read from the tail of the op
+    bool alias = false; // with a cache: the old state is the cache row too (in place)
+    int  x_off = 0;     // floats before the cur view in its rows (1: not 16-byte aligned, the op is refused)
 };
 
 struct cinputs {
-    std::vector<float> x, past, w, gb, s0;
+    std::vector<float> x, past, w, gb, s0, s_all;
 };
 
 // fused: the gdnpf_conv op; else the convl2 op and the marked delta net node. Returns the attention output and the state;
@@ -158,16 +166,25 @@ struct cinputs {
 static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bool fused, const cinputs & in) {
     const size_t  fs  = sizeof(float);
     const int     KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL, XS = C + VAL;
+    const int64_t D_S = (int64_t) S*S*tc.h;
     const float   eps = 1e-6f/(float) S, l2s = 1.0f/sqrtf((float) S);
     ggml_context * c  = ggml_init({64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
     ggml_cgraph *  gf = ggml_new_graph(c);
     ggml_tensor * xz   = ggml_new_tensor_2d(c, GGML_TYPE_F32, XS, tc.n_t); ggml_set_input(xz);
-    ggml_tensor * x    = ggml_view_2d(c, xz, C, tc.n_t, xz->nb[1], 0);
+    ggml_tensor * x    = ggml_view_2d(c, xz, C, tc.n_t, xz->nb[1], (size_t) tc.x_off*fs);
     ggml_tensor * past = ggml_new_tensor_2d(c, GGML_TYPE_F32, 3, C);                  ggml_set_input(past);
     ggml_tensor * w    = ggml_new_tensor_2d(c, GGML_TYPE_F32, 4, C);                  ggml_set_input(w);
     ggml_tensor * g    = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, tc.h, tc.n_t, 1);    ggml_set_input(g);
     ggml_tensor * b    = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, tc.h, tc.n_t, 1);    ggml_set_input(b);
-    ggml_tensor * s    = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, S, tc.h, 1);         ggml_set_input(s);
+    ggml_tensor * st   = tc.cell >= 0 ? ggml_new_tensor_2d(c, GGML_TYPE_F32, D_S, N_CELLS + 3) : nullptr;
+    if (st) {
+        ggml_set_input(st);
+    }
+    ggml_tensor * s    = tc.alias ? ggml_view_4d(c, st, S, S, tc.h, 1, S*fs, S*S*fs, D_S*fs, tc.cell*st->nb[1]) :
+        ggml_new_tensor_4d(c, GGML_TYPE_F32, S, S, tc.h, 1);
+    if (!tc.alias) {
+        ggml_set_input(s);
+    }
     ggml_tensor * gdn  = nullptr;
     if (fused) {
         gdn = ggml_q35moe_try_gdnpf_conv(c, x, past, w, g, b, s, tc.h_k, eps, l2s);
@@ -187,7 +204,15 @@ static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bo
         gdn = ggml_gated_delta_net_ext(c, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
         ggml_q35moe_gdnpf_mark(gdn);
     }
-    ggml_tensor * out = ggml_cont(c, gdn);
+    ggml_tensor * out;
+    if (st) {
+        // the graph of the model: the cpy of the new state (the tail) into the cache row first, then the attention output
+        ggml_tensor * tail = ggml_view_1d(c, gdn, D_S, (size_t) VAL*tc.n_t*fs);
+        ggml_build_forward_expand(gf, ggml_cpy(c, tail, ggml_view_1d(c, st, D_S, tc.cell*st->nb[1])));
+        out = ggml_cont(c, ggml_view_2d(c, gdn, VAL, tc.n_t, VAL*fs, 0));
+    } else {
+        out = ggml_cont(c, gdn);
+    }
     ggml_set_output(out);
     ggml_build_forward_expand(gf, out);
 
@@ -198,10 +223,19 @@ static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bo
     ggml_backend_tensor_set(w,    in.w.data(),    0, ggml_nbytes(w));
     ggml_backend_tensor_set(g,    in.gb.data(),                     0, ggml_nbytes(g));
     ggml_backend_tensor_set(b,    in.gb.data() + ggml_nelements(g), 0, ggml_nbytes(b));
-    ggml_backend_tensor_set(s,    in.s0.data(),   0, ggml_nbytes(s));
+    if (st) {
+        ggml_backend_tensor_set(st, in.s_all.data(), 0, ggml_nbytes(st));
+    }
+    if (!tc.alias) {
+        ggml_backend_tensor_set(s, in.s0.data(), 0, ggml_nbytes(s));
+    }
     check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
-    std::vector<float> res((size_t) ggml_nelements(out));
+    // the attention output, then the whole cache
+    std::vector<float> res((size_t) ggml_nelements(out) + (st ? ggml_nelements(st) : 0));
     ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+    if (st) {
+        ggml_backend_tensor_get(st, res.data() + ggml_nelements(out), 0, ggml_nbytes(st));
+    }
     ggml_gallocr_free(ga);
     ggml_free(c);
     return res;
@@ -219,6 +253,15 @@ static void fill_conv_inputs(cinputs & in, const ccase & tc, std::mt19937 & rng)
     for (size_t i = 0; i < in.gb.size(); ++i) { in.gb[i] = i < in.gb.size()/2 ? -4.0f*ud(rng)*ud(rng) : ud(rng); }
     in.gb[1] = -103.0f; in.gb[tc.h + 2] = -104.0f; in.gb[5] = 0.0f;
     for (auto & val : in.s0) { val = 0.1f*nd(rng); }
+    // the state cache: other rows random, the old state in row cell when it is read from there
+    if (tc.cell >= 0) {
+        const size_t D_S = (size_t) S*S*tc.h;
+        in.s_all.resize(D_S*(N_CELLS + 3));
+        for (auto & val : in.s_all) { val = 0.1f*nd(rng); }
+        if (tc.alias) {
+            std::copy(in.s0.begin(), in.s0.end(), in.s_all.begin() + D_S*tc.cell);
+        }
+    }
 }
 
 int main(int argc, char ** argv) {
@@ -329,8 +372,10 @@ int main(int argc, char ** argv) {
     const ccase ccases[] = {
         { 16, 32,  512 }, { 16, 32,  513 }, { 16, 32,  519 }, { 16, 32, 1020 }, { 16, 32, 1024 }, { 16, 32, 1031 }, { 16, 32, 2048 },
         {  4,  8,  600 }, {  8, 16,  777 },
-        // the backend must refuse these: below 512 tokens, 1 value head per q/k head, q/k heads not in fours
-        { 16, 32,  511 }, { 16, 32,   40 }, { 16, 16,  600 }, {  6, 12,  600 },
+        // the new state through the cpy into a cache row (fused into the op), also in place (the old state from that row)
+        { 16, 32, 1024, 1 }, { 16, 32,  519, 2 }, { 16, 32, 1024, 0, true }, { 16, 32, 2048, 3, true }, {  4,  8,  600, 2, true },
+        // the backend must refuse these: below 512 tokens, 1 value head per q/k head, q/k heads not in fours, cur not 16-byte aligned
+        { 16, 32,  511 }, { 16, 32,   40 }, { 16, 16,  600 }, {  6, 12,  600 }, { 16, 32, 1024, -1, false, 1 }, { 16, 32, 1024, 1, true, 1 },
     };
     int n_conv_cases = 0, n_conv_skipped = 0;
     for (const ccase & tc : ccases) {
@@ -340,12 +385,13 @@ int main(int argc, char ** argv) {
         // exact zeros and negative zeros in the inputs of the conv, and a token row of zero q and k inputs
         in.x[7] = 0.0f; in.x[XS + 9] = -0.0f; in.past[4] = -0.0f;
         std::fill(in.x.begin() + (size_t) XS*(tc.n_t/2), in.x.begin() + (size_t) XS*(tc.n_t/2) + 2*KEY, 0.0f);
-        const bool shape_ok = tc.h == 2*tc.h_k && tc.h_k % 4 == 0 && tc.n_t >= MIN_TOKENS;
+        const bool shape_ok = tc.h == 2*tc.h_k && tc.h_k % 4 == 0 && tc.n_t >= MIN_TOKENS && tc.x_off % 4 == 0;
         const int  c0 = conv_hits;
         const std::vector<float> ref = run_conv(hip, tc, false, in);
-        const int  c1 = conv_hits;
+        const int  c1 = conv_hits, k1 = conv_cache;
         const std::vector<float> got = run_conv(hip, tc, true, in);
         const int  hits = conv_hits - c1, want = on_cnv && on_ld4 && shape_ok ? 1 : 0;
+        const int  cache_hits = conv_cache - k1, want_cache = tc.cell >= 0 ? want : 0;
         long diff = 0, not_finite = 0;
         const bool ran = !got.empty();
         if (ran) {
@@ -357,12 +403,13 @@ int main(int argc, char ** argv) {
             hash = fnv(hash, got);
         }
         n_conv_skipped += !ran;
-        const bool bad = ref.empty() || ran != (want == 1) || diff != 0 || not_finite != 0 || hits != want || c1 != c0;
+        const bool bad = ref.empty() || ran != (want == 1) || diff != 0 || not_finite != 0 || hits != want || cache_hits != want_cache || c1 != c0;
         n_bad += bad;
         n_cases++;
         n_conv_cases++;
-        std::printf("gdnpf_conv heads %d/%d tokens %d (C %d): %s, %ld/%zu differ, %ld not finite, conv launches %d (expected %d)%s\n",
-            tc.h_k, tc.h, tc.n_t, C, ran ? "op taken" : "op refused or off", diff, ref.size(), not_finite, hits, want, bad ? " BAD" : "");
+        std::printf("gdnpf_conv heads %d/%d tokens %d (C %d)%s%s%s: %s, %ld/%zu differ, %ld not finite, conv launches %d (expected %d, %d with state=cache, expected %d)%s\n",
+            tc.h_k, tc.h, tc.n_t, C, tc.cell >= 0 ? ", state cache" : "", tc.alias ? " in place" : "", tc.x_off ? ", cur not 16-byte aligned" : "",
+            ran ? "op taken" : "op refused or off", diff, ref.size(), not_finite, hits, want, cache_hits, want_cache, bad ? " BAD" : "");
     }
     // the CPU reference of the op against the device
     if (on_cnv && on_ld4) {

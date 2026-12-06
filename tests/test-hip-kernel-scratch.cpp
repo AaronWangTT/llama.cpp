@@ -85,6 +85,8 @@ static const char * const DEFAULT_PATTERNS[] = {
     // qwen35moe.gdnpf_sync & qwen35moe.gdnpf_lds (147 vector registers with ROCm 10.1.0); the second pattern also takes q35moe_gdnpf_lds4
     "q35moe_gdnpf_sync",
     "q35moe_gdnpf_lds",
+    // qwen35moe.gdnpf_conv: q35moe_gdnpf_conv<4> (236 vector registers with ROCm 10.1.0)
+    "q35moe_gdnpf_conv",
 #endif
 };
 
