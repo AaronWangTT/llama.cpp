@@ -1531,7 +1531,7 @@ static __global__ void qwen4_hc_down_q8_kernel(
         }
     }
 #else
-    GGML_UNUSED_VARS(w_di, y_xn, dst_sc, y_lo_q8, n_lo, hc, n_tokens, stride_row_x, ns, n_jt, scale_hc);
+    GGML_UNUSED_VARS(w_di, y_xn, dst_sc, y_lo_q8, n_lo, hc, n_tokens, stride_row_x, ns, n_jt, scale_hc, G_lin, n_ib_lin);
     NO_DEVICE_CODE;
 #endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
 }
