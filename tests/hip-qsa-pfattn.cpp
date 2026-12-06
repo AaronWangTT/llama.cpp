@@ -27,6 +27,11 @@
 
 namespace {
 
+static unsigned g_pf_tiles    = 0;   // QWEN4_QSA_PFATTN_STATS of the last pfattn op
+static unsigned g_pf_fast_a   = 0;
+static unsigned g_pf_fallback = 0;
+static int      g_pf_stats    = 0;   // number of stats lines seen
+
 ggml_backend_t open_hip(const char * libdir) {
     ggml_backend_load_all_from_path(libdir);
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -57,6 +62,11 @@ struct CaseCfg {
     bool force_empty_tile0;
     bool inject_sentinels_and_dups;
     bool shuffle_pools;
+    // n_pool > 65536 coverage (3-digit pool radix sort): picks spread over the whole pool id range, pool n_pool-1 picked by every
+    // query and the tails inside it, so every tile can take fast path A; want_all_fast_a checks that it did (trace stats)
+    bool spread_picks    = false;
+    bool want_all_fast_a = false;
+    bool cpu_ref         = false;   // also run the Layer 1 graph on the CPU backend: both GPU results within 1e-3 of it
 };
 
 struct RunResult {
@@ -254,6 +264,20 @@ void build_inputs(
                 const int p = (tile_q * cfg.n_top_pool + i + s * 37) % cfg.n_pool;
                 top_k[size_t(tok) * cfg.n_top_pool + i] = p;
             }
+        } else if (cfg.spread_picks) {
+            // ~75% shared picks over the whole id range (stride n_pool / n_top_pool) + per-query picks; pool n_pool-1 always
+            const int stride = std::max(1, cfg.n_pool / cfg.n_top_pool);
+            for (int i = 0; i < cfg.n_top_pool; ++i) {
+                int p;
+                if (i == 0) {
+                    p = cfg.n_pool - 1;
+                } else if (i < (cfg.n_top_pool * 3) / 4) {
+                    p = (i * stride + tile_id % stride) % cfg.n_pool;
+                } else {
+                    p = (i * stride + 1 + tile_q + (tile_id + s) % 7) % cfg.n_pool;
+                }
+                top_k[size_t(tok) * cfg.n_top_pool + i] = p;
+            }
         } else {
             // Realistic ~75% overlap across adjacent queries in a tile + some unique picks
             const int base_p = (tile_id * 19 + s * 113) % std::max(1, cfg.n_pool);
@@ -283,6 +307,9 @@ void build_inputs(
                 tail_idxs[size_t(tok) * cfg.n_tail + e] = pool_idxs[size_t(p0) * cfg.kpool];
             } else if (cfg.inject_sentinels_and_dups && e == 1) {
                 tail_idxs[size_t(tok) * cfg.n_tail + e] = cfg.n_kv; // sentinel
+            } else if (cfg.spread_picks) {
+                // inside the last pool (cells n_kv-kpool .. n_kv-1 when n_kv == n_pool * kpool and the pools are not shuffled)
+                tail_idxs[size_t(tok) * cfg.n_tail + e] = cfg.n_kv - 1 - ((tok + e) % cfg.kpool);
             } else {
                 tail_idxs[size_t(tok) * cfg.n_tail + e] = (cfg.n_kv - 1 - ((tok + e) % std::min(cfg.n_kv, 64)));
             }
@@ -297,7 +324,21 @@ void run_case(ggml_backend_t backend, const CaseCfg & cfg, uint32_t seed, int & 
     build_inputs(cfg, seed, q_host, k_host, v_host, pool_idxs, tail_idxs, top_k, score);
 
     const RunResult l1 = run_graph(backend, cfg, q_host, k_host, v_host, pool_idxs, tail_idxs, top_k, score, false);
+    std::vector<float> cpu_out;
+    if (cfg.cpu_ref) {
+        ggml_backend_t cpu = ggml_backend_init_by_name("CPU", nullptr);
+        if (cpu) {
+            cpu_out = run_graph(cpu, cfg, q_host, k_host, v_host, pool_idxs, tail_idxs, top_k, score, false).out;
+            ggml_backend_free(cpu);
+        } else {
+            fprintf(stderr, "note: no CPU backend for the reference of %s\n", cfg.name);
+        }
+    }
+    g_pf_tiles = g_pf_fast_a = g_pf_fallback = 0;
+    g_pf_stats = 0;
     const RunResult l2 = run_graph(backend, cfg, q_host, k_host, v_host, pool_idxs, tail_idxs, top_k, score, true);
+    const unsigned want_tiles = unsigned(((cfg.T + 7) / 8) * cfg.n_stream);
+    const bool path_ok = !cfg.want_all_fast_a || (g_pf_stats == 1 && g_pf_tiles == want_tiles && g_pf_fast_a == want_tiles);
 
     if (l1.out.size() != l2.out.size()) {
         fprintf(stderr, "FAIL %-28s: size mismatch %zu vs %zu\n", cfg.name, l1.out.size(), l2.out.size());
@@ -341,10 +382,24 @@ void run_case(ggml_backend_t backend, const CaseCfg & cfg, uint32_t seed, int & 
     const int wt = int((worst_i / (256 * n_head)) % cfg.T);
     const int ws = int(worst_i / (256 * n_head * cfg.T));
 
-    const bool ok = nan_mismatch == 0 && (cfg.expect_bitexact_vs_l1 ? (bit_diffs == 0) : (max_abs < 2e-3f));
-    printf("%s %-28s: bit_diffs=%zu nan_mismatch=%zu max_abs=%.3e (l1=%.6f l2=%.6f @s%d.t%d.h%d.d%d)\n",
+    bool cpu_ok = true;
+    if (!cpu_out.empty() && cpu_out.size() == l1.out.size()) {
+        float m1 = 0.0f, m2 = 0.0f;
+        for (size_t i = 0; i < cpu_out.size(); ++i) {
+            if (std::isnan(cpu_out[i])) continue;
+            m1 = std::max(m1, std::fabs(l1.out[i] - cpu_out[i]));
+            m2 = std::max(m2, std::fabs(l2.out[i] - cpu_out[i]));
+        }
+        printf("INFO %-28s: max_abs vs CPU reference: layer1 %.3e, layer2 (pfattn) %.3e\n", cfg.name, m1, m2);
+        cpu_ok = m1 < 1e-3f && m2 < 1e-3f;
+    } else if (cfg.cpu_ref) {
+        cpu_ok = false;
+    }
+    const bool ok = nan_mismatch == 0 && (cfg.expect_bitexact_vs_l1 ? (bit_diffs == 0) : (max_abs < 2e-3f)) && path_ok && cpu_ok;
+    printf("%s %-28s: bit_diffs=%zu nan_mismatch=%zu max_abs=%.3e (l1=%.6f l2=%.6f @s%d.t%d.h%d.d%d) tiles=%u fast_a=%u fallback=%u%s\n",
            ok ? "PASS" : "FAIL", cfg.name, bit_diffs, nan_mismatch, max_abs,
-           l1.out[worst_i], l2.out[worst_i], ws, wt, wh, wd);
+           l1.out[worst_i], l2.out[worst_i], ws, wt, wh, wd, g_pf_tiles, g_pf_fast_a, g_pf_fallback,
+           cfg.want_all_fast_a ? (path_ok ? " (all tiles on fast path A)" : " (expected all tiles on fast path A)") : "");
     if (!ok) {
         ++n_fail;
     }
@@ -431,6 +486,19 @@ void run_guard_tests(ggml_backend_t backend) {
         printf("PASS guard  %-24s: refused cleanly\n", nm);
     }
 
+    // 7b. n_kv not a multiple of 256 must be refused by device supports_op: Layer 1 then runs other stock FA kernels (another
+    //     summation order, about 3e-4 apart on these inputs, both as close to the CPU result as aligned shapes), so 0-ULP cannot hold
+    for (int n_kv_odd : { 32784, 262160, 262208 }) {
+        ggml_tensor * odd = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, n_kv_odd, 4, 512, 3);
+        if (odd == nullptr || ggml_backend_dev_supports_op(dev, odd)) {
+            fprintf(stderr, "FAIL guard_nkv_%d: expected an op refused by supports_op\n", n_kv_odd);
+            std::exit(1);
+        }
+        char nm[32];
+        snprintf(nm, sizeof(nm), "nkv_%d_not_mult_256", n_kv_odd);
+        printf("PASS guard  %-24s: refused cleanly\n", nm);
+    }
+
     // 8. stride_rows > QSA_QMASK_MAX_ROWS (61440) must be refused by device supports_op
     ggml_tensor * big = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, 100000, 32, 256, 0); // 8 * 8192 = 65536 > 61440
     if (big != nullptr && ggml_backend_dev_supports_op(dev, big)) {
@@ -459,6 +527,16 @@ static void pfattn_trace_cb(ggml_log_level level, const char * text, void * user
     if (strstr(text, "Q35MOE_PFPLANAR_HIT ")) g_pfplanar_hits++;
     if (strstr(text, "Q35MOE_PFSLICE_HIT "))  g_pfslice_hits++;
     if (strstr(text, "QWEN35_PFQPRE_HIT "))   g_q35_pfqpre_hits++;
+    if (const char * st = strstr(text, "QWEN4_QSA_PFATTN_STATS ")) {
+        const char * t = strstr(st, " tiles=");
+        unsigned tiles = 0, fast_a = 0, fallback = 0;
+        if (t && sscanf(t, " tiles=%u fast_a=%u fallback=%u", &tiles, &fast_a, &fallback) == 3) {
+            g_pf_tiles    = tiles;
+            g_pf_fast_a   = fast_a;
+            g_pf_fallback = fallback;
+            g_pf_stats++;
+        }
+    }
 }
 
 void run_null_kv_rows_tests(ggml_backend_t backend, int & n_fail) {
@@ -645,7 +723,7 @@ int main(int argc, char ** argv) {
         return 2;
     }
     const bool do_bench = argc >= 3 && std::strcmp(argv[2], "--bench") == 0;
-    setenv("GGML_KPERF_TRACE", "qwen35moe.fa8q8,qwen35moe.pfkeep,qwen35moe.pfplanar,qwen35moe.pfslice,qwen35.pfqpre", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.fa8q8,qwen35moe.pfkeep,qwen35moe.pfplanar,qwen35moe.pfslice,qwen35.pfqpre,qwen4.qsa_pfattn", 1);
     ggml_log_set(pfattn_trace_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_t backend = open_hip(argv[1]);
@@ -685,6 +763,13 @@ int main(int argc, char ** argv) {
         { "edge_ovf_nkv_lt_ucand",   96,   7168, 2, 1, 32,  224,  64, 31, GGML_TYPE_Q8_0, true, true,  true,  false, false, false },
         // Stage-1 bypass (8 * n_top_pool = 4800 > 4096)
         { "edge_stage1_bypass",      96,  16384, 2, 1, 4,  4096, 600, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, true  },
+        // Pool ids at and above 65536 (fast path A pool sort with 2 and 3 digits), every tile must take fast path A
+        // Independent check against the CPU backend (Layer 1 graph on the CPU): both GPU results within 1e-3
+        { "q4_q8_32k_T96_cpu_ref",     96,  32768, 2, 1, 4,   8192, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false, true, true, true },
+        { "q4_q8_256k_T96_fastA_2dig", 96, 262144, 2, 1, 4,  65536, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false, true, true },
+        { "q4_q8_256k_T96_fastA_3dig", 96, 262400, 2, 1, 4,  65600, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false, true, true },
+        { "q4_q8_500k_T96_fastA",      96, 507904, 2, 1, 4, 126976, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false, true, true },
+        { "q4_q8_512k_T40_fastA_s2",   40, 524288, 2, 2, 4, 131072, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false, true, true },
     };
 
     uint32_t seed = 1001;

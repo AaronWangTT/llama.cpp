@@ -63,7 +63,9 @@ static_assert(offsetof(qsa_build_lds_t, s2p.hist) + sizeof(((qsa_build_lds_t *) 
 
 // Stable 8-bit (256-bin) LSD radix sort in LDS on key >> 8 (pool_id) for 8 wave32 warps (256 threads).
 // Zero atomics (8-ballot per-warp histogram + scatter) and 256-way parallel prefix sum over the 256 bins.
-// Always runs an even number of passes (2 for n_pool <= 65536, 4 otherwise) so sorted output is in buf0.
+// The keys are (pool_id << 8) | qmask with pool_id < 2^24, so the digits are bits 8..31: 2 passes for n_pool <= 65536, 3 otherwise
+// (a 4th pass would shift by 32: callers must pass n_passes <= 3). After an odd number of passes the sorted keys are copied
+// back, so they always end in buf0.
 static __device__ __forceinline__ void qsa_radix_sort_8bit_lds(
         uint32_t * buf0,
         uint32_t * buf1,
@@ -173,10 +175,17 @@ static __device__ __forceinline__ void qsa_radix_sort_8bit_lds(
         }
         __syncthreads();
     }
+    if (n_passes & 1) {
+        for (int i = tid; i < N; i += blockDim.x) {
+            buf0[i] = buf1[i];
+        }
+        __syncthreads();
+    }
 }
 
 // Stable 4-bit (16-bin) LSD radix sort on key >> 8 (cell_id) for general cell-level fallback.
-// Always runs an even number of passes (4 for n_kv <= 65536, 6 for n_kv < 2^24) so sorted output is in buf0.
+// Always runs an even number of passes (4 for n_kv <= 65536, 6 for n_kv < 2^24) so sorted output is in buf0; callers must pass
+// an even n_passes <= 6 (shift 8 + 4 * pass stays <= 28).
 static __device__ __forceinline__ void qsa_radix_sort_4bit(
         uint32_t * buf0,
         uint32_t * buf1,
@@ -283,7 +292,8 @@ static __global__ void qwen4_qsa_build_tile_sparse(
         const int n_top_pool,
         const int stride_rows,
         const int stride_k_tiles,
-        const int sort_stride) {
+        const int sort_stride,
+        uint32_t      * __restrict__ trace_stats) {   // trace only (else nullptr): [0] tiles, [1] fast path A, [2] fallback, [3] fallback in sort_tmp
     const int tid    = threadIdx.x;
     const int warp   = tid >> 5;
     const int lane   = tid & 31;
@@ -431,7 +441,8 @@ static __global__ void qwen4_qsa_build_tile_sparse(
             }
         }
 
-        const int pool_passes = (n_pool <= 65536) ? 2 : 4;
+        // try_mono requires n_pool <= 2^24, so pool_id < 2^24 sits in key bits 8..31: 3 digits at most (n_passes must stay <= 3)
+        const int pool_passes = (n_pool <= 65536) ? 2 : 3;
         qsa_radix_sort_8bit_lds(lds.s2p.pbuf0, lds.s2p.pbuf1, lds.s2p.hist, sm_warp_sum,
                                 n_up, pool_passes, tid, warp, lane);
 
@@ -576,11 +587,19 @@ static __global__ void qwen4_qsa_build_tile_sparse(
         }
     }
 
+    if (trace_stats != nullptr && tid == 0) {
+        atomicAdd(&trace_stats[0], 1u);
+        atomicAdd(&trace_stats[fast_done ? 1 : 2], 1u);
+    }
+
     if (!fast_done) {
         // General fallback (non-monotonic pools/tails, tail between unselected pools, n_up == 0, or 8*n_top_pool > 4096):
         // Expand live pools + valid tails into (cell_id << 8) | qmask, sort ascending by cell_id, deduplicate.
         const int64_t u_upper  = (use_s1 ? int64_t(n_up) * kpool : int64_t(8) * n_top_pool * kpool) + int64_t(8) * n_tail;
         const bool    overflow = u_upper > QSA_LDS_CAP;
+        if (trace_stats != nullptr && tid == 0 && overflow) {
+            atomicAdd(&trace_stats[3], 1u);
+        }
 
         // If try_mono ran and fell back, pbuf0[0..n_up-1] still holds (pool << 8) | qm (while s1.u_pool was overwritten by mono_qmask).
         uint32_t * buf0 = overflow ? (sort_tmp + int64_t(tile_idx) * (2 * int64_t(sort_stride))) : lds.s2.buf0;
@@ -1627,6 +1646,11 @@ bool qwen4_qsa_pfattn_supported(const int device, const ggml_tensor * dst) {
     if (k->ne[1] < std::max<int64_t>(4096, 2LL * n_sel)) {
         return false;
     }
+    // Layer 1 runs other stock FA kernels when n_kv is not a multiple of 256 (no GQA kernel, no vector kernel), with another
+    // summation order: the 0-ULP contract holds for multiples of 256 only. llama pads n_ctx and the attended n_kv to 256.
+    if (k->ne[1] % FATTN_KQ_STRIDE != 0) {
+        return false;
+    }
     const int64_t max_raw_cand = 8 * n_sel;
     const int64_t stride_rows  = GGML_PAD(std::min<int64_t>(k->ne[1], max_raw_cand), 64);
     if (stride_rows <= 0 || stride_rows > QSA_QMASK_MAX_ROWS) {
@@ -1707,9 +1731,27 @@ void qwen4_qsa_pfattn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     GGML_ASSERT((reinterpret_cast<uintptr_t>(k->data) % kv_align) == 0);
     GGML_ASSERT((reinterpret_cast<uintptr_t>(v->data) % kv_align) == 0);
 
-    if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_PFATTN)) {
+    const bool do_trace = ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_PFATTN);
+    if (do_trace) {
         GGML_LOG_INFO("QWEN4_QSA_PFATTN_HIT %s T=%d kv=%d s=%d n_sel=%d K %s sk=%d nb=%d\n",
             dst->name, n_seq_tokens, n_kv, n_stream, n_sel, ggml_type_name(k->type), int(use_stream_k), nblocks_sk);
+    }
+    // Trace only: which tile-build path ran (no stats buffer and no host sync when the trace is off or the stream is captured).
+    bool stats_readback = false;
+    if (do_trace) {
+#ifdef USE_CUDA_GRAPH
+        cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
+        stats_readback = capture_status == cudaStreamCaptureStatusNone;
+#else
+        stats_readback = true;
+#endif // USE_CUDA_GRAPH
+    }
+    ggml_cuda_pool_alloc<uint32_t> trace_stats_buf(ctx.pool());   // freed before ws (LIFO)
+    uint32_t * trace_stats = nullptr;
+    if (stats_readback) {
+        trace_stats = trace_stats_buf.alloc(4);
+        CUDA_CHECK(cudaMemsetAsync(trace_stats, 0, 4 * sizeof(uint32_t), stream));
     }
 
     // Kernel A: build per-tile sorted unique row indices & packed bitmasks.
@@ -1724,8 +1766,15 @@ void qwen4_qsa_pfattn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             score != nullptr ? (const float *) score->data : nullptr,
             tile_rows, tile_mask_eo, tile_counts, sort_tmp,
             n_seq_tokens, n_kv, kpool, n_pool, n_tail, n_top_pool,
-            stride_rows, stride_k_tiles, sort_stride);
+            stride_rows, stride_k_tiles, sort_stride, trace_stats);
         CUDA_CHECK(cudaGetLastError());
+    }
+    if (stats_readback) {
+        uint32_t st[4] = { 0, 0, 0, 0 };
+        CUDA_CHECK(cudaMemcpyAsync(st, trace_stats, sizeof(st), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        GGML_LOG_INFO("QWEN4_QSA_PFATTN_STATS %s n_pool=%d tiles=%u fast_a=%u fallback=%u fallback_sort_tmp=%u\n",
+            dst->name, n_pool, st[0], st[1], st[2], st[3]);
     }
 
     // Kernel B: direct sparse prefill attention (Q8_0 or F16 K/V, whole-tile or Stream-K).
