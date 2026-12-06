@@ -976,55 +976,53 @@ static __global__ void mul_mat_vec_q(
         }
     }
 
-    if constexpr (nwarps_max > 1) {
-        constexpr int nwarps_shared = nwarps_max - 1;
-        __shared__ float tmp_shared[nwarps_shared][ncols_dst][rows_per_cuda_block][warp_size];
-        [[maybe_unused]] __shared__ float tmp_shared_gate[has_fusion ? nwarps_shared : 1][ncols_dst][rows_per_cuda_block][warp_size];
+#if defined(__gfx1103__) && defined(GGML_HIP_GFX1103_FAST)
+    // gfx1103: with one warp per row there are no partial sums to exchange, so no LDS buffers and no barrier
+    constexpr bool share_partials = nwarps_max > 1;
+#else
+    constexpr bool share_partials = true;
+#endif
+    constexpr int nwarps_shared = nwarps_max > 1 ? nwarps_max-1 : 1;
+    __shared__ float tmp_shared[nwarps_shared][ncols_dst][rows_per_cuda_block][warp_size];
+    [[maybe_unused]] __shared__ float tmp_shared_gate[has_fusion ? nwarps_shared : 1][ncols_dst][rows_per_cuda_block][warp_size];
 
-        if (threadIdx.y > 0) {
-#pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
-#pragma unroll
-                for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
-                    if constexpr (has_fusion) {
-                        if (use_gate) {
-                            tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
-                        }
-                    }
-                }
-            }
-        }
-        __syncthreads();
-        if (threadIdx.y > 0) {
-            return;
-        }
-
-        // sum up partial sums across warps
+    if constexpr (share_partials) {
+    if (threadIdx.y > 0) {
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-#pragma unroll
-                for (int l = 0; l < nwarps_max-1 && l < nwarps-1; ++l) {
-                    tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
-                    if constexpr (has_fusion) {
-                        if (use_gate) {
-                            tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
-                        }
+                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
                     }
                 }
             }
         }
     }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+    }
 
     dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
 
-    // warp reduce and write back result
+    // sum up partial sums and write back result
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
         for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+            for (int l = 0; l < nwarps_max-1 && l < nwarps-1; ++l) {
+                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
+                    }
+                }
+            }
 #if defined(__gfx1103__) && defined(GGML_HIP_GFX1103_FAST)
             if constexpr (warp_size == 32) {
                 tmp[j][i] = mmvq_dpp_reduce_sum32(tmp[j][i]);

@@ -26,9 +26,9 @@
 //               T <= 8, verified by hip-qwen4-hc-ple; avoids RDNA3's CUBLAS_COMPUTE_16F v_wmma_f16 low-precision path on F16
 //               ple_conv1d.weight, which differs by up to 3.8e-4 single-op; E2E A/B vs default OFF is judged by PPL/tolerance).
 // Changes of this build with no entry are always on, also with GGML_KPERF_OFF=all:
-//   mmvq.cu: RDNA2 parameter table and gfx11-generic launch width for gfx1103; nwarps_max==1 LDS/barrier skip; contiguous unroll-4/step-2..4 and DPP warp_reduce_sum<32> on __gfx1103__ && GGML_HIP_GFX1103_FAST
+//   mmvq.cu: RDNA2 parameter table and gfx11-generic launch width for gfx1103; on __gfx1103__ && GGML_HIP_GFX1103_FAST also the nwarps_max == 1 LDS/barrier skip,
+//            contiguous unroll-4/step-2..4, DPP warp_reduce_sum<32> and __launch_bounds__ of 4 warps for the one-warp instances (room for R=4 of hip.mmvq_rdna3)
 //   vecdotq.cuh: unaligned 32-bit/64-bit loads in get_int_b1/b2 and vec_dot_{q8_0,q6_K}_q8_1 on __gfx1103__ && GGML_HIP_GFX1103_FAST
-//   mmvf.cu: guard trailing __syncthreads() with j + 1 < ncols_dst
 //   mmq-vec-dot.cuh: the rolled k01 loop of Q8_0 at J 32 on RDNA3 and RDNA3.5
 //   fattn.cu: the kernel choice for K/V row lists on WMMA, WMMA from 7 columns for D <= 128 (gpt-oss)
 //   GGML_KPERF_OFF=all | none | <list>     turn entries off for A/B runs
@@ -139,7 +139,7 @@ extern "C" {
     X(HOST_TOK_CACHE,        "host.tok_cache",        true,  "",                    "",                         "*",                   "libllama: a BPE tokenizer keeps the tokens of the raw text fragments between special tokens (64 bytes or more, up to 64 MiB), so the earlier messages of a chat prompt are not tokenized again") \
     X(HIP_SPARSE_WMMA,       "hip.sparse_wmma",       true,  "",                    "",                         "*",                   "gfx1103: RDNA3 sparse FlashAttention MMA kernel (ncols1*ncols2 >= 16, ncols2 > 1, DKQ <= 256), sparse FA reference aligned with upstream NVIDIA/MFMA") \
     X(HIP_FASPARSE_DEC,      "hip.fasparse_dec",      true,  "",                    "",                         "*",                   "gfx1103: sparse FLASH_ATTN_EXT (n_kv_max > 0, no row list, D256, 8 query heads per KV head) for 1 to 4 tokens compacts the mask into a K/V row list and runs fagqa or fagqa4 directly on F16 or Q8_0 K/V (bit-exact vs compacted kv_rows + stock flash_attn_ext_f16; up to 6.96e-4 vs dense GGML_KPERF_OFF=all)") \
-    X(HIP_MMVQ_RDNA3,        "hip.mmvq_rdna3",        true,  "",                    "",                         "*",                   "gfx1103: R=4 multi-warp MMVQ (16 -> 32 waves/CU) and T=1 contiguous Q8_0 mvshare stack forwarding (0-ULP)") \
+    X(HIP_MMVQ_RDNA3,        "hip.mmvq_rdna3",        true,  "",                    "",                         "*",                   "gfx1103: R=4 multi-warp MMVQ (16 -> 32 waves/CU), R=4 in the mvsharen/mv8 stack of 2 to 8 columns, and T=1 contiguous Q8_0 mvshare stack forwarding (0-ULP)") \
     X(QWEN4_QSA_PFATTN,      "qwen4.qsa_pfattn",      true,  "hip.sparse_wmma",     "",                         "qwen4exp",            "gfx1103: direct tile-sparse QSA prefill attention (D256, 8 query heads per KV head, Q8_0 or F16 K/V, T >= 5 whole-tile and Stream-K schedules with n_kv >= max(4096, 2*n_sel)) bit-exact against hip.sparse_wmma without materializing the [n_kv, T] F16 mask or converting Q8_0 K/V to F16") \
     X(QWEN4_QSA_INDEXER,     "qwen4.qsa_indexer",     true,  "",                    "",                         "qwen4exp",            "gfx1103: direct exact F32 Q8_0/F16/BF16/F32 k-pool lightning indexer (T < 8) reading pooled keys via pool_cells without gather_pooled") \
     X(QWEN4_QSA_INDEXER_TOPK,"qwen4.qsa_indexer_topk",true,  "",                    "",                         "qwen4exp",            "gfx1103: certified coarse-to-exact RDNA3 FP16 WMMA + exact sequential FMA boundary-band k-pool lightning indexer fused with top-k (n_head == 4, T >= 8, n_pool >= max(2048, 4*n_top_pool), no eval callback); strict Cauchy-Schwarz error bounds + device-side exact fallback (0-ULP bit-exact live top-k set vs stock gather_pooled + lightning_indexer + top_k)") \

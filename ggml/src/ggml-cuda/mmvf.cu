@@ -380,7 +380,7 @@ static __global__ void mul_mat_vec_f(
                 }
             }
 
-            if (j + 1 < ncols_dst) {
+            if (j < ncols_dst) {
                 __syncthreads();
             }
         }
