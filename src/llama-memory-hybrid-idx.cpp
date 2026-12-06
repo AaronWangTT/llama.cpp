@@ -447,8 +447,10 @@ public:
 
     void read(void * dst, size_t n) override {
         const size_t k = std::min(n, size - off);
-        memcpy(dst, data + off, k);
-        off += k;
+        if (k > 0) {
+            memcpy(dst, data + off, k);
+            off += k;
+        }
         if (n > k) {
             io.read((uint8_t *) dst + k, n - k);
         }
@@ -526,6 +528,10 @@ bool llama_memory_hybrid_idx::kpool_persist_read(llama_io_read_i & io, kpool_val
     // another version is skipped, so it can grow
     if (size > (1u << 20)) {
         throw std::runtime_error("invalid k-pool record in the indexer state");
+    }
+    // an empty record has nothing to skip (and an empty buffer no data to read into)
+    if (size == 0) {
+        return false;
     }
 
     std::vector<uint8_t> buf(size);
