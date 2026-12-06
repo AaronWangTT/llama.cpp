@@ -96,7 +96,8 @@ public:
     // position on, or all of it for an edit at or before the first position, see mem_idx_stale.
     struct kpool_layout;
 
-    const kpool_layout & kpool_layout_update();
+    // tables: also make the input rows of new pools (qwen4.kpool_inc)
+    const kpool_layout & kpool_layout_update(bool tables = false);
     const kpool_layout & kpool_layout_get() const;
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
@@ -229,7 +230,7 @@ private:
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;
     kpool_state kpool_build_sizes() const;
-    void kpool_build_state(const llama_ubatch & ubatch);
+    void kpool_build_state(const llama_ubatch & ubatch, bool inc);
     const kpool_state & kpool_cur() const;
 
     // unique_ptr because kpool_state is incomplete here.

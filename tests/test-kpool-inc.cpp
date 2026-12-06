@@ -1,0 +1,532 @@
+// qwen4.kpool_inc: the k-pool inputs of llama_memory_hybrid_idx against the reference path (GGML_KPERF_OFF=qwen4.kpool_inc), bit for bit.
+// The kperf table reads the environment once per process, so each path runs the same scenarios in a child process and
+// writes a hash of every input tensor of every ubatch; the parent compares the two lists line by line.
+// Scenarios: prefill in several ubatches, decode across pool and pad boundaries, draft rollbacks, a hole in the middle,
+// whole sequence copies with shared reps, ubatches of several sequences, seq_add, seq_div, seq_keep, clear, state write/read,
+// M-RoPE image tokens that share a position, position pools (glm5-next) and order pools (qwen4exp), unified and per-sequence streams.
+
+#include "llama-batch.h"
+#include "llama-io.h"
+#include "llama-kv-cache.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-memory-recurrent.h"
+#include "llama-model.h"
+
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "ggml-kperf.h"
+
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct config {
+    const char * name;
+    bool     by_order;
+    bool     unified;
+    uint32_t n_seq;
+    uint32_t n_pos;
+};
+
+struct tok {
+    llama_pos p, y, x;
+};
+
+struct group {
+    llama_seq_id     seq;
+    std::vector<tok> toks;
+};
+
+llama_ubatch make_ubatch(const std::vector<group> & groups, uint32_t n_pos) {
+    const uint32_t n_st = (uint32_t) groups[0].toks.size();
+    const uint32_t n    = n_st*(uint32_t) groups.size();
+
+    llama_ubatch ub = {};
+    ub.data = std::make_shared<llama_ubatch::data_t>();
+    auto & d = *ub.data;
+
+    d.token.assign(n, 1);
+    d.pos.assign((size_t) n*n_pos, 0);
+    d.n_seq_id.assign(n, 1);
+    d.seq_id_data.resize(n);
+    d.seq_id.resize(n);
+    d.output.assign(n, 1);
+    d.seq_idx.assign(LLAMA_MAX_SEQ, -1);
+
+    uint32_t i = 0;
+    for (const auto & g : groups) {
+        GGML_ASSERT(g.toks.size() == n_st);
+        for (const auto & t : g.toks) {
+            d.pos[i] = t.p;
+            if (n_pos == 4) {
+                d.pos[i + n]   = t.y;
+                d.pos[i + 2*n] = t.x;
+                d.pos[i + 3*n] = 0;
+            }
+            d.seq_id_data[i] = g.seq;
+            ++i;
+        }
+        if (std::find(d.seq_id_unq.begin(), d.seq_id_unq.end(), g.seq) == d.seq_id_unq.end()) {
+            d.seq_id_unq.push_back(g.seq);
+        }
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        d.seq_id[k] = &d.seq_id_data[k];
+    }
+    std::sort(d.seq_id_unq.begin(), d.seq_id_unq.end());
+    for (size_t k = 0; k < d.seq_id_unq.size(); ++k) {
+        d.seq_idx[d.seq_id_unq[k]] = (int32_t) k;
+    }
+
+    ub.b_equal_seqs = 1;
+    ub.n_tokens     = n;
+    ub.n_seq_tokens = n_st;
+    ub.n_seqs       = (uint32_t) groups.size();
+    ub.n_seqs_unq   = (uint32_t) d.seq_id_unq.size();
+    ub.n_pos        = n_pos;
+    ub.token        = d.token.data();
+    ub.pos          = d.pos.data();
+    ub.n_seq_id     = d.n_seq_id.data();
+    ub.seq_id       = d.seq_id.data();
+    ub.seq_id_unq   = d.seq_id_unq.data();
+    ub.seq_idx      = d.seq_idx.data();
+    ub.output       = d.output.data();
+
+    return ub;
+}
+
+struct io_write : llama_io_write_i {
+    std::vector<uint8_t> buf;
+
+    void write(const void * src, size_t size) override {
+        const uint8_t * p = (const uint8_t *) src;
+        buf.insert(buf.end(), p, p + size);
+    }
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        const size_t o = buf.size();
+        buf.resize(o + size);
+        ggml_backend_tensor_get(tensor, buf.data() + o, offset, size);
+    }
+    size_t n_bytes() override { return buf.size(); }
+};
+
+struct io_read : llama_io_read_i {
+    const std::vector<uint8_t> & buf;
+    size_t pos = 0;
+
+    explicit io_read(const std::vector<uint8_t> & buf) : buf(buf) {}
+
+    void read(void * dst, size_t size) override {
+        GGML_ASSERT(pos + size <= buf.size());
+        memcpy(dst, buf.data() + pos, size);
+        pos += size;
+    }
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        GGML_ASSERT(pos + size <= buf.size());
+        ggml_backend_tensor_set(tensor, buf.data() + pos, offset, size);
+        pos += size;
+    }
+    size_t n_bytes() override { return pos; }
+};
+
+int n_calls    = 0;
+int n_pad_skip = 0;
+
+uint64_t fnv(const void * data, size_t size) {
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t * p = (const uint8_t *) data;
+    for (size_t i = 0; i < size; ++i) {
+        h = (h ^ p[i])*1099511628211ull;
+    }
+    return h;
+}
+
+// one scenario run: a memory, the batches, and a line per ubatch and input variant
+struct runner {
+    const config & cfg;
+    llama_model  & model;
+    FILE         * out;
+
+    const uint32_t kv_size = 1024;
+    const uint32_t kpool;
+
+    std::unique_ptr<llama_memory_hybrid_idx> mem;
+    int step = 0;
+
+    runner(const config & cfg, llama_model & model, FILE * out) : cfg(cfg), model(model), out(out), kpool(model.hparams.indexer_kpool) {
+        mem.reset(new llama_memory_hybrid_idx(model, false, GGML_TYPE_F16, GGML_TYPE_F16, false, kv_size, 0, LLAMA_SWA_TYPE_NONE,
+            GGML_TYPE_F32, GGML_TYPE_F32, std::max(1u, cfg.n_seq), cfg.n_seq, 0, false, false, cfg.unified,
+            [](int32_t il) { return il >= 1; }, [](int32_t) { return false; }, [](int32_t il) { return il >= 1; }));
+    }
+
+    llama_pos next_pos(llama_seq_id s) const {
+        return std::max<llama_pos>(mem->seq_pos_max(s) + 1, 0);
+    }
+
+    // the inputs of the current ubatch in three variants: compact range mask (qwen4exp), F16 mask with the selection mask (glm5-next), store only
+    void record(const llama_memory_hybrid_idx_context & ctx, const llama_ubatch & ub) {
+        const uint32_t n_pool  = ctx.get_n_kpool();
+        const uint32_t n_new_g = ctx.get_n_kpool_new();
+        const uint32_t n_t     = ub.n_tokens;
+        const uint32_t top     = model.hparams.indexer_top_k / kpool;
+        const uint32_t n_sel   = kpool*std::min(n_pool, top) + kpool - 1;
+
+        fprintf(out, "%s %d n_pool %u ub %u new_g %u strict %d n_kv %u\n", cfg.name, step, n_pool, ctx.get_n_kpool_ub(), n_new_g,
+            (int) ctx.kpool_ub_strict_pos(), ctx.get_idx()->get_n_kv());
+
+        for (int variant = 0; variant < 3; ++variant) {
+            ggml_init_params ip = { ggml_tensor_overhead()*16, nullptr, true };
+            ggml_context_ptr gctx(ggml_init(ip));
+            ggml_context * c = gctx.get();
+
+            ggml_tensor * pool_cells = nullptr;
+            ggml_tensor * pool_idxs  = nullptr;
+            ggml_tensor * pool_mask  = nullptr;
+            ggml_tensor * tail_idxs  = nullptr;
+            ggml_tensor * sel_mask   = nullptr;
+            if (variant < 2) {
+                pool_cells = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_pool);
+                pool_idxs  = ggml_new_tensor_2d(c, GGML_TYPE_I32, kpool, n_pool);
+                pool_mask  = variant == 0 ? ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, n_t) : ggml_new_tensor_2d(c, GGML_TYPE_F16, n_pool, n_t);
+                tail_idxs  = ggml_new_tensor_2d(c, GGML_TYPE_I32, kpool - 1, n_t);
+            }
+            if (variant == 1) {
+                sel_mask = ggml_new_tensor_4d(c, GGML_TYPE_F32, n_sel, 1, 1, n_t);
+            }
+            ggml_tensor * new_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, kpool, n_new_g);
+            ggml_tensor * new_rep  = ggml_new_tensor_1d(c, GGML_TYPE_I64, n_new_g);
+            ggml_tensor * new_pos  = variant == 1 ? nullptr : ggml_new_tensor_1d(c, GGML_TYPE_I32, 4*n_new_g);
+
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(c, ggml_backend_cpu_buffer_type()));
+            GGML_ASSERT(buf);
+            ggml_backend_buffer_clear(buf.get(), 0x5a);
+
+            ctx.set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_idxs, new_rep, &ub, new_pos);
+            ++n_calls;
+
+            // padded new entries re-pool one cell; past cell 0 they skipped the reps of pools
+            const int32_t * ni = (const int32_t *) new_idxs->data;
+            const int64_t * nr = (const int64_t *) new_rep->data;
+            int64_t n_pad = 0;
+            for (uint32_t i = 0; i < n_new_g; ++i) {
+                bool pad = true;
+                for (uint32_t k = 1; k < kpool; ++k) {
+                    pad = pad && ni[i*kpool + k] == ni[i*kpool];
+                }
+                if (pad) {
+                    n_pad_skip += nr[i] > n_pad;
+                    ++n_pad;
+                }
+            }
+
+            fprintf(out, "%s %d v%d", cfg.name, step, variant);
+            for (ggml_tensor * t : { pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_idxs, new_rep, new_pos }) {
+                fprintf(out, " %016llx", t ? (unsigned long long) fnv(t->data, ggml_nbytes(t)) : 0ull);
+            }
+            fprintf(out, "\n");
+        }
+    }
+
+    // one batch of ubatches, as llama_context::decode runs it
+    void batch(const std::vector<std::vector<group>> & ubg) {
+        std::vector<llama_ubatch> ubs;
+        for (const auto & g : ubg) {
+            ubs.push_back(make_ubatch(g, cfg.n_pos));
+        }
+        GGML_ASSERT(mem->get_mem_recr()->prepare(ubs));
+        auto heads = mem->get_mem_attn()->prepare(ubs);
+        GGML_ASSERT(!heads.empty());
+        llama_memory_hybrid_idx_context ctx(mem.get(), heads, heads, ubs);
+        GGML_ASSERT(ctx.get_status() == LLAMA_MEMORY_STATUS_SUCCESS);
+        do {
+            GGML_ASSERT(ctx.apply());
+            record(ctx, ctx.get_ubatch());
+            ++step;
+        } while (ctx.next());
+    }
+
+    std::vector<tok> text(llama_pos p0, uint32_t n) const {
+        std::vector<tok> res;
+        for (uint32_t i = 0; i < n; ++i) {
+            res.push_back({ p0 + (llama_pos) i, p0 + (llama_pos) i, p0 + (llama_pos) i });
+        }
+        return res;
+    }
+
+    // n tokens of one sequence in ubatches of at most n_ub tokens
+    void prefill(llama_seq_id s, uint32_t n, uint32_t n_ub) {
+        const llama_pos p0 = next_pos(s);
+        std::vector<std::vector<group>> ubg;
+        for (uint32_t i = 0; i < n; i += n_ub) {
+            ubg.push_back({ { s, text(p0 + (llama_pos) i, std::min(n_ub, n - i)) } });
+        }
+        batch(ubg);
+    }
+
+    void decode(llama_seq_id s, uint32_t steps) {
+        for (uint32_t i = 0; i < steps; ++i) {
+            batch({ { { s, text(next_pos(s), 1) } } });
+        }
+    }
+
+    // M-RoPE image: tokens at one position with distinct 2D positions, then text resumes one position later
+    void image(llama_seq_id s, uint32_t n) {
+        const llama_pos p = next_pos(s);
+        std::vector<tok> t;
+        for (uint32_t i = 0; i < n; ++i) {
+            t.push_back({ p, p + (llama_pos) (i / 3), p + (llama_pos) (i % 3) });
+        }
+        batch({ { { s, t } } });
+    }
+
+    void state_roundtrip(llama_seq_id s) {
+        io_write w;
+        mem->state_write(w, s);
+        if (s < 0) {
+            mem->clear(true);
+        } else {
+            GGML_ASSERT(mem->seq_rm(s, -1, -1));
+        }
+        io_read r(w.buf);
+        mem->state_read(r, s);
+        GGML_ASSERT(r.pos == w.buf.size());
+        fprintf(out, "%s %d state %d bytes %zu\n", cfg.name, step, s, w.buf.size());
+    }
+
+    void run() {
+        prefill(0, 37, 16);
+        decode(0, 290);
+        if (cfg.n_pos == 4) {
+            image(0, 7);
+            decode(0, 6);
+        }
+
+        // draft rollbacks: 4 tokens, keep the first
+        for (int r = 0; r < 6; ++r) {
+            const llama_pos p = next_pos(0);
+            batch({ { { 0, text(p, 4) } } });
+            GGML_ASSERT(mem->seq_rm(0, p + 1, -1));
+            decode(0, 1);
+        }
+
+        // a hole in the middle
+        GGML_ASSERT(mem->seq_rm(0, 40, 47));
+        decode(0, 9);
+
+        // the first position goes: the pools regroup and the freed low cells take new tokens, some of them pooled keys
+        for (int r = 0; r < 4; ++r) {
+            const llama_pos p = mem->seq_pos_min(0);
+            GGML_ASSERT(mem->seq_rm(0, p, p + 1));
+            decode(0, 3);
+        }
+
+        if (cfg.n_seq >= 2) {
+            if (cfg.unified) {
+                // whole copy: both sequences share the cells and the reps of their pools
+                mem->seq_cp(0, 1, -1, -1);
+                decode(1, 3);
+                for (int r = 0; r < 10; ++r) {
+                    batch({ { { 0, text(next_pos(0), 2) }, { 1, text(next_pos(1), 2) } } });
+                }
+                decode(1, 8);
+                decode(0, 3);
+            } else {
+                prefill(1, 21, 8);
+                for (int r = 0; r < 10; ++r) {
+                    batch({ { { 0, text(next_pos(0), 2) }, { 1, text(next_pos(1), 2) } } });
+                }
+            }
+
+            mem->seq_add(1, 30, -1, 5);
+            decode(1, 6);
+            mem->seq_add(1, 60, -1, -2);
+            decode(1, 6);
+
+            // stale pools of sequence 1 are marked before the pools that the tokens of sequence 0 complete: the list is sorted after
+            for (int r = 0; r < 4; ++r) {
+                mem->seq_add(1, mem->seq_pos_max(1) - 10, -1, 1);
+                batch({ { { 0, text(next_pos(0), 2) }, { 1, text(next_pos(1), 2) } } });
+            }
+            if (cfg.n_seq >= 3) {
+                prefill(2, 9, 4);
+                for (int r = 0; r < 6; ++r) {
+                    batch({ { { 0, text(next_pos(0), 1) }, { 2, text(next_pos(2), 1) } } });
+                }
+            }
+        }
+
+        mem->seq_div(0, 10, 50, 2);
+        decode(0, 5);
+
+        state_roundtrip(0);
+        decode(0, 5);
+        if (cfg.n_seq >= 2) {
+            state_roundtrip(1);
+            decode(1, 5);
+        }
+        state_roundtrip(-1);
+        decode(0, 5);
+
+        if (cfg.n_seq >= 2) {
+            mem->seq_keep(0);
+            decode(0, 4);
+        }
+
+        mem->clear(true);
+        if (cfg.n_seq >= 2 && cfg.unified) {
+            // cells 0..2 freed under a sequence of 7 tokens: its 8th token lands in cell 0 and keeps the pooled key of its pool,
+            // so the padded new entries of the next steps skip cell 0
+            prefill(1, 3, 8);
+            prefill(0, 7, 8);
+            GGML_ASSERT(mem->seq_rm(1, -1, -1));
+            decode(0, 6);
+        }
+        prefill(0, 20, 32);
+        decode(0, 10);
+    }
+};
+
+int run_child(bool inc, int fd) {
+    for (const char * v : { "GGML_KPERF_OFF", "GGML_KPERF_TRACE" }) {
+        unsetenv(v);
+    }
+    if (!inc) {
+        setenv("GGML_KPERF_OFF", "qwen4.kpool_inc", 1);
+    }
+    setenv("GGML_KPERF_TRACE", "qwen4.kpool_inc", 1);
+
+    static int hits = 0;
+    llama_log_set([](ggml_log_level, const char * text, void *) {
+        if (strstr(text, "QWEN4_KPOOL_INC_HIT")) {
+            ++hits;
+        }
+    }, nullptr);
+
+    llama_backend_init();
+    ggml_kperf_set_thread_model("qwen4exp");
+    GGML_ASSERT(ggml_kperf_on(GGML_KPERF_QWEN4_KPOOL_INC) == inc);
+
+    FILE * out = fdopen(fd, "w");
+
+    const config cfgs[] = {
+        { "order-unified",  true,  true,  3, 4 },
+        { "pos-unified",    false, true,  3, 1 },
+        { "order-streams",  true,  false, 2, 4 },
+        { "order-one-seq",  true,  true,  1, 1 },
+    };
+
+    for (const auto & cfg : cfgs) {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+        auto & hp = model->hparams;
+        hp = {};
+        hp.n_layer_all = 3;
+        hp.n_embd_head_k_full = 4;
+        hp.n_embd_head_v_full = 4;
+        hp.n_head_arr.fill(1);
+        hp.n_head_kv_arr.fill(1);
+        std::iota(hp.kv_source_impl.begin(), hp.kv_source_impl.end(), 0);
+        hp.indexer_head_size      = 4;
+        hp.indexer_kpool          = 4;
+        hp.indexer_kpool_row      = 2;
+        hp.indexer_top_k          = 64;
+        hp.indexer_kpool_by_order = cfg.by_order;
+        model->layers.resize(hp.n_layer_all);
+
+        runner r(cfg, *model, out);
+        r.run();
+        fprintf(out, "%s steps %d\n", cfg.name, r.step);
+    }
+
+    // the fast path ran for every set_input_kpool call, the reference for none: the line is the same for both
+    fprintf(out, "calls %d pad_skip %d trace %s\n", n_calls, n_pad_skip, hits == (inc ? n_calls : 0) ? "as expected" : "WRONG");
+    fclose(out);
+
+    llama_backend_free();
+    return 0;
+}
+
+std::string run_path(bool inc) {
+    int fds[2];
+    GGML_ASSERT(pipe(fds) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    const pid_t pid = fork();
+    GGML_ASSERT(pid >= 0);
+    if (pid == 0) {
+        close(fds[0]);
+        _exit(run_child(inc, fds[1]));
+    }
+    close(fds[1]);
+    std::string res;
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+        res.append(buf, (size_t) n);
+    }
+    close(fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "child (inc %d) failed, status %d\n", (int) inc, status);
+        exit(1);
+    }
+    return res;
+}
+
+}
+
+int main() {
+    const std::string ref = run_path(false);
+    const std::string inc = run_path(true);
+
+    size_t n_lines = std::count(ref.begin(), ref.end(), '\n');
+    if (ref != inc) {
+        size_t a = 0;
+        size_t line = 0;
+        while (true) {
+            const size_t ea = ref.find('\n', a);
+            const std::string la = ref.substr(a, ea == std::string::npos ? std::string::npos : ea - a);
+            const std::string lb = inc.substr(a, la.size());
+            if (la != lb || ea == std::string::npos) {
+                fprintf(stderr, "FAIL at line %zu:\n  ref: %s\n  inc: %s\n", line, la.c_str(),
+                    inc.substr(a, inc.find('\n', a) - a).c_str());
+                break;
+            }
+            a = ea + 1;
+            ++line;
+        }
+        return 1;
+    }
+
+    if (ref.find(" pad_skip 0 ") != std::string::npos) {
+        fprintf(stderr, "FAIL: no padded new entry had to skip a pooled key\n");
+        return 1;
+    }
+    if (ref.find("trace as expected") == std::string::npos) {
+        fprintf(stderr, "FAIL: the trace lines of qwen4.kpool_inc do not match the path\n");
+        return 1;
+    }
+
+    size_t a = 0;
+    while ((a = ref.find(" steps ", a)) != std::string::npos) {
+        const size_t b = ref.rfind('\n', a) + 1;
+        printf("%s\n", ref.substr(b, ref.find('\n', a) - b).c_str());
+        ++a;
+    }
+    printf("%s", ref.substr(ref.rfind("calls ")).c_str());
+    printf("test-kpool-inc: OK, %zu lines equal (qwen4.kpool_inc against GGML_KPERF_OFF=qwen4.kpool_inc)\n", n_lines);
+    return 0;
+}
