@@ -1282,29 +1282,53 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_store(
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
-    // pool only the blocks this ubatch completes or regroups
-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
+    // pool only the blocks this ubatch completes or regroups, at most n_chunk of them at a time: a restore or an edit
+    // re-pools every pool of a sequence (the graph reserve sizes for all pools of the cells), and in one piece the F32
+    // gather [idx_dim, kpool, n_new] alone is 256 MiB at 131072 pools. Each chunk is scattered and expanded before the
+    // next one is built, so the graph runs the chunks one after the other and a chunk's buffers are free for the next.
+    // Every op is per pool (row), so a pool gets the same bytes in a chunk as in one piece; up to n_chunk new pools
+    // (every prefill and decode ubatch) the graph is the one piece as before.
+    const int64_t n_chunk = 16384;
+    ggml_tensor * pooled_after = nullptr;
+    for (int64_t i0 = 0; i0 < n_new; i0 += n_chunk) {
+        const int64_t nc    = std::min(n_chunk, n_new - i0);
+        const bool    whole = nc == n_new;
 
-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
-    ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < kpool; ++i) {
-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        ggml_tensor * idxs = inp_kpool->new_pool_flat;
+        ggml_tensor * rep  = inp_kpool->new_pool_rep;
+        ggml_tensor * pos  = inp_kpool->new_pool_pos;
+        if (!whole) {
+            idxs = ggml_view_1d(ctx0, idxs, kpool*nc, i0*kpool*ggml_element_size(idxs));
+            rep  = ggml_view_1d(ctx0, rep,  nc,       i0*ggml_element_size(rep));
+            // the 4 M-RoPE position sections of the chunk, see set_input_kpool
+            pos  = ggml_view_2d(ctx0, pos, nc, 4, n_new*ggml_element_size(pos), i0*ggml_element_size(pos));
+            pos  = ggml_reshape_1d(ctx0, ggml_cont(ctx0, pos), 4*nc);
+        }
+
+        ggml_tensor * rows = kpool_cache.gather_key_gate(idxs);
+        rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, nc);
+
+        // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+        ggml_tensor * pooled_new = nullptr;
+        for (int64_t i = 0; i < kpool; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, nc, rows->nb[2], i*rows->nb[1]);
+            pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        }
+        pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+        pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+
+        pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, nc);
+        pooled_new = build_rope(pooled_new, pos, il);
+        pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, nc);
+        cb(pooled_new, "indexer_pool_k_new", il);
+
+        // scatter the fresh pooled keys into their rep rows; return the set_rows view so downstream readers hold a DAG edge
+        // (a chunk scatters into the view of the chunk before it, so the last view depends on every chunk)
+        // cpy_k and this scatter are the only graph writers of the idx cache: qwen4.qsa_kcompact stamps their rows (k_idxs,
+        // new_pool_rep) in set_input_kpool, a new writer must be stamped there too
+        pooled_after = pooled_after == nullptr ? kpool_cache.scatter_pooled(pooled_new, rep) : ggml_set_rows(ctx0, pooled_after, pooled_new, rep);
+        ggml_build_forward_expand(gf, pooled_after);
     }
-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
-    pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
-
-    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
-    pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
-    cb(pooled_new, "indexer_pool_k_new", il);
-
-    // scatter the fresh pooled keys into their rep rows; return the set_rows view so downstream readers hold a DAG edge
-    // cpy_k and this scatter are the only graph writers of the idx cache: qwen4.qsa_kcompact stamps their rows (k_idxs,
-    // new_pool_rep) in set_input_kpool, a new writer must be stamped there too
-    ggml_tensor * pooled_after = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep);
-    ggml_build_forward_expand(gf, pooled_after);
     return pooled_after;
 }
 
