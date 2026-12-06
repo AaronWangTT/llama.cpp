@@ -63,6 +63,7 @@ static const char * const DEFAULT_PATTERNS[] = {
     "qwen4_ple_conv_f32",
     // gfx1103 multi-warp MMVQ and stack (hip.mmvq_rdna3)
     "mul_mat_vec_q_stack",
+    "mul_mat_vec_qIL9ggml_type2E",
     "mul_mat_vec_qIL9ggml_type8E",
     "mul_mat_vec_qIL9ggml_type12E",
     "mul_mat_vec_qIL9ggml_type13E",
