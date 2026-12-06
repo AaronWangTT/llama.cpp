@@ -31,6 +31,21 @@ struct test_cfg {
     bool         range_mask = false;
 };
 
+// GGML_KPERF_TRACE=qwen4.qsa_indexer_topk (ctest hip-qsa-indexer-topk-trace): the stats readback of the certified top-k
+// syncs the stream, so it must be skipped while the stream is captured into a HIP graph. A synchronization during capture
+// can abort the process; launches outside capture must still log their stats
+static int g_topk_stats = 0;
+
+static void topk_trace_cb(ggml_log_level level, const char * text, void * user_data) {
+    (void) level;
+    (void) user_data;
+    if (std::strstr(text, "QWEN4_QSA_INDEXER_TOPK_STATS") != nullptr) {
+        g_topk_stats++;
+    }
+    fputs(text, stderr);
+    fflush(stderr);
+}
+
 static ggml_backend_t open_hip(const char * search_dir, ggml_backend_dev_t * out_dev) {
     ggml_backend_load_all_from_path(search_dir);
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -1304,6 +1319,10 @@ int main(int argc, char ** argv) {
 
     ggml_kperf_set_model("qwen4exp");
     const bool wmma_on = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA);
+    const bool topk_trace = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK) && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK);
+    if (topk_trace) {
+        ggml_log_set(topk_trace_cb, nullptr);
+    }
 
     // GGML_KPERF_OFF=qwen4.qsa_kcompact or qwen4.qsa_indexer: only the refusals are checked
     if (!ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
@@ -1385,6 +1404,11 @@ int main(int argc, char ** argv) {
         for (int rep = 0; rep < 5; ++rep) {
             ok &= run_cert_case(backend, dev, det_cfg);
         }
+    }
+    if (topk_trace) {
+        const bool trace_ok = g_topk_stats > 0;
+        printf("%s topk trace: %d QWEN4_QSA_INDEXER_TOPK_STATS lines\n", trace_ok ? "PASS" : "FAIL", g_topk_stats);
+        ok &= trace_ok;
     }
 
     const kcmp_cfg kcmp_cases[] = {
