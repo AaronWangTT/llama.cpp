@@ -3141,6 +3141,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 qwen4_qsa_dec_launch(ctx, dst);
             } else if (qwen4_qsa_indexer_supported(ctx.device, dst)) {
                 qwen4_qsa_indexer_launch(ctx, dst);
+            } else if (qwen4_qsa_indexer_kcmp_supported(ctx.device, dst)) {
+                qwen4_qsa_indexer_kcmp_launch(ctx, dst);
             } else if (qwen4_qsa_indexer_topk_supported(ctx.device, dst)) {
                 qwen4_qsa_indexer_topk_launch(ctx, dst);
             } else if (qwen4_ple_conv_supported(ctx.device, dst)) {
@@ -7207,7 +7209,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 qwen35_convpf_supported(dev_ctx->device, op) || q35moe_ffn1_supported(dev_ctx->device, op) ||
                 q35moe_ffnm_supported(dev_ctx->device, op) || qwen4_qsa_pfattn_supported(dev_ctx->device, op) ||
                 qwen4_qsa_dec_supported(dev_ctx->device, op) ||
-                qwen4_qsa_indexer_supported(dev_ctx->device, op) || qwen4_qsa_indexer_topk_supported(dev_ctx->device, op) ||
+                qwen4_qsa_indexer_supported(dev_ctx->device, op) || qwen4_qsa_indexer_kcmp_supported(dev_ctx->device, op) ||
+                qwen4_qsa_indexer_topk_supported(dev_ctx->device, op) ||
                 qwen4_ple_conv_supported(dev_ctx->device, op);
 #endif
         case GGML_OP_CONCAT:

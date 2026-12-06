@@ -937,7 +937,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+                              ubatch, new_pool_pos, pool_slot, k_idxs);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -978,6 +978,7 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * pool_slot     = nullptr; // I32 [n_pool]         qwen4.qsa_kcompact code of each block, see llama_kpool_cmp_state
 
     const llama_memory_hybrid_idx_context * mctx;
     const llama_hparams & hparams;
@@ -991,9 +992,18 @@ public:
 };
 
 #ifdef GGML_HIP_GFX1103_FAST
+// qwen4.qsa_kcompact inputs of one QSA layer
+struct qwen4exp_kcmp_args {
+    ggml_tensor * pool_slot;
+    ggml_tensor * qs;
+    ggml_tensor * d;
+};
+
 // Single source of truth shared by build_qsa_sel() and qwen4exp_use_pool_range():
 // tries qwen4.qsa_indexer_topk first, then qwen4.qsa_indexer (vec or opt-in wmma), verifying
 // ggml_backend_dev_supports_op(dev, cand) against the exact tensor shapes/types/strides.
+// With kcmp (T < 8 only), the qwen4.qsa_kcompact op is the only candidate: it writes its tables in place,
+// so it must run on the device that holds them.
 static bool qwen4exp_try_qsa_custom(
         ggml_context * ctx,
         const llama_cparams & cparams,
@@ -1007,13 +1017,29 @@ static bool qwen4exp_try_qsa_custom(
         ggml_tensor * pool_mask,
         const int64_t n_top_pool,
         ggml_tensor ** out_top_k,
-        ggml_tensor ** out_score) {
+        ggml_tensor ** out_score,
+        const qwen4exp_kcmp_args * kcmp = nullptr) {
     ggml_backend_dev_t dev = qwen4exp_rocm_dev(cparams, model, loras, il);
     if (!dev) {
+        GGML_ASSERT(kcmp == nullptr || out_score == nullptr);
         return false;
     }
     const int64_t n_tokens = q->ne[2];
     const int64_t n_pool   = pool_cells->ne[0];
+    if (kcmp != nullptr) {
+        GGML_ASSERT(n_tokens < ggml_qwen4_qsa_vec_max_t);
+        ggml_tensor * cand = ggml_qwen4_try_qsa_indexer_kcmp(
+                ctx, q, k_pool, pool_cells, weights, pool_mask, kcmp->qs, kcmp->d, kcmp->pool_slot);
+        const bool ok = cand != nullptr && ggml_backend_dev_supports_op(dev, cand) &&
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kcmp->qs->buffer)) == dev &&
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kcmp->d->buffer))  == dev;
+        if (out_score) {
+            // the graph builds this op only after qwen4exp_use_kcompact passed for the same shapes
+            GGML_ASSERT(ok && "qwen4.qsa_kcompact refused after its probe passed");
+            *out_score = cand;
+        }
+        return ok;
+    }
     // qwen4.qsa_indexer_topk (certified coarse-to-exact FP16 WMMA + exact F32 boundary-band):
     // requires fused_top_k_mask (TOP_K_MASK / qsa_pfattn consume score == nullptr with -1 invisible picks)
     // and no eval callback. Respects explicit opt-in lossy qwen4.qsa_indexer_wmma when enabled.
@@ -1095,6 +1121,59 @@ static bool qwen4exp_use_pool_range(
     }
     return any_qsa;
 }
+
+// qwen4.qsa_kcompact for a T < 8 graph: every QSA layer of [il_begin, il_end) must have its tables and accept the op
+// with the mask type the graph uses. A refusal keeps the plain qwen4.qsa_indexer op, whose checks are a subset.
+static bool qwen4exp_use_kcompact(
+        const llama_cparams & cparams,
+        const llama_model & model,
+        const llama_adapter_loras * loras,
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        const llama_hparams & hparams,
+        const int64_t n_tokens,
+        const int il_begin,
+        const int il_end,
+        const bool range_mask) {
+    if (!ggml_qwen4_qsa_kcmp_enabled() || !mctx_hyb->kcmp_on() || n_tokens < 1 || n_tokens >= ggml_qwen4_qsa_vec_max_t) {
+        return false;
+    }
+    const int64_t idx_dim = hparams.indexer_head_size;
+    const int64_t n_idx_h = hparams.indexer_n_head;
+    const int64_t n_pool  = mctx_hyb->get_n_kpool();
+    if (idx_dim < 1 || n_idx_h < 1 || n_pool < 1) {
+        return false;
+    }
+
+    std::vector<uint8_t> scratch(ggml_tensor_overhead() * 32);
+    bool any_qsa = false;
+    for (int il = il_begin; il < il_end; ++il) {
+        if (hparams.is_recr(il) || hparams.dsv4_compress_ratios[il] == 0) {
+            continue;
+        }
+        any_qsa = true;
+        const auto tab = mctx_hyb->get_kcmp(il);
+        if (!mctx_hyb->get_idx_k_storage(il) || tab.qs == nullptr || tab.d == nullptr) {
+            return false;
+        }
+        ggml_context * pctx = ggml_init({ scratch.size(), scratch.data(), /*no_alloc=*/ true });
+        ggml_tensor * q          = ggml_new_tensor_3d(pctx, GGML_TYPE_F32, idx_dim, n_idx_h, n_tokens);
+        ggml_tensor * k_pool     = mctx_hyb->get_kpool_access(pctx, il, idx_dim).get_pooled();
+        ggml_tensor * pool_cells = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, n_pool);
+        ggml_tensor * weights    = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, n_idx_h, n_tokens);
+        ggml_tensor * pool_mask  = range_mask
+            ? ggml_new_tensor_2d(pctx, GGML_TYPE_I32, 2, n_tokens)
+            : ggml_new_tensor_2d(pctx, GGML_TYPE_F16, n_pool, n_tokens);
+        ggml_tensor * pool_slot  = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, n_pool);
+        const qwen4exp_kcmp_args kcmp = { pool_slot, tab.qs, tab.d };
+        const bool ok = qwen4exp_try_qsa_custom(
+                pctx, cparams, model, loras, il, q, k_pool, pool_cells, weights, pool_mask, 1, nullptr, nullptr, &kcmp);
+        ggml_free(pctx);
+        if (!ok) {
+            return false;
+        }
+    }
+    return any_qsa;
+}
 #endif
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(
@@ -1123,6 +1202,16 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     GGML_UNUSED(il_end);
 #endif
 
+    bool use_kcmp = false;
+#ifdef GGML_HIP_GFX1103_FAST
+    if (!store_only && n_tokens < ggml_qwen4_qsa_vec_max_t && mctx_hyb->kcmp_on()) {
+        use_kcmp = qwen4exp_use_kcompact(cparams, model, loras, mctx_hyb, hparams, n_tokens, il_begin, il_end, use_pool_range);
+        if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
+            LLAMA_LOG_INFO("QWEN4_QSA_KCMP_GRAPH T=%ld pool=%u use=%d\n", long(n_tokens), n_pool, int(use_kcmp));
+        }
+    }
+#endif
+
     auto inp = std::make_unique<llm_graph_input_kpool>(
             mctx_hyb, hparams, kpool, track_dense_shallow, track_dense_shallow && store_only, use_pool_range);
 
@@ -1144,6 +1233,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         ggml_build_forward_expand(gf, inp->pool_idxs);
         ggml_build_forward_expand(gf, inp->pool_mask);
         ggml_build_forward_expand(gf, inp->tail_idxs);
+    }
+    if (use_kcmp) {
+        inp->pool_slot = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+        ggml_set_input(inp->pool_slot);
+        ggml_build_forward_expand(gf, inp->pool_slot);
     }
 
     inp->n_kv  = mctx_idx->get_n_kv();
@@ -1207,6 +1301,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_store(
     cb(pooled_new, "indexer_pool_k_new", il);
 
     // scatter the fresh pooled keys into their rep rows; return the set_rows view so downstream readers hold a DAG edge
+    // cpy_k and this scatter are the only graph writers of the idx cache: qwen4.qsa_kcompact stamps their rows (k_idxs,
+    // new_pool_rep) in set_input_kpool, a new writer must be stamped there too
     ggml_tensor * pooled_after = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep);
     ggml_build_forward_expand(gf, pooled_after);
     return pooled_after;
@@ -1336,9 +1432,14 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * top_k = nullptr;
     ggml_tensor * score = nullptr;
 #ifdef GGML_HIP_GFX1103_FAST
+    qwen4exp_kcmp_args kcmp_args = {};
+    if (inp_kpool->pool_slot != nullptr) {
+        const auto tab = mctx_hyb->get_kcmp(il);
+        kcmp_args = { inp_kpool->pool_slot, tab.qs, tab.d };
+    }
     qwen4exp_try_qsa_custom(
             ctx0, cparams, model, loras, il, q, pooled_after, inp_kpool->pool_cells, weights, inp_kpool->pool_mask,
-            n_top_pool, &top_k, &score);
+            n_top_pool, &top_k, &score, inp_kpool->pool_slot != nullptr ? &kcmp_args : nullptr);
 #else
     GGML_UNUSED(pooled_after);
 #endif

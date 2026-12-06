@@ -50,8 +50,9 @@ static const char * const DEFAULT_PATTERNS[] = {
     "qwen4_qsa_pfattn_f16ILi256ELi256ELi8ELi8E",
     // qwen4.qsa_dec_direct: row list of hip.fasparse_dec built from the picks (1 to 4 tokens)
     "qwen4_qsa_dec_rows",
-    // qwen4.qsa_indexer & qwen4.qsa_indexer_topk: direct k-pool lightning indexer + certified v2 persistent-K & 1-pass streaming top-k
+    // qwen4.qsa_indexer, qwen4.qsa_kcompact & qwen4.qsa_indexer_topk: direct k-pool lightning indexer (plain and compact table) + certified v2 persistent-K & 1-pass streaming top-k
     "qwen4_qsa_indexer_vec",
+    "qwen4_qsa_indexer_kcmp",
     "qwen4_qsa_indexer_wmma",
     "qwen4_qsa_pack_q_f16_bound",
     "qwen4_qsa_indexer_wmma_cert_v2",

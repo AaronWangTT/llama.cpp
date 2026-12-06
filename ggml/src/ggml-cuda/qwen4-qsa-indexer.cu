@@ -278,6 +278,170 @@ static __global__ void qwen4_qsa_indexer_vec(
     }
 }
 
+// Same lane pairs as warp_reduce_sum (xor 16, 8, 4, 2, 1), so the same bits; copy of mmvq_dpp_reduce_sum32 (mmvq.cu).
+static __device__ __forceinline__ float qsa_dpp_reduce_sum32(float x) {
+#if defined(__gfx1103__)
+    x += __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(x), __float_as_uint(x), 0x76543210u, 0xfedcba98u, false, false));
+    x += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x168, 0xF, 0xF, true));
+    x += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x164, 0xF, 0xF, true));
+    x += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x162, 0xF, 0xF, true));
+    x += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x161, 0xF, 0xF, true));
+    return x;
+#else
+    return warp_reduce_sum(x);
+#endif
+}
+
+static_assert(sizeof(block_q8_0) == 2 + QK8_0 && QK8_0 == 32, "qwen4_qsa_indexer_kcmp copies Q8_0 blocks of 32 values with the scale first");
+static_assert(QSA_IDX_EMBD == 4 * WARP_SIZE, "qwen4_qsa_indexer_kcmp: each lane holds 4 values of a key");
+
+// qwen4.qsa_kcompact: qwen4_qsa_indexer_vec<.., Q8_0> for one stream that reads each pooled key from a split copy
+// (cmp_qs: 128 quant bytes, cmp_d: 4 scales per slot) and refreshes stale slots from K_table in the same pass.
+// Per pool code v: v >= 0 reads slot v, -1 reads K_table at pool_cells, v <= -2 reads K_table and copies the row into slot -2 - v.
+// The codes of a warp are uniform: when all of them are slots, the slot loads issue back to back.
+// Same dequantization expression as qsa_load_k_f32 and same lane pairs in the reduction: 0-ULP equal to qwen4_qsa_indexer_vec.
+template <int WARPS_PER_BLOCK, int K_VECS_PER_WARP>
+static __global__ void qwen4_qsa_indexer_kcmp(
+        const float   * __restrict__ Q,
+        const char    * __restrict__ K_table,
+        const int32_t * __restrict__ pool_cells,
+        const int32_t * __restrict__ pool_slot,
+        int32_t       *              cmp_qs,
+        half          *              cmp_d,
+        const float   * __restrict__ W,
+        const char    * __restrict__ M,
+        float         * __restrict__ dst,
+        const int n_head,
+        const int n_batch,
+        const int n_pool,
+        const int n_cells,
+        const bool range_mask,
+        const size_t nb1,
+        const size_t nbq1, const size_t nbq2,
+        const size_t nbk1,
+        const size_t nbw1,
+        const size_t nbm1) {
+    constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * K_VECS_PER_WARP;
+    constexpr int QS_I32 = QSA_IDX_EMBD / 4;
+    constexpr int N_BLK  = QSA_IDX_EMBD / QK8_0;
+
+    const int i_warp         = __builtin_amdgcn_readfirstlane(threadIdx.y);
+    const int i_lane         = threadIdx.x;
+    const int tid            = threadIdx.y * WARP_SIZE + i_lane;
+    const int start_kv_block = blockIdx.x * K_VECS_PER_BLOCK;
+    const int start_kv       = start_kv_block + i_warp * K_VECS_PER_WARP;
+
+    int32_t code[K_VECS_PER_WARP];
+    bool all_slot = true;
+#pragma unroll
+    for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+        const int i_kv = start_kv + k;
+        code[k] = (i_kv < n_pool) ? pool_slot[i_kv] : -1;
+        all_slot = all_slot && code[k] >= 0;
+    }
+
+    // Phase 1: load K_VECS_PER_WARP pooled keys ONCE into registers (exact F32).
+    float4 k_reg[K_VECS_PER_WARP];
+    if (all_slot) {
+        int32_t u[K_VECS_PER_WARP];
+        half    dh[K_VECS_PER_WARP];
+#pragma unroll
+        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+            u[k]  = cmp_qs[int64_t(code[k]) * QS_I32 + i_lane];
+            dh[k] = cmp_d[int64_t(code[k]) * N_BLK + (i_lane >> 3)];
+        }
+#pragma unroll
+        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+            const float d = __half2float(dh[k]);
+            k_reg[k] = make_float4(d * int8_t(u[k] & 0xff), d * int8_t((u[k] >> 8) & 0xff), d * int8_t((u[k] >> 16) & 0xff), d * int8_t(u[k] >> 24));
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+            if (code[k] >= 0) {
+                const int32_t u = cmp_qs[int64_t(code[k]) * QS_I32 + i_lane];
+                const float   d = __half2float(cmp_d[int64_t(code[k]) * N_BLK + (i_lane >> 3)]);
+                k_reg[k] = make_float4(d * int8_t(u & 0xff), d * int8_t((u >> 8) & 0xff), d * int8_t((u >> 16) & 0xff), d * int8_t(u >> 24));
+                continue;
+            }
+            const int     i_kv = start_kv + k;
+            const int32_t cell = (i_kv < n_pool) ? pool_cells[i_kv] : -1;
+            half   dh = __float2half(0.0f);
+            int8_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+            if (cell >= 0 && cell < n_cells) {
+                // the expression of qsa_load_k_f32<GGML_TYPE_Q8_0>, with the bytes kept for the copy
+                const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(K_table + int64_t(cell) * nbk1) + (i_lane >> 3);
+                dh = blk->d;
+                const int8_t * qs = blk->qs + (i_lane & 7) * 4;
+                q0 = qs[0];
+                q1 = qs[1];
+                q2 = qs[2];
+                q3 = qs[3];
+                const float d = __half2float(dh);
+                k_reg[k] = make_float4(d * q0, d * q1, d * q2, d * q3);
+            } else {
+                k_reg[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            if (code[k] <= -2) {
+                const int64_t slot = -2 - int64_t(code[k]);
+                cmp_qs[slot * QS_I32 + i_lane] = int32_t(uint32_t(uint8_t(q0)) | uint32_t(uint8_t(q1)) << 8 |
+                                                         uint32_t(uint8_t(q2)) << 16 | uint32_t(uint8_t(q3)) << 24);
+                if ((i_lane & 7) == 0) {
+                    cmp_d[slot * N_BLK + (i_lane >> 3)] = dh;
+                }
+            }
+        }
+    }
+
+    __shared__ float dst_shared[K_VECS_PER_BLOCK];
+
+    // Phase 2: as qwen4_qsa_indexer_vec, with the DPP reduction.
+    for (int i_batch = 0; i_batch < n_batch; ++i_batch) {
+        float score_k[K_VECS_PER_WARP] = { 0.0f };
+        const char  * q_tok = reinterpret_cast<const char *>(Q) + i_batch * nbq2;
+        const float * w_tok = reinterpret_cast<const float *>(reinterpret_cast<const char *>(W) + i_batch * nbw1);
+
+        for (int h = 0; h < n_head; ++h) {
+            const float  w_val = w_tok[h];
+            const float4 q_vec = reinterpret_cast<const float4 *>(q_tok + h * nbq1)[i_lane];
+
+#pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                float qk = 0.0f;
+                ggml_cuda_mad(qk, q_vec.x, k_reg[k].x);
+                ggml_cuda_mad(qk, q_vec.y, k_reg[k].y);
+                ggml_cuda_mad(qk, q_vec.z, k_reg[k].z);
+                ggml_cuda_mad(qk, q_vec.w, k_reg[k].w);
+                float sum = qsa_dpp_reduce_sum32(qk);
+                if (i_lane == 0) {
+                    sum = (sum > 0.0f) ? sum : 0.0f;
+                    score_k[k] += sum * w_val;
+                }
+            }
+        }
+
+        if (i_lane == 0) {
+#pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                dst_shared[i_warp * K_VECS_PER_WARP + k] = score_k[k];
+            }
+        }
+        __syncthreads();
+
+        if (tid < K_VECS_PER_BLOCK) {
+            const int i_kv = start_kv_block + tid;
+            if (i_kv < n_pool) {
+                const char * m_row   = M + i_batch * nbm1;
+                float      * dst_row = reinterpret_cast<float *>(reinterpret_cast<char *>(dst) + i_batch * nb1);
+                dst_row[i_kv] = dst_shared[tid] + qsa_mask_val(m_row, range_mask, i_kv);
+            }
+        }
+        if (i_batch + 1 < n_batch) {
+            __syncthreads();
+        }
+    }
+}
+
 // Lossy RDNA3 WMMA token-x-key tiled direct indexer for prefill (T >= 8, opt-in via GGML_QWEN4_INDEXER_WMMA=1).
 // Converts Q (F32) and K (Q8_0/F16/BF16/F32) to half for v_wmma_f32_16x16x16_f16 (in qwen4exp, pooled keys are
 // RMS-normed and well within FP16 range, so BF16/F32 inputs do not overflow half).
@@ -685,6 +849,78 @@ void qwen4_qsa_indexer_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         default:
             GGML_ABORT("unsupported k_table type in qwen4_qsa_indexer_launch");
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool qwen4_qsa_indexer_kcmp_supported(int device, const ggml_tensor * dst) {
+    // the identity check also checks the layout (Q8_0 k_table, T < 8, one stream, table shapes)
+    if (!ggml_qwen4_is_qsa_indexer_kcmp(dst) || !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
+        return false;
+    }
+    const auto & info = ggml_cuda_info().devices[device];
+    if (info.warp_size != 32 || info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
+        return false;
+    }
+    const ggml_tensor * q         = dst->src[0];
+    const ggml_tensor * k_table   = dst->src[1];
+    const ggml_tensor * pool_mask = dst->src[4];
+    const ggml_tensor * cmp_qs    = dst->src[5];
+    const ggml_tensor * cmp_d     = dst->src[6];
+    if (dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) || q->ne[0] != QSA_IDX_EMBD || k_table->ne[0] != QSA_IDX_EMBD) {
+        return false;
+    }
+    if (pool_mask->type == GGML_TYPE_I32 && (pool_mask->nb[1] % 8) != 0) {
+        return false;
+    }
+    // the tables are persistent, so their data is known here; the other pointers are checked at launch
+    if ((reinterpret_cast<uintptr_t>(cmp_qs->data) % sizeof(int32_t)) != 0 || (reinterpret_cast<uintptr_t>(cmp_d->data) % sizeof(half)) != 0) {
+        return false;
+    }
+    return (k_table->nb[1] % 2) == 0;
+}
+
+void qwen4_qsa_indexer_kcmp_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * q          = dst->src[0];
+    const ggml_tensor * k_table    = dst->src[1];
+    const ggml_tensor * pool_cells = dst->src[2];
+    const ggml_tensor * weights    = dst->src[3];
+    const ggml_tensor * pool_mask  = dst->src[4];
+    ggml_tensor       * cmp_qs     = dst->src[5];
+    ggml_tensor       * cmp_d      = dst->src[6];
+    const ggml_tensor * pool_slot  = dst->src[7];
+
+    const int  n_head     = int(q->ne[1]);
+    const int  n_batch    = int(q->ne[2]);
+    const int  n_pool     = int(pool_cells->ne[0]);
+    const int  n_cells    = int(k_table->ne[1]);
+    const bool range_mask = pool_mask->type == GGML_TYPE_I32;
+
+    GGML_ASSERT(q->ne[3] == 1 && n_batch < ggml_qwen4_qsa_vec_max_t);
+    GGML_ASSERT((reinterpret_cast<uintptr_t>(q->data) % 16) == 0);
+    GGML_ASSERT((reinterpret_cast<uintptr_t>(k_table->data) % 2) == 0);
+    GGML_ASSERT((reinterpret_cast<uintptr_t>(cmp_qs->data) % sizeof(int32_t)) == 0);
+    GGML_ASSERT((reinterpret_cast<uintptr_t>(cmp_d->data) % sizeof(half)) == 0);
+    GGML_ASSERT(!range_mask || (reinterpret_cast<uintptr_t>(pool_mask->data) % 8) == 0);
+
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
+        GGML_LOG_INFO("QWEN4_QSA_KCMP_HIT %s T=%d H=%d pool=%d slots=%lld range=%d\n",
+            dst->name, n_batch, n_head, n_pool, (long long) cmp_qs->ne[1], int(range_mask));
+    }
+
+    constexpr int WARPS = 8;
+    constexpr int KV_W  = 4;
+    constexpr int KV_B  = WARPS * KV_W;
+    const dim3 block(WARP_SIZE, WARPS);
+    const dim3 grid((n_pool + KV_B - 1) / KV_B, 1, 1);
+    ggml_cuda_kernel_launch(qwen4_qsa_indexer_kcmp<WARPS, KV_W>,
+        ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream()),
+        reinterpret_cast<const float *>(q->data), reinterpret_cast<const char *>(k_table->data),
+        reinterpret_cast<const int32_t *>(pool_cells->data), reinterpret_cast<const int32_t *>(pool_slot->data),
+        reinterpret_cast<int32_t *>(cmp_qs->data), reinterpret_cast<half *>(cmp_d->data),
+        reinterpret_cast<const float *>(weights->data), reinterpret_cast<const char *>(pool_mask->data),
+        reinterpret_cast<float *>(dst->data),
+        n_head, n_batch, n_pool, n_cells, range_mask,
+        dst->nb[1], q->nb[1], q->nb[2], k_table->nb[1], weights->nb[1], pool_mask->nb[1]);
     CUDA_CHECK(cudaGetLastError());
 }
 

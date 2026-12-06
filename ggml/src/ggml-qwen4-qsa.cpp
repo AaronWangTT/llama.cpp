@@ -375,6 +375,38 @@ bool indexer_layout_ok(
     return true;
 }
 
+// qwen4.qsa_kcompact: the T < 8 indexer with a Q8_0 k_table and one stream, plus the split slot tables and the per-pool codes
+bool kcmp_layout_ok(
+        const ggml_tensor * q,
+        const ggml_tensor * k_table,
+        const ggml_tensor * pool_cells,
+        const ggml_tensor * weights,
+        const ggml_tensor * pool_mask,
+        const ggml_tensor * cmp_qs,
+        const ggml_tensor * cmp_d,
+        const ggml_tensor * pool_slot) {
+    if (!indexer_layout_ok(q, k_table, pool_cells, weights, pool_mask) || !cmp_qs || !cmp_d || !pool_slot) {
+        return false;
+    }
+    if (k_table->type != GGML_TYPE_Q8_0 || q->ne[2] >= ggml_qwen4_qsa_vec_max_t || q->ne[3] != 1) {
+        return false;
+    }
+    if (cmp_qs->type != GGML_TYPE_I8 || !ggml_is_contiguous(cmp_qs) || cmp_qs->ne[0] != k_table->ne[0] ||
+            cmp_qs->nb[1] != (size_t) cmp_qs->ne[0] || cmp_qs->ne[2] != 1 || cmp_qs->ne[3] != 1) {
+        return false;
+    }
+    if (cmp_d->type != GGML_TYPE_F16 || !ggml_is_contiguous(cmp_d) || cmp_d->ne[0] != k_table->ne[0] / QK8_0 ||
+            cmp_d->ne[1] != cmp_qs->ne[1] || cmp_d->ne[2] != 1 || cmp_d->ne[3] != 1) {
+        return false;
+    }
+    if (pool_slot->type != GGML_TYPE_I32 || !ggml_is_contiguous(pool_slot) || pool_slot->ne[0] != pool_cells->ne[0] ||
+            pool_slot->ne[1] != 1 || pool_slot->ne[2] != 1 || pool_slot->ne[3] != 1) {
+        return false;
+    }
+    // codes -1 and <= -2 must not collide with a slot index
+    return cmp_qs->ne[1] >= 1 && cmp_qs->ne[1] <= INT32_MAX - 2;
+}
+
 void dequant_idx_row_f32(const ggml_tensor * k_table, const int32_t cell, float * out) {
     const int64_t n = k_table->ne[0];
     if (cell < 0 || cell >= k_table->ne[1]) {
@@ -402,12 +434,9 @@ void dequant_idx_row_f32(const ggml_tensor * k_table, const int32_t cell, float 
 // CPU fallback for ggml_get_rows(k_table, pool_cells) + ggml_lightning_indexer (accumulates in full F32;
 // stock GPU lightning_indexer_kernel_tile stages K in half2, so this is a functional fallback rather than a
 // bit-exact reference for the GPU path).
-void qsa_indexer_cpu(ggml_tensor * dst, int ith, int, void *) {
-    if (ith != 0) {
-        return;
-    }
+template <typename F>
+void qsa_indexer_score_cpu(ggml_tensor * dst, F && load_k_row) {
     const ggml_tensor * q          = dst->src[0];
-    const ggml_tensor * k_table    = dst->src[1];
     const ggml_tensor * pool_cells = dst->src[2];
     const ggml_tensor * weights    = dst->src[3];
     const ggml_tensor * pool_mask  = dst->src[4];
@@ -419,11 +448,10 @@ void qsa_indexer_cpu(ggml_tensor * dst, int ith, int, void *) {
     const int64_t n_pool   = pool_cells->ne[0];
     const int64_t nem3     = pool_mask->ne[3];
 
-    const int32_t * cells = static_cast<const int32_t *>(pool_cells->data);
     std::vector<float> k_row(n_embd);
 
     for (int64_t p = 0; p < n_pool; ++p) {
-        dequant_idx_row_f32(k_table, cells[p], k_row.data());
+        load_k_row(p, k_row.data());
         for (int64_t s = 0; s < n_stream; ++s) {
             for (int64_t t = 0; t < n_batch; ++t) {
                 const float * w_ptr = reinterpret_cast<const float *>(
@@ -455,6 +483,58 @@ void qsa_indexer_cpu(ggml_tensor * dst, int ith, int, void *) {
             }
         }
     }
+}
+
+void qsa_indexer_cpu(ggml_tensor * dst, int ith, int, void *) {
+    if (ith != 0) {
+        return;
+    }
+    const ggml_tensor * k_table = dst->src[1];
+    const int32_t     * cells   = static_cast<const int32_t *>(dst->src[2]->data);
+    qsa_indexer_score_cpu(dst, [&](int64_t p, float * k_row) { dequant_idx_row_f32(k_table, cells[p], k_row); });
+}
+
+// CPU fallback for qsa_indexer_kcmp: the same codes and byte copies as the GPU kernel, functional only with host tables
+void qsa_indexer_kcmp_cpu(ggml_tensor * dst, int ith, int, void *) {
+    if (ith != 0) {
+        return;
+    }
+    const ggml_tensor * k_table = dst->src[1];
+    const int32_t     * cells   = static_cast<const int32_t *>(dst->src[2]->data);
+    int8_t            * cmp_qs  = static_cast<int8_t *>(dst->src[5]->data);
+    ggml_fp16_t       * cmp_d   = static_cast<ggml_fp16_t *>(dst->src[6]->data);
+    const int32_t     * slots   = static_cast<const int32_t *>(dst->src[7]->data);
+    const int64_t       n_embd  = k_table->ne[0];
+    const int64_t       n_blk   = n_embd / QK8_0;
+    const int64_t       n_cells = k_table->ne[1];
+
+    qsa_indexer_score_cpu(dst, [&](int64_t p, float * k_row) {
+        const int32_t v = slots[p];
+        if (v >= 0) {
+            for (int64_t b = 0; b < n_blk; ++b) {
+                const float d = GGML_FP16_TO_FP32(cmp_d[int64_t(v)*n_blk + b]);
+                for (int64_t i = 0; i < QK8_0; ++i) {
+                    k_row[b*QK8_0 + i] = d * cmp_qs[int64_t(v)*n_embd + b*QK8_0 + i];
+                }
+            }
+            return;
+        }
+        dequant_idx_row_f32(k_table, cells[p], k_row);
+        if (v <= -2) {
+            const int64_t slot = -2 - int64_t(v);
+            const bool    ok   = cells[p] >= 0 && cells[p] < n_cells;
+            const block_q8_0 * blk = ok ? reinterpret_cast<const block_q8_0 *>(
+                    static_cast<const char *>(k_table->data) + int64_t(cells[p]) * k_table->nb[1]) : nullptr;
+            for (int64_t b = 0; b < n_blk; ++b) {
+                cmp_d[slot*n_blk + b] = ok ? blk[b].d : GGML_FP32_TO_FP16(0.0f);
+                if (ok) {
+                    std::memcpy(cmp_qs + slot*n_embd + b*QK8_0, blk[b].qs, QK8_0);
+                } else {
+                    std::memset(cmp_qs + slot*n_embd + b*QK8_0, 0, QK8_0);
+                }
+            }
+        }
+    });
 }
 
 // CPU fallback for qsa_indexer_topk (full F32 dot products + exact top-k, ties broken by smallest pool index;
@@ -573,6 +653,40 @@ bool ggml_qwen4_is_qsa_indexer(const ggml_tensor * op) {
     ggml_custom_op_params p;
     std::memcpy(&p, op->op_params, sizeof(p));
     return p.fun == qsa_indexer_cpu;
+}
+
+bool ggml_qwen4_qsa_kcmp_enabled(void) {
+    return ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT);
+}
+
+ggml_tensor * ggml_qwen4_try_qsa_indexer_kcmp(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+        ggml_tensor  * k_table,
+        ggml_tensor  * pool_cells,
+        ggml_tensor  * weights,
+        ggml_tensor  * pool_mask,
+        ggml_tensor  * cmp_qs,
+        ggml_tensor  * cmp_d,
+        ggml_tensor  * pool_slot) {
+    if (!ggml_qwen4_qsa_kcmp_enabled() || !kcmp_layout_ok(q, k_table, pool_cells, weights, pool_mask, cmp_qs, cmp_d, pool_slot)) {
+        return nullptr;
+    }
+
+    ggml_tensor * args[8] = { q, k_table, pool_cells, weights, pool_mask, cmp_qs, cmp_d, pool_slot };
+    return ggml_custom_4d(
+            ctx, GGML_TYPE_F32, pool_cells->ne[0], q->ne[2], 1, q->ne[3],
+            args, 8, qsa_indexer_kcmp_cpu, 1, nullptr);
+}
+
+bool ggml_qwen4_is_qsa_indexer_kcmp(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    ggml_custom_op_params p;
+    std::memcpy(&p, op->op_params, sizeof(p));
+    return p.fun == qsa_indexer_kcmp_cpu &&
+        kcmp_layout_ok(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6], op->src[7]);
 }
 
 bool ggml_qwen4_qsa_indexer_topk_enabled() {

@@ -2,10 +2,83 @@
 
 #include "llama-memory-hybrid.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <vector>
+
+// qwen4.qsa_kcompact host records: which idx cache row each slot of the compact pooled-key tables holds.
+// A slot is (sequence, pool of the sequence): slot = seq*n_slot_seq + pool. A slot is valid while its row has not
+// been written since the copy: every graph write of a row bumps the row's stamp, every write outside a graph invalidates all.
+struct llama_kpool_cmp_state {
+    uint32_t n_slot_seq = 0; // kv_size/kpool
+    uint32_t n_region   = 0; // n_seq_max
+
+    std::vector<int32_t>  rec_cell;   // [n_slot] global cell copied last, -1 none
+    std::vector<uint32_t> rec_stamp;  // [n_slot] cell_stamp[rec_cell] at that copy
+    std::vector<uint32_t> cell_stamp; // [kv_size*n_stream] step of the last graph write of the row
+
+    uint32_t step      = 0;
+    uint32_t n_refresh = 0;     // copies planned in this step
+    bool     inflight  = false; // copies planned, the ubatch is not done yet
+
+    void init(uint32_t n_slot_seq, uint32_t n_region, size_t n_cells) {
+        this->n_slot_seq = n_slot_seq;
+        this->n_region   = n_region;
+        rec_cell.assign((size_t) n_slot_seq*n_region, -1);
+        rec_stamp.assign((size_t) n_slot_seq*n_region, 0);
+        cell_stamp.assign(n_cells, 0);
+        step      = 0;
+        n_refresh = 0;
+        inflight  = false;
+    }
+
+    void invalidate() {
+        std::fill(rec_cell.begin(), rec_cell.end(), -1);
+        inflight = false;
+    }
+
+    // a step whose copies were planned but not confirmed by next() may have failed: trust no slot
+    void begin_step() {
+        if (inflight) {
+            invalidate();
+        }
+        if (++step == 0) {
+            invalidate();
+            std::fill(cell_stamp.begin(), cell_stamp.end(), 0);
+            step = 1;
+        }
+        n_refresh = 0;
+    }
+
+    void wrote(int64_t c) {
+        GGML_ASSERT(c >= 0 && c < (int64_t) cell_stamp.size());
+        cell_stamp[c] = step;
+    }
+
+    // -1 for a sequence without a region (unified ids >= n_seq_max): such pools read the idx cache as before
+    int32_t slot_of(llama_seq_id s, size_t pi) const {
+        if (s < 0 || (uint32_t) s >= n_region) {
+            return -1;
+        }
+        GGML_ASSERT(pi < n_slot_seq);
+        return (int32_t) ((size_t) s*n_slot_seq + pi);
+    }
+
+    // the code of the pool at global cell c in slot: the slot, or -2 - slot to copy the row into the slot first
+    int32_t plan(int32_t slot, int32_t c) {
+        GGML_ASSERT(slot >= 0 && (size_t) slot < rec_cell.size() && c >= 0 && (size_t) c < cell_stamp.size());
+        if (rec_cell[slot] == c && rec_stamp[slot] == cell_stamp[c]) {
+            return slot;
+        }
+        rec_cell[slot]  = c;
+        rec_stamp[slot] = cell_stamp[c];
+        ++n_refresh;
+        return -2 - slot;
+    }
+};
 
 //
 // llama_memory_hybrid_idx
@@ -115,6 +188,21 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    // qwen4.qsa_kcompact: compact copies of the pooled keys of a QSA layer, one slot per (sequence, pool), see llama_kpool_cmp_state
+    struct kcmp_layer {
+        ggml_tensor * qs = nullptr; // I8  [indexer_head_size, n_slot]
+        ggml_tensor * d  = nullptr; // F16 [indexer_head_size/QK8_0, n_slot]
+    };
+
+    bool kcmp_on() const { return kcmp_st != nullptr; }
+    kcmp_layer get_kcmp(int32_t il) const;
+    llama_kpool_cmp_state * kcmp_state() const { return kcmp_st.get(); }
+    void kcmp_invalidate();
+
+    // test hook, call after llama_synchronize: compares the trusted slots of every layer with the pooled half of their idx cache rows
+    // returns the number of mismatching slots; n_checked gets the number of trusted slots
+    size_t kcmp_check(size_t * n_checked = nullptr) const;
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -136,6 +224,13 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    // all or nothing: on success every QSA layer has its tables and kcmp_st is set
+    void kcmp_init(const llama_model & model, const layer_filter_cb & filter_idx);
+
+    llama_memory_bufs                      kcmp_bufs;
+    std::vector<kcmp_layer>                kcmp;    // by il, empty when off
+    std::unique_ptr<llama_kpool_cmp_state> kcmp_st; // null when off
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -206,9 +301,15 @@ public:
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // pool_slot (I32 [n_pool], can be null): qwen4.qsa_kcompact code of each pool; k_idxs: the idx cache rows this ubatch writes
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_tensor * pool_slot = nullptr, const ggml_tensor * k_idxs = nullptr) const;
+
+    // qwen4.qsa_kcompact tables, see llama_memory_hybrid_idx::kcmp_layer
+    bool kcmp_on() const;
+    llama_memory_hybrid_idx::kcmp_layer get_kcmp(int32_t il) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;
@@ -244,4 +345,7 @@ private:
 
     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
+
+    // an update context that shifts or copies idx cache streams, which the compact tables do not see
+    bool idx_update = false;
 };

@@ -1,0 +1,334 @@
+// qwen4.qsa_kcompact invariant driver (real Qwen4 model, gfx1103): after every checked step, each slot the host records
+// trust must hold the bytes of the pooled half of its idx cache row (llama_memory_hybrid_idx::kcmp_check), and the
+// T < 8 graphs must have used the tables. Model path: argv[1] or LLAMA_KCMP_MODEL; skipped when missing.
+#include "llama.h"
+#include "llama-memory-hybrid-idx.h"
+
+#include "ggml-kperf.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_fail = 0;
+
+struct ctx_t {
+    llama_context           * ctx = nullptr;
+    llama_memory_hybrid_idx * mem = nullptr;
+    std::mt19937              rng{ 7 };
+    std::vector<llama_pos>    n_past = std::vector<llama_pos>(4, 0);
+    size_t                    n_checks = 0;
+    bool                      abort_next = false;
+
+    ~ctx_t() {
+        if (ctx) llama_free(ctx);
+    }
+
+    llama_token tok() { return llama_token(100 + rng() % 30000); }
+
+    // tokens [n_past[s], n_past[s] + n) of each sequence s in seqs, all in one batch (several sequences interleaved);
+    // shared: one token per position that belongs to all sequences in seqs
+    bool decode(const std::vector<llama_seq_id> & seqs, int n, bool shared = false) {
+        llama_batch_ext * b = llama_batch_ext_init(ctx);
+        for (int i = 0; i < n; ++i) {
+            for (size_t k = 0; k < (shared ? 1 : seqs.size()); ++k) {
+                const int32_t j = llama_batch_ext_add_token(b, seqs[k], tok());
+                if (j < 0) {
+                    fprintf(stderr, "batch add failed: %d\n", j);
+                    ++g_fail;
+                    llama_batch_ext_free(b);
+                    return false;
+                }
+                for (size_t q = 1; shared && q < seqs.size(); ++q) {
+                    llama_batch_ext_add_seq(b, j, seqs[q]);
+                }
+                const llama_pos pos = n_past[seqs[k]] + i;
+                llama_batch_ext_set_pos(b, j, &pos);
+                llama_batch_ext_set_output_logits(b, j, i == n - 1);
+            }
+        }
+        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b);
+        llama_batch_ext_free(b);
+        // an aborted batch keeps what it processed in the memory
+        for (const auto s : seqs) n_past[s] = llama_memory_seq_pos_max(llama_get_memory(ctx), s) + 1;
+        return rc == 0;
+    }
+
+    // prefill in chunks of n_chunk tokens (each call splits into ubatches)
+    bool prefill(llama_seq_id s, int n, int n_chunk = 1024) {
+        for (int done = 0; done < n; done += n_chunk) {
+            if (!decode({ s }, std::min(n_chunk, n - done))) return false;
+        }
+        return true;
+    }
+
+    void rm(llama_seq_id s, llama_pos p0) {
+        if (!llama_memory_seq_rm(llama_get_memory(ctx), s, p0, -1)) {
+            fprintf(stderr, "seq_rm failed\n");
+            ++g_fail;
+        }
+        n_past[s] = p0;
+    }
+
+    size_t trusted() const {
+        const auto * st = mem->kcmp_state();
+        size_t n = 0;
+        for (size_t i = 0; i < st->rec_cell.size(); ++i) {
+            n += st->rec_cell[i] >= 0;
+        }
+        return n;
+    }
+
+    bool check(const char * what, bool need_trusted = true) {
+        llama_synchronize(ctx);
+        size_t n_ok = 0;
+        const size_t n_bad = mem->kcmp_check(&n_ok);
+        const bool ok = n_bad == 0 && (!need_trusted || n_ok > 0);
+        ++n_checks;
+        if (!ok) {
+            printf("FAIL %-44s: %zu of %zu trusted slots differ from their rows\n", what, n_bad, n_ok);
+            ++g_fail;
+        }
+        return ok;
+    }
+
+    void report(const char * what, bool ok_extra = true, const char * extra = "") {
+        size_t n_ok = 0;
+        llama_synchronize(ctx);
+        const size_t n_bad = mem->kcmp_check(&n_ok);
+        const bool ok = n_bad == 0 && n_ok > 0 && ok_extra;
+        printf("%s %-44s: %zu trusted slots x layers, %zu differ, %zu checks%s%s\n", ok ? "PASS" : "FAIL", what, n_ok, n_bad, n_checks,
+               *extra ? ", " : "", extra);
+        g_fail += !ok;
+    }
+};
+
+bool make_ctx(ctx_t & c, llama_model * model, uint32_t n_ctx, uint32_t n_seq, bool unified, uint32_t n_rs_seq = 0) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_rs_seq        = n_rs_seq; // recurrent snapshots, so the tail of a sequence can be removed (speculative rollback)
+    cp.n_ctx           = n_ctx;
+    cp.n_batch         = 1024;
+    cp.n_ubatch        = 1024;
+    cp.n_seq_max       = n_seq;
+    cp.kv_unified      = unified;
+    cp.type_k          = GGML_TYPE_Q8_0;
+    cp.type_v          = GGML_TYPE_Q8_0;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.offload_kqv     = true;
+    cp.no_perf         = true;
+    cp.abort_callback  = [](void * data) {
+        auto * cc = (ctx_t *) data;
+        if (cc->abort_next) {
+            cc->abort_next = false;
+            return true;
+        }
+        return false;
+    };
+    cp.abort_callback_data = &c;
+    c.ctx = llama_init_from_model(model, cp);
+    if (!c.ctx) return false;
+    c.mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(c.ctx));
+    if (!c.mem || !c.mem->kcmp_on()) {
+        fprintf(stderr, "qwen4.qsa_kcompact is not on for this context\n");
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    const char * path = argc > 1 ? argv[1] : std::getenv("LLAMA_KCMP_MODEL");
+    if (!path || !*path) {
+        printf("SKIP: no model (argv[1] or LLAMA_KCMP_MODEL)\n");
+        return 0;
+    }
+    if (FILE * f = std::fopen(path, "rb")) {
+        std::fclose(f);
+    } else {
+        printf("SKIP: %s not found\n", path);
+        return 0;
+    }
+    llama_backend_init();
+    llama_log_set([](ggml_log_level level, const char * text, void *) {
+        if (level >= GGML_LOG_LEVEL_WARN) fputs(text, stderr);
+    }, nullptr);
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 999;
+    llama_model * model = llama_model_load_from_file(path, mp);
+    if (!model) {
+        fprintf(stderr, "failed to load %s\n", path);
+        return 1;
+    }
+    if (!ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
+        printf("SKIP: qwen4.qsa_kcompact is off\n");
+        llama_model_free(model);
+        return 0;
+    }
+
+    {
+        ctx_t a;
+        if (!make_ctx(a, model, 16384, 1, true, 4)) {
+            llama_model_free(model);
+            return 1;
+        }
+        // 1. prefill in 1024-token ubatches, then decode
+        a.prefill(0, 6000);
+        for (int i = 0; i < 200; ++i) {
+            a.decode({ 0 }, 1);
+            if (i % 25 == 24) a.check("decode");
+        }
+        a.report("1. prefill 6000 + 200 decodes");
+
+        // 2. verify-like steps: T=4, then drop 1..3 tokens
+        for (int i = 0; i < 60; ++i) {
+            a.decode({ 0 }, 4);
+            a.check("verify");
+            a.rm(0, a.n_past[0] - 1 - i % 3);
+            a.decode({ 0 }, 1);
+            a.check("after seq_rm");
+        }
+        a.report("2. T=4 + seq_rm of 1..3 tokens");
+
+        // 5. save one sequence, clear, other content, restore
+        {
+            std::vector<uint8_t> buf(llama_state_seq_get_size(a.ctx, 0));
+            buf.resize(llama_state_seq_get_data(a.ctx, buf.data(), buf.size(), 0));
+            const llama_pos saved = a.n_past[0];
+            llama_memory_clear(llama_get_memory(a.ctx), true);
+            a.n_past[0] = 0;
+            a.prefill(0, 3000);
+            for (int i = 0; i < 20; ++i) a.decode({ 0 }, 1);
+            a.check("other content");
+            a.rm(0, 0);
+            const bool ok = llama_state_seq_set_data(a.ctx, buf.data(), buf.size(), 0) == buf.size();
+            a.n_past[0] = saved;
+            const size_t tr = a.trusted();
+            for (int i = 0; i < 30; ++i) {
+                a.decode({ 0 }, 1);
+                a.check("after restore");
+            }
+            a.report("5. seq save, clear, restore", ok && tr == 0, tr == 0 ? "restore dropped all records" : "RECORDS KEPT");
+        }
+
+        // 6. whole-context restore
+        {
+            std::vector<uint8_t> buf(llama_state_get_size(a.ctx));
+            buf.resize(llama_state_get_data(a.ctx, buf.data(), buf.size()));
+            const llama_pos saved = a.n_past[0];
+            for (int i = 0; i < 40; ++i) a.decode({ 0 }, 1);
+            const bool ok = llama_state_set_data(a.ctx, buf.data(), buf.size()) == buf.size();
+            a.n_past[0] = saved;
+            const size_t tr = a.trusted();
+            for (int i = 0; i < 30; ++i) {
+                a.decode({ 0 }, 1);
+                a.check("after full restore");
+            }
+            a.report("6. whole-context restore", ok && tr == 0, tr == 0 ? "restore dropped all records" : "RECORDS KEPT");
+        }
+
+        // 7. speculative rollback: PARTIAL_ONLY checkpoint restore + seq_rm, which keeps the records
+        {
+            for (int it = 0; it < 10; ++it) {
+                std::vector<uint8_t> buf(llama_state_seq_get_size_ext(a.ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                buf.resize(llama_state_seq_get_data_ext(a.ctx, buf.data(), buf.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                const llama_pos pos_max = a.n_past[0] - 1;
+                a.decode({ 0 }, 3);
+                a.check("draft verify");
+                const size_t tr0 = a.trusted();
+                const bool ok = llama_state_seq_set_data_ext(a.ctx, buf.data(), buf.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == buf.size();
+                const size_t tr1 = a.trusted();
+                a.rm(0, pos_max + 1);
+                a.decode({ 0 }, 1);
+                a.check("after partial restore");
+                if (!ok || tr1 != tr0 || tr0 == 0) {
+                    printf("FAIL 7. partial restore: ok %d, trusted %zu -> %zu\n", ok, tr0, tr1);
+                    ++g_fail;
+                }
+            }
+            a.report("7. PARTIAL_ONLY restore + seq_rm", true, "records kept");
+        }
+
+        // 8. a context shift (seq_add) is refused for M-RoPE models such as qwen4exp, and the hybrid memory removes only
+        //    the tail of a sequence: the regrouping after a removal is covered by 2.
+
+        // 9. aborted decode: the records of the failed step are dropped
+        {
+            a.abort_next = true;
+            const bool failed = !a.decode({ 0 }, 1);
+            const bool inflight = a.mem->kcmp_state()->inflight;
+            for (int i = 0; i < 10; ++i) {
+                a.decode({ 0 }, 1);
+                a.check("after abort");
+            }
+            a.report("9. aborted decode", failed, failed ? (inflight ? "abort left the step in flight" : "abort before the indexer") : "ABORT DID NOT FAIL");
+        }
+
+        // 10. shallow prefill (store-only graphs) after a clear, then decode
+        {
+            llama_memory_clear(llama_get_memory(a.ctx), true);
+            a.n_past[0] = 0;
+            a.prefill(0, 1500, 300);
+            for (int i = 0; i < 30; ++i) {
+                a.decode({ 0 }, 1);
+                a.check("after shallow prefill");
+            }
+            a.report("10. shallow prefill + decode");
+        }
+    }
+
+    // 3. unified, 2 sequences: seq_cp, then interleaved decode (the PLE n-gram input refuses tokens shared by sequences)
+    {
+        ctx_t b;
+        if (!make_ctx(b, model, 16384, 2, true)) {
+            llama_model_free(model);
+            return 1;
+        }
+        b.prefill(0, 3000);
+        llama_memory_seq_cp(llama_get_memory(b.ctx), 0, 1, -1, -1);
+        b.n_past[1] = b.n_past[0];
+        for (int i = 0; i < 80; ++i) {
+            b.decode({ 0, 1 }, 1);
+            if (i % 10 == 9) b.check("2 sequences");
+        }
+        for (int i = 0; i < 20; ++i) {
+            b.decode({ i % 2 }, 1);
+            b.check("one of 2 sequences");
+        }
+        b.report("3. unified 2 sequences, seq_cp, divergence");
+    }
+
+    // 4. non-unified seq_cp: a stream copy in the next update
+    {
+        ctx_t c;
+        if (!make_ctx(c, model, 16384, 2, false)) {
+            llama_model_free(model);
+            return 1;
+        }
+        c.prefill(0, 2000);
+        for (int i = 0; i < 20; ++i) c.decode({ 0 }, 1);
+        c.check("before copy");
+        llama_memory_seq_cp(llama_get_memory(c.ctx), 0, 1, -1, -1);
+        c.n_past[1] = c.n_past[0];
+        for (int i = 0; i < 40; ++i) {
+            c.decode({ i % 2 }, 1);
+            c.check("after stream copy");
+        }
+        c.report("4. non-unified seq_cp (stream copy)");
+    }
+
+    llama_model_free(model);
+    llama_backend_free();
+    if (g_fail) {
+        printf("%d FAILED\n", g_fail);
+        return 1;
+    }
+    printf("ALL KCMP INVARIANT SCENARIOS PASSED\n");
+    return 0;
+}

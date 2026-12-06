@@ -68,6 +68,26 @@ GGML_API ggml_tensor * ggml_qwen4_try_qsa_indexer(
         ggml_tensor  * pool_mask);
 GGML_API bool ggml_qwen4_is_qsa_indexer(const ggml_tensor * op);
 
+// qwen4.qsa_indexer (T < ggml_qwen4_qsa_vec_max_t, Q8_0 k_table) that reads pooled keys from a persistent split copy.
+// src[0..4] as ggml_qwen4_try_qsa_indexer, plus (the op writes src[5] and src[6] in place):
+//   src[5] cmp_qs    : I8   [128, n_slot]  quant bytes of the copied pooled keys
+//   src[6] cmp_d     : F16  [4, n_slot]    Q8_0 scales of the copied pooled keys
+//   src[7] pool_slot : I32  [n_pool]       per pool: v >= 0 reads slot v, -1 reads k_table at pool_cells,
+//                                          v <= -2 reads k_table at pool_cells and copies the row into slot -2 - v
+// A slot must not appear twice in one pool_slot. Output: as ggml_qwen4_try_qsa_indexer (0-ULP equal).
+GGML_API bool ggml_qwen4_qsa_kcmp_enabled(void);
+GGML_API ggml_tensor * ggml_qwen4_try_qsa_indexer_kcmp(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+        ggml_tensor  * k_table,
+        ggml_tensor  * pool_cells,
+        ggml_tensor  * weights,
+        ggml_tensor  * pool_mask,
+        ggml_tensor  * cmp_qs,
+        ggml_tensor  * cmp_d,
+        ggml_tensor  * pool_slot);
+GGML_API bool ggml_qwen4_is_qsa_indexer_kcmp(const ggml_tensor * op);
+
 // Certified coarse-to-exact RDNA3 FP16 WMMA + exact F32 boundary-band k-pool lightning indexer fused with top-k.
 // Inputs (no NULL holes in src[]):
 //   src[0] q          : F32  [128, n_head, n_batch, n_stream]
@@ -114,3 +134,5 @@ constexpr int ggml_qwen4_qsa_pfattn_slot_n_sel   = 8;
 constexpr int ggml_qwen4_qsa_pfattn_slot_scale   = 9;
 constexpr int ggml_qwen4_ple_conv_slot_dil       = 8;
 constexpr int ggml_qwen4_qsa_indexer_topk_slot_k = 8;
+// token count from which the qwen4.qsa_indexer vec kernel (and qwen4.qsa_kcompact) is not used
+constexpr int ggml_qwen4_qsa_vec_max_t = 8;
