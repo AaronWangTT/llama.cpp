@@ -1596,7 +1596,8 @@ private:
         if (ggml_kperf_on(GGML_KPERF_HOST_CKPT_REUSE)) {
             // host.ckpt_pinned: up to --checkpoint-pinned-mib (default 2 GiB) of pinned checkpoint buffers per target context; pinned memory counts
             // against the GTT limit of an integrated GPU (Qwen3.6-35B-A3B and Qwen3.5-4B on one gfx1103 take 33.9 GiB without them)
-            const size_t size_pinned_max = (size_t) params_base.checkpoint_pinned_mib * 1024 * 1024;
+            const uint64_t pinned_mib      = params_base.checkpoint_pinned_mib > 0 ? uint64_t(params_base.checkpoint_pinned_mib) : 0;
+            const size_t   size_pinned_max = (size_t) std::min<uint64_t>(pinned_mib * 1024 * 1024, SIZE_MAX);
             ggml_backend_buffer_type_t buft_pinned = ggml_kperf_on(GGML_KPERF_HOST_CKPT_PINNED) && size_pinned_max > 0 ? ckpt_pinned_buft() : nullptr;
             ckpt_pool_tgt = std::make_shared<common_state_pool>(8, buft_pinned, buft_pinned ? size_pinned_max : 0);
             ckpt_pool_dft = std::make_shared<common_state_pool>(8);
