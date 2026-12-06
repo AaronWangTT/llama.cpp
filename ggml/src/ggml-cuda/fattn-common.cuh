@@ -67,7 +67,10 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
 // of the conversion that it replaces: dequantize_block_q8_0_f16 or the planar conversion), through the same kernel with the same launch; the copies
 // and their conversion are sized by the listed rows instead of all rows of the K/V view (the cells of the cache: a shallow sequence next to a deep one).
 // Returns n_rows, or 0 for copies of all rows: only for a copy of both K and V of Q8_0 that the contiguous or the planar conversion makes (one stream,
-// contiguously allocated, not V as a view of K), gfx1103, and only when the lists have fewer rows than K/V.
+// contiguously allocated, not V as a view of K), gfx1103, and only when the lists have fewer rows than K/V. With several heads K and V must have the
+// layout of the KV cache, the heads of a row side by side ([D, rows, heads] over [D, heads, rows]): the row copies keep that layout (row stride
+// heads*D*2 bytes), the guards of the kernels (qwen35_pf_offsets_fit) take the row stride of the input, and for any other layout (the heads apart,
+// as a non-transposed [D, rows, heads] tensor) the row stride of the copies would be heads times that of the input and its 32-bit offsets could wrap.
 static inline int64_t ggml_cuda_flash_attn_ext_f16_n_rows(const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V, const int device) {
 #if defined(GGML_USE_HIP)
     const ggml_tensor * K       = dst->src[1];
@@ -89,9 +92,13 @@ static inline int64_t ggml_cuda_flash_attn_ext_f16_n_rows(const ggml_tensor * ds
                 !ggml_is_contiguously_allocated(t) || t->ne[2] > 65535) {
             return 0;
         }
+        // the heads of a row side by side (the layout of the KV cache)
+        if (t->ne[2] > 1 && (t->nb[2] != ggml_row_size(t->type, t->ne[0]) || t->nb[1] != size_t(t->ne[2])*t->nb[2])) {
+            return 0;
+        }
     }
     const int64_t n_rows = kv_rows->ne[0]*kv_rows->ne[1];
-    if (n_rows <= 0 || n_rows >= K->ne[1] || n_rows >= V->ne[1]) {
+    if (n_rows <= 0 || n_rows > INT32_MAX || n_rows >= K->ne[1] || n_rows >= V->ne[1]) {
         return 0;
     }
     return n_rows;

@@ -12,7 +12,9 @@
 // The cells that no list names hold Q8_0 blocks with scale NaN (row 0 excepted: the padding rows of the lists read row 0): a read of an unlisted row
 // shows up as a NaN output. Cases: one list and several (slices), scattered cells and a block at the end of a long cache (a shallow sequence
 // next to a deep one), the qwen4exp prefill kernels (pfkeep with pfplanar, pfslice for 1024 tokens), fa8q8 for 8 tokens (reads Q8_0, no copies),
-// the generic MMA kernel of another arch (non-planar copies), and the guards (lists with as many rows as K/V, F16 K/V).
+// the generic MMA kernel of another arch (non-planar copies), heads of 128 values (the generic row conversion dequantize_q8_0_f16_rows), 4 query
+// heads per KV head (qwen35), and the guards (lists with as many rows as K/V, F16 K/V, K/V with the heads apart: a non-transposed
+// [D, rows, heads] tensor, whose row copies would get heads times the row stride of the input that the 32-bit offset guards of the kernels check).
 //
 //   hip-fa-rows ABS_LIBDIR
 #include "ggml.h"
@@ -76,11 +78,11 @@ struct fa_case {
     int          want_pfkeep; // with want_rows: the prefill kernel that ran (-1: not checked)
     int          want_slice;
     int          want_fa8q8;
+    int64_t      dkq = 256;           // head size of Q, K and V
+    int64_t      nhk = 2;             // KV heads
+    int64_t      nhq = 16;            // query heads (8 per KV head by default)
+    bool         heads_apart = false; // K/V as [D, cells, heads] with head h of all cells together (not the layout of the KV cache)
 };
-
-static const int64_t DKQ = 256;
-static const int64_t NHK = 2;  // KV heads
-static const int64_t NHQ = 16; // query heads, 8 per KV head
 
 static ggml_fp16_t nan_h() {
     const uint16_t bits = 0x7e00;
@@ -101,7 +103,7 @@ static case_data make_case(const fa_case & c, uint32_t seed) {
     case_data d;
 
     std::uniform_real_distribution<float> qdis(-1.0f, 1.0f);
-    d.q.resize(size_t(DKQ) * NHQ * c.T * c.n_slices);
+    d.q.resize(size_t(c.dkq) * c.nhq * c.T * c.n_slices);
     for (float & x : d.q) {
         x = qdis(gen);
     }
@@ -131,7 +133,7 @@ static case_data make_case(const fa_case & c, uint32_t seed) {
     }
 
     // K/V: random Q8_0 rows for the listed cells and cell 0, scale NaN for the other cells
-    const int64_t row_el = DKQ * NHK;
+    const int64_t row_el = c.dkq * c.nhk;
     const size_t  row_b  = ggml_row_size(c.kv_type, row_el);
     std::uniform_real_distribution<float> vdis(-0.5f, 0.5f);
     std::vector<float> f(row_el);
@@ -156,6 +158,17 @@ static case_data make_case(const fa_case & c, uint32_t seed) {
                     }
                 }
             }
+        }
+        if (c.heads_apart) {
+            // head h of cell r from (r*nhk + h)*hb to (h*n_cells + r)*hb
+            const size_t hb = ggml_row_size(c.kv_type, c.dkq);
+            std::vector<uint8_t> tmp(t->size());
+            for (int64_t cell = 0; cell < c.n_cells; ++cell) {
+                for (int64_t h = 0; h < c.nhk; ++h) {
+                    std::memcpy(tmp.data() + (h*c.n_cells + cell)*hb, t->data() + (cell*c.nhk + h)*hb, hb);
+                }
+            }
+            t->swap(tmp);
         }
     }
 
@@ -185,15 +198,22 @@ static case_result run_case(ggml_backend_t be, const fa_case & c, const case_dat
     ggml_kperf_set_thread_model(c.arch);
 
     ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true });
-    // the layout of the KV cache: the heads of a cell side by side, the view [D, cells, heads]
-    ggml_tensor * k_raw = ggml_new_tensor_3d(ctx, c.kv_type, DKQ, NHK, c.n_cells);
-    ggml_tensor * v_raw = ggml_new_tensor_3d(ctx, c.kv_type, DKQ, NHK, c.n_cells);
-    ggml_tensor * k = ggml_view_4d(ctx, k_raw, DKQ, c.n_cells, NHK, 1, k_raw->nb[2], k_raw->nb[1], k_raw->nb[2]*c.n_cells, 0);
-    ggml_tensor * v = ggml_view_4d(ctx, v_raw, DKQ, c.n_cells, NHK, 1, v_raw->nb[2], v_raw->nb[1], v_raw->nb[2]*c.n_cells, 0);
-    ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DKQ, c.T, NHQ, c.n_slices);
+    ggml_tensor * k_raw, * v_raw, * k, * v;
+    if (!c.heads_apart) {
+        // the layout of the KV cache: the heads of a cell side by side, the view [D, cells, heads]
+        k_raw = ggml_new_tensor_3d(ctx, c.kv_type, c.dkq, c.nhk, c.n_cells);
+        v_raw = ggml_new_tensor_3d(ctx, c.kv_type, c.dkq, c.nhk, c.n_cells);
+        k = ggml_view_4d(ctx, k_raw, c.dkq, c.n_cells, c.nhk, 1, k_raw->nb[2], k_raw->nb[1], k_raw->nb[2]*c.n_cells, 0);
+        v = ggml_view_4d(ctx, v_raw, c.dkq, c.n_cells, c.nhk, 1, v_raw->nb[2], v_raw->nb[1], v_raw->nb[2]*c.n_cells, 0);
+    } else {
+        // a non-transposed [D, cells, heads] tensor
+        k_raw = k = ggml_new_tensor_3d(ctx, c.kv_type, c.dkq, c.n_cells, c.nhk);
+        v_raw = v = ggml_new_tensor_3d(ctx, c.kv_type, c.dkq, c.n_cells, c.nhk);
+    }
+    ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.dkq, c.T, c.nhq, c.n_slices);
     ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, c.n_pad, c.T, 1, c.n_slices);
     ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_pad, c.n_slices);
-    ggml_tensor * o = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f / std::sqrt(float(DKQ)), 0.0f, 0.0f);
+    ggml_tensor * o = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f / std::sqrt(float(c.dkq)), 0.0f, 0.0f);
     ggml_prec_set_acc(o, GGML_PREC_F32);
 
     ggml_backend_dev_t dev = ggml_backend_get_device(be);
@@ -295,9 +315,17 @@ int main(int argc, char ** argv) {
         { "q4_tail_t8_fa8q8",      "qwen4exp", 65536,  2000,  2048, 1,    8, LIST_TAIL,    GGML_TYPE_Q8_0, false, true,  -1, -1,  1 },
         { "generic_scatter_t64",   "llama",    16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_Q8_0, true,  true,   0,  0,  0 },
         { "generic_slices2_t48",   "llama",    16384,  1000,  1024, 2,   48, LIST_SCATTER, GGML_TYPE_Q8_0, true,  true,   0,  0,  0 },
-        // guards: the lists have as many rows as K/V (2 x 1024 of 2048 cells), F16 K/V (no copies)
+        // heads of 128 values (the generic row conversion), 4 KV heads with 4 query heads each
+        { "generic_d128_t64",      "llama",    16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_Q8_0, true,  true,   0,  0,  0, 128, 4, 16 },
+        { "generic_d128_slices2",  "llama",    16384,  1000,  1024, 2,   48, LIST_TAIL,    GGML_TYPE_Q8_0, true,  true,   0,  0,  0, 128, 2, 16 },
+        // qwen35: 4 KV heads, 16 query heads
+        { "q35_gqa4_scatter_t64",  "qwen35",   16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_Q8_0, true,  true,  -1, -1,  0, 256, 4, 16 },
+        { "q35_gqa4_slices2_t512", "qwen35",   32768,  1500,  1536, 2,  512, LIST_TAIL,    GGML_TYPE_Q8_0, true,  true,  -1, -1,  0, 256, 4, 16 },
+        // guards: the lists have as many rows as K/V (2 x 1024 of 2048 cells), F16 K/V (no copies), K/V with the heads apart (copies of all rows)
         { "guard_rows_eq_cells",   "qwen4exp",  2048,  1000,  1024, 2,   64, LIST_SCATTER, GGML_TYPE_Q8_0, false, false, -1, -1, -1 },
         { "guard_f16_kv",          "qwen4exp", 16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_F16,  false, false, -1, -1, -1 },
+        { "guard_heads_apart",     "qwen4exp", 16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_Q8_0, false, false, -1, -1, -1, 256, 2, 16, true },
+        { "guard_heads_apart_d128","llama",    16384,  2000,  2048, 2,   48, LIST_TAIL,    GGML_TYPE_Q8_0, false, false, -1, -1, -1, 128, 4, 16, true },
     };
 
     const std::string p_fast = std::string(libdir) + "/.hip_fa_rows_fast.bin";
