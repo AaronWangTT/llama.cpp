@@ -909,6 +909,7 @@ static __global__ void mul_mat_vec_q(
 
 #if defined(__gfx1103__) && defined(GGML_HIP_GFX1103_FAST)
     if constexpr (!has_fusion && ncols_dst == 1 && rows_per_cuda_block == 1 && type == GGML_TYPE_Q8_0) {
+        static_assert(nwarps_max == 1, "mmvq_q8_0_row_unroll4 assumes nwarps_max == 1");
         tmp[0][0] = mmvq_q8_0_row_unroll4(vx, y, kbx_offset, blocks_per_row_x, tid);
     } else if constexpr (!has_fusion && ncols_dst == 1 && rows_per_cuda_block == 1 &&
             (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K)) {
@@ -1247,7 +1248,8 @@ static std::pair<dim3, dim3> calc_launch_params(
     const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
     const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
-    if (can_indep_warps && table_id == MMVQ_PARAMETERS_RDNA2 && nwarps == 1 && rpb == 1 && nrows_x >= mmvq_gfx1103_indep_warps) {
+    if (can_indep_warps && ggml_kperf_on(GGML_KPERF_HIP_MMVQ_RDNA3) &&
+            table_id == MMVQ_PARAMETERS_RDNA2 && nwarps == 1 && rpb == 1 && nrows_x >= mmvq_gfx1103_indep_warps) {
         const int64_t nblocks = (nrows_x + mmvq_gfx1103_indep_warps - 1) / mmvq_gfx1103_indep_warps;
         return { dim3(nblocks, nchannels_dst, nsamples_or_ntokens), dim3(warp_size, mmvq_gfx1103_indep_warps, 1) };
     }
@@ -1820,7 +1822,7 @@ void ggml_cuda_mul_mat_vec_q_shared(
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
     // Stack up to 4 contiguous Q8_0 matrices with equal row stride into 1 R=4 launch (-50 launches/tok on Qwen4).
-    if (n_w >= 2 && n_w <= 4 && ggml_is_contiguous(src1) &&
+    if (ggml_kperf_on(GGML_KPERF_HIP_MMVQ_RDNA3) && n_w >= 2 && n_w <= 4 && ggml_is_contiguous(src1) &&
             ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 &&
             ggml_cuda_info().devices[ctx.device].warp_size == 32) {
         bool all_q8 = true;
@@ -1960,10 +1962,16 @@ static __global__ void mul_mat_vec_q_stack(
 template <int ncols_dst>
 static void mul_mat_vec_q_stack_launch(const mmvq_stack_args & args, const void * vy, const int ncols_x, const int nrows_total,
         const int stride_row_x, const int stride_col_y, cudaStream_t stream) {
-    constexpr int R = mmvq_gfx1103_indep_warps;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    mul_mat_vec_q_stack<ncols_dst, R><<<(nrows_total + R - 1)/R, dim3(warp_size, R, 1), 0, stream>>>(
-        args, vy, ncols_x, nrows_total, stride_row_x, stride_col_y);
+    if (ggml_kperf_on(GGML_KPERF_HIP_MMVQ_RDNA3)) {
+        constexpr int R = mmvq_gfx1103_indep_warps;
+        mul_mat_vec_q_stack<ncols_dst, R><<<(nrows_total + R - 1)/R, dim3(warp_size, R, 1), 0, stream>>>(
+            args, vy, ncols_x, nrows_total, stride_row_x, stride_col_y);
+    } else {
+        constexpr int R = 1;
+        mul_mat_vec_q_stack<ncols_dst, R><<<nrows_total, dim3(warp_size, R, 1), 0, stream>>>(
+            args, vy, ncols_x, nrows_total, stride_row_x, stride_col_y);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

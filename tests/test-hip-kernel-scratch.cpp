@@ -38,6 +38,8 @@ static const char * const DEFAULT_PATTERNS[] = {
     "q35moe_exptail_actIL9ggml_type12ELb1E",
     "q35moe_exptail_actIL9ggml_type13ELb0E",
     "q35moe_exptail_actIL9ggml_type13ELb1E",
+    "q35moe_exptailIL9ggml_type12E",
+    "q35moe_exptailIL9ggml_type13E",
     "q35moe_exptailIL9ggml_type14E",
     "q35moe_sort_tile_specs",
     // hip.fasparse_dec: sparse mask compaction kernels (1-block + 2-pass multi-CU)
@@ -60,8 +62,12 @@ static const char * const DEFAULT_PATTERNS[] = {
     "qwen4_hc_up_pre_q8",
     "qwen4_hc_down_q8_kernel",
     "qwen4_ple_conv_f32",
-    // gfx1103 multi-warp MMVQ stack
+    // gfx1103 multi-warp MMVQ and stack (hip.mmvq_rdna3)
     "mul_mat_vec_q_stack",
+    "mul_mat_vec_qIL9ggml_type8E",
+    "mul_mat_vec_qIL9ggml_type12E",
+    "mul_mat_vec_qIL9ggml_type13E",
+    "mul_mat_vec_qIL9ggml_type14E",
 #endif
 };
 
