@@ -45,29 +45,20 @@ template <> struct q35moe_xraw<GGML_TYPE_Q6_K> {
     int  qh[16];
     int  sc[2];
     half d;
-    static __device__ __forceinline__ int load_i32_u(const void * p, const int i32) {
-#if defined(__gfx1103__) && defined(GGML_HIP_GFX1103_FAST)
-        int v;
-        __builtin_memcpy(&v, (const char *) p + 4 * i32, sizeof(int));
-        return v;
-#else
-        return get_int_b2(p, i32);
-#endif
-    }
     __device__ __forceinline__ void fetch(const char * __restrict__ x, const int kbx0, const int stride) {
         const int txi = threadIdx.x;
 #pragma unroll
         for (int it = 0; it < 16; ++it) {
             const block_q6_K * bxi = (const block_q6_K *) x + kbx0 + (it*4 + threadIdx.y)*stride;
-            ql[it] = load_i32_u(bxi->ql, txi);
-            qh[it] = load_i32_u(bxi->qh, (QI6_K/4) * (txi / (QI6_K/2)) + txi % (QI6_K/4));
+            ql[it] = get_int_b2(bxi->ql, txi);
+            qh[it] = get_int_b2(bxi->qh, (QI6_K/4) * (txi / (QI6_K/2)) + txi % (QI6_K/4));
         }
         d = ((const block_q6_K *) x + kbx0 + ((threadIdx.y*32 + threadIdx.x) % 64)*stride)->d;
 #pragma unroll
         for (int i0 = 0; i0 < 64; i0 += 32) {
             const int i = (i0 + threadIdx.y*8 + threadIdx.x/(MMQ_TILE_NE_K/8)) % 64;
             const block_q6_K * bxi = (const block_q6_K *) x + kbx0 + i*stride + (threadIdx.x % (MMQ_TILE_NE_K/8)) / 4;
-            sc[i0/32] = load_i32_u(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
+            sc[i0/32] = get_int_b2(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
         }
     }
     __device__ __forceinline__ void store(int * __restrict__ x_tile) const {
@@ -365,10 +356,7 @@ static __device__ __forceinline__ void q35moe_exptail_body(const char * __restri
     constexpr int I        = 64;
     constexpr int sz       = sizeof(block_q8_1_mmq) / sizeof(int);
     constexpr int NY       = GGML_PAD(W*MMQ_TILE_Y_K, nthreads) / nthreads;
-    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    =
-        type == GGML_TYPE_Q4_K ? ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<GGML_TYPE_Q4_K, W, false, true> :
-        type == GGML_TYPE_Q6_K ? ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma<GGML_TYPE_Q6_K, W, false, true> :
-        ggml_cuda_mmq_get_vec_dot<type, W, false, GGML_PREC_Q8>();
+    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, W, false, GGML_PREC_Q8>();
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, W, false, GGML_PREC_Q8, false>();
 
     // same shared memory layout as mul_mat_q_process_tile
@@ -831,59 +819,6 @@ static __global__ void q35moe_mm_ids(const int32_t * __restrict__ ids, int32_t *
     tile_spec[(n_tokens*neu + tile_width - 1) / tile_width + expert] = {expert, col_low, col_high, /*padding =*/ 0};
 }
 
-// 65-bin descending counting sort of tile_spec[0..ntj-1] by useful = col_high - col_low (0..64):
-// schedules full 64-col tiles first and tiny/empty tiles last to eliminate end-of-grid CU tail stragglers
-// across all 3 MoE products (gate, up, and down sharing tile_spec via qwen35moe.idshare). 0-ULP order-independent.
-__launch_bounds__(256, 1)
-// Deterministic stable descending counting sort of tile_specs by active column count (col_high - col_low):
-// heavy expert tiles launch first to minimize tail-wave stragglers while preserving original order within each bin.
-static __global__ void q35moe_sort_tile_specs(ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int ntj) {
-    constexpr int MAX_SPECS = 2048;
-    __shared__ ggml_cuda_mm_id_tile_spec tmp[MAX_SPECS];
-    __shared__ uint8_t bin[MAX_SPECS];
-    __shared__ int cnt[65];
-
-    const int tid = threadIdx.x;
-    if (tid < 65) {
-        cnt[tid] = 0;
-    }
-    __syncthreads();
-
-    for (int i = tid; i < ntj; i += 256) {
-        const ggml_cuda_mm_id_tile_spec sp = tile_spec[i];
-        tmp[i] = sp;
-        int u = sp.col_high - sp.col_low;
-        u = u < 0 ? 0 : (u > 64 ? 64 : u);
-        const int b = 64 - u;
-        bin[i] = (uint8_t) b;
-        atomicAdd(&cnt[b], 1);
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        int acc = 0;
-        for (int b = 0; b <= 64; ++b) {
-            const int c = cnt[b];
-            cnt[b] = acc;
-            acc += c;
-        }
-    }
-    __syncthreads();
-
-    // Deterministic stable scatter: 1 thread per bin scans bin[0..ntj-1] in ascending index order (zero atomics).
-    if (tid <= 64) {
-        int pos = cnt[tid];
-        const int end = (tid < 64) ? cnt[tid + 1] : ntj;
-        if (pos < end) {
-            for (int i = 0; i < ntj; ++i) {
-                if ((int) bin[i] == tid) {
-                    tile_spec[pos++] = tmp[i];
-                }
-            }
-        }
-    }
-}
-
 static void q35moe_mm_ids_launch(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, ggml_cuda_mm_id_tile_spec * tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
@@ -897,10 +832,6 @@ static void q35moe_mm_ids_launch(const int32_t * ids, int32_t * ids_src1, int32_
     }
     q35moe_mm_ids<q35moe_exptail_n_used><<<n_experts, 256, nbytes_shared, stream>>>(ids, ids_src1, ids_dst, tile_spec, n_tokens, nchannels_y, tile_width,
         si1, sis1, write_inverse);
-    const int ntj = (n_tokens * n_expert_used + tile_width - 1) / tile_width + n_experts;
-    if (tile_width <= 64 && ntj > 1 && ntj <= 2048) {
-        q35moe_sort_tile_specs<<<1, 256, 0, stream>>>(tile_spec, ntj);
-    }
 }
 
 // qwen35moe.gluq8: quantize_mmq_q8_1 (no scatter, one channel) for the down product of the routed experts, where every value is the

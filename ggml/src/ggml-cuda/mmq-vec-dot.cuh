@@ -358,7 +358,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback, bool hoist_scales = false> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
@@ -387,22 +387,6 @@ template <ggml_type type, int J, bool fallback, bool hoist_scales = false> stati
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
         }
-#if defined(__gfx1103__) && defined(GGML_HIP_GFX1103_FAST)
-        // Hoist per-row half2 (d, m) loads out of the j0 loop on Q4_K inside q35moe.exptail only (hoist_scales=true;
-        // stock mul_mat_q keeps hoist_scales=false so its instances remain unchanged).
-        constexpr bool do_hoist_q4k = hoist_scales && (type == GGML_TYPE_Q4_K);
-        half2 dmA_h[do_hoist_q4k ? ntx : 1][do_hoist_q4k ? tile_C::ne : 1];
-        if constexpr (do_hoist_q4k) {
-#pragma unroll
-            for (int n = 0; n < ntx; ++n) {
-#pragma unroll
-                for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
-                    dmA_h[n][l] = x_dm[i*sram_stride + k0/QI8_1];
-                }
-            }
-        }
-#endif
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
@@ -419,16 +403,8 @@ template <ggml_type type, int J, bool fallback, bool hoist_scales = false> stati
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    float2 dmA;
-#if defined(__gfx1103__) && defined(GGML_HIP_GFX1103_FAST)
-                    if constexpr (do_hoist_q4k) {
-                        dmA = __half22float2(dmA_h[n][l]);
-                    } else
-#endif
-                    {
-                        const int i = i0 + n*tile_A::I + tile_C::get_i(l);
-                        dmA = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
-                    }
+                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                    float2 dmA = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
                     sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.x*dsB.x*C.x[l];
                     sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.y*dsB.y;
                 }
@@ -1079,7 +1055,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback, bool hoist_scales = false> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma(
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
@@ -1100,26 +1076,6 @@ template <ggml_type type, int J, bool fallback, bool hoist_scales = false> stati
     const float * y_df = (const float *) y;
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
-
-#if defined(__gfx1103__) && defined(GGML_HIP_GFX1103_FAST)
-    // Hoist per-row Q6_K scale (df) and packed 8-byte subblock scales (sc0, sc1) out of the k01 and j0 loops
-    // inside q35moe.exptail only (hoist_scales=true; stock mul_mat_q keeps hoist_scales=false and unchanged).
-    float df_r[hoist_scales ? ntx : 1][hoist_scales ? tile_C::ne : 1];
-    int   sc0_r[hoist_scales ? ntx : 1][hoist_scales ? tile_C::ne : 1];
-    int   sc1_r[hoist_scales ? ntx : 1][hoist_scales ? tile_C::ne : 1];
-    if constexpr (hoist_scales) {
-#pragma unroll
-        for (int n = 0; n < ntx; ++n) {
-#pragma unroll
-            for (int l = 0; l < tile_C::ne; ++l) {
-                const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                df_r[n][l]  = x_df[i*sram_stride];
-                sc0_r[n][l] = x_sc[i*sram_stride + k00/16 + 0];
-                sc1_r[n][l] = x_sc[i*sram_stride + k00/16 + 1];
-            }
-        }
-    }
-#endif
 
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
         const int k0 = k00 + k01;
@@ -1145,18 +1101,9 @@ template <ggml_type type, int J, bool fallback, bool hoist_scales = false> stati
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-#if defined(__gfx1103__) && defined(GGML_HIP_GFX1103_FAST)
-                    if constexpr (hoist_scales) {
-                        const int sc_w = (k01 < 16) ? sc0_r[n][l] : sc1_r[n][l];
-                        const int sc_k = int8_t(sc_w >> ((k01 & 12) * 2));
-                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc_k * df_r[n][l] * dB;
-                    } else
-#endif
-                    {
-                        const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                        const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
-                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*sram_stride] * dB;
-                    }
+                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                    const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*sram_stride] * dB;
                 }
             }
         }
