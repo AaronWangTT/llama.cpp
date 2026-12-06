@@ -8,6 +8,8 @@
 //   pcache: a prompt saved to the server prompt cache and loaded back after another prompt gives the same draft state as the prompt that stayed
 //   steps:  generation steps of two sequences as the server runs them (draft, one target batch of both, catch-up, acceptance, rollback), with a failed decode, an erased sequence and a restored state between steps
 //   smpl:   a draft context with a sampler chain that keeps an input tensor of its graph (dist) samples the same tokens as with every graph built again
+//   hnorm:  the MTP head norms its h input (a row of n_embd_out, hc models carry several streams of n_embd in it) as one vector, not
+//           one stream at a time: with the weight w, hnorm(h)_i * rms(h) / h_i = w_i for every row h (the tensor "mtp_hnorm")
 // The lines "HASH steps" and "HASH smpl" are for a comparison of two runs, for example of two builds.
 #include "arg.h"
 #include "common.h"
@@ -17,7 +19,9 @@
 
 #include "server-slot-sched.h"
 
+#include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -439,6 +443,95 @@ static bool run_smpl(llama_context * ctx_dft, int n_vocab, int n_embd, bool rebu
     return true;
 }
 
+struct hnorm_capture {
+    std::vector<float> data;
+    int n_hit = 0;
+};
+
+static bool hnorm_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    const bool want = strncmp(t->name, "mtp_hnorm", 9) == 0 && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
+    if (ask || !want) {
+        return want || !ask;
+    }
+    auto * cap = (hnorm_capture *) user_data;
+    cap->data.resize(ggml_nelements(t));
+    ggml_backend_tensor_get(t, cap->data.data(), 0, ggml_nbytes(t));
+    cap->n_hit++;
+    return true;
+}
+
+// two rows of h whose streams have other sizes in each row (a single stream: the same size): an RMS norm per stream gives another
+// w_i for each row, the norm over the whole row the same one
+static void run_hnorm(common_params & params, llama_model * model, llama_context * ctx_tgt, int n_vocab) {
+    const int n_embd_out = llama_model_n_embd_out(model);
+    const int n_embd     = llama_model_n_embd(model);
+    const int n_stream   = n_embd > 0 && n_embd_out % n_embd == 0 ? n_embd_out / n_embd : 1;
+
+    hnorm_capture cap;
+
+    auto cparams = common_context_params_to_llama(params);
+    cparams.ctx_type          = LLAMA_CONTEXT_TYPE_MTP;
+    cparams.n_ctx             = 256;
+    cparams.n_batch           = 256;
+    cparams.n_ubatch          = 256;
+    cparams.n_seq_max         = 1;
+    cparams.n_rs_seq          = 0;
+    cparams.ctx_other         = ctx_tgt;
+    cparams.cb_eval           = hnorm_eval_cb;
+    cparams.cb_eval_user_data = &cap;
+
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (ctx == nullptr) {
+        check(false, "hnorm: an MTP context with an eval callback");
+        return;
+    }
+
+    const int n_rows = 2;
+    std::vector<float> h((size_t) n_rows * n_embd_out);
+    for (int t = 0; t < n_rows; t++) {
+        for (int i = 0; i < n_embd_out; i++) {
+            const int s = i / (n_embd_out / n_stream);
+            const float scale = (float) (1 << (t == 0 ? s : n_stream - 1 - s));
+            const float sign  = ((i * 7 + t) % 3) == 0 ? -1.0f : 1.0f;
+            h[(size_t) t * n_embd_out + i] = sign * scale * (0.5f + (float) ((i * 37 + t * 11) % 23) / 23.0f);
+        }
+    }
+
+    common_batch batch(ctx);
+    for (int t = 0; t < n_rows; t++) {
+        const int32_t idx = batch.add((llama_token) (500 + 97 * t % (n_vocab - 1000)), t, SEQ, true);
+        batch.set_embd_state(idx, { h.data() + (size_t) t * n_embd_out, 1, (size_t) n_embd_out });
+    }
+    const bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+    check(ok, "hnorm: the MTP decode of two rows");
+
+    if (ok && cap.n_hit == 0) {
+        printf("note: hnorm: the MTP graph has no tensor mtp_hnorm, the case is skipped\n");
+    } else if (ok) {
+        check(cap.data.size() == h.size(), "hnorm: mtp_hnorm has one row of n_embd_out per token");
+    }
+    if (ok && cap.n_hit > 0 && cap.data.size() == h.size()) {
+        std::vector<double> rms(n_rows);
+        for (int t = 0; t < n_rows; t++) {
+            double sum = 0.0;
+            for (int i = 0; i < n_embd_out; i++) {
+                sum += (double) h[(size_t) t * n_embd_out + i] * h[(size_t) t * n_embd_out + i];
+            }
+            rms[t] = std::sqrt(sum / n_embd_out);
+        }
+        double max_rel = 0.0;
+        for (int i = 0; i < n_embd_out; i++) {
+            const double w0 = cap.data[i]              * rms[0] / h[i];
+            const double w1 = cap.data[n_embd_out + i] * rms[1] / h[n_embd_out + i];
+            max_rel = std::max(max_rel, std::fabs(w0 - w1) / (std::fabs(w0) + std::fabs(w1) + 1e-6));
+        }
+        printf("hnorm: %d stream(s) of %d, max relative difference of the w_i of the two rows %.3g\n", n_stream, n_embd_out / n_stream, max_rel);
+        check(max_rel < 1e-3, "hnorm: one RMS norm over the whole h row");
+    }
+
+    llama_free(ctx);
+}
+
 static llama_tokens concat(const llama_tokens & a, const llama_tokens & b) {
     llama_tokens res = a;
     res.insert(res.end(), b.begin(), b.end());
@@ -607,6 +700,9 @@ static void run(common_params & params) {
             printf("HASH smpl %016" PRIx64 " (%zu bytes)\n", fnv1a(rec_run), rec_run.size());
         }
     }
+
+    // hnorm
+    run_hnorm(params, model, ctx_tgt, n_vocab);
 }
 
 int main(int argc, char ** argv) {
