@@ -93,7 +93,14 @@ void llama_memory_hybrid_idx::kcmp_init(const llama_model & model, const layer_f
     const int64_t  qk      = ggml_blck_size(GGML_TYPE_Q8_0);
 
     const uint64_t n_slot_seq = kpool > 0 ? kv_size / kpool : 0;
-    const uint64_t n_slot     = (n_slot_seq * n_seq + 3) / 4 * 4; // whole groups of 4 slots
+
+    // pages of slots, see llama_kpool_cmp_state: the pools the cells can hold (one region per stream) plus a partial page
+    // per sequence; at most one full region per sequence
+    const uint32_t n_page_slot = 256;
+    const uint64_t n_page_seq  = (n_slot_seq + n_page_slot - 1) / n_page_slot;
+    const uint64_t n_page_cell = (n_slot_seq * mem_idx->get_n_stream() + n_page_slot - 1) / n_page_slot + n_seq;
+    const uint64_t n_page      = std::min<uint64_t>(n_page_seq * n_seq, n_page_cell);
+    const uint64_t n_slot      = n_page * n_page_slot; // whole groups of 4 slots
 
     // the QSA layers, as build_qsa_store asserts them
     std::vector<int32_t> layers;
@@ -161,7 +168,8 @@ void llama_memory_hybrid_idx::kcmp_init(const llama_model & model, const layer_f
     }
 
     kcmp_st = std::make_unique<llama_kpool_cmp_state>();
-    kcmp_st->init((uint32_t) n_slot_seq, n_seq, (size_t) kv_size*mem_idx->get_n_stream());
+    kcmp_st->init((uint32_t) n_slot_seq, n_seq, (size_t) kv_size*mem_idx->get_n_stream(), n_page_slot, (uint32_t) n_page);
+    GGML_ASSERT(kcmp_st->n_slot() == n_slot);
 
     const size_t bytes = layers.size()*(size_t) n_slot*(n_embd + n_embd / qk*sizeof(ggml_fp16_t));
     LLAMA_LOG_INFO("%s: qwen4.qsa_kcompact: %zu QSA layers x %llu slots, tables %.2f MiB\n",
@@ -1344,15 +1352,23 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // after all stamps of this step: an earlier sequence can share a rep that a later one re-pools
     if (pslot != nullptr) {
         const int64_t t_plan0 = kcmp_trace ? ggml_time_us() : 0;
+        // the table pages of pools that no sequence has any more go back first
+        for (llama_seq_id s = 0; s < (llama_seq_id) kst->n_region; ++s) {
+            kst->fit(s, lay.seqs[s].pools.size());
+        }
         for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
             if (!seq_in_ub[s]) {
                 continue;
             }
             const uint32_t p0 = seq_pool_start[s];
             const uint32_t np = (uint32_t) lay.seqs[s].pools.size();
-            for (uint32_t pi = 0; pi < np; ++pi) {
-                const int32_t slot = kst->slot_of(s, pi);
-                pslot[p0 + pi] = slot < 0 ? -1 : kst->plan(slot, pcell[p0 + pi]);
+            // page by page, as kst->slot_of(s, pi)
+            for (uint32_t pg = 0, pi = 0; pi < np; ++pg) {
+                const int32_t  slot0 = kst->page_slot0(s, pg);
+                const uint32_t pe    = std::min(np, (pg + 1)*kst->n_page_slot);
+                for (int32_t k = 0; pi < pe; ++pi, ++k) {
+                    pslot[p0 + pi] = slot0 < 0 ? -1 : kst->plan(slot0 + k, pcell[p0 + pi]);
+                }
             }
         }
         std::fill(pslot + n_pool_real, pslot + n_pool, -1);

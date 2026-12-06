@@ -25,20 +25,26 @@ struct sim {
     uint64_t ver = 0;
     int      n_fail = 0;
 
-    sim(uint32_t n_slot_seq, uint32_t n_region, size_t n_cells) {
-        st.init(n_slot_seq, n_region, n_cells);
+    sim(uint32_t n_slot_seq, uint32_t n_region, size_t n_cells, uint32_t n_page_slot = 256, uint32_t n_page = 0) {
+        st.init(n_slot_seq, n_region, n_cells, n_page_slot, n_page);
         cell_ver.assign(n_cells, 0);
-        slot_cell.assign((size_t) n_slot_seq*n_region, -1);
-        slot_ver.assign((size_t) n_slot_seq*n_region, 0);
+        slot_cell.assign(st.n_slot(), -1);
+        slot_ver.assign(st.n_slot(), 0);
     }
 
     // one ubatch: the graph writes rows (cpy_k and the scatter), then the indexer reads or copies the pooled rows
     // returns the number of copies; kernel = false models a graph that failed before the indexer ran
+    // n_pools: the pool count of every sequence, as set_input_kpool gives it to fit() before it plans
     uint32_t step(const std::vector<int64_t> & writes, const std::vector<pool_ref> & pools, bool commit = true, bool kernel = true,
-            bool plan_before_writes = false) {
+            bool plan_before_writes = false, const std::vector<size_t> * n_pools = nullptr) {
         st.begin_step();
         std::vector<int32_t> codes(pools.size());
         auto plan = [&]() {
+            if (n_pools != nullptr) {
+                for (size_t s = 0; s < n_pools->size(); ++s) {
+                    st.fit((llama_seq_id) s, (*n_pools)[s]);
+                }
+            }
             for (size_t i = 0; i < pools.size(); ++i) {
                 const int32_t slot = st.slot_of(pools[i].s, pools[i].pi);
                 codes[i] = slot < 0 ? -1 : st.plan(slot, pools[i].cell);
@@ -56,6 +62,19 @@ struct sim {
         st.inflight = true;
         for (const int64_t c : writes) {
             cell_ver[c] = ++ver;
+        }
+        // the kernel copies and reads in parallel: one slot must stand for one row in a step
+        std::vector<int32_t> slot_use(st.n_slot(), -1);
+        for (size_t i = 0; i < pools.size(); ++i) {
+            const int32_t v = codes[i] >= 0 ? codes[i] : codes[i] <= -2 ? -2 - codes[i] : -1;
+            if (v < 0) {
+                continue;
+            }
+            if ((size_t) v >= slot_use.size() || (slot_use[v] >= 0 && slot_use[v] != pools[i].cell)) {
+                ++n_fail;
+                continue;
+            }
+            slot_use[v] = pools[i].cell;
         }
         if (kernel) {
             for (size_t i = 0; i < pools.size(); ++i) {
@@ -190,39 +209,82 @@ void test_invalidate() {
 
 void test_regions() {
     llama_kpool_cmp_state st;
-    st.init(100, 2, 800);
-    bool ok = st.slot_of(0, 0) == 0 && st.slot_of(0, 99) == 99 && st.slot_of(1, 0) == 100 && st.slot_of(1, 99) == 199;
+    st.init(100, 2, 800, 8);
+    bool ok = st.n_slot() == 2*13*8;
+    // pages in the order of first use, slot % 4 == pool % 4, one page per 8 pools of a sequence
+    ok = ok && st.slot_of(0, 0) == 0 && st.slot_of(0, 7) == 7 && st.slot_of(0, 99) == 8 + 3 && st.slot_of(1, 0) == 16;
+    ok = ok && st.slot_of(0, 1) == 1 && st.slot_of(0, 98) == 8 + 2 && st.slot_of(1, 9) == 24 + 1;
     ok = ok && st.slot_of(2, 0) == -1 && st.slot_of(-1, 0) == -1 && st.slot_of(LLAMA_MAX_SEQ - 1, 0) == -1;
-    check(ok, "slot = seq*n_slot_seq + pool; sequences >= n_region get -1");
+    check(ok, "slots come in pages taken at first use; sequences >= n_region get -1");
+
+    // distinct (sequence, pool) pairs get distinct slots, groups of 4 pools stay groups of 4 slots
+    st.init(100, 3, 800, 8);
+    std::vector<int> seen(st.n_slot(), 0);
+    ok = true;
+    for (uint32_t pi = 0; pi < 100; ++pi) {
+        for (llama_seq_id s = 0; s < 3; ++s) {
+            const int32_t slot = st.slot_of(s, pi);
+            ok = ok && slot >= 0 && (size_t) slot < seen.size() && seen[slot]++ == 0 && slot % 4 == (int32_t) (pi % 4);
+        }
+    }
+    check(ok && st.page_free.empty(), "full regions: every pool of every sequence has its own slot");
+
+    // shared tables: 5 pages of 8 slots for 3 sequences of up to 100 pools
+    st.init(100, 3, 800, 8, 5);
+    ok = st.n_slot() == 40;
+    for (uint32_t pi = 0; pi < 16; ++pi) {
+        ok = ok && st.slot_of(0, pi) >= 0;
+    }
+    for (uint32_t pi = 0; pi < 24; ++pi) {
+        ok = ok && (st.slot_of(1, pi) >= 0) == (pi < 24);
+    }
+    ok = ok && st.slot_of(2, 0) == -1 && st.slot_of(0, 16) == -1;
+    check(ok, "no free page: the pool reads the idx cache (-1)");
+    // sequence 1 drops to 9 pools: pages 2 of it go back, sequence 2 takes one
+    st.fit(1, 9);
+    ok = st.page_free.size() == 1 && st.slot_of(2, 0) >= 0 && st.slot_of(2, 8) == -1 && st.slot_of(1, 8) >= 0;
+    st.fit(0, 0);
+    ok = ok && st.page_free.size() == 2 && st.slot_of(2, 8) >= 0 && st.slot_of(1, 16) >= 0 && st.page_free.empty();
+    st.fit(3, 0); // no region: nothing
+    check(ok, "fit() gives back the pages past the pool count, other sequences take them");
 }
 
 void test_random() {
-    std::mt19937 rng(42);
-    const uint32_t n_seq = 3, P = 64, n_cells = 3*256;
-    sim m(P, n_seq, n_cells);
-    // each sequence owns a range of cells; its pools have random reps that change over time
-    std::vector<std::vector<int32_t>> reps(n_seq + 1);
-    uint64_t total = 0;
-    for (int it = 0; it < 4000; ++it) {
-        for (uint32_t s = 0; s <= n_seq; ++s) {
-            auto & r = reps[s];
-            if (r.size() < P && rng() % 3 == 0) r.push_back(int32_t(rng() % n_cells));
-            if (!r.empty() && rng() % 11 == 0) r[rng() % r.size()] = int32_t(rng() % n_cells);
-            if (!r.empty() && rng() % 29 == 0) r.resize(rng() % r.size());
+    for (const uint32_t n_page : { 0u, 7u, 4u }) {
+        std::mt19937 rng(42 + n_page);
+        const uint32_t n_seq = 3, P = 64, n_cells = 3*256;
+        // n_page 0: one region per sequence; 7 pages of 16: the shared tables (some pools read the idx cache); 4: few pages
+        sim m(P, n_seq, n_cells, 16, n_page);
+        // each sequence owns a range of cells; its pools have random reps that change over time
+        std::vector<std::vector<int32_t>> reps(n_seq + 1);
+        uint64_t total = 0;
+        uint64_t n_none = 0;
+        for (int it = 0; it < 4000; ++it) {
+            for (uint32_t s = 0; s <= n_seq; ++s) {
+                auto & r = reps[s];
+                if (r.size() < P && rng() % 3 == 0) r.push_back(int32_t(rng() % n_cells));
+                if (!r.empty() && rng() % 11 == 0) r[rng() % r.size()] = int32_t(rng() % n_cells);
+                if (!r.empty() && rng() % 29 == 0) r.resize(rng() % r.size());
+            }
+            std::vector<int64_t> writes;
+            for (int k = int(rng() % 6); k > 0; --k) writes.push_back(rng() % n_cells);
+            std::vector<pool_ref> pools;
+            for (uint32_t s = 0; s <= n_seq; ++s) { // s == n_seq has no region
+                if (rng() % 4 == 0) continue;      // not in this ubatch
+                for (size_t pi = 0; pi < reps[s].size(); ++pi) pools.push_back({ (llama_seq_id) s, pi, reps[s][pi] });
+            }
+            std::vector<size_t> n_pools(n_seq + 1);
+            for (uint32_t s = 0; s <= n_seq; ++s) n_pools[s] = reps[s].size();
+            const int ev = int(rng() % 50);
+            if (ev == 0) m.st.invalidate();
+            total += m.step(writes, pools, ev != 1, ev != 1 || rng() % 2 == 0, false, &n_pools);
+            for (const auto & p : pools) n_none += (uint32_t) p.s < n_seq && m.st.page_of[(size_t) p.s*m.st.n_page_seq + p.pi/16] < 0;
         }
-        std::vector<int64_t> writes;
-        for (int k = int(rng() % 6); k > 0; --k) writes.push_back(rng() % n_cells);
-        std::vector<pool_ref> pools;
-        for (uint32_t s = 0; s <= n_seq; ++s) { // s == n_seq has no region
-            if (rng() % 4 == 0) continue;      // not in this ubatch
-            for (size_t pi = 0; pi < reps[s].size(); ++pi) pools.push_back({ (llama_seq_id) s, pi, reps[s][pi] });
-        }
-        const int ev = int(rng() % 50);
-        if (ev == 0) m.st.invalidate();
-        total += m.step(writes, pools, ev != 1, ev != 1 || rng() % 2 == 0);
+        char what[160];
+        snprintf(what, sizeof(what), "random multi-sequence steps with failures and invalidations never read a stale slot (%u pages)", n_page);
+        check(m.n_fail == 0 && (n_page != 4 || n_none > 0), what);
+        printf("     random: %llu copies in 4000 steps, %llu pool reads without a slot\n", (unsigned long long) total, (unsigned long long) n_none);
     }
-    check(m.n_fail == 0, "random multi-sequence steps with failures and invalidations never read a stale slot");
-    printf("     random: %llu copies in 4000 steps\n", (unsigned long long) total);
 }
 
 } // namespace

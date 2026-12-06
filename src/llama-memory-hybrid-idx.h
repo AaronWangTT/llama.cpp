@@ -10,29 +10,72 @@
 #include <vector>
 
 // qwen4.qsa_kcompact host records: which idx cache row each slot of the compact pooled-key tables holds.
-// A slot is (sequence, pool of the sequence): slot = seq*n_slot_seq + pool. A slot is valid while its row has not
-// been written since the copy: every graph write of a row bumps the row's stamp, every write outside a graph invalidates all.
+// A slot is (sequence, pool of the sequence). The slots come in pages of n_page_slot: page pi/n_page_slot of a sequence maps
+// to a page of the tables, taken from a free list when the sequence first scores a pool in it and given back when the
+// sequence has fewer pools (fit). The sequences of a unified cache share its cells, so the tables need pages for the pools
+// the cells can hold plus one partial page per sequence, not n_seq_max full regions. With n_page_slot a multiple of 4,
+// slot % 4 == pool % 4 and the 4 pools of a group stay in one page, as with one region per sequence.
+// A slot is valid while its row has not been written since the copy: every graph write of a row bumps the row's stamp,
+// every write outside a graph invalidates all. A slot is keyed by its row, so a page that changes owner needs no reset.
 struct llama_kpool_cmp_state {
-    uint32_t n_slot_seq = 0; // kv_size/kpool
-    uint32_t n_region   = 0; // n_seq_max
+    uint32_t n_slot_seq  = 0; // kv_size/kpool, pools per sequence at most
+    uint32_t n_region    = 0; // n_seq_max
+    uint32_t n_page_slot = 0; // slots per page, a multiple of 4
+    uint32_t n_page_seq  = 0; // pages per sequence at most
 
     std::vector<int32_t>  rec_cell;   // [n_slot] global cell copied last, -1 none
     std::vector<uint32_t> rec_stamp;  // [n_slot] cell_stamp[rec_cell] at that copy
     std::vector<uint32_t> cell_stamp; // [kv_size*n_stream] step of the last graph write of the row
 
+    std::vector<int32_t>  page_of;    // [n_region*n_page_seq] table page of (sequence, page of the sequence), -1 none
+    std::vector<uint32_t> n_page_own; // [n_region] pages of the sequence below which page_of may be set
+    std::vector<int32_t>  page_free;  // free table pages, the next one at the back
+
     uint32_t step      = 0;
     uint32_t n_refresh = 0;     // copies planned in this step
     bool     inflight  = false; // copies planned, the ubatch is not done yet
 
-    void init(uint32_t n_slot_seq, uint32_t n_region, size_t n_cells) {
-        this->n_slot_seq = n_slot_seq;
-        this->n_region   = n_region;
-        rec_cell.assign((size_t) n_slot_seq*n_region, -1);
-        rec_stamp.assign((size_t) n_slot_seq*n_region, 0);
+    // n_page 0: one full region per sequence (n_region*n_page_seq pages)
+    void init(uint32_t n_slot_seq, uint32_t n_region, size_t n_cells, uint32_t n_page_slot = 256, uint32_t n_page = 0) {
+        GGML_ASSERT(n_page_slot > 0 && n_page_slot % 4 == 0);
+        this->n_slot_seq  = n_slot_seq;
+        this->n_region    = n_region;
+        this->n_page_slot = n_page_slot;
+        this->n_page_seq  = (n_slot_seq + n_page_slot - 1) / n_page_slot;
+        const size_t n_page_max = (size_t) n_region*n_page_seq;
+        if (n_page == 0 || n_page > n_page_max) {
+            n_page = (uint32_t) n_page_max;
+        }
+        rec_cell.assign((size_t) n_page*n_page_slot, -1);
+        rec_stamp.assign((size_t) n_page*n_page_slot, 0);
         cell_stamp.assign(n_cells, 0);
+        page_of.assign(n_page_max, -1);
+        n_page_own.assign(n_region, 0);
+        page_free.resize(n_page);
+        for (uint32_t i = 0; i < n_page; ++i) {
+            page_free[i] = (int32_t) (n_page - 1 - i);
+        }
         step      = 0;
         n_refresh = 0;
         inflight  = false;
+    }
+
+    size_t n_slot() const { return rec_cell.size(); }
+
+    // sequence s has n_pool pools: give back its pages past them
+    void fit(llama_seq_id s, size_t n_pool) {
+        if (s < 0 || (uint32_t) s >= n_region) {
+            return;
+        }
+        const uint32_t n_keep = (uint32_t) std::min<size_t>((n_pool + n_page_slot - 1) / n_page_slot, n_page_seq);
+        for (uint32_t pg = n_keep; pg < n_page_own[s]; ++pg) {
+            int32_t & e = page_of[(size_t) s*n_page_seq + pg];
+            if (e >= 0) {
+                page_free.push_back(e);
+                e = -1;
+            }
+        }
+        n_page_own[s] = std::min(n_page_own[s], n_keep);
     }
 
     void invalidate() {
@@ -58,13 +101,33 @@ struct llama_kpool_cmp_state {
         cell_stamp[c] = step;
     }
 
-    // -1 for a sequence without a region (unified ids >= n_seq_max): such pools read the idx cache as before
-    int32_t slot_of(llama_seq_id s, size_t pi) const {
+    // -1 for a sequence without a region (unified ids >= n_seq_max) or when no page is free (sequences that share cells
+    // can have more pools than the cells hold): such pools read the idx cache as before
+    int32_t slot_of(llama_seq_id s, size_t pi) {
         if (s < 0 || (uint32_t) s >= n_region) {
             return -1;
         }
         GGML_ASSERT(pi < n_slot_seq);
-        return (int32_t) ((size_t) s*n_slot_seq + pi);
+        const int32_t slot0 = page_slot0(s, (uint32_t) (pi / n_page_slot));
+        return slot0 < 0 ? -1 : slot0 + (int32_t) (pi % n_page_slot);
+    }
+
+    // the slot of the first pool of page pg of sequence s (pools pg*n_page_slot ..), as slot_of
+    int32_t page_slot0(llama_seq_id s, uint32_t pg) {
+        if (s < 0 || (uint32_t) s >= n_region) {
+            return -1;
+        }
+        GGML_ASSERT(pg < n_page_seq);
+        int32_t & e = page_of[(size_t) s*n_page_seq + pg];
+        if (e < 0) {
+            if (page_free.empty()) {
+                return -1;
+            }
+            e = page_free.back();
+            page_free.pop_back();
+            n_page_own[s] = std::max(n_page_own[s], pg + 1);
+        }
+        return (int32_t) ((size_t) e*n_page_slot);
     }
 
     // the code of the pool at global cell c in slot: the slot, or -2 - slot to copy the row into the slot first
