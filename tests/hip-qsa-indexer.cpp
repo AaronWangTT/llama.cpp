@@ -320,6 +320,68 @@ struct cert_cfg {
     bool             spread_ids = false; // stress pools spread over all pool ids, the CERT_NV_LT_K window at the top
 };
 
+// Raw certified top-k outputs across two processes (two kperf settings of the same build):
+// HIP_QSA_TOPK_RAW_OUT=<file> writes the raw [k_top, rows] output of every cert case in run order,
+// HIP_QSA_TOPK_RAW_REF=<file> compares against such a file. A row must be byte-identical, or only permute the
+// boundary slots that phase E fills in the order of an LDS atomic (same multiset of pool ids).
+static bool   g_raw_init = false;
+static FILE * g_raw_out  = nullptr;
+static FILE * g_raw_ref  = nullptr;
+
+static bool raw_topk_check(const cert_cfg & tc, const std::vector<int32_t> & got, int64_t n_rows) {
+    if (!g_raw_init) {
+        g_raw_init = true;
+        const char * out = std::getenv("HIP_QSA_TOPK_RAW_OUT");
+        const char * ref = std::getenv("HIP_QSA_TOPK_RAW_REF");
+        g_raw_out = out ? std::fopen(out, "wb") : nullptr;
+        g_raw_ref = (ref && !out) ? std::fopen(ref, "rb") : nullptr;
+        if ((out && !g_raw_out) || (ref && !out && !g_raw_ref)) {
+            fprintf(stderr, "FAIL raw top-k: cannot open %s\n", out ? out : ref);
+            return false;
+        }
+    }
+    if (!g_raw_out && !g_raw_ref) {
+        return true;
+    }
+    const int64_t hdr[2] = { n_rows, tc.k_top };
+    if (g_raw_out) {
+        std::fwrite(hdr, sizeof(hdr), 1, g_raw_out);
+        std::fwrite(got.data(), sizeof(int32_t), got.size(), g_raw_out);
+        std::fflush(g_raw_out);
+        return true;
+    }
+    int64_t rhdr[2] = { 0, 0 };
+    std::vector<int32_t> ref(got.size());
+    if (std::fread(rhdr, sizeof(rhdr), 1, g_raw_ref) != 1 || rhdr[0] != hdr[0] || rhdr[1] != hdr[1] ||
+            std::fread(ref.data(), sizeof(int32_t), ref.size(), g_raw_ref) != ref.size()) {
+        printf("FAIL %-28s: raw reference record missing or of another shape\n", tc.name);
+        return false;
+    }
+    size_t same = 0;
+    size_t perm = 0;
+    size_t diff = 0;
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const auto a0 = got.begin() + r * tc.k_top;
+        const auto b0 = ref.begin() + r * tc.k_top;
+        if (std::equal(a0, a0 + tc.k_top, b0)) {
+            ++same;
+            continue;
+        }
+        std::vector<int32_t> a(a0, a0 + tc.k_top);
+        std::vector<int32_t> b(b0, b0 + tc.k_top);
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        if (a == b) {
+            ++perm;
+        } else {
+            ++diff;
+        }
+    }
+    printf("%s %-28s: raw vs reference: identical rows %zu, boundary-slot permutations %zu, different %zu\n",
+           diff == 0 ? "PASS" : "FAIL", tc.name, same, perm, diff);
+    return diff == 0;
+}
+
 static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const cert_cfg & tc) {
     constexpr int64_t D = 128;
     const int64_t k_storage_ne0 = 2 * D;
@@ -610,7 +672,7 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     const bool ok = (set_mismatches == 0 && dup_errors == 0 && inv_errors == 0);
     printf("%s %-28s: row_mis=%-4zu dup=%zu inv=%zu (rows=%ld k=%d pool=%ld live=%zu upper half=%zu)\n",
            ok ? "PASS" : "FAIL", tc.name, set_mismatches, dup_errors, inv_errors, long(n_rows), tc.k_top, long(tc.n_pool), n_live, n_live_upper);
-    return ok;
+    return raw_topk_check(tc, got_topk, n_rows) && ok;
 }
 
 // qwen4.qsa_kcompact: the T < 8 indexer that reads pooled keys from persistent split tables (qs I8 [128, n_slot], d F16 [4, n_slot],
@@ -1208,6 +1270,7 @@ static void run_bench(ggml_backend_t backend, ggml_backend_dev_t dev) {
         { 50176,  512, GGML_TYPE_Q8_0 },
         { 50176, 1024, GGML_TYPE_Q8_0 },
         { 50176, 1024, GGML_TYPE_F16  },
+        { 126976, 1024, GGML_TYPE_Q8_0 },
     };
     for (const auto & bc : cert_cfgs) {
         const int64_t n_cells = bc.n_pool * 4;

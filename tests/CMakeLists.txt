@@ -396,6 +396,12 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 # the trace of the certified top-k with HIP graphs on: no readback under capture, stats from the other launches
                 llama_test(hip-qsa-indexer NAME hip-qsa-indexer-topk-trace LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 set_tests_properties(hip-qsa-indexer-topk-trace PROPERTIES ENVIRONMENT "GGML_KPERF_TRACE=qwen4.qsa_indexer_topk")
+                # raw top-k of every cert case with qwen4.qsa_topk_stream2 off; hip-qsa-indexer compares its output against it
+                llama_test(hip-qsa-indexer NAME hip-qsa-indexer-topk-s2-ref LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
+                set_tests_properties(hip-qsa-indexer-topk-s2-ref PROPERTIES FIXTURES_SETUP qsa_topk_s2_ref
+                    ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_topk_stream2;HIP_QSA_TOPK_RAW_OUT=${CMAKE_CURRENT_BINARY_DIR}/hip-qsa-topk-s2-ref.bin")
+                set_tests_properties(hip-qsa-indexer PROPERTIES FIXTURES_REQUIRED qsa_topk_s2_ref
+                    ENVIRONMENT "HIP_QSA_TOPK_RAW_REF=${CMAKE_CURRENT_BINARY_DIR}/hip-qsa-topk-s2-ref.bin")
                 llama_test(hip-qwen4-kcmp LABEL hip-gfx1103)
             endif()
         endif()
