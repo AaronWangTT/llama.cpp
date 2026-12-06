@@ -533,8 +533,9 @@ void ggml_cuda_mul_mat_q(
 #if defined(GGML_USE_HIP)
         if (mmq_dense_pipe_wanted(src0, src1, cc, J_best, fallback, prec_src1, fusion != nullptr)) {
             if (ggml_kperf_trace(GGML_KPERF_HIP_MMQ_DENSE_PIPE)) {
-                GGML_LOG_INFO("HIP_MMQ_DENSE_PIPE_HIT %s rows=%lld k=%lld cols=%lld group=%d tiles=%lld\n", dst->name,
-                    (long long) ne01, (long long) ne00, (long long) ne11, col_group, (long long) ((ne01 + 63)/64*ntj));
+                GGML_LOG_INFO("HIP_MMQ_DENSE_PIPE_HIT %s rows=%lld k=%lld cols=%lld group=%d tiles=%lld fma=%d\n", dst->name,
+                    (long long) ne01, (long long) ne00, (long long) ne11, col_group, (long long) ((ne01 + 63)/64*ntj),
+                    ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_FMA) ? 1 : 0);
             }
             mmq_dense_pipe_launch(args, col_group, stream);
             CUDA_CHECK(cudaGetLastError());

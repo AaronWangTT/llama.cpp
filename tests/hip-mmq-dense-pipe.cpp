@@ -15,17 +15,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
 static int g_pipe_hits = 0;
+static int g_fma_hits  = 0; // hits whose trace line says fma=1 (hip.mmq_dense_fma on)
 
 static void pipe_log_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
     (void) user_data;
     if (text && strstr(text, "HIP_MMQ_DENSE_PIPE_HIT ")) {
         g_pipe_hits++;
+        g_fma_hits += strstr(text, " fma=1") != nullptr;
     }
 }
 
@@ -42,6 +45,7 @@ struct PipeCase {
     int64_t N;
     int64_t T;
     bool    expect_hit;
+    bool    edge_scales = false; // weight blocks with -d, +-0, subnormal and max-half scales, some with all-zero qs (C = 0)
 };
 
 static std::vector<PipeCase> make_cases() {
@@ -61,6 +65,10 @@ static std::vector<PipeCase> make_cases() {
     cases.push_back({ 8192, 256,  1024, true });
     cases.push_back({ 2048, 64,   1024, true });
     cases.push_back({ 256,  8192, 512,  true });
+    // Edge scales for the hip.mmq_dense_fma epilogue (exact for finite scales): main and fallback instances
+    cases.push_back({ 256,  260,  128,  true, true });
+    cases.push_back({ 2560, 32,   410,  true, true });
+    cases.push_back({ 8192, 256,  1024, true, true });
     // Negative guard cases:
     //   - K=128 (K % 256 != 0): structural kernel guard (always falls back to mul_mat_q).
     //   - T in {64, 96, 129, 130, 257}: depend on mmq_get_J_best() choosing J != 128
@@ -81,6 +89,28 @@ static std::vector<float> eval_case(ggml_backend_t rocm, const PipeCase & c) {
 
     std::vector<uint8_t> h_wq(ggml_row_size(GGML_TYPE_Q8_0, c.K) * c.N);
     ggml_quantize_chunk(GGML_TYPE_Q8_0, h_wf.data(), h_wq.data(), 0, c.N, c.K, nullptr);
+    if (c.edge_scales) {
+        // Q8_0 block: fp16 d, then 32 int8
+        static const uint16_t edge_d[] = { 0x0000, 0x8000, 0x0001, 0x8001, 0x7bff, 0xfbff, 0x0400, 0x8400 };
+        const int64_t nb = c.K / 32;
+        for (int64_t r = 0; r < c.N; ++r) {
+            for (int64_t b = 0; b < nb; ++b) {
+                uint8_t * blk = h_wq.data() + (r * nb + b) * 34;
+                const int64_t sel = (r * 7 + b * 3) % 11;
+                if (sel < 8) {
+                    memcpy(blk, &edge_d[sel], 2);
+                } else if (sel == 8) {
+                    uint16_t d;
+                    memcpy(&d, blk, 2);
+                    d ^= 0x8000; // negative scale
+                    memcpy(blk, &d, 2);
+                }
+                if ((r + b) % 5 == 0) {
+                    memset(blk + 2, 0, 32); // C = 0 for every column
+                }
+            }
+        }
+    }
 
     ggml_context * ctx = ggml_init({ 32 * ggml_tensor_overhead(), nullptr, true });
     ggml_tensor * tw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, c.K, c.N);
@@ -138,6 +168,14 @@ int main(int argc, char ** argv) {
         return 2;
     }
     const std::vector<PipeCase> cases = make_cases();
+    // the caller's GGML_KPERF_OFF applies to the parent (for example GGML_KPERF_OFF=hip.mmq_dense_fma checks the epilogue
+    // without the FMA); the parent needs hip.mmq_dense_pipe itself
+    const char *      off_env = getenv("GGML_KPERF_OFF");
+    const std::string off_caller = off_env ? off_env : "";
+    if (off_caller.find("hip.mmq_dense_pipe") != std::string::npos) {
+        fprintf(stderr, "GGML_KPERF_OFF=%s turns off hip.mmq_dense_pipe, which this test checks\n", off_caller.c_str());
+        return 2;
+    }
 
     // Fork BEFORE initializing ROCm so the child computes stock mul_mat_q references
     // (GGML_KPERF_OFF=hip.mmq_dense_pipe) in a clean process and streams exact floats to parent.
@@ -189,8 +227,12 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // Parent initializes ROCm with hip.mmq_dense_pipe ON and trace enabled.
-    unsetenv("GGML_KPERF_OFF");
+    // Parent initializes ROCm with hip.mmq_dense_pipe ON (the caller's GGML_KPERF_OFF, if any) and trace enabled.
+    if (off_caller.empty()) {
+        unsetenv("GGML_KPERF_OFF");
+    } else {
+        setenv("GGML_KPERF_OFF", off_caller.c_str(), 1);
+    }
     setenv("GGML_KPERF_TRACE", "hip.mmq_dense_pipe", 1);
     ggml_log_set(pipe_log_cb, nullptr);
     ggml_backend_load_all_from_path(argv[1]);
@@ -201,10 +243,14 @@ int main(int argc, char ** argv) {
     }
 
     bool ok = true;
+    int  n_hits = 0, n_fma = 0;
     for (size_t i = 0; i < cases.size(); ++i) {
         const auto & c = cases[i];
         g_pipe_hits = 0;
+        g_fma_hits  = 0;
         std::vector<float> opt = eval_case(rocm, c);
+        n_hits += g_pipe_hits;
+        n_fma  += g_fma_hits;
         const std::vector<float> & ref = refs[i];
 
         size_t ndiff = 0;
@@ -229,10 +275,16 @@ int main(int argc, char ** argv) {
     }
 
     ggml_backend_free(rocm);
+    // every hit must run the epilogue the kperf state asks for (all with the FMA, or all without it)
+    if (n_fma != 0 && n_fma != n_hits) {
+        fprintf(stderr, "FAIL: %d of %d dense-pipe hits ran with hip.mmq_dense_fma\n", n_fma, n_hits);
+        ok = false;
+    }
     if (!ok) {
         fprintf(stderr, "FAIL hip-mmq-dense-pipe\n");
         return 1;
     }
-    printf("ALL hip-mmq-dense-pipe CASES PASSED (%zu cases, 0-ULP vs mul_mat_q)\n", cases.size());
+    printf("ALL hip-mmq-dense-pipe CASES PASSED (%zu cases, 0-ULP vs mul_mat_q, %d hits, hip.mmq_dense_fma %s)\n", cases.size(), n_hits,
+           n_hits == 0 ? "not run" : (n_fma == n_hits ? "on" : "off"));
     return 0;
 }
