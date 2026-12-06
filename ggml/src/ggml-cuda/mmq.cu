@@ -252,23 +252,25 @@ static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cu
     const size_t nbytes_stage = (I*mmq_dense_pipe_xs + mmq_dense_pipe_J*mmq_dense_pipe_ys) * sizeof(int);
     const bool check_rows = args.nrows_x % I != 0;
     // Up to 24 tiles (one round of 4 tiles per WGP) the latency of a stage is not hidden by other tiles: two buffers.
-    if (nti*args.ntj <= 24) {
+    const bool dbuf = nti*args.ntj <= 24;
+    const bool fma_c = ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_FMA);
+#define MMQ_DENSE_PIPE_LAUNCH(DBUF, MINW, CHECK, FMA) \
+    mmq_dense_pipe<nwr, nwc, DBUF, MINW, CHECK, FMA><<<block_nums, block_dims, (DBUF ? 2 : 1)*nbytes_stage, stream>>>( \
+        args.x, args.y, args.dst, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst, args.ncols_x / QK8_0, args.ntj)
+    if (dbuf) {
         if (check_rows) {
-            mmq_dense_pipe<nwr, nwc, true, 4, true><<<block_nums, block_dims, 2*nbytes_stage, stream>>>(
-                args.x, args.y, args.dst, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst, args.ncols_x / QK8_0, args.ntj);
+            if (fma_c) { MMQ_DENSE_PIPE_LAUNCH(true, 4, true, true); } else { MMQ_DENSE_PIPE_LAUNCH(true, 4, true, false); }
         } else {
-            mmq_dense_pipe<nwr, nwc, true, 4, false><<<block_nums, block_dims, 2*nbytes_stage, stream>>>(
-                args.x, args.y, args.dst, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst, args.ncols_x / QK8_0, args.ntj);
+            if (fma_c) { MMQ_DENSE_PIPE_LAUNCH(true, 4, false, true); } else { MMQ_DENSE_PIPE_LAUNCH(true, 4, false, false); }
         }
     } else {
         if (check_rows) {
-            mmq_dense_pipe<nwr, nwc, false, 6, true><<<block_nums, block_dims, nbytes_stage, stream>>>(
-                args.x, args.y, args.dst, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst, args.ncols_x / QK8_0, args.ntj);
+            if (fma_c) { MMQ_DENSE_PIPE_LAUNCH(false, 6, true, true); } else { MMQ_DENSE_PIPE_LAUNCH(false, 6, true, false); }
         } else {
-            mmq_dense_pipe<nwr, nwc, false, 6, false><<<block_nums, block_dims, nbytes_stage, stream>>>(
-                args.x, args.y, args.dst, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst, args.ncols_x / QK8_0, args.ntj);
+            if (fma_c) { MMQ_DENSE_PIPE_LAUNCH(false, 6, false, true); } else { MMQ_DENSE_PIPE_LAUNCH(false, 6, false, false); }
         }
     }
+#undef MMQ_DENSE_PIPE_LAUNCH
 }
 #endif // defined(GGML_USE_HIP)
 

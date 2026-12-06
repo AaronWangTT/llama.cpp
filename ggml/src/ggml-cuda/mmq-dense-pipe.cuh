@@ -10,6 +10,9 @@
 //   - the row and stage parts of the load addresses are scalar;
 //   - C starts at the bits of 1.5*2^23 in the WMMA and float(C) is as_float(C) - 1.5*2^23, exact for |C| < 2^22 (32 products of two
 //     int8 are at most 2^19 in size): a subtraction that pairs with the multiplications (VOPD) instead of v_cvt_f32_i32.
+// hip.mmq_dense_fma (fma_c): float(C)*dA is fma(as_float(C), dA, -1.5*2^23*dA), one rounding of the same exact value, so 2 VALU per value and
+// block instead of 3. 1.5*2^23*dA is exact in F32 (2 + 11 significant bits). The same bits for finite scales; a zero product can change
+// its sign, which sum (from +0) does not keep. An inf scale gives nan here where float(C)*dA is +-inf.
 // With dbuf the kernel has two LDS buffers and one barrier per stage, for products of few tiles (see mmq_dense_pipe_launch).
 
 #if defined(GGML_USE_HIP)
@@ -141,7 +144,7 @@ static __device__ __forceinline__ void mmq_dense_pipe_store(const mmq_dense_pipe
 // The products of one stage (4 blocks of 32 in K order) for the 16 rows x 128/nwc columns of a warp.
 // Sync note: qwen4_hc_up_pre_q8() in qwen4-hc-ple.cuh mirrors this exact K-order + magic-subtraction arithmetic
 // for 0-ULP parity; keep both in sync and verify with hip-qwen4-hc-ple.
-template <int nwr, int nwc, bool check_rows>
+template <int nwr, int nwc, bool check_rows, bool fma_c>
 static __device__ __forceinline__ void mmq_dense_pipe_compute(const int * __restrict__ xs, const int * __restrict__ ys,
         float * __restrict__ sum, const int row0, const int nrows) {
     typedef tile<16,  8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_A;
@@ -167,9 +170,13 @@ static __device__ __forceinline__ void mmq_dense_pipe_compute(const int * __rest
         tile_A A;
         load_ldmatrix(A, xs + (wr*tile_A::I)*mmq_dense_pipe_xs + k01, mmq_dense_pipe_xs);
         float dA[tile_C::ne];
+        [[maybe_unused]] float mdA[tile_C::ne];
 #pragma unroll
         for (int l = 0; l < tile_C::ne; ++l) {
             dA[l] = xf[(wr*tile_A::I + tile_C::get_i(l))*mmq_dense_pipe_xs + 32 + k01/QI8_0];
+            if constexpr (fma_c) {
+                mdA[l] = -mmq_dense_pipe_magic_f*dA[l];
+            }
         }
 #pragma unroll
         for (int jj = 0; jj < NJ; ++jj) {
@@ -186,15 +193,20 @@ static __device__ __forceinline__ void mmq_dense_pipe_compute(const int * __rest
             mma(C, A, B);
 #pragma unroll
             for (int l = 0; l < tile_C::ne; ++l) {
-                const float c = __int_as_float(C.x[l]) - mmq_dense_pipe_magic_f;
-                sum[jj*tile_C::ne + l] += c*dA[l]*dB;
+                if constexpr (fma_c) {
+                    const float cA = fmaf(__int_as_float(C.x[l]), dA[l], mdA[l]);
+                    sum[jj*tile_C::ne + l] = fmaf(cA, dB, sum[jj*tile_C::ne + l]);
+                } else {
+                    const float c = __int_as_float(C.x[l]) - mmq_dense_pipe_magic_f;
+                    sum[jj*tile_C::ne + l] += c*dA[l]*dB;
+                }
             }
         }
     }
 }
 
 // grid (G, row tiles, column groups): block (x, y, z) takes column tile z*G + x and row tile y, see mmq_dense_col_group
-template <int nwr, int nwc, bool dbuf, int min_waves, bool check_rows>
+template <int nwr, int nwc, bool dbuf, int min_waves, bool check_rows, bool fma_c>
 __launch_bounds__(32*nwr*nwc, min_waves)
 static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * __restrict__ y, float * __restrict__ dst,
         const int nrows, const int ncols, const int stride_row_x, const int ncols_y, const int stride_col_dst, const int nkb, const int ntj) {
@@ -234,7 +246,7 @@ static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * _
             if (s + 1 < ns) {
                 mmq_dense_pipe_load<nwr, nwc, check_rows>(r, x, yt, o, row0, nrows, stride_row_x, s + 1, ncols_y);
             }
-            mmq_dense_pipe_compute<nwr, nwc, check_rows>(s % 2 == 0 ? xs0 : xs1, s % 2 == 0 ? ys0 : ys1, sum, row0, nrows);
+            mmq_dense_pipe_compute<nwr, nwc, check_rows, fma_c>(s % 2 == 0 ? xs0 : xs1, s % 2 == 0 ? ys0 : ys1, sum, row0, nrows);
             if (s + 1 < ns) {
                 mmq_dense_pipe_store(r, s % 2 == 0 ? xs1 : xs0, s % 2 == 0 ? ys1 : ys0);
             }
@@ -251,7 +263,7 @@ static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * _
             if (s + 1 < ns) {
                 mmq_dense_pipe_load<nwr, nwc, check_rows>(r, x, yt, o, row0, nrows, stride_row_x, s + 1, ncols_y);
             }
-            mmq_dense_pipe_compute<nwr, nwc, check_rows>(xs0, ys0, sum, row0, nrows);
+            mmq_dense_pipe_compute<nwr, nwc, check_rows, fma_c>(xs0, ys0, sum, row0, nrows);
         }
     }
 
