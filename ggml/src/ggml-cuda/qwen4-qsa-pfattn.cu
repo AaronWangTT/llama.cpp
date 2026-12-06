@@ -2020,7 +2020,8 @@ void qwen4_qsa_pfattn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const bool pipe = k->type == GGML_TYPE_Q8_0 && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PFATTN_PIPE);
 
     const bool do_trace = ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_PFATTN);
-    if (do_trace) {
+    // the trace of qwen4.qsa_pfattn_pipe prints the HIT line only (no stats readback)
+    if (do_trace || (pipe && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_PFATTN_PIPE))) {
         GGML_LOG_INFO("QWEN4_QSA_PFATTN_HIT %s T=%d kv=%d s=%d n_sel=%d K %s sk=%d nb=%d pipe=%d\n",
             dst->name, n_seq_tokens, n_kv, n_stream, n_sel, ggml_type_name(k->type), int(use_stream_k), nblocks_sk, int(pipe));
     }
