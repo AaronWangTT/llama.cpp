@@ -77,6 +77,14 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     }()),
     kcmp_bufs(no_alloc) {
     kcmp_init(model, filter_idx);
+
+    // a pooled key is rotated to the 2D position of its first member (M-RoPE), which a restore keeps only if the idx cells keep their ext
+    kpool_persist = mem_idx != nullptr && get_kpool() > 0 &&
+        ggml_kperf_on_for(GGML_KPERF_QWEN4_KPOOL_PERSIST, llm_arch_name(model.arch));
+    if (kpool_persist && !mem_idx->has_cell_ext()) {
+        LLAMA_LOG_INFO("%s: qwen4.kpool_persist off: the idx cache does not keep the 2D positions of its cells through a restore\n", __func__);
+        kpool_persist = false;
+    }
 }
 
 void llama_memory_hybrid_idx::kcmp_init(const llama_model & model, const layer_filter_cb & filter_idx) {
@@ -425,11 +433,135 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+namespace {
+
+// qwen4.kpool_persist: the record in front of the indexer section, see llama_memory_hybrid_idx::state_write
+// a state without it starts that section with the n_stream of the indexer cache, which is never this value
+constexpr uint32_t KPOOL_PERSIST_MAGIC   = 0x50504b51; // "QKPP"
+constexpr uint32_t KPOOL_PERSIST_VERSION = 1;
+
+// gives back the bytes read ahead of a section, then reads on from io
+class llama_io_read_replay : public llama_io_read_i {
+public:
+    llama_io_read_replay(llama_io_read_i & io, const void * data, size_t size) : io(io), data((const uint8_t *) data), size(size) {}
+
+    void read(void * dst, size_t n) override {
+        const size_t k = std::min(n, size - off);
+        memcpy(dst, data + off, k);
+        off += k;
+        if (n > k) {
+            io.read((uint8_t *) dst + k, n - k);
+        }
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t n) override {
+        GGML_ASSERT(off == size);
+        io.read_tensor(tensor, offset, n);
+    }
+
+    void discard() override {
+        io.discard();
+    }
+
+    size_t n_bytes() override {
+        return io.n_bytes() - (size - off);
+    }
+
+private:
+    llama_io_read_i & io;
+    const uint8_t   * data;
+    const size_t      size;
+    size_t            off = 0;
+};
+
+}
+
+// The pools of seq_id that end before this position hold the pooled key of their members in the row of their last member:
+// each ubatch pools the pools it completes, an edit stales the pools from the edited position on until the next ubatch.
+// The position also stops at the first cell that another sequence shares, as its row can carry a pooled key of that sequence's
+// pools, and at the first position that two cells share (M-RoPE images): such cells are grouped by cell index, which a restore can change.
+llama_pos llama_memory_hybrid_idx::kpool_valid_pos(llama_seq_id seq_id) const {
+    llama_pos res = mem_idx_stale[seq_id];
+
+    const auto & cells = mem_idx->get_cells(seq_id);
+    llama_pos prev = -1;
+    for (const auto & [pos, cell] : cells.seq_pos_get(seq_id)) {
+        if (pos >= res) {
+            break;
+        }
+        if (pos == prev || cells.seq_count(cell) > 1) {
+            res = pos;
+            break;
+        }
+        prev = pos;
+    }
+
+    return res;
+}
+
+// magic, version, size of the rest, then kpool, key size, row size, order mode, n, and n (sequence, valid position) pairs
+void llama_memory_hybrid_idx::kpool_persist_write(llama_io_write_i & io, llama_seq_id seq_id) const {
+    const uint32_t n = seq_id < 0 ? mem_idx->get_n_seq_max() : 1;
+
+    const uint32_t hdr[] = {
+        KPOOL_PERSIST_MAGIC, KPOOL_PERSIST_VERSION, (uint32_t) (5*sizeof(uint32_t) + n*2*sizeof(int32_t)),
+        get_kpool(), hparams_idx.indexer_head_size, hparams_idx.n_embd_head_k_full, (uint32_t) get_kpool_by_order(), n,
+    };
+    io.write(hdr, sizeof(hdr));
+
+    for (uint32_t i = 0; i < n; ++i) {
+        const llama_seq_id s   = seq_id < 0 ? (llama_seq_id) i : seq_id;
+        const llama_pos    pos = kpool_valid_pos(s);
+        io.write(&s,   sizeof(s));
+        io.write(&pos, sizeof(pos));
+    }
+}
+
+// after the magic: false if the record does not fit this cache, the restore re-pools then
+bool llama_memory_hybrid_idx::kpool_persist_read(llama_io_read_i & io, kpool_valid_t & valid) const {
+    uint32_t version = 0;
+    uint32_t size    = 0;
+    io.read(&version, sizeof(version));
+    io.read(&size,    sizeof(size));
+    // another version is skipped, so it can grow
+    if (size > (1u << 20)) {
+        throw std::runtime_error("invalid k-pool record in the indexer state");
+    }
+
+    std::vector<uint8_t> buf(size);
+    io.read(buf.data(), buf.size());
+
+    uint32_t hdr[5];
+    if (version != KPOOL_PERSIST_VERSION || size < sizeof(hdr)) {
+        return false;
+    }
+    memcpy(hdr, buf.data(), sizeof(hdr));
+
+    const uint32_t n = hdr[4];
+    if (hdr[0] != get_kpool() || hdr[1] != hparams_idx.indexer_head_size || hdr[2] != hparams_idx.n_embd_head_k_full ||
+            hdr[3] != (uint32_t) get_kpool_by_order() || n > LLAMA_MAX_SEQ || size != sizeof(hdr) + n*2*sizeof(int32_t)) {
+        return false;
+    }
+
+    valid.resize(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        memcpy(&valid[i].first,  buf.data() + sizeof(hdr) + (2*i + 0)*sizeof(int32_t), sizeof(int32_t));
+        memcpy(&valid[i].second, buf.data() + sizeof(hdr) + (2*i + 1)*sizeof(int32_t), sizeof(int32_t));
+    }
+
+    return true;
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
     if (mem_idx) {
+        // qwen4.kpool_persist: which pooled keys of the rows that follow are valid
+        // a partial state (speculative checkpoint) carries no record, it is restored as before
+        if (kpool_persist && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            kpool_persist_write(io, seq_id);
+        }
         mem_idx->state_write(io, seq_id, flags);
     }
 }
@@ -451,11 +583,26 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
         if (mem_idx) {
-            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
+            // qwen4.kpool_persist: the record, if the state has one, see state_write
+            kpool_valid_t valid;
+            bool has_valid = false;
+            if (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) {
+                mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
+            } else {
+                uint32_t head = 0;
+                io.read(&head, sizeof(head));
+                if (head == KPOOL_PERSIST_MAGIC) {
+                    has_valid = kpool_persist_read(io, valid);
+                    mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
+                } else {
+                    llama_io_read_replay io_idx(io, &head, sizeof(head));
+                    mem_idx->state_read_sinfo(io_idx, seq_id, flags, nullptr, &sinfos_attn);
+                }
+            }
             // a restore that rewrites cells does it behind the pool layout's back
             // (a PARTIAL_ONLY restore reads no cells and leaves sinfos_attn empty)
             if (!sinfos_attn.empty()) {
-                mem_idx_stale_set(seq_id, 0);
+                kpool_restored(seq_id, has_valid ? &valid : nullptr, sinfos_attn);
                 kcmp_invalidate();
             }
         }
@@ -733,6 +880,90 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     return lay;
 }
 
+// Without a usable record every pool of the restored sequences re-pools from their first position.
+// qwen4.kpool_persist: the restored rows carry the pooled keys of the saved pools. The restored sequences regroup from scratch,
+// as their cells have new indices, and only the pools from the valid position of the record on re-pool. The pools before it
+// have one cell per position, so they group the same whatever cells the restore took (see kpool_valid_pos).
+void llama_memory_hybrid_idx::kpool_restored(llama_seq_id seq_id, const kpool_valid_t * valid, const llama_kv_cache::slot_info_vec_t & sinfos) {
+    const bool trace = ggml_kperf_trace(GGML_KPERF_QWEN4_KPOOL_PERSIST);
+
+    const char * why = nullptr;
+    if (!kpool_persist) {
+        why = "off";
+    } else if (valid == nullptr) {
+        why = "the state has no usable record";
+    } else if (seq_id >= 0 && valid->size() != 1) {
+        why = "the record is not for one sequence";
+    }
+
+    // a restore of no cells leaves the sequence as it was
+    bool any = false;
+    for (const auto & sinfo : sinfos) {
+        for (const auto & idxs : sinfo.idxs) {
+            any = any || !idxs.empty();
+        }
+    }
+    if (why == nullptr && seq_id >= 0 && !any) {
+        why = "no cells restored";
+    }
+
+    if (why != nullptr) {
+        if (trace && kpool_persist) {
+            LLAMA_LOG_INFO("QWEN4_KPOOL_PERSIST_MISS seq %d: %s\n", seq_id, why);
+        }
+        mem_idx_stale_set(seq_id, 0);
+        return;
+    }
+
+    const uint32_t kpool = get_kpool();
+    for (llama_seq_id s = seq_id < 0 ? 0 : seq_id; s < (seq_id < 0 ? (llama_seq_id) LLAMA_MAX_SEQ : seq_id + 1); ++s) {
+        llama_pos pos = 0;
+        for (const auto & [vs, vp] : *valid) {
+            if (seq_id >= 0 || vs == s) {
+                pos = std::max<llama_pos>(vp, 0);
+            }
+        }
+        if (kpool_lay) {
+            auto & sq = kpool_lay->seqs[s];
+            kpool_tab_drop(*kpool_lay, sq, 0, kpool);
+            sq = kpool_layout::seq();
+        }
+        // all cells of the sequence were replaced, so its earlier edits no longer apply
+        mem_idx_stale[s] = pos;
+        if (trace && seq_id >= 0) {
+            LLAMA_LOG_INFO("QWEN4_KPOOL_PERSIST_HIT seq %d valid_pos %d\n", s, pos);
+        }
+    }
+    if (trace && seq_id < 0) {
+        LLAMA_LOG_INFO("QWEN4_KPOOL_PERSIST_HIT seq -1 records %zu\n", valid->size());
+    }
+}
+
+std::vector<uint8_t> llama_memory_hybrid_idx::kpool_pooled_rows(llama_seq_id seq_id, int32_t il) const {
+    std::vector<uint8_t> res;
+    if (!mem_idx || !kpool_lay || get_kpool() == 0) {
+        return res;
+    }
+
+    const ggml_tensor * k      = mem_idx->get_k_storage(il);
+    const int64_t       n_embd = hparams_idx.indexer_head_size;
+    const size_t        off    = ggml_row_size(k->type, k->ne[0] - n_embd); // the pooled key ends the row, see kpool_access
+    const size_t        n_row  = ggml_row_size(k->type, n_embd);
+    const uint32_t      kpool  = get_kpool();
+
+    std::vector<uint8_t> rows(ggml_nbytes(k));
+    ggml_backend_tensor_get(k, rows.data(), 0, rows.size());
+
+    const auto & sq = kpool_lay->seqs[seq_id];
+    for (const uint32_t j : sq.pools) {
+        const size_t rep = (size_t) sq.strm*mem_idx->get_size() + sq.cells[j + kpool - 1].second;
+        const uint8_t * p = rows.data() + rep*k->nb[1] + off;
+        res.insert(res.end(), p, p + n_row);
+    }
+
+    return res;
+}
+
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_status status) :
     llama_memory_hybrid_context(status) {}
 
@@ -908,6 +1139,8 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 // A seq_* edit regroups the pools from the edited position on, so it stales them and the first ubatch of the next batch
 // rebuilds them from the still-valid key | gate rows, rewriting the (possibly different) rep rows.
 // Orphaned pooled slots are never cleared, a slot is only ever read through pool_cells, which follows the current grouping.
+// A restore regroups the restored sequences from scratch, which re-pools all their pools, or with qwen4.kpool_persist only
+// the pools from the valid position of the state's record on (kpool_restored).
 // 5. qwen4.qsa_kcompact copies the pooled rows per (sequence, pool): set_input_kpool stamps the rows of steps 1 and 3 (k_idxs and
 //    new_pool_rep), a write outside a graph (clear, state_read, state_drop, a stream copy) drops all copies, see llama_kpool_cmp_state.
 void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & ubatch, bool inc) {

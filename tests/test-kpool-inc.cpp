@@ -4,6 +4,9 @@
 // Scenarios: prefill in several ubatches, decode across pool and pad boundaries, draft rollbacks, a hole in the middle,
 // whole sequence copies with shared reps, ubatches of several sequences, seq_add, seq_div, seq_keep, clear, state write/read,
 // M-RoPE image tokens that share a position, position pools (glm5-next) and order pools (qwen4exp), unified and per-sequence streams.
+// qwen4.kpool_persist: each ubatch also writes the idx cache of layer 1 as its graph would (a token id per written row, a hash of
+// the members and the position per pooled key), and a "P" line hashes the pooled keys of the pools the ubatch reads; these lines
+// must be the same with GGML_KPERF_OFF=qwen4.kpool_persist, which re-pools every pool after a restore.
 
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -166,6 +169,8 @@ struct runner {
     std::unique_ptr<llama_memory_hybrid_idx> mem;
     int step = 0;
 
+    uint64_t n_written = 0;
+
     runner(const config & cfg, llama_model & model, FILE * out) : cfg(cfg), model(model), out(out), kpool(model.hparams.indexer_kpool) {
         mem.reset(new llama_memory_hybrid_idx(model, false, GGML_TYPE_F16, GGML_TYPE_F16, false, kv_size, 0, LLAMA_SWA_TYPE_NONE,
             GGML_TYPE_F32, GGML_TYPE_F32, std::max(1u, cfg.n_seq), cfg.n_seq, 0, false, false, cfg.unified,
@@ -177,7 +182,7 @@ struct runner {
     }
 
     // the inputs of the current ubatch in three variants: compact range mask (qwen4exp), F16 mask with the selection mask (glm5-next), store only
-    void record(const llama_memory_hybrid_idx_context & ctx, const llama_ubatch & ub) {
+    void record(const llama_memory_hybrid_idx_context & ctx, const llama_ubatch & ub, const llama_kv_cache::slot_info & sinfo) {
         const uint32_t n_pool  = ctx.get_n_kpool();
         const uint32_t n_new_g = ctx.get_n_kpool_new();
         const uint32_t n_t     = ub.n_tokens;
@@ -186,6 +191,11 @@ struct runner {
 
         fprintf(out, "%s %d n_pool %u ub %u new_g %u strict %d n_kv %u\n", cfg.name, step, n_pool, ctx.get_n_kpool_ub(), n_new_g,
             (int) ctx.kpool_ub_strict_pos(), ctx.get_idx()->get_n_kv());
+
+        std::vector<int32_t> pcell(n_pool);
+        std::vector<int32_t> nidx((size_t) kpool*n_new_g);
+        std::vector<int64_t> nrep(n_new_g);
+        std::vector<int32_t> npos((size_t) 4*n_new_g);
 
         for (int variant = 0; variant < 3; ++variant) {
             ggml_init_params ip = { ggml_tensor_overhead()*16, nullptr, true };
@@ -237,7 +247,61 @@ struct runner {
                 fprintf(out, " %016llx", t ? (unsigned long long) fnv(t->data, ggml_nbytes(t)) : 0ull);
             }
             fprintf(out, "\n");
+
+            if (variant == 0) {
+                memcpy(pcell.data(), pool_cells->data, ggml_nbytes(pool_cells));
+                memcpy(nidx.data(),  new_idxs->data,   ggml_nbytes(new_idxs));
+                memcpy(nrep.data(),  new_rep->data,    ggml_nbytes(new_rep));
+                memcpy(npos.data(),  new_pos->data,    ggml_nbytes(new_pos));
+            }
         }
+
+        graph(ub, sinfo, pcell, ctx.get_n_kpool_ub(), nidx, nrep, npos, n_new_g);
+    }
+
+    // the writes of the ubatch's graph on the idx cache of layer 1 (F16 rows of a 4-value key and a 4-value pooled key):
+    // cpy_k gives each row of the ubatch a new token id and a zero pooled key, then each new pool, padded ones too, gets
+    // a hash of the keys of its members and its position; then the pooled keys the indexer reads
+    void graph(const llama_ubatch & ub, const llama_kv_cache::slot_info & sinfo, const std::vector<int32_t> & pcell, uint32_t n_pool_ub,
+            const std::vector<int32_t> & nidx, const std::vector<int64_t> & nrep, const std::vector<int32_t> & npos, uint32_t n_new_g) {
+        ggml_tensor * k = mem->get_mem_idx()->get_k_storage(1);
+        const size_t nb   = k->nb[1];
+        const size_t half = nb/2;
+        GGML_ASSERT(k->type == GGML_TYPE_F16 && half == sizeof(uint64_t));
+
+        std::vector<uint8_t> rows(ggml_nbytes(k));
+        ggml_backend_tensor_get(k, rows.data(), 0, rows.size());
+
+        const uint32_t n_tps = (uint32_t) sinfo.size();
+        for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+            const size_t c = (size_t) sinfo.strm[i / n_tps]*kv_size + sinfo.idxs[i / n_tps][i % n_tps];
+            const uint64_t id = ++n_written;
+            memcpy(rows.data() + c*nb, &id, sizeof(id));
+            memset(rows.data() + c*nb + half, 0, half);
+        }
+
+        for (uint32_t i = 0; i < n_new_g; ++i) {
+            std::vector<uint8_t> in;
+            for (uint32_t j = 0; j < kpool; ++j) {
+                const uint8_t * r = rows.data() + (size_t) nidx[(size_t) i*kpool + j]*nb;
+                in.insert(in.end(), r, r + half);
+            }
+            for (uint32_t d = 0; d < 3; ++d) {
+                const uint8_t * p = (const uint8_t *) &npos[(size_t) d*n_new_g + i];
+                in.insert(in.end(), p, p + sizeof(int32_t));
+            }
+            const uint64_t v = fnv(in.data(), in.size());
+            memcpy(rows.data() + (size_t) nrep[i]*nb + half, &v, sizeof(v));
+        }
+
+        ggml_backend_tensor_set(k, rows.data(), 0, rows.size());
+
+        std::vector<uint8_t> rd;
+        for (uint32_t ip = 0; ip < n_pool_ub; ++ip) {
+            const uint8_t * r = rows.data() + (size_t) pcell[ip]*nb + half;
+            rd.insert(rd.end(), r, r + half);
+        }
+        fprintf(out, "P %s %d %u %016llx\n", cfg.name, step, n_pool_ub, (unsigned long long) fnv(rd.data(), rd.size()));
     }
 
     // one batch of ubatches, as llama_context::decode runs it
@@ -251,9 +315,10 @@ struct runner {
         GGML_ASSERT(!heads.empty());
         llama_memory_hybrid_idx_context ctx(mem.get(), heads, heads, ubs);
         GGML_ASSERT(ctx.get_status() == LLAMA_MEMORY_STATUS_SUCCESS);
+        size_t iu = 0;
         do {
             GGML_ASSERT(ctx.apply());
-            record(ctx, ctx.get_ubatch());
+            record(ctx, ctx.get_ubatch(), heads[iu++]);
             ++step;
         } while (ctx.next());
     }
@@ -403,28 +468,47 @@ struct runner {
         }
         prefill(0, 20, 32);
         decode(0, 10);
+
+        // qwen4.kpool_persist: a state written with an edit pending (a hole in the middle, the pools after it regroup),
+        // a state written right after a restore, and the tail pool completed after a restore
+        if (cfg.n_pos == 4) {
+            image(0, 7);
+        }
+        decode(0, 41);
+        GGML_ASSERT(mem->seq_rm(0, next_pos(0) - 30, next_pos(0) - 21));
+        state_roundtrip(0);
+        decode(0, 9);
+        state_roundtrip(0);
+        state_roundtrip(0);
+        decode(0, 6);
     }
 };
 
-int run_child(bool inc, int fd) {
+int run_child(bool inc, bool persist, int fd) {
     for (const char * v : { "GGML_KPERF_OFF", "GGML_KPERF_TRACE" }) {
         unsetenv(v);
     }
-    if (!inc) {
-        setenv("GGML_KPERF_OFF", "qwen4.kpool_inc", 1);
+    const std::string off = std::string(inc ? "" : "qwen4.kpool_inc,") + (persist ? "" : "qwen4.kpool_persist");
+    if (!off.empty()) {
+        setenv("GGML_KPERF_OFF", off.c_str(), 1);
     }
-    setenv("GGML_KPERF_TRACE", "qwen4.kpool_inc", 1);
+    setenv("GGML_KPERF_TRACE", "qwen4.kpool_inc,qwen4.kpool_persist", 1);
 
     static int hits = 0;
+    static int hits_persist = 0;
     llama_log_set([](ggml_log_level, const char * text, void *) {
         if (strstr(text, "QWEN4_KPOOL_INC_HIT")) {
             ++hits;
+        }
+        if (strstr(text, "QWEN4_KPOOL_PERSIST_HIT")) {
+            ++hits_persist;
         }
     }, nullptr);
 
     llama_backend_init();
     ggml_kperf_set_thread_model("qwen4exp");
     GGML_ASSERT(ggml_kperf_on(GGML_KPERF_QWEN4_KPOOL_INC) == inc);
+    GGML_ASSERT(ggml_kperf_on(GGML_KPERF_QWEN4_KPOOL_PERSIST) == persist);
 
     FILE * out = fdopen(fd, "w");
 
@@ -450,6 +534,8 @@ int run_child(bool inc, int fd) {
         hp.indexer_kpool_row      = 2;
         hp.indexer_top_k          = 64;
         hp.indexer_kpool_by_order = cfg.by_order;
+        // the cells keep their ext (2D position) through a state restore, as with the PLE of the real model; qwen4.kpool_persist needs it
+        hp.ple_n_heads            = 1;
         model->layers.resize(hp.n_layer_all);
 
         runner r(cfg, *model, out);
@@ -459,13 +545,14 @@ int run_child(bool inc, int fd) {
 
     // the fast path ran for every set_input_kpool call, the reference for none: the line is the same for both
     fprintf(out, "calls %d pad_skip %d trace %s\n", n_calls, n_pad_skip, hits == (inc ? n_calls : 0) ? "as expected" : "WRONG");
+    fprintf(out, "persist restores %d\n", hits_persist);
     fclose(out);
 
     llama_backend_free();
     return 0;
 }
 
-std::string run_path(bool inc) {
+std::string run_path(bool inc, bool persist) {
     int fds[2];
     GGML_ASSERT(pipe(fds) == 0);
     fflush(stdout);
@@ -474,7 +561,7 @@ std::string run_path(bool inc) {
     GGML_ASSERT(pid >= 0);
     if (pid == 0) {
         close(fds[0]);
-        _exit(run_child(inc, fds[1]));
+        _exit(run_child(inc, persist, fds[1]));
     }
     close(fds[1]);
     std::string res;
@@ -487,8 +574,23 @@ std::string run_path(bool inc) {
     int status = 0;
     waitpid(pid, &status, 0);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "child (inc %d) failed, status %d\n", (int) inc, status);
+        fprintf(stderr, "child (inc %d, persist %d) failed, status %d\n", (int) inc, (int) persist, status);
         exit(1);
+    }
+    return res;
+}
+
+// the "P" lines of a child's output
+std::vector<std::string> pooled_lines(const std::string & s) {
+    std::vector<std::string> res;
+    size_t a = 0;
+    while (a < s.size()) {
+        size_t e = s.find('\n', a);
+        e = e == std::string::npos ? s.size() : e;
+        if (s.compare(a, 2, "P ") == 0) {
+            res.push_back(s.substr(a, e - a));
+        }
+        a = e + 1;
     }
     return res;
 }
@@ -496,8 +598,9 @@ std::string run_path(bool inc) {
 }
 
 int main() {
-    const std::string ref = run_path(false);
-    const std::string inc = run_path(true);
+    const std::string ref = run_path(false, true);
+    const std::string inc = run_path(true,  true);
+    const std::string nop = run_path(true,  false);
 
     size_t n_lines = std::count(ref.begin(), ref.end(), '\n');
     if (ref != inc) {
@@ -527,6 +630,23 @@ int main() {
         return 1;
     }
 
+    // qwen4.kpool_persist: the pooled keys the indexer reads are the same as when every pool re-pools after a restore
+    const auto p_inc = pooled_lines(inc);
+    const auto p_nop = pooled_lines(nop);
+    if (p_inc != p_nop || p_inc.empty()) {
+        size_t i = 0;
+        while (i < p_inc.size() && i < p_nop.size() && p_inc[i] == p_nop[i]) {
+            ++i;
+        }
+        fprintf(stderr, "FAIL: pooled keys differ from GGML_KPERF_OFF=qwen4.kpool_persist (%zu P lines)\n  persist: %s\n  off:     %s\n", p_inc.size(),
+            i < p_inc.size() ? p_inc[i].c_str() : "<end>", i < p_nop.size() ? p_nop[i].c_str() : "<end>");
+        return 1;
+    }
+    if (inc.find("persist restores 0\n") != std::string::npos || nop.find("persist restores 0\n") == std::string::npos) {
+        fprintf(stderr, "FAIL: the trace lines of qwen4.kpool_persist do not match the path\n");
+        return 1;
+    }
+
     size_t a = 0;
     while ((a = ref.find(" steps ", a)) != std::string::npos) {
         const size_t b = ref.rfind('\n', a) + 1;
@@ -535,5 +655,6 @@ int main() {
     }
     printf("%s", ref.substr(ref.rfind("calls ")).c_str());
     printf("test-kpool-inc: OK, %zu lines equal (qwen4.kpool_inc against GGML_KPERF_OFF=qwen4.kpool_inc)\n", n_lines);
+    printf("test-kpool-inc: OK, %zu pooled-key lines equal (qwen4.kpool_persist against GGML_KPERF_OFF=qwen4.kpool_persist)\n", p_inc.size());
     return 0;
 }

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 // qwen4.qsa_kcompact host records: which idx cache row each slot of the compact pooled-key tables holds.
@@ -267,6 +268,12 @@ public:
     // returns the number of mismatching slots; n_checked gets the number of trusted slots
     size_t kcmp_check(size_t * n_checked = nullptr) const;
 
+    // test hooks for qwen4.kpool_persist, call after llama_synchronize
+    // the pooled half of the rep row of each pool of seq_id in layer il, in pool order (the layout of the last ubatch)
+    std::vector<uint8_t> kpool_pooled_rows(llama_seq_id seq_id, int32_t il) const;
+    // the next ubatch re-pools every pool of seq_id, as a restore without a usable record does
+    void kpool_repool_all(llama_seq_id seq_id) { mem_idx_stale_set(seq_id, 0); }
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -288,6 +295,19 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    // qwen4.kpool_persist: a state records up to which position the pooled keys in its idx cache rows are valid, see state_write
+    using kpool_valid_t = std::vector<std::pair<llama_seq_id, llama_pos>>;
+
+    bool kpool_persist = false;
+
+    llama_pos kpool_valid_pos(llama_seq_id seq_id) const;
+    void      kpool_persist_write(llama_io_write_i & io, llama_seq_id seq_id) const;
+    bool      kpool_persist_read (llama_io_read_i  & io, kpool_valid_t & valid) const;
+
+    // a restore wrote the cells of seq_id (all sequences if < 0) behind the pool layout's back
+    // valid: the record of the state, nullptr when it has none
+    void kpool_restored(llama_seq_id seq_id, const kpool_valid_t * valid, const llama_kv_cache::slot_info_vec_t & sinfos);
 
     // all or nothing: on success every QSA layer has its tables and kcmp_st is set
     void kcmp_init(const llama_model & model, const layer_filter_cb & filter_idx);

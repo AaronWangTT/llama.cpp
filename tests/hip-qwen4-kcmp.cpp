@@ -1,6 +1,7 @@
 // qwen4.qsa_kcompact invariant driver (real Qwen4 model, gfx1103): after every checked step, each slot the host records
 // trust must hold the bytes of the pooled half of its idx cache row (llama_memory_hybrid_idx::kcmp_check), and the
 // T < 8 graphs must have used the tables. Model path: argv[1] or LLAMA_KCMP_MODEL; skipped when missing.
+// Scenario 11 checks qwen4.kpool_persist: the pooled keys of the ubatches against a re-pool of every pool and after a restore.
 #include "llama.h"
 #include "llama-memory-hybrid-idx.h"
 
@@ -16,6 +17,10 @@
 namespace {
 
 int g_fail = 0;
+
+// qwen4.kpool_persist trace lines, counted when this test sets the trace
+bool g_persist_trace = false;
+int  g_persist_hits  = 0;
 
 struct ctx_t {
     llama_context           * ctx = nullptr;
@@ -154,8 +159,13 @@ int main(int argc, char ** argv) {
         printf("SKIP: %s not found\n", path);
         return 0;
     }
+    if (!std::getenv("GGML_KPERF_TRACE")) {
+        setenv("GGML_KPERF_TRACE", "qwen4.kpool_persist", 1);
+        g_persist_trace = true;
+    }
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
+        if (std::strstr(text, "QWEN4_KPOOL_PERSIST_HIT")) ++g_persist_hits;
         if (level >= GGML_LOG_LEVEL_WARN) fputs(text, stderr);
     }, nullptr);
 
@@ -280,6 +290,67 @@ int main(int argc, char ** argv) {
                 a.check("after shallow prefill");
             }
             a.report("10. shallow prefill + decode");
+        }
+
+        // 11. qwen4.kpool_persist: in every QSA layer, the pooled keys the ubatches made are the bytes a re-pool of every pool makes,
+        //     and a save and restore brings them back without a re-pool
+        {
+            a.prefill(0, 2500);
+            for (int i = 0; i < 7; ++i) a.decode({ 0 }, 1);
+            // verify-like steps with rollbacks, as MTP drafts make them
+            for (int i = 0; i < 12; ++i) {
+                a.decode({ 0 }, 4);
+                a.rm(0, a.n_past[0] - 1 - i % 3);
+                a.decode({ 0 }, 1);
+            }
+            llama_synchronize(a.ctx);
+            std::vector<int32_t> layers;
+            for (int32_t il = 0; il < llama_model_n_layer(model); ++il) {
+                if (a.mem->get_kcmp(il).qs != nullptr) layers.push_back(il);
+            }
+            auto rows = [&]() {
+                llama_synchronize(a.ctx);
+                std::vector<std::vector<uint8_t>> res;
+                for (const int32_t il : layers) res.push_back(a.mem->kpool_pooled_rows(0, il));
+                return res;
+            };
+            // the first n bytes of each layer agree
+            auto same = [&](const std::vector<std::vector<uint8_t>> & x, const std::vector<std::vector<uint8_t>> & y) {
+                bool ok = x.size() == y.size() && !x.empty();
+                for (size_t i = 0; ok && i < x.size(); ++i) {
+                    ok = !x[i].empty() && y[i].size() >= x[i].size() && std::memcmp(x[i].data(), y[i].data(), x[i].size()) == 0;
+                }
+                return ok;
+            };
+            const auto made = rows();
+
+            std::vector<uint8_t> buf(llama_state_seq_get_size(a.ctx, 0));
+            buf.resize(llama_state_seq_get_data(a.ctx, buf.data(), buf.size(), 0));
+            const llama_pos saved = a.n_past[0];
+
+            a.mem->kpool_repool_all(0);
+            a.decode({ 0 }, 1);
+            const bool same_repool = same(made, rows());
+
+            llama_memory_clear(llama_get_memory(a.ctx), true);
+            a.n_past[0] = 0;
+            a.prefill(0, 900);
+            a.rm(0, 0);
+            const int hits0 = g_persist_hits;
+            const bool ok = llama_state_seq_set_data(a.ctx, buf.data(), buf.size(), 0) == buf.size();
+            a.n_past[0] = saved;
+            const bool hit = !g_persist_trace || !ggml_kperf_on_for(GGML_KPERF_QWEN4_KPOOL_PERSIST, "qwen4exp") || g_persist_hits > hits0;
+            a.decode({ 0 }, 1);
+            const bool same_restore = same(made, rows());
+            for (int i = 0; i < 10; ++i) {
+                a.decode({ 0 }, 1);
+                a.check("after restore with pooled keys");
+            }
+
+            char extra[160];
+            snprintf(extra, sizeof(extra), "%zu layers x %zu pools, re-pool %s, restore %s%s", layers.size(), made.empty() ? 0 : made[0].size()/136,
+                same_repool ? "same" : "DIFFERENT", same_restore ? "same" : "DIFFERENT", hit ? "" : ", NO PERSIST TRACE");
+            a.report("11. pooled keys: re-pool, save + restore", ok && same_repool && same_restore && hit, extra);
         }
     }
 
