@@ -1,7 +1,10 @@
-// Standalone gfx1103 GPU 0-ULP bit-exactness fixture for hip.mmq_dense_pipe
+// Standalone gfx1103 GPU 0-ULP bit-exactness fixture for hip.mmq_dense_pipe, hip.mmq_dense_fma and hip.mmq_dense_valu
 // (covering both aligned and fallback nrows % 128 != 0 shapes, partial column tiles,
 // 1-buf and 2-buf modes, Qwen3.5-4B [2560, 32], Qwen4 [8192, 260] / [2048, 64],
 // and negative guard cases K % 256 != 0 and J != 128).
+//
+// The reference is stock mul_mat_q (GGML_KPERF_OFF=hip.mmq_dense_pipe in a child process). The parent runs with the caller's
+// GGML_KPERF_OFF: none (the hip.mmq_dense_valu K loop), hip.mmq_dense_valu (the hip.mmq_dense_fma loop before it) or hip.mmq_dense_fma.
 //
 // Usage: hip-mmq-dense-pipe /abs/path/to/lib/dir
 
@@ -22,6 +25,7 @@
 
 static int g_pipe_hits = 0;
 static int g_fma_hits  = 0; // hits whose trace line says fma=1 (hip.mmq_dense_fma on)
+static int g_valu_hits = 0; // hits whose trace line says valu=1 (hip.mmq_dense_valu on)
 
 static void pipe_log_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
@@ -29,6 +33,7 @@ static void pipe_log_cb(ggml_log_level level, const char * text, void * user_dat
     if (text && strstr(text, "HIP_MMQ_DENSE_PIPE_HIT ")) {
         g_pipe_hits++;
         g_fma_hits += strstr(text, " fma=1") != nullptr;
+        g_valu_hits += strstr(text, " valu=1") != nullptr;
     }
 }
 
@@ -243,14 +248,16 @@ int main(int argc, char ** argv) {
     }
 
     bool ok = true;
-    int  n_hits = 0, n_fma = 0;
+    int  n_hits = 0, n_fma = 0, n_valu = 0;
     for (size_t i = 0; i < cases.size(); ++i) {
         const auto & c = cases[i];
         g_pipe_hits = 0;
         g_fma_hits  = 0;
+        g_valu_hits = 0;
         std::vector<float> opt = eval_case(rocm, c);
         n_hits += g_pipe_hits;
         n_fma  += g_fma_hits;
+        n_valu += g_valu_hits;
         const std::vector<float> & ref = refs[i];
 
         size_t ndiff = 0;
@@ -280,11 +287,16 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "FAIL: %d of %d dense-pipe hits ran with hip.mmq_dense_fma\n", n_fma, n_hits);
         ok = false;
     }
+    // the same for the K loop of hip.mmq_dense_valu, which needs hip.mmq_dense_fma
+    if ((n_valu != 0 && n_valu != n_hits) || (n_valu != 0 && n_fma != n_hits)) {
+        fprintf(stderr, "FAIL: %d of %d dense-pipe hits ran with hip.mmq_dense_valu (%d with hip.mmq_dense_fma)\n", n_valu, n_hits, n_fma);
+        ok = false;
+    }
     if (!ok) {
         fprintf(stderr, "FAIL hip-mmq-dense-pipe\n");
         return 1;
     }
-    printf("ALL hip-mmq-dense-pipe CASES PASSED (%zu cases, 0-ULP vs mul_mat_q, %d hits, hip.mmq_dense_fma %s)\n", cases.size(), n_hits,
-           n_hits == 0 ? "not run" : (n_fma == n_hits ? "on" : "off"));
+    printf("ALL hip-mmq-dense-pipe CASES PASSED (%zu cases, 0-ULP vs mul_mat_q, %d hits, hip.mmq_dense_fma %s, hip.mmq_dense_valu %s)\n",
+           cases.size(), n_hits, n_hits == 0 ? "not run" : (n_fma == n_hits ? "on" : "off"), n_hits == 0 ? "not run" : (n_valu == n_hits ? "on" : "off"));
     return 0;
 }
