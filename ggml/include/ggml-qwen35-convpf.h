@@ -22,6 +22,14 @@ GGML_API bool ggml_qwen35_convl2_enabled();
 GGML_API bool ggml_q35moe_convl2_enabled();
 GGML_API ggml_tensor * ggml_qwen35_try_convpf_l2(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * past, ggml_tensor * weight, int64_t n_norm, float eps,
         float scale, int32_t model);
+// qwen35moe.gdnpf_conv: the convl2 op and the delta net of a prompt batch of one sequence in one op (the conv of q, k and v and the L2 norms
+// of q and k run in the staging of the delta net kernel). cur: the qkv rows before the conv [n_channels, n_tokens] (q and k of n_k_heads heads
+// of 128, then v), past and weight as above, g and beta [1, H, n_tokens, 1], state [128, 128, H, 1]. The result has the layout of
+// GGML_OP_GATED_DELTA_NET with one slot: [128*H, n_tokens + 128], the attention output, then the new state. nullptr if the entry is off.
+GGML_API bool ggml_q35moe_gdnpf_conv_enabled();
+GGML_API ggml_tensor * ggml_q35moe_try_gdnpf_conv(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * past, ggml_tensor * weight, ggml_tensor * g,
+        ggml_tensor * beta, ggml_tensor * state, int64_t n_k_heads, float eps, float scale);
+GGML_API bool ggml_q35moe_is_gdnpf_conv(const ggml_tensor * op);
 }
 
 constexpr int ggml_qwen35_convpf_n_conv       = 4;
@@ -35,3 +43,7 @@ constexpr int     ggml_qwen35_convpf_slot_eps      = 10;
 constexpr int     ggml_qwen35_convpf_slot_scale    = 11;
 constexpr int32_t ggml_qwen35_convl2_model_qwen35moe = 1;
 constexpr int32_t ggml_qwen35_convl2_model_qwen35    = 2;
+// op_params slots of the gdnpf_conv op after ggml_custom_op_params
+constexpr int     ggml_q35moe_gdnpf_conv_slot_n_k_heads = 8;
+constexpr int     ggml_q35moe_gdnpf_conv_slot_eps       = 9;
+constexpr int     ggml_q35moe_gdnpf_conv_slot_scale     = 10;

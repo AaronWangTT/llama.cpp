@@ -3131,6 +3131,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 q35moe_mvfn_launch(ctx, dst);
             } else if (qwen35_convpf_supported(ctx.device, dst)) {
                 qwen35_convpf_launch(ctx, dst);
+            } else if (ggml_cuda_q35moe_gdnpf_conv_supported(ctx.device, dst)) {
+                ggml_cuda_q35moe_gdnpf_conv(ctx, dst);
             } else if (q35moe_ffn1_supported(ctx.device, dst)) {
                 q35moe_ffn1_launch(ctx, dst);
             } else if (q35moe_ffnm_supported(ctx.device, dst)) {
@@ -3939,6 +3941,36 @@ static int ggml_cuda_try_gdn_cache_fusion(
 
     return skip;
 }
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+// qwen35moe.gdnpf_conv + the cpy of its new state (the tail of the op) into the cache: the cache row the kernel writes the state to,
+// and the nodes to skip; nullptr if the next real node is not that cpy
+static float * ggml_cuda_try_gdnpf_conv_cache_fusion(const ggml_cgraph * cgraph, const int node_idx, int & skip) {
+    const ggml_tensor * op = cgraph->nodes[node_idx];
+    if (op->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return nullptr;
+    }
+    const int64_t n_tokens = op->ne[1] - op->src[5]->ne[0];
+    const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, op->ne[0]*n_tokens);
+    const int64_t D        = ggml_nelements(op->src[5]);
+    for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        const ggml_tensor * src = n->src[0];
+        const ggml_tensor * dst = n->src[1];
+        if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT) || src->op != GGML_OP_VIEW || src->view_src != op ||
+                src->view_offs != tail_off || !ggml_is_contiguous(src) || ggml_nelements(src) != D || dst->type != GGML_TYPE_F32 ||
+                dst->data == nullptr || !ggml_is_contiguous(dst)) {
+            return nullptr;
+        }
+        skip = j - node_idx;
+        return (float *) dst->data;
+    }
+    return nullptr;
+}
+#endif
 
 // match ssm_scan + the strided cpy that scatters its state snapshots into the cache, so the kernel writes them and skips the cpy
 static int ggml_cuda_try_ssm_scan_cache_fusion(
@@ -4865,6 +4897,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             }
         }
     }
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // qwen35moe.gdnpf_conv -> cpy: the kernel writes the new state into the cache
+    if (node->op == GGML_OP_CUSTOM && ggml_cuda_q35moe_gdnpf_conv_supported(cuda_ctx->device, node)) {
+        int skip = 0;
+        if (float * state_dst = ggml_cuda_try_gdnpf_conv_cache_fusion(cgraph, i, skip)) {
+            ggml_cuda_q35moe_gdnpf_conv(*cuda_ctx, node, state_dst);
+            return skip;
+        }
+    }
+#endif
 
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
     if (node->op == GGML_OP_GATED_DELTA_NET) {
@@ -7206,7 +7249,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 q35moe_prepn_supported(dev_ctx->device, op) || q35moe_gdnn_supported(dev_ctx->device, op) ||
                 q35moe_gdnr_supported(dev_ctx->device, op) || q35moe_gdnm_supported(dev_ctx->device, op) ||
                 q35moe_mvfn_supported(dev_ctx->device, op) || q35moe_mvf_supported(dev_ctx->device, op) ||
-                qwen35_convpf_supported(dev_ctx->device, op) || q35moe_ffn1_supported(dev_ctx->device, op) ||
+                qwen35_convpf_supported(dev_ctx->device, op) || ggml_cuda_q35moe_gdnpf_conv_supported(dev_ctx->device, op) ||
+                q35moe_ffn1_supported(dev_ctx->device, op) ||
                 q35moe_ffnm_supported(dev_ctx->device, op) || qwen4_qsa_pfattn_supported(dev_ctx->device, op) ||
                 qwen4_qsa_dec_supported(dev_ctx->device, op) ||
                 qwen4_qsa_indexer_supported(dev_ctx->device, op) || qwen4_qsa_indexer_kcmp_supported(dev_ctx->device, op) ||

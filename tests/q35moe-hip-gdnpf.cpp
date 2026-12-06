@@ -10,10 +10,17 @@
 //   GGML_KPERF_OFF=qwen35.gdnpf_sync q35moe-hip-gdnpf ABS_LIBDIR
 //   GGML_KPERF_OFF=qwen35moe.gdnpf_lds q35moe-hip-gdnpf ABS_LIBDIR
 //   GGML_KPERF_OFF=qwen35moe.gdnpf_lds4 q35moe-hip-gdnpf ABS_LIBDIR
+//   GGML_KPERF_OFF=qwen35moe.gdnpf_conv q35moe-hip-gdnpf ABS_LIBDIR
+// qwen35moe.gdnpf_conv (second part): the op of ggml_q35moe_try_gdnpf_conv (conv, SiLU and L2 norms in the staging of the delta net kernel)
+// against the graph of the model without it, the convl2 op and the delta net node with the qwen35moe mark, from the qkv rows of qkvz rows
+// (stride 3 x 4096 floats), the conv state and the weights; one Q35MOE_GDNPF_CONV_HIT line per op that the kernel takes. Below 512 tokens
+// and for head counts outside the order map the backend must refuse the op. One small case also runs the op on the CPU backend (the
+// reference of the op, close to the device result, not bit-exact).
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
+#include "ggml-qwen35-convpf.h"
 #include "ggml-qwen35-decode.h"
 
 #include <cmath>
@@ -21,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <random>
 #include <vector>
 
@@ -35,12 +43,15 @@ static void check(bool ok, const char * what) {
 static int sync_hits[2] = { 0, 0 };
 static int lds_hits     = 0;
 static int lds4_hits    = 0;
+static int conv_hits    = 0;
 
 static void log_callback(enum ggml_log_level, const char * text, void *) {
     if (std::strstr(text, "Q35MOE_GDNPF_LDS_HIT")) {
         lds_hits++;
     } else if (std::strstr(text, "Q35MOE_GDNPF_LDS4_HIT")) {
         lds4_hits++;
+    } else if (std::strstr(text, "Q35MOE_GDNPF_CONV_HIT")) {
+        conv_hits++;
     } else if (std::strstr(text, "Q35MOE_GDNPF_SYNC_HIT")) {
         sync_hits[0]++;
     } else if (std::strstr(text, "QWEN35_GDNPF_SYNC_HIT")) {
@@ -133,13 +144,91 @@ static std::vector<float> run_gdn(ggml_backend_t be, const tcase & tc, const int
     return res;
 }
 
+// gdnpf_conv: one sequence, q/k/v from the conv of the qkv part of rows of C + 128*h floats (the qkvz rows of the model)
+struct ccase {
+    int h_k, h, n_t;
+};
+
+struct cinputs {
+    std::vector<float> x, past, w, gb, s0;
+};
+
+// fused: the gdnpf_conv op; else the convl2 op and the marked delta net node. Returns the attention output and the state;
+// empty if the op is not there (entry off) or the backend does not take it
+static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bool fused, const cinputs & in) {
+    const size_t  fs  = sizeof(float);
+    const int     KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL, XS = C + VAL;
+    const float   eps = 1e-6f/(float) S, l2s = 1.0f/sqrtf((float) S);
+    ggml_context * c  = ggml_init({64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+    ggml_cgraph *  gf = ggml_new_graph(c);
+    ggml_tensor * xz   = ggml_new_tensor_2d(c, GGML_TYPE_F32, XS, tc.n_t); ggml_set_input(xz);
+    ggml_tensor * x    = ggml_view_2d(c, xz, C, tc.n_t, xz->nb[1], 0);
+    ggml_tensor * past = ggml_new_tensor_2d(c, GGML_TYPE_F32, 3, C);                  ggml_set_input(past);
+    ggml_tensor * w    = ggml_new_tensor_2d(c, GGML_TYPE_F32, 4, C);                  ggml_set_input(w);
+    ggml_tensor * g    = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, tc.h, tc.n_t, 1);    ggml_set_input(g);
+    ggml_tensor * b    = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, tc.h, tc.n_t, 1);    ggml_set_input(b);
+    ggml_tensor * s    = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, S, tc.h, 1);         ggml_set_input(s);
+    ggml_tensor * gdn  = nullptr;
+    if (fused) {
+        gdn = ggml_q35moe_try_gdnpf_conv(c, x, past, w, g, b, s, tc.h_k, eps, l2s);
+        if (!gdn || !ggml_backend_supports_op(be, gdn)) {
+            ggml_free(c);
+            return {};
+        }
+    } else {
+        ggml_tensor * cv = ggml_qwen35_try_convpf_l2(c, x, past, w, 2*KEY, eps, l2s, ggml_qwen35_convl2_model_qwen35moe);
+        if (!cv) {
+            ggml_free(c);
+            return {};
+        }
+        ggml_tensor * q = ggml_view_4d(c, cv, S, tc.h_k, tc.n_t, 1, S*fs, C*fs, C*fs*tc.n_t, 0);
+        ggml_tensor * k = ggml_view_4d(c, cv, S, tc.h_k, tc.n_t, 1, S*fs, C*fs, C*fs*tc.n_t, KEY*fs);
+        ggml_tensor * v = ggml_view_4d(c, cv, S, tc.h,   tc.n_t, 1, S*fs, C*fs, C*fs*tc.n_t, 2*KEY*fs);
+        gdn = ggml_gated_delta_net_ext(c, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_q35moe_gdnpf_mark(gdn);
+    }
+    ggml_tensor * out = ggml_cont(c, gdn);
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
+
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+    check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
+    ggml_backend_tensor_set(xz,   in.x.data(),    0, ggml_nbytes(xz));
+    ggml_backend_tensor_set(past, in.past.data(), 0, ggml_nbytes(past));
+    ggml_backend_tensor_set(w,    in.w.data(),    0, ggml_nbytes(w));
+    ggml_backend_tensor_set(g,    in.gb.data(),                     0, ggml_nbytes(g));
+    ggml_backend_tensor_set(b,    in.gb.data() + ggml_nelements(g), 0, ggml_nbytes(b));
+    ggml_backend_tensor_set(s,    in.s0.data(),   0, ggml_nbytes(s));
+    check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
+    std::vector<float> res((size_t) ggml_nelements(out));
+    ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+    ggml_gallocr_free(ga);
+    ggml_free(c);
+    return res;
+}
+
+static void fill_conv_inputs(cinputs & in, const ccase & tc, std::mt19937 & rng) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    const int KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL, XS = C + VAL;
+    in.x.resize((size_t) XS*tc.n_t); in.past.resize((size_t) 3*C); in.w.resize((size_t) 4*C); in.gb.resize((size_t) 2*tc.h*tc.n_t);
+    in.s0.resize((size_t) S*S*tc.h);
+    for (auto & val : in.x)    { val = nd(rng); }
+    for (auto & val : in.past) { val = nd(rng); }
+    for (auto & val : in.w)    { val = 0.5f*nd(rng); }
+    for (size_t i = 0; i < in.gb.size(); ++i) { in.gb[i] = i < in.gb.size()/2 ? -4.0f*ud(rng)*ud(rng) : ud(rng); }
+    in.gb[1] = -103.0f; in.gb[tc.h + 2] = -104.0f; in.gb[5] = 0.0f;
+    for (auto & val : in.s0) { val = 0.1f*nd(rng); }
+}
+
 int main(int argc, char ** argv) {
     check(argc == 2, "usage: q35moe-hip-gdnpf ABS_LIBDIR");
-    setenv("GGML_KPERF_TRACE", "qwen35moe.gdnpf_sync,qwen35.gdnpf_sync,qwen35moe.gdnpf_lds,qwen35moe.gdnpf_lds4", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.gdnpf_sync,qwen35.gdnpf_sync,qwen35moe.gdnpf_lds,qwen35moe.gdnpf_lds4,qwen35moe.gdnpf_conv", 1);
     const bool on_moe = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_SYNC);
     const bool on_q35 = ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_SYNC);
     const bool on_lds = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS);
     const bool on_ld4 = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS4);
+    const bool on_cnv = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_CONV);
     ggml_backend_load_all_from_path(argv[1]);
     ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
     check(hip != nullptr, "backend ROCm0");
@@ -235,6 +324,69 @@ int main(int argc, char ** argv) {
                 h1[0] + h1[1] - h0 + l1 - l0, bad ? " BAD" : "");
         }
     }
+
+    // gdnpf_conv
+    const ccase ccases[] = {
+        { 16, 32,  512 }, { 16, 32,  513 }, { 16, 32,  519 }, { 16, 32, 1020 }, { 16, 32, 1024 }, { 16, 32, 1031 }, { 16, 32, 2048 },
+        {  4,  8,  600 }, {  8, 16,  777 },
+        // the backend must refuse these: below 512 tokens, 1 value head per q/k head, q/k heads not in fours
+        { 16, 32,  511 }, { 16, 32,   40 }, { 16, 16,  600 }, {  6, 12,  600 },
+    };
+    int n_conv_cases = 0, n_conv_skipped = 0;
+    for (const ccase & tc : ccases) {
+        const int KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL, XS = C + VAL;
+        cinputs in;
+        fill_conv_inputs(in, tc, rng);
+        // exact zeros and negative zeros in the inputs of the conv, and a token row of zero q and k inputs
+        in.x[7] = 0.0f; in.x[XS + 9] = -0.0f; in.past[4] = -0.0f;
+        std::fill(in.x.begin() + (size_t) XS*(tc.n_t/2), in.x.begin() + (size_t) XS*(tc.n_t/2) + 2*KEY, 0.0f);
+        const bool shape_ok = tc.h == 2*tc.h_k && tc.h_k % 4 == 0 && tc.n_t >= MIN_TOKENS;
+        const int  c0 = conv_hits;
+        const std::vector<float> ref = run_conv(hip, tc, false, in);
+        const int  c1 = conv_hits;
+        const std::vector<float> got = run_conv(hip, tc, true, in);
+        const int  hits = conv_hits - c1, want = on_cnv && on_ld4 && shape_ok ? 1 : 0;
+        long diff = 0, not_finite = 0;
+        const bool ran = !got.empty();
+        if (ran) {
+            check(ref.size() == got.size(), "gdnpf_conv result sizes");
+            for (size_t i = 0; i < ref.size(); ++i) {
+                diff       += std::memcmp(&ref[i], &got[i], sizeof(float)) != 0;
+                not_finite += !std::isfinite(got[i]);
+            }
+            hash = fnv(hash, got);
+        }
+        n_conv_skipped += !ran;
+        const bool bad = ref.empty() || ran != (want == 1) || diff != 0 || not_finite != 0 || hits != want || c1 != c0;
+        n_bad += bad;
+        n_cases++;
+        n_conv_cases++;
+        std::printf("gdnpf_conv heads %d/%d tokens %d (C %d): %s, %ld/%zu differ, %ld not finite, conv launches %d (expected %d)%s\n",
+            tc.h_k, tc.h, tc.n_t, C, ran ? "op taken" : "op refused or off", diff, ref.size(), not_finite, hits, want, bad ? " BAD" : "");
+    }
+    // the CPU reference of the op against the device
+    if (on_cnv && on_ld4) {
+        ggml_backend_t cpu = ggml_backend_init_by_name("CPU", nullptr);
+        check(cpu != nullptr, "backend CPU");
+        const ccase tc = { 4, 8, 520 };
+        cinputs in;
+        fill_conv_inputs(in, tc, rng);
+        const std::vector<float> dev = run_conv(hip, tc, true, in);
+        const std::vector<float> ref = run_conv(cpu, tc, true, in);
+        double max_err = 0.0;
+        for (size_t i = 0; i < ref.size() && i < dev.size(); ++i) {
+            max_err = std::max(max_err, (double) std::fabs(ref[i] - dev[i])/(1.0 + std::fabs(ref[i])));
+        }
+        const bool bad = dev.empty() || ref.size() != dev.size() || !(max_err < 1e-3);
+        n_bad += bad;
+        n_cases++;
+        std::printf("gdnpf_conv CPU reference heads %d/%d tokens %d: max relative error %.3g against the device%s\n", tc.h_k, tc.h, tc.n_t, max_err,
+            bad ? " BAD" : "");
+        ggml_backend_free(cpu);
+    }
+    std::printf("gdnpf_conv: %d cases, %d not taken, conv launches %d, qwen35moe.gdnpf_conv %s\n", n_conv_cases, n_conv_skipped, conv_hits,
+        on_cnv ? "on" : "off");
+
     ggml_log_set(nullptr, nullptr);
     std::printf("hash %016llx\n", (unsigned long long) hash);
     std::printf("%s %d cases, %ld bad, sync launches %d (Q35MOE %d, QWEN35 %d), lds launches %d, lds4 launches %d, qwen35moe.gdnpf_sync %s, qwen35.gdnpf_sync %s, qwen35moe.gdnpf_lds %s, qwen35moe.gdnpf_lds4 %s\n", n_bad == 0 ? "PASS" : "FAIL",

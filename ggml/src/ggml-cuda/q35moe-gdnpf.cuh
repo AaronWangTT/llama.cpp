@@ -1,6 +1,8 @@
 #pragma once
 
 #include "common.cuh"
+#include "unary.cuh"
+#include "ggml-qwen35-convpf.h"
 #include "ggml-qwen35-decode.h"
 
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1103__)
@@ -298,7 +300,26 @@ static constexpr int q35moe_gdnpf_lds_tok() {
     return 2 * q35moe_gdnpf_lds_kq + q35moe_gdnpf_lds_bcols<NC>() + 4;
 }
 
+// qwen35moe.gdnpf_conv: the conv of the q, k and v channels (k = 4 taps, SiLU) and the L2 norm of q and k run in the staging of the
+// delta net kernel. q, k and v point at the rows before the conv; the 3 rows before the batch come from the conv state.
+struct q35moe_gdnpf_conv_args {
+    const float * past;   // conv state [channels][3]: past[c*3 + i] is the input of channel c, 3 - i tokens before the batch
+    const float * weight; // conv weights [channels][4]
+    int           key_ch; // q (and k) channels: k starts at key_ch, v at 2*key_ch
+    int           ncols;  // the row length of the L2 norm (128)
+    float         eps;    // of the RMS_NORM of build_gdn_l2_norm
+    float         scale;  // of its SCALE
+};
+
+constexpr int q35moe_gdnpf_conv_ring = 16; // conv input rows in shared memory: the 3 before a stage and its 8, slot (t + 3) % 16
+
+// floats of the staging of gdnpf_conv: the staged rows of 8 tokens, then the ring of conv input rows (q, k and the v of the block)
 template <int NC>
+static constexpr int q35moe_gdnpf_conv_smem() {
+    return q35moe_gdnpf_lds_tokens * q35moe_gdnpf_lds_tok<NC>() + q35moe_gdnpf_conv_ring * (2 * q35moe_gdnpf_S_v + q35moe_gdnpf_lds_bcols<NC>());
+}
+
+template <int NC, bool CONV = false>
 static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
         float4 * smem4,
         const float * q, const float * k, const float * v, const float * g, const float * beta,
@@ -308,7 +329,7 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
         int64_t sv1, int64_t sv2, int64_t sv3,
         int64_t sb1, int64_t sb2, int64_t sb3,
         const uint3 neqk1_magic, const uint3 rq3_magic,
-        float scale) {
+        float scale, const q35moe_gdnpf_conv_args ca = {}) {
     constexpr int S_v           = q35moe_gdnpf_S_v;
     constexpr int cols_per_warp = q35moe_gdnpf_cols_per_warp;
     constexpr int warp_size     = ggml_cuda_get_physical_warp_size();
@@ -560,16 +581,7 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
         }
     };
 
-    load_stage(0);
-    for (int t0 = 0; t0 < n_tokens; t0 += NT) {
-        if (t0 > 0) {
-            __syncthreads();
-        }
-        store_stage(t0);
-        __syncthreads();
-        if (t0 + NT < n_tokens) {
-            load_stage(t0 + NT);
-        }
+    const auto tokens = [&](const int t0) {
         if (t0 + NT <= n_tokens) {
 #pragma unroll
             for (int tt = 0; tt < NT; ++tt) {
@@ -579,6 +591,147 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
             for (int tt = 0; tt < (int) n_tokens - t0; ++tt) {
                 token(tt, t0 + tt);
             }
+        }
+    };
+
+    if constexpr (!CONV) {
+        load_stage(0);
+        for (int t0 = 0; t0 < n_tokens; t0 += NT) {
+            if (t0 > 0) {
+                __syncthreads();
+            }
+            store_stage(t0);
+            __syncthreads();
+            if (t0 + NT < n_tokens) {
+                load_stage(t0 + NT);
+            }
+            tokens(t0);
+        }
+    } else {
+        // gdnpf_conv: warp w makes the q, k and v inputs of token w of a stage, lane l channels 4*l .. 4*l + 3 of each (of v only
+        // the BC channels of the block). The statements are the ones of qwen35_convpf<true> (ssm_conv_long_token_f32<true, 128, 4, 32>
+        // and rms_norm_f32<float, 32, 1, true, false, false, true>, with the same 4 channels per lane): the same words reach the
+        // staged rows as from the convpf op. The conv inputs go to a ring of 16 rows (the 3 tokens before a stage stay in it), so a
+        // stage needs 2 barriers: after the inputs are in the ring, and after the staged rows are written.
+        constexpr int RAW  = 2 * S_v + BC; // inputs of a token: q, k, the v of the block
+        constexpr int RING = q35moe_gdnpf_conv_ring;
+        static_assert(NT == n_warps, "warp w makes the inputs of token w of a stage");
+        static_assert(4 * warp_size == S_v, "a lane takes 4 channels of q and of k");
+        static_assert(RING >= NT + 3 && (RING & (RING - 1)) == 0, "the ring holds the 3 rows before a stage and the stage");
+        float * ring = sm + NT * TOK;
+        const auto slot = [&](const int t) {
+            return ((t + 3) & (RING - 1)) * RAW;
+        };
+        const int  w     = threadIdx.y;
+        const bool has_v = 4 * lane < BC;
+        const int  chq   = iq1 * S_v;
+        const int  chk   = ca.key_ch + iq1 * S_v;
+        const int  chv   = 2 * ca.key_ch + h_idx * S_v + slice * BC;
+
+        // the conv state of the batch: the inputs of tokens -3, -2, -1
+        for (int f = tid; f < 3 * RAW; f += n_thr) {
+            const int i  = f / RAW;
+            const int e  = f - i * RAW;
+            const int ch = e < S_v ? chq + e : e < 2 * S_v ? chk + (e - S_v) : chv + (e - 2 * S_v);
+            ring[slot(i - 3) + e] = ca.past[ch * 3 + i];
+        }
+
+        float4 xq = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 xk = xq;
+        float4 xv = xq;
+        const auto load_raw = [&](const int t0) {
+            const int nt = min(NT, (int) n_tokens - t0);
+            if (w < nt) {
+                xq = *(const float4 *) (q_h + (t0 + w) * sq2 + 4 * lane);
+                xk = *(const float4 *) (k_h + (t0 + w) * sq2 + 4 * lane);
+                if (has_v) {
+                    xv = *(const float4 *) (v_h + (t0 + w) * sv2 + 4 * lane);
+                }
+            }
+            if (tid < nt) {
+                const int64_t gb_offset = gb_h + (t0 + tid) * sb2;
+                b_r = beta[gb_offset];
+                g_r = g[gb_offset];
+            }
+        };
+
+        // conv + SiLU of channels ch0 .. ch0 + 3 of token t: x3 is its input, the 3 before come from the ring
+        const auto conv4 = [&](const int t, const float4 x3, const int goff, const int ch0) {
+            float4 x[4];
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                x[j] = *(const float4 *) (ring + slot(t + j - 3) + goff + 4 * lane);
+            }
+            x[3] = x3;
+            float y[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 w4 = *(const float4 *) (ca.weight + (ch0 + i) * ggml_qwen35_convpf_n_conv);
+                const float wj[4] = { w4.x, w4.y, w4.z, w4.w };
+                const float b = 0.0f;
+                float sumf = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float xj = i == 0 ? x[j].x : i == 1 ? x[j].y : i == 2 ? x[j].z : x[j].w;
+                    sumf += xj * wj[j];
+                }
+                sumf += b;
+                y[i] = ggml_cuda_op_silu_single(sumf);
+            }
+            return make_float4(y[0], y[1], y[2], y[3]);
+        };
+
+        // the L2 norm of a row of 128 channels, 4 per lane
+        const auto l2 = [&](const float4 xs) {
+            float tmp = 0.0f;
+            tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+            tmp = warp_reduce_sum(tmp);
+            const float rscale = rsqrtf(tmp / ca.ncols + ca.eps);
+
+            float4 r = make_float4(rscale*xs.x, rscale*xs.y, rscale*xs.z, rscale*xs.w);
+            r.x *= ca.scale;
+            r.y *= ca.scale;
+            r.z *= ca.scale;
+            r.w *= ca.scale;
+            return r;
+        };
+
+        load_raw(0);
+        for (int t0 = 0; t0 < n_tokens; t0 += NT) {
+            const int nt = min(NT, (int) n_tokens - t0);
+            // the ring slots of this stage were last read before the second barrier of the stage before
+            if (w < nt) {
+                float * r_row = ring + slot(t0 + w);
+                *(float4 *) (r_row + 4 * lane)       = xq;
+                *(float4 *) (r_row + S_v + 4 * lane) = xk;
+                if (has_v) {
+                    *(float4 *) (r_row + 2 * S_v + 4 * lane) = xv;
+                }
+            }
+            // the inputs are in the ring, the products of the stage before are done
+            __syncthreads();
+            if (w < nt) {
+                const float4 yq = l2(conv4(t0 + w, xq, 0, chq + 4 * lane));
+                const float4 yk = l2(conv4(t0 + w, xk, S_v, chk + 4 * lane));
+                // value e of k (q) is row r = e / 8 of lane e % 8, as in store_stage
+                const int e0 = 4 * lane;
+                float * k_row = sm + w * TOK + (e0 & 7) * ROW + (e0 >> 3);
+                float * q_row = k_row + KQ;
+                k_row[0 * ROW] = yk.x; k_row[1 * ROW] = yk.y; k_row[2 * ROW] = yk.z; k_row[3 * ROW] = yk.w;
+                q_row[0 * ROW] = yq.x; q_row[1 * ROW] = yq.y; q_row[2 * ROW] = yq.z; q_row[3 * ROW] = yq.w;
+                if (has_v) {
+                    *(float4 *) (sm + w * TOK + 2 * KQ + 4 * lane) = conv4(t0 + w, xv, 2 * S_v, chv + 4 * lane);
+                }
+            }
+            if (tid < nt) {
+                sm[tid * TOK + 2 * KQ + BC]     = b_r;
+                sm[tid * TOK + 2 * KQ + BC + 1] = expf(g_r);
+            }
+            __syncthreads();
+            if (t0 + NT < n_tokens) {
+                load_raw(t0 + NT);
+            }
+            tokens(t0);
         }
     }
 
@@ -624,6 +777,79 @@ static __global__ void q35moe_gdnpf_lds4(
     __shared__ float4 smem4[q35moe_gdnpf_lds_tokens * q35moe_gdnpf_lds_tok<NC>() / 4];
     q35moe_gdnpf_lds_body<NC>(smem4, q, k, v, g, beta, curr_state, dst, state, H, n_tokens,
         sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+}
+
+// gdnpf_conv: q, k and v are the rows before the conv (one sequence), ca the conv state, the weights and the L2 norm
+template <int NC>
+__launch_bounds__(ggml_cuda_get_physical_warp_size() * q35moe_gdnpf_sync_warps, 4)
+static __global__ void q35moe_gdnpf_conv(
+        const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const float * curr_state, float * dst, float * state,
+        int64_t H, int64_t n_tokens,
+        int64_t sq1, int64_t sq2, int64_t sq3,
+        int64_t sv1, int64_t sv2, int64_t sv3,
+        int64_t sb1, int64_t sb2, int64_t sb3,
+        const uint3 neqk1_magic, const uint3 rq3_magic,
+        float scale, const q35moe_gdnpf_conv_args ca) {
+    __shared__ float4 smem4[q35moe_gdnpf_conv_smem<NC>() / 4];
+    q35moe_gdnpf_lds_body<NC, true>(smem4, q, k, v, g, beta, curr_state, dst, state, H, n_tokens,
+        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, ca);
+}
+
+// qwen35moe.gdnpf_conv: the op of ggml_q35moe_try_gdnpf_conv; the guards of gdnpf_lds4 (2 value heads per q/k head, q/k heads in fours,
+// 512 or more tokens, rows in float4), the entry of gdnpf_lds4 (the kernel is its body with the conv staging)
+static bool q35moe_gdnpf_conv_supported(const int device, const ggml_tensor * op) {
+    const auto & info = ggml_cuda_info().devices[device];
+    if (info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || info.warp_size != 32 || !ggml_q35moe_is_gdnpf_conv(op) ||
+            !ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS4)) {
+        return false;
+    }
+    const ggml_tensor * cur = op->src[0];
+    const int64_t n_k = ggml_get_op_params_i32(op, ggml_q35moe_gdnpf_conv_slot_n_k_heads);
+    const int64_t H   = op->src[5]->ne[2];
+    return H == 2*n_k && n_k % 4 == 0 && H % 8 == 0 && cur->ne[1] >= q35moe_gdnpf_sync_min_tokens && cur->nb[1] % 16 == 0 &&
+        cur->view_offs % 16 == 0 && H*q35moe_gdnpf_S_v <= INT32_MAX/4;
+}
+
+static void q35moe_gdnpf_conv_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op, float * state_dst) {
+    constexpr int S_v = q35moe_gdnpf_S_v;
+    constexpr int NC  = q35moe_gdnpf_lds4_cols;
+    const ggml_tensor * cur  = op->src[0];
+    const ggml_tensor * beta = op->src[4];
+    const int64_t n_k      = ggml_get_op_params_i32(op, ggml_q35moe_gdnpf_conv_slot_n_k_heads);
+    const int64_t H        = op->src[5]->ne[2];
+    const int64_t n_tokens = cur->ne[1];
+    const int64_t key      = n_k*S_v;
+    const float * x        = (const float *) cur->data;
+    GGML_ASSERT(((uintptr_t) x) % 16 == 0);
+
+    q35moe_gdnpf_conv_args ca;
+    ca.past   = (const float *) op->src[1]->data;
+    ca.weight = (const float *) op->src[2]->data;
+    ca.key_ch = (int) key;
+    ca.ncols  = S_v;
+    ca.eps    = ggml_get_op_params_f32(op, ggml_q35moe_gdnpf_conv_slot_eps);
+    ca.scale  = ggml_get_op_params_f32(op, ggml_q35moe_gdnpf_conv_slot_scale);
+
+    // the strides and the scale of ggml_cuda_op_gated_delta_net for q, k and v views of these rows
+    const int64_t sx  = cur->nb[1] / sizeof(float);
+    const int64_t sb1 = beta->nb[1] / sizeof(float);
+    const int64_t sb2 = beta->nb[2] / sizeof(float);
+    const int64_t sb3 = beta->nb[3] / sizeof(float);
+    const float scale = 1.0f / sqrtf((float) S_v);
+    float * dst_d   = (float *) op->data;
+    float * state_d = state_dst ? state_dst : dst_d + S_v * H * n_tokens;
+
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_CONV)) {
+        GGML_LOG_INFO("Q35MOE_GDNPF_CONV_HIT heads=%lld k_heads=%lld tokens=%lld state=%s\n", (long long) H, (long long) n_k, (long long) n_tokens,
+            state_dst ? "cache" : "tail");
+    }
+    const dim3 grid(8, 1, (S_v / q35moe_gdnpf_lds_bcols<NC>()) * (H / 8));
+    const dim3 block(32, q35moe_gdnpf_sync_warps, 1);
+    q35moe_gdnpf_conv<NC><<<grid, block, 0, ctx.stream()>>>(x, x + key, x + 2*key, (const float *) op->src[3]->data, (const float *) beta->data,
+        (const float *) op->src[5]->data, dst_d, state_d, H, n_tokens, S_v, sx, sx*n_tokens, S_v, sx, sx*n_tokens, sb1, sb2, sb3,
+        init_fastdiv_values(n_k), init_fastdiv_values(1), scale, ca);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // the model of the mark (ggml_gdnpf_model_*) if the node takes the kernel, else 0

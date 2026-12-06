@@ -549,3 +549,13 @@ void ggml_cuda_op_gated_delta_net_fused_cache(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
 }
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+bool ggml_cuda_q35moe_gdnpf_conv_supported(const int device, const ggml_tensor * op) {
+    return q35moe_gdnpf_conv_supported(device, op);
+}
+
+void ggml_cuda_q35moe_gdnpf_conv(ggml_backend_cuda_context & ctx, ggml_tensor * op, float * state_dst) {
+    q35moe_gdnpf_conv_launch(ctx, op, state_dst);
+}
+#endif

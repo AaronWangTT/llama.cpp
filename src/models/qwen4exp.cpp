@@ -2044,88 +2044,148 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     const float eps_norm = hparams.f_norm_rms_eps;
 
-    ggml_tensor * conv_output_silu = nullptr;
-    ggml_tensor * q_conv = nullptr;
-    ggml_tensor * k_conv = nullptr;
-    ggml_tensor * v_conv = nullptr;
-
-    auto split_qkv = [&](ggml_tensor * conv_qkv_mix) {
-        const int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);
-
-        q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
-                ggml_row_size(conv_qkv_mix->type, head_k_dim),
-                nb1_qkv,
-                nb1_qkv * n_seq_tokens,
-                0);
-
-        k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
-                ggml_row_size(conv_qkv_mix->type, head_k_dim),
-                nb1_qkv,
-                nb1_qkv * n_seq_tokens,
-                head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));
-
-        v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
-                ggml_row_size(conv_qkv_mix->type, head_v_dim),
-                nb1_qkv,
-                nb1_qkv * n_seq_tokens,
-                ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));
-
-        cb(q_conv, "q_conv", il);
-        cb(k_conv, "k_conv", il);
-        cb(v_conv, "v_conv", il);
-    };
-
+    ggml_tensor * output = nullptr;
 #ifdef GGML_HIP_GFX1103_FAST
-    const bool gdnpf = qwen4exp_gdnpf(cparams, model, loras, il, n_seq_tokens);
-#else
-    const bool gdnpf = false;
-#endif
+    // qwen35moe.gdnpf_conv: one op for the conv, the L2 norms of q and k and the delta net of a prompt ubatch of one sequence (no
+    // convpf op, no q, k and v tensors). The op reads the gathered conv state; the store of the new one is the cpy of build_q35moe_convpf.
+    if (n_seqs == 1 && head_k_dim == ggml_qwen35_head_dim && head_v_dim == head_k_dim && conv_kernel_size == ggml_qwen35_convpf_n_conv &&
+            qkv_mixed->ne[0] == conv_channels && n_seq_tokens >= ggml_qwen35_convpf_min_n_tokens && !cparams.rs_replay &&
+            ggml_q35moe_gdnpf_conv_enabled() && ggml_q35moe_convpf_enabled() && ggml_q35moe_convl2_enabled() &&
+            qwen4exp_gdnpf(cparams, model, loras, il, n_seq_tokens)) {
+        const char * why = nullptr;
+        const auto dev = qwen4exp_rocm_dev(cparams, model, loras, il, !ggml_q35moe_convpfrs_enabled(), &why);
+        const float l2_eps   = eps_norm/(float) head_k_dim;
+        const float l2_scale = 1.0f/sqrtf((float) head_k_dim);
+        ggml_context_ptr probe{ggml_init({4*ggml_tensor_overhead(), nullptr, true})};
+        ggml_tensor * p_past  = ggml_new_tensor_2d(probe.get(), GGML_TYPE_F32, conv_kernel_size - 1, conv_channels);
+        ggml_tensor * p_state = ggml_new_tensor_4d(probe.get(), GGML_TYPE_F32, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+        ggml_tensor * cand    = dev ? ggml_q35moe_try_gdnpf_conv(probe.get(), qkv_mixed, p_past, conv_kernel, gate, beta, p_state, num_k_heads,
+                l2_eps, l2_scale) : nullptr;
+        if (cand && ggml_backend_dev_supports_op(dev, cand)) {
+            ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+            cb(conv_states, "conv_states", il);
+            conv_states = ggml_reshape_2d(ctx0, conv_states, conv_kernel_size - 1, conv_channels);
 
-#ifdef GGML_HIP_GFX1103_FAST
-    // qwen35moe.convpf + convl2: shared direct prefill conv1d + SiLU (+ optional L2 norm) without concat tensor
-    {
-        bool did_l2 = false;
-        conv_output_silu = build_q35moe_convpf(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels,
-                head_k_dim, num_k_heads, eps_norm, gdnpf, il, "qwen4exp", did_l2);
-        if (did_l2) {
-            split_qkv(conv_output_silu);
+            ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+            state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+            cb(state, "state_predelta", il);
+
+            ggml_tensor * gdn = ggml_q35moe_try_gdnpf_conv(ctx0, qkv_mixed, conv_states, conv_kernel, gate, beta, state, num_k_heads,
+                    l2_eps, l2_scale);
+            GGML_ASSERT(gdn != nullptr);
+            ggml_build_forward_expand(gf, gdn);
+
+            // the attention output and the new state of one slot, as build_recurrent_attn
+            output = ggml_view_4d(ctx0, gdn, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+                    ggml_row_size(gdn->type, head_v_dim),
+                    ggml_row_size(gdn->type, head_v_dim*num_v_heads),
+                    ggml_row_size(gdn->type, head_v_dim*num_v_heads*n_seq_tokens), 0);
+            cb(output, "attn_output", il);
+            ggml_tensor * new_state = ggml_view_2d(ctx0, gdn, hparams.n_embd_s(), n_seqs,
+                    ggml_row_size(gdn->type, hparams.n_embd_s()),
+                    ggml_row_size(gdn->type, head_v_dim*num_v_heads*n_seq_tokens*n_seqs));
+            cb(new_state, "new_state", il);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state,
+                    ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                        mctx_cur->get_head() * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+
+            // new conv state: the last tokens of qkv_mixed (slot 0 of build_q35moe_convpf); after the cpy of the new delta net state, so
+            // that cpy is the node after the op and the backend can fuse it into the op
+            ggml_tensor * last = ggml_view_3d(ctx0, qkv_mixed, conv_channels, conv_kernel_size - 1, n_seqs,
+                    qkv_mixed->nb[1], qkv_mixed->nb[2], (n_seq_tokens - (conv_kernel_size - 1))*qkv_mixed->nb[1]);
+            ggml_tensor * cell = ggml_view_2d(ctx0, conv_states_all, (conv_kernel_size - 1)*conv_channels, n_seqs,
+                    conv_states_all->nb[1], mctx_cur->get_head()*conv_states_all->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_transpose(ctx0, last), cell));
+        } else if (why) {
+            qwen4exp_log_off("qwen35moe.gdnpf_conv", why);
         }
     }
 #endif
 
-    ggml_tensor * conv_input = conv_output_silu ? nullptr : build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il, gdnpf);
+    if (!output) {
+        ggml_tensor * conv_output_silu = nullptr;
+        ggml_tensor * q_conv = nullptr;
+        ggml_tensor * k_conv = nullptr;
+        ggml_tensor * v_conv = nullptr;
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
-    cb(state, "state_predelta", il);
+        auto split_qkv = [&](ggml_tensor * conv_qkv_mix) {
+            const int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);
 
-    if (!conv_output_silu) {
-        ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
-        cb(conv_output_proper, "conv_output_raw", il);
+            q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
+                    ggml_row_size(conv_qkv_mix->type, head_k_dim),
+                    nb1_qkv,
+                    nb1_qkv * n_seq_tokens,
+                    0);
 
-        conv_output_silu = ggml_silu(ctx0, conv_output_proper);
-    }
-    cb(conv_output_silu, "conv_output_silu", il);
+            k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
+                    ggml_row_size(conv_qkv_mix->type, head_k_dim),
+                    nb1_qkv,
+                    nb1_qkv * n_seq_tokens,
+                    head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));
 
-    if (!q_conv) {
-        split_qkv(conv_output_silu);
+            v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+                    ggml_row_size(conv_qkv_mix->type, head_v_dim),
+                    nb1_qkv,
+                    nb1_qkv * n_seq_tokens,
+                    ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));
 
-        q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
-        k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
-    }
-
-    cb(q_conv, "q_conv_predelta", il);
-    cb(k_conv, "k_conv_predelta", il);
-    cb(v_conv, "v_conv_predelta", il);
-
-    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il, gdnpf);
+            cb(q_conv, "q_conv", il);
+            cb(k_conv, "k_conv", il);
+            cb(v_conv, "v_conv", il);
+        };
 
 #ifdef GGML_HIP_GFX1103_FAST
-    if (gdnpf) {
-        ggml_q35moe_gdnpf_mark(output->view_src);
-    }
+        const bool gdnpf = qwen4exp_gdnpf(cparams, model, loras, il, n_seq_tokens);
+#else
+        const bool gdnpf = false;
 #endif
+
+#ifdef GGML_HIP_GFX1103_FAST
+        // qwen35moe.convpf + convl2: shared direct prefill conv1d + SiLU (+ optional L2 norm) without concat tensor
+        {
+            bool did_l2 = false;
+            conv_output_silu = build_q35moe_convpf(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels,
+                    head_k_dim, num_k_heads, eps_norm, gdnpf, il, "qwen4exp", did_l2);
+            if (did_l2) {
+                split_qkv(conv_output_silu);
+            }
+        }
+#endif
+
+        ggml_tensor * conv_input = conv_output_silu ? nullptr : build_conv_state_at(inp, conv_states_all, qkv_mixed,
+                conv_kernel_size - 1, conv_channels, il, gdnpf);
+
+        ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+        state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+        cb(state, "state_predelta", il);
+
+        if (!conv_output_silu) {
+            ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+            cb(conv_output_proper, "conv_output_raw", il);
+
+            conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+        }
+        cb(conv_output_silu, "conv_output_silu", il);
+
+        if (!q_conv) {
+            split_qkv(conv_output_silu);
+
+            q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
+            k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+        }
+
+        cb(q_conv, "q_conv_predelta", il);
+        cb(k_conv, "k_conv_predelta", il);
+        cb(v_conv, "v_conv_predelta", il);
+
+        output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il, gdnpf);
+
+#ifdef GGML_HIP_GFX1103_FAST
+        if (gdnpf) {
+            ggml_q35moe_gdnpf_mark(output->view_src);
+        }
+#endif
+    }
 
     ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
             ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);

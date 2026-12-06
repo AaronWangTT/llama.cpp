@@ -17,3 +17,8 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_cuda_try_gdn_cache_fusion)
 void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                               ggml_cuda_gated_delta_net_fused_cache cache);
+
+// qwen35moe.gdnpf_conv: the custom op of ggml_q35moe_try_gdnpf_conv (gfx1103 builds with GGML_HIP_GFX1103_FAST only)
+bool ggml_cuda_q35moe_gdnpf_conv_supported(int device, const ggml_tensor * op);
+// state_dst: where the new state goes (the cache row of a fused cpy), nullptr: the tail of the op
+void ggml_cuda_q35moe_gdnpf_conv(ggml_backend_cuda_context & ctx, ggml_tensor * op, float * state_dst = nullptr);
