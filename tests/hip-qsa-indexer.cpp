@@ -302,6 +302,7 @@ struct cert_cfg {
     cert_stress_mode stress;
     uint32_t         seed;
     bool             range_mask = false;
+    bool             spread_ids = false; // stress pools spread over all pool ids, the CERT_NV_LT_K window at the top
 };
 
 static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const cert_cfg & tc) {
@@ -332,12 +333,13 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
 
     std::vector<ggml_fp16_t> m_host(tc.n_pool * tc.n_batch, ggml_fp32_to_fp16(0.0f));
     std::vector<int32_t>     m_range(2 * tc.n_batch, 0);
+    const int64_t vis0 = tc.spread_ids ? tc.n_pool - 700 : 0; // first visible pool of CERT_NV_LT_K
     for (int64_t t = 0; t < tc.n_batch; ++t) {
         if (tc.range_mask) {
             int32_t p0 = 0;
             int32_t nv = int32_t(tc.n_pool);
             if (tc.stress == CERT_NV_LT_K) {
-                p0 = (t & 1) ? 100 : 0;
+                p0 = int32_t(vis0 + ((t & 1) ? 100 : 0));
                 nv = (t == 0) ? 0 : ((t == 1) ? tc.k_top : 300);
             } else if (tc.stress == CERT_CAUSAL_REAL) {
                 p0 = 0;
@@ -356,7 +358,7 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
             for (int64_t p = 0; p < tc.n_pool; ++p) {
                 bool masked = (p > tc.n_pool - 16) && ((p + t) % 3 == 0);
                 if (tc.stress == CERT_NV_LT_K) {
-                    masked = (p >= 300);
+                    masked = (p < vis0 || p >= vis0 + 300);
                 }
                 m_host[t * tc.n_pool + p] = ggml_fp32_to_fp16(masked ? -INFINITY : 0.0f);
             }
@@ -364,7 +366,9 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     }
 
     // Apply targeted stress perturbations on the pooled half [D..2D) of k_f32 and q_host.
-    auto pooled_row = [&](int64_t p) -> float * {
+    // spread_ids: stress pool i is pool (i * 2654435761 + 7) % n_pool (a bijection, 2654435761 is prime).
+    auto pooled_row = [&](int64_t i) -> float * {
+        const int64_t p = tc.spread_ids ? int64_t((uint64_t(i) * 2654435761u + 7) % uint64_t(tc.n_pool)) : i;
         return k_f32.data() + size_t(cells_host[p]) * k_storage_ne0 + D;
     };
     if (tc.stress == CERT_EXACT_TIES) {
@@ -549,6 +553,8 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     size_t set_mismatches = 0;
     size_t dup_errors     = 0;
     size_t inv_errors     = 0;
+    size_t n_live         = 0;
+    size_t n_live_upper   = 0; // live picks with pool id >= n_pool / 2
     for (int64_t r = 0; r < n_rows; ++r) {
         std::vector<int32_t> live_ref, live_got;
         live_ref.reserve(tc.k_top);
@@ -566,8 +572,10 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
                 ++inv_errors;
             } else {
                 live_got.push_back(pg);
+                n_live_upper += pg >= tc.n_pool / 2;
             }
         }
+        n_live += live_got.size();
         std::sort(live_ref.begin(), live_ref.end());
         std::sort(live_got.begin(), live_got.end());
         for (size_t i = 1; i < live_got.size(); ++i) {
@@ -585,8 +593,8 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     }
 
     const bool ok = (set_mismatches == 0 && dup_errors == 0 && inv_errors == 0);
-    printf("%s %-28s: row_mis=%-4zu dup=%zu inv=%zu (rows=%ld k=%d pool=%ld)\n",
-           ok ? "PASS" : "FAIL", tc.name, set_mismatches, dup_errors, inv_errors, long(n_rows), tc.k_top, long(tc.n_pool));
+    printf("%s %-28s: row_mis=%-4zu dup=%zu inv=%zu (rows=%ld k=%d pool=%ld live=%zu upper half=%zu)\n",
+           ok ? "PASS" : "FAIL", tc.name, set_mismatches, dup_errors, inv_errors, long(n_rows), tc.k_top, long(tc.n_pool), n_live, n_live_upper);
     return ok;
 }
 
@@ -1003,19 +1011,24 @@ static bool run_kcmp_guards(ggml_backend_t backend, ggml_backend_dev_t dev) {
     return all_ok;
 }
 
-// GGML_KPERF_OFF=qwen4.qsa_kcompact or qwen4.qsa_indexer: the compact op must be refused
+// GGML_KPERF_OFF=qwen4.qsa_kcompact or qwen4.qsa_indexer: the compact op must be refused (also at the 512k context decode shape)
 static bool run_kcmp_off(ggml_backend_dev_t dev) {
-    ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
-    ggml_context * ctx = ggml_init(p);
-    ggml_tensor * cand = ggml_qwen4_try_qsa_indexer_kcmp(ctx,
-            ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 1, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 128, 1024),
-            ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 256), ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 1, 1, 1),
-            ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, 1, 1, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 128, 512),
-            ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4, 512), ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 256));
-    const bool refused = cand == nullptr || !ggml_backend_dev_supports_op(dev, cand);
-    printf("%s kcmp off: %s\n", refused ? "PASS" : "FAIL", refused ? "refused cleanly" : "ACCEPTED UNEXPECTEDLY");
-    ggml_free(ctx);
-    return refused;
+    struct { int64_t n_pool, n_cells, n_slot; } shapes[] = { { 256, 1024, 512 }, { 131136, 524288, 131072 } };
+    bool all_refused = true;
+    for (const auto & s : shapes) {
+        ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * cand = ggml_qwen4_try_qsa_indexer_kcmp(ctx,
+                ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 1, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 128, s.n_cells),
+                ggml_new_tensor_1d(ctx, GGML_TYPE_I32, s.n_pool), ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 1, 1, 1),
+                ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, 1, 1, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 128, s.n_slot),
+                ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4, s.n_slot), ggml_new_tensor_1d(ctx, GGML_TYPE_I32, s.n_pool));
+        const bool refused = cand == nullptr || !ggml_backend_dev_supports_op(dev, cand);
+        printf("%s kcmp off n_pool=%ld: %s\n", refused ? "PASS" : "FAIL", long(s.n_pool), refused ? "refused cleanly" : "ACCEPTED UNEXPECTEDLY");
+        ggml_free(ctx);
+        all_refused &= refused;
+    }
+    return all_refused;
 }
 
 static void run_kcmp_bench(ggml_backend_t backend, ggml_backend_dev_t dev) {
@@ -1280,6 +1293,13 @@ int main(int argc, char ** argv) {
         { "wmma64_f32_T64_2k",       GGML_TYPE_F32,  4,   64, 1,  2048,   8192, false, 3e-2f, false, 305 },
         { "wmma64_q8_H16_T64",       GGML_TYPE_Q8_0, 16,  64, 1,  2048,   8192, false, 8e-2f, false, 306 },
         { "wmma64_q8_T48_s2",        GGML_TYPE_Q8_0, 4,   48, 2,  2048,   8192, false, 3e-2f, false, 307 },
+        // n_pool above 65536: just above it, and the 512k context sizes (126976 pools at depth 507904, 131072 pools)
+        { "vec_q8_T1_65537_exact",     GGML_TYPE_Q8_0, 4,  1, 1,  65537, 262148, true,  0.0f,  true,  110 },
+        { "vec_f16_T7_65540_range",    GGML_TYPE_F16,  4,  7, 1,  65540, 262160, true,  0.0f,  false, 111, true },
+        { "vec_q8_T4_126976_range",    GGML_TYPE_Q8_0, 4,  4, 1, 126976, 507904, true,  0.0f,  false, 112, true },
+        { "vec_q8_T2_131072_exact",    GGML_TYPE_Q8_0, 4,  2, 1, 131072, 524288, true,  0.0f,  true,  113 },
+        { "wmma32_q8_T16_65537_range", GGML_TYPE_Q8_0, 4, 16, 1,  65537, 262148, false, 3e-2f, true,  204, true },
+        { "wmma64_q8_T96_131072",      GGML_TYPE_Q8_0, 4, 96, 1, 131072, 524288, false, 3e-2f, false, 308 },
     };
 
     ggml_kperf_set_model("qwen4exp");
@@ -1343,6 +1363,18 @@ int main(int argc, char ** argv) {
         { "cert_q8_causal_T1024_2k",  GGML_TYPE_Q8_0,  4,1024, 1,  2112,   8448, 512, false, CERT_CAUSAL_REAL,       425, true },
         { "cert_q8_causal_T1024_8k",  GGML_TYPE_Q8_0,  4,1024, 1,  8192,  32768, 512, false, CERT_CAUSAL_REAL,       426, true },
         { "cert_f32_fma_tie_1ulp",    GGML_TYPE_F32,   4,  24, 1,  2048,   8192, 512, false, CERT_FMA_TIE_1ULP,      427, true },
+        // n_pool above 65536 (512k context: up to 131072 pools); spread_ids puts the stress pools over the whole pool range
+        { "cert_q8_T16_65537_nonmono",   GGML_TYPE_Q8_0, 4,   16, 1,  65537, 262148, 512, true,  CERT_NORMAL,          428 },
+        { "cert_q8_T96_131072_524k",     GGML_TYPE_Q8_0, 4,   96, 1, 131072, 524288, 512, false, CERT_NORMAL,          429 },
+        { "cert_q8_causal_T1024_126976", GGML_TYPE_Q8_0, 4, 1024, 1, 126976, 507904, 512, false, CERT_CAUSAL_REAL,     430, true },
+        { "cert_q8_ties_spread_131072",  GGML_TYPE_Q8_0, 4,   32, 1, 131072, 524288, 512, false, CERT_EXACT_TIES,      431, false, true },
+        { "cert_q8_range_ties_65540",    GGML_TYPE_Q8_0, 4,   32, 1,  65540, 262160, 512, false, CERT_EXACT_TIES,      432, true,  true },
+        { "cert_f32_near_ties_65537",    GGML_TYPE_F32,  4,   64, 1,  65537, 262148, 512, false, CERT_NEAR_TIES,       433, false, true },
+        { "cert_q8_nv_lt_k_131072",      GGML_TYPE_Q8_0, 4,   16, 1, 131072, 524288, 512, false, CERT_NV_LT_K,         434, false, true },
+        { "cert_q8_range_nv_lt_k_131072",GGML_TYPE_Q8_0, 4,   32, 1, 131072, 524288, 512, false, CERT_NV_LT_K,         435, true,  true },
+        { "cert_q8_range_q_ovf_131072",  GGML_TYPE_Q8_0, 4,   32, 1, 131072, 524288, 512, false, CERT_Q_OVERFLOW,      436, true },
+        { "cert_q8_outlier_131072",      GGML_TYPE_Q8_0, 4,   32, 1, 131072, 524288, 512, false, CERT_OUTLIER_NK_MAX,  437, false, true },
+        { "cert_q8_range_mono_131072",   GGML_TYPE_Q8_0, 4,   32, 1, 131072, 524288, 512, false, CERT_MONO_INCREASING, 438, true },
     };
     if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
         for (const auto & cc : cert_cases) {
@@ -1368,6 +1400,11 @@ int main(int argc, char ** argv) {
         { "kcmp_T1_8192_gap_h2_f16",   1,  8192, 64,  32768, KCMP_GAP,  false, false, false, 510, 2 },
         { "kcmp_T1_8189_id_slot_off1", 1,  8189, 61,  32768, KCMP_ID,   false, false, true,  511, 4, 1 },
         { "kcmp_T5_4093_rand_slot_off3", 5, 4093, 29, 16384, KCMP_RAND, true,  true,  true,  512, 4, 3 },
+        // n_pool above 65536: the 512k context decode shapes (131072 or 126976 pools + 64 padded) and just above 65536
+        { "kcmp_T1_131136_id_range",       1, 131136, 64, 524288, KCMP_ID,    false, false, true,  513 },
+        { "kcmp_T4_127040_rand_shared",    4, 127040, 64, 507904, KCMP_RAND,  true,  true,  false, 514 },
+        { "kcmp_T2_65540_gap_range",       2,  65540,  3, 262148, KCMP_GAP,   false, false, true,  515 },
+        { "kcmp_T7_65540_shift_slot_off1", 7,  65540,  1, 262160, KCMP_SHIFT, true,  false, true,  516, 4, 1 },
     };
     for (const auto & kc : kcmp_cases) {
         ok &= run_kcmp_case(backend, dev, kc);
@@ -1379,7 +1416,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL 19 + 27 CERT (+5x DET) + 13 GUARD + 12 KCMP + 18 KCMP GUARD CASES PASSED\n");
+    printf("ALL 25 + 38 CERT (+5x DET) + 13 GUARD + 16 KCMP + 18 KCMP GUARD CASES PASSED\n");
     if (do_bench) {
         run_bench(backend, dev);
         run_kcmp_bench(backend, dev);
