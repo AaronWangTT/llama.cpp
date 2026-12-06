@@ -2146,7 +2146,8 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                         }
                         if (gmax != nullptr) {
                             // qwen4.qsa_topk_stream2: the max of the QSA_GM stored scores of 8 adjacent lanes, as cert_v2 writes it
-                            // (the stored values are never NaN or -0, so the order of fmaxf does not matter)
+                            // (the stored values are never NaN; a tiny negative score is stored as -0, and where -0 and +0 meet the order of
+                            // fmaxf can give the max the other sign bit than cert_v2: the same float value, so the same cut of qwen4.qsa_topk_stream2)
                             float m = __half2float(sh);
                             m = fmaxf(m, kcmp_xor_lane<1>(m));
                             m = fmaxf(m, kcmp_xor_lane<2>(m));
@@ -4019,9 +4020,13 @@ void qwen4_qsa_indexer_topk_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     GGML_ASSERT(!range_mask || (reinterpret_cast<uintptr_t>(m_d) % 8) == 0);
 
     if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
+        // the coarse kernel of launch_cert_v2_typed, also the one that the test hook chooses
+        const qwen4_qsa_topk_debug * dbg = qsa_topk_debug_req;
+        const char * mode = dbg != nullptr && dbg->coarse == 2 && k_table->type == GGML_TYPE_Q8_0 ? "v3_stage2" :
+            (dbg != nullptr ? dbg->coarse == 1 : qsa_coarse_v3_on(n_batch, n_pool)) ? "v3_kreg16x256" :
+            (n_batch < 48 || n_pool < 4096) ? "v2_persk32x64" : "v2_persk64x128";
         GGML_LOG_INFO("QWEN4_QSA_INDEXER_TOPK_HIT %s T=%d H=%d pool=%d k=%d s=%d K %s mode=%s range=%d\n",
-            dst->name, n_batch, n_head, n_pool, k_top, n_stream, ggml_type_name(k_table->type),
-            qsa_coarse_v3_on(n_batch, n_pool) ? "v3_kreg16x256" : (n_batch < 48 || n_pool < 4096) ? "v2_persk32x64" : "v2_persk64x128", int(range_mask));
+            dst->name, n_batch, n_head, n_pool, k_top, n_stream, ggml_type_name(k_table->type), mode, int(range_mask));
     }
 
     switch (k_table->type) {
