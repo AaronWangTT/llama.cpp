@@ -380,11 +380,26 @@ static __device__ __forceinline__ void kcmp_keys_slow(
 // x of lane ^ O (the lane pairs of warp_reduce_sum)
 template <int O>
 static __device__ __forceinline__ float kcmp_xor_lane(const float x) {
+#if defined(__gfx1103__)
     if constexpr (O == 16) {
         return __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(x), __float_as_uint(x), 0x76543210u, 0xfedcba98u, false, false));
     } else {
         return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x160 + O, 0xF, 0xF, true));
     }
+#else
+    return ggml_cuda_shfl_xor(x, O, WARP_SIZE);
+#endif
+}
+
+// x of lane + O within a row of 16 lanes (row_shl O). Lanes whose lane + O leaves the row get 0 on gfx1103 and
+// their own x otherwise; the callers read only lanes that stay in their row.
+template <int O>
+static __device__ __forceinline__ float kcmp_row_shl(const float x) {
+#if defined(__gfx1103__)
+    return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x100 + O, 0xF, 0xF, true));
+#else
+    return __shfl_down(x, O, 16);
+#endif
 }
 
 // one step of a transposed butterfly: N sums per lane -> N/2, the lane with bit O set keeps the upper half.
@@ -421,8 +436,8 @@ static __device__ __forceinline__ bool kcmp_codes(int32_t * code, const int32_t 
 // qwen4.qsa_kcompact: qwen4_qsa_indexer_vec<.., Q8_0> for one stream that reads each pooled key from the compact tables
 // and refreshes stale slots from K_table in the same pass. Per pool code v: v >= 0 reads slot v, -1 reads K_table at
 // pool_cells, v <= -2 reads K_table and copies the row into slot -2 - v.
-// A warp scores chunks of 4 pools with a grid stride. The codes of a chunk load two chunks ahead and its table bytes one
-// chunk ahead; a chunk whose codes are one group in slot order loads 16 B + 8 B per lane.
+// A warp scores chunks of 4 pools with a grid stride. The codes of a chunk load two chunks ahead; a chunk whose codes are
+// one group in slot order loads its table bytes (16 B + 8 B per lane) one chunk ahead, other chunks read slot by slot.
 // Same dequantization expression as qsa_load_k_f32, same lane pairs in the reductions and the same head order:
 // 0-ULP equal to qwen4_qsa_indexer_vec. n_head == 4 uses a transposed reduction (16 sums per lane), else one butterfly per
 // head and key.
@@ -477,17 +492,22 @@ static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_
     int32_t code[4], code_nxt[4];
     bool grp     = kcmp_codes(code,     pool_slot, 4 * c,            n_pool, slot_vec);
     bool grp_nxt = kcmp_codes(code_nxt, pool_slot, 4 * (c + stride), n_pool, slot_vec);
-    // a chunk that is not a group loads group 0 (the bytes are not used), so the wait counts stay static
+    // A chunk that is not a group loads the first 512 B of Q instead (the bytes are not used): another warp of the same
+    // launch may be refreshing any table slot that is not in this chunk's codes, and Q is not written in the launch.
+    // The load stays unconditional, so the wait counts stay static (a conditional load costs 2-5% on all-group chunks).
+    // Q row 0 is 128 floats = 512 B and 16 B aligned (the float4 loads of q_first need that too).
+    const int32_t * q_as_qs = reinterpret_cast<const int32_t *>(Q);
+    const half    * q_as_d  = reinterpret_cast<const half    *>(Q);
     uint4 qs_cur;
     uint2 d_cur;
-    kcmp_load_group(qs_cur, d_cur, cmp_qs, cmp_d, grp ? int64_t(code[0]) >> 2 : 0, i_lane);
+    kcmp_load_group(qs_cur, d_cur, grp ? cmp_qs : q_as_qs, grp ? cmp_d : q_as_d, grp ? int64_t(code[0]) >> 2 : 0, i_lane);
 
 #pragma unroll 1
     for (; c < n_chunk; c += stride) {
         const int64_t i0 = 4 * c;
         uint4 qs_nxt;
         uint2 d_nxt;
-        kcmp_load_group(qs_nxt, d_nxt, cmp_qs, cmp_d, grp_nxt ? int64_t(code_nxt[0]) >> 2 : 0, i_lane);
+        kcmp_load_group(qs_nxt, d_nxt, grp_nxt ? cmp_qs : q_as_qs, grp_nxt ? cmp_d : q_as_d, grp_nxt ? int64_t(code_nxt[0]) >> 2 : 0, i_lane);
         int32_t code_nn[4];
         const bool grp_nn = kcmp_codes(code_nn, pool_slot, 4 * (c + 2 * stride), n_pool, slot_vec);
 
@@ -544,9 +564,9 @@ static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_
                 // lane l holds the sum of head (l >> 1) & 3 of key l >> 3; lane 8*j takes the 4 heads of key j (row_shl 2, 4, 6)
                 float sum = v[0];
                 sum = (sum > 0.0f) ? sum : 0.0f;
-                const float s1 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, sum), 0x102, 0xF, 0xF, true));
-                const float s2 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, sum), 0x104, 0xF, 0xF, true));
-                const float s3 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, sum), 0x106, 0xF, 0xF, true));
+                const float s1 = kcmp_row_shl<2>(sum);
+                const float s2 = kcmp_row_shl<4>(sum);
+                const float s3 = kcmp_row_shl<6>(sum);
                 if ((i_lane & 7) == 0) {
                     float score = 0.0f;
                     score += sum * wh[0];
