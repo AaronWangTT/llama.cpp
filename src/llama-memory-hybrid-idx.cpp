@@ -1301,7 +1301,8 @@ llama_memory_hybrid_idx::kcmp_layer llama_memory_hybrid_idx_context::get_kcmp(in
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_slot, const ggml_tensor * k_idxs) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_slot, const ggml_tensor * k_idxs,
+        uint32_t new_pool_chunk) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     const bool store_only = pool_cells == nullptr;
     if (!store_only) {
@@ -1429,6 +1430,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (npos != nullptr) {
         std::fill(npos, npos + 4*n_new_g, 0);
     }
+    // section sec of new pool i in new_pool_pos, laid out chunk by chunk (see the header)
+    const uint32_t pos_chunk = new_pool_chunk == 0 ? n_new_g : std::min(new_pool_chunk, n_new_g);
+    auto pos_at = [&](uint32_t sec, uint32_t i) -> int32_t & {
+        const uint32_t i0 = i - i % pos_chunk;
+        const uint32_t nc = std::min(pos_chunk, n_new_g - i0);
+        return npos[(size_t) 4*i0 + (size_t) sec*nc + (i - i0)];
+    };
 
     // the reps of all pools, the padded new entries must not write them
     // qwen4.kpool_inc counts them in rep_cnt of the layout instead
@@ -1456,10 +1464,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             if (npos != nullptr) {
                 const uint32_t c = sq.cells[j].second;
                 const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
-                npos[0*n_new_g + i_new] = sq.cells[j].first;
-                npos[1*n_new_g + i_new] = e.y;
-                npos[2*n_new_g + i_new] = e.x;
-                npos[3*n_new_g + i_new] = sq.cells[j].first;
+                pos_at(0, i_new) = sq.cells[j].first;
+                pos_at(1, i_new) = e.y;
+                pos_at(2, i_new) = e.x;
+                pos_at(3, i_new) = sq.cells[j].first;
             }
             ++i_new;
         }
@@ -1505,10 +1513,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                     // a pooled key is rotated to the M-RoPE position of its first member
                     const uint32_t c = sq.cells[j].second;
                     const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
-                    npos[0*n_new_g + i_new] = sq.cells[j].first;
-                    npos[1*n_new_g + i_new] = e.y;
-                    npos[2*n_new_g + i_new] = e.x;
-                    npos[3*n_new_g + i_new] = sq.cells[j].first;
+                    pos_at(0, i_new) = sq.cells[j].first;
+                    pos_at(1, i_new) = e.y;
+                    pos_at(2, i_new) = e.x;
+                    pos_at(3, i_new) = sq.cells[j].first;
                 }
                 ++i_new;
             }

@@ -384,12 +384,15 @@ public:
     const ggml_tensor * get_idx_k_storage(int32_t il) const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
-    // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time;
+    //   the 4 sections are laid out chunk by chunk, new_pool_chunk pools per chunk (0: one chunk): the chunk of the pools
+    //   [i0, i0 + nc) is section 0..3 of nc positions each from 4*i0, so a graph that pools in chunks reads each as one view
     // pool_slot (I32 [n_pool], can be null): qwen4.qsa_kcompact code of each pool; k_idxs: the idx cache rows this ubatch writes
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
-                         ggml_tensor * pool_slot = nullptr, const ggml_tensor * k_idxs = nullptr) const;
+                         ggml_tensor * pool_slot = nullptr, const ggml_tensor * k_idxs = nullptr,
+                         uint32_t new_pool_chunk = 0) const;
 
     // qwen4.qsa_kcompact tables, see llama_memory_hybrid_idx::kcmp_layer
     bool kcmp_on() const;

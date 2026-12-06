@@ -147,6 +147,9 @@ struct io_read : llama_io_read_i {
 
 int n_calls    = 0;
 int n_pad_skip = 0;
+int n_chunk_ok  = 0;
+int n_chunk_bad = 0;
+int n_chunk_one = 0; // chunked layouts whose last chunk holds one pool
 
 uint64_t fnv(const void * data, size_t size) {
     uint64_t h = 1469598103934665603ull;
@@ -257,6 +260,57 @@ struct runner {
         }
 
         graph(ub, sinfo, pcell, ctx.get_n_kpool_ub(), nidx, nrep, npos, n_new_g);
+        pos_chunks(ctx, ub, n_new_g);
+    }
+
+    // new_pool_pos chunk by chunk (qwen4exp re-pools at most qwen4exp_kpool_chunk pools at a time and reads the chunks as
+    // contiguous views): against the one-chunk layout, the same pools, reps and positions; chunk n_new_g - 1 gives the last
+    // chunk one pool (as n_new = 16385 does at chunk 16384), chunk n_new_g and above give the one-chunk layout itself
+    void pos_chunks(const llama_memory_hybrid_idx_context & ctx, const llama_ubatch & ub, uint32_t n_new_g) {
+        const uint32_t chunks[] = { 0, 1, std::max(1u, n_new_g - 1), std::max(1u, (n_new_g + 1)/2), n_new_g, n_new_g + 3 };
+        std::vector<uint8_t> ref_idx, ref_rep;
+        std::vector<int32_t> ref_pos;
+        for (uint32_t chunk : chunks) {
+            ggml_init_params ip = { ggml_tensor_overhead()*4, nullptr, true };
+            ggml_context_ptr gctx(ggml_init(ip));
+            ggml_context * c = gctx.get();
+            ggml_tensor * new_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, kpool, n_new_g);
+            ggml_tensor * new_rep  = ggml_new_tensor_1d(c, GGML_TYPE_I64, n_new_g);
+            ggml_tensor * new_pos  = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4*n_new_g);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(c, ggml_backend_cpu_buffer_type()));
+            GGML_ASSERT(buf);
+            ggml_backend_buffer_clear(buf.get(), 0x5a);
+
+            ctx.set_input_kpool(nullptr, nullptr, nullptr, nullptr, nullptr, new_idxs, new_rep, &ub, new_pos, nullptr, nullptr, chunk);
+            ++n_calls;
+
+            const uint8_t * pi = (const uint8_t *) new_idxs->data;
+            const uint8_t * pr = (const uint8_t *) new_rep->data;
+            const int32_t * pp = (const int32_t *) new_pos->data;
+            if (chunk == 0) {
+                ref_idx.assign(pi, pi + ggml_nbytes(new_idxs));
+                ref_rep.assign(pr, pr + ggml_nbytes(new_rep));
+                ref_pos.assign(pp, pp + 4*n_new_g);
+                continue;
+            }
+            bool ok = memcmp(pi, ref_idx.data(), ref_idx.size()) == 0 && memcmp(pr, ref_rep.data(), ref_rep.size()) == 0;
+            const uint32_t cs = std::min(chunk, n_new_g);
+            for (uint32_t i0 = 0; i0 < n_new_g; i0 += cs) {
+                const uint32_t nc = std::min(cs, n_new_g - i0);
+                for (uint32_t s = 0; s < 4; ++s) {
+                    for (uint32_t i = 0; i < nc; ++i) {
+                        ok = ok && pp[(size_t) 4*i0 + s*nc + i] == ref_pos[(size_t) s*n_new_g + i0 + i];
+                    }
+                }
+            }
+            n_chunk_one += cs < n_new_g && n_new_g % cs == 1;
+            if (ok) {
+                ++n_chunk_ok;
+            } else {
+                ++n_chunk_bad;
+                fprintf(stderr, "FAIL: %s step %d: new_pool_pos in chunks of %u (n_new_g %u) differs from one chunk\n", cfg.name, step, chunk, n_new_g);
+            }
+        }
     }
 
     // the writes of the ubatch's graph on the idx cache of layer 1 (F16 rows of a 4-value key and a 4-value pooled key):
@@ -546,6 +600,7 @@ int run_child(bool inc, bool persist, int fd) {
     // the fast path ran for every set_input_kpool call, the reference for none: the line is the same for both
     fprintf(out, "calls %d pad_skip %d trace %s\n", n_calls, n_pad_skip, hits == (inc ? n_calls : 0) ? "as expected" : "WRONG");
     fprintf(out, "persist restores %d\n", hits_persist);
+    fprintf(out, "pos chunks %d bad %d one-pool tails %d\n", n_chunk_ok + n_chunk_bad, n_chunk_bad, n_chunk_one);
     fclose(out);
 
     llama_backend_free();
@@ -623,6 +678,10 @@ int main() {
 
     if (ref.find(" pad_skip 0 ") != std::string::npos) {
         fprintf(stderr, "FAIL: no padded new entry had to skip a pooled key\n");
+        return 1;
+    }
+    if (ref.find(" bad 0 ") == std::string::npos || ref.find(" one-pool tails 0\n") != std::string::npos) {
+        fprintf(stderr, "FAIL: new_pool_pos laid out in chunks differs from one chunk, or no chunk layout ended in a one-pool chunk\n");
         return 1;
     }
     if (ref.find("trace as expected") == std::string::npos) {

@@ -919,6 +919,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated);
 }
 
+// build_qsa_store re-pools at most this many blocks at a time (above it the gather of one piece is larger than the rest of
+// the reserve), see build_inp_kpool
+static constexpr uint32_t qwen4exp_kpool_chunk = 16384;
+
+uint32_t llama_model_qwen4exp::graph_nodes_ctx(const llama_cparams & cparams) const {
+    // a restore or an edit re-pools every pool of the cells, more when sequences share cells in a unified cache (see
+    // kpool_n_pool_cells), in chunks of qwen4exp_kpool_chunk: a chunk adds 2*kpool + 9 nodes to each QSA layer and 3 input views
+    const uint64_t n_seq = cparams.kv_unified ? std::max<uint32_t>(1, cparams.n_seq_max) : 1;
+    uint64_t res = 0;
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        const uint32_t r = hparams.dsv4_compress_ratios[il];
+        if (r == 0 || hparams.is_recr(il)) {
+            continue;
+        }
+        const uint64_t n_pools  = n_seq*(cparams.n_ctx/r + 1);
+        const uint64_t n_chunks = (n_pools + qwen4exp_kpool_chunk - 1)/qwen4exp_kpool_chunk;
+        res += n_chunks*(2*r + 24);
+    }
+    return (uint32_t) std::min<uint64_t>(res, UINT32_MAX/4);
+}
+
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -937,7 +958,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos, pool_slot, k_idxs);
+                              ubatch, new_pool_pos, pool_slot, k_idxs, n_chunk);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -977,8 +998,14 @@ public:
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
-    ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member, by chunk
     ggml_tensor * pool_slot     = nullptr; // I32 [n_pool]         qwen4.qsa_kcompact code of each block, see llama_kpool_cmp_state
+
+    // above n_chunk new blocks, the re-pool chunks of new_pool_flat, new_pool_rep and new_pool_pos (contiguous views, one set
+    // for all QSA layers, see build_qsa_store); empty up to n_chunk, where every layer reads the whole tensors
+    std::vector<ggml_tensor *> new_flat_chunks;
+    std::vector<ggml_tensor *> new_rep_chunks;
+    std::vector<ggml_tensor *> new_pos_chunks;
 
     const llama_memory_hybrid_idx_context * mctx;
     const llama_hparams & hparams;
@@ -987,6 +1014,7 @@ public:
     const bool dense_shallow;
     const bool pool_range;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
+    uint32_t n_chunk = 0; // new blocks per re-pool chunk, also the chunk of the new_pool_pos layout (set_input_kpool)
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
 };
@@ -1255,6 +1283,23 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
 
+    // build_qsa_store re-pools at most n_chunk blocks at a time. A view of a host input that a GPU op reads is a split
+    // input of its own (an upload and a buffer that stays allocated from the start of its split to its last reader), so the
+    // chunk views are made here once for all QSA layers, and all of them are contiguous: set_input_kpool lays out the 4
+    // M-RoPE sections of new_pool_pos chunk by chunk, a strided view would upload (3*n_new + nc) positions per chunk.
+    inp->n_chunk = qwen4exp_kpool_chunk;
+    if (inp->n_new > inp->n_chunk) {
+        const size_t es_flat = ggml_element_size(inp->new_pool_flat);
+        const size_t es_rep  = ggml_element_size(inp->new_pool_rep);
+        const size_t es_pos  = ggml_element_size(inp->new_pool_pos);
+        for (int64_t i0 = 0; i0 < (int64_t) inp->n_new; i0 += inp->n_chunk) {
+            const int64_t nc = std::min<int64_t>(inp->n_chunk, inp->n_new - i0);
+            inp->new_flat_chunks.push_back(ggml_view_1d(ctx0, inp->new_pool_flat, kpool*nc, i0*kpool*es_flat));
+            inp->new_rep_chunks .push_back(ggml_view_1d(ctx0, inp->new_pool_rep,        nc, i0*es_rep));
+            inp->new_pos_chunks .push_back(ggml_view_1d(ctx0, inp->new_pool_pos,      4*nc, 4*i0*es_pos));
+        }
+    }
+
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
 
@@ -1287,23 +1332,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_store(
     // gather [idx_dim, kpool, n_new] alone is 256 MiB at 131072 pools. Each chunk is scattered and expanded before the
     // next one is built, so the graph runs the chunks one after the other and a chunk's buffers are free for the next.
     // Every op is per pool (row), so a pool gets the same bytes in a chunk as in one piece; up to n_chunk new pools
-    // (every prefill and decode ubatch) the graph is the one piece as before.
-    const int64_t n_chunk = 16384;
+    // (every prefill and decode ubatch) the graph is the one piece as before. The chunk inputs are views shared by the
+    // QSA layers, see build_inp_kpool.
+    const size_t n_chunks = inp_kpool->new_rep_chunks.size();
+    GGML_ASSERT(n_chunks == 0 || n_new > (int64_t) inp_kpool->n_chunk);
     ggml_tensor * pooled_after = nullptr;
-    for (int64_t i0 = 0; i0 < n_new; i0 += n_chunk) {
-        const int64_t nc    = std::min(n_chunk, n_new - i0);
-        const bool    whole = nc == n_new;
-
-        ggml_tensor * idxs = inp_kpool->new_pool_flat;
-        ggml_tensor * rep  = inp_kpool->new_pool_rep;
-        ggml_tensor * pos  = inp_kpool->new_pool_pos;
-        if (!whole) {
-            idxs = ggml_view_1d(ctx0, idxs, kpool*nc, i0*kpool*ggml_element_size(idxs));
-            rep  = ggml_view_1d(ctx0, rep,  nc,       i0*ggml_element_size(rep));
-            // the 4 M-RoPE position sections of the chunk, see set_input_kpool
-            pos  = ggml_view_2d(ctx0, pos, nc, 4, n_new*ggml_element_size(pos), i0*ggml_element_size(pos));
-            pos  = ggml_reshape_1d(ctx0, ggml_cont(ctx0, pos), 4*nc);
-        }
+    for (size_t ic = 0; ic < std::max<size_t>(n_chunks, 1); ++ic) {
+        ggml_tensor * idxs = n_chunks ? inp_kpool->new_flat_chunks[ic] : inp_kpool->new_pool_flat;
+        ggml_tensor * rep  = n_chunks ? inp_kpool->new_rep_chunks[ic]  : inp_kpool->new_pool_rep;
+        // the 4 M-RoPE position sections of the chunk, see set_input_kpool
+        ggml_tensor * pos  = n_chunks ? inp_kpool->new_pos_chunks[ic]  : inp_kpool->new_pool_pos;
+        const int64_t nc   = rep->ne[0];
 
         ggml_tensor * rows = kpool_cache.gather_key_gate(idxs);
         rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, nc);

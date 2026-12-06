@@ -1097,6 +1097,9 @@ struct llama_model {
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
+    // graph size budget: nodes on top of the per-tensor budget that grow with the context (e.g. a loop over chunks of the cells)
+    virtual uint32_t graph_nodes_ctx(const llama_cparams & cparams) const { GGML_UNUSED(cparams); return 0; }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 
