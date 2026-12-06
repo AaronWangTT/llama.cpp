@@ -348,6 +348,13 @@ struct runner {
                 for (int r = 0; r < 10; ++r) {
                     batch({ { { 0, text(next_pos(0), 2) }, { 1, text(next_pos(1), 2) } } });
                 }
+                // whole copy across streams: stream 1 takes the cells of sequence 0 (the buffers follow at the next update),
+                // sequence 1 drops its pools and tables and rebuilds them from the copied cells of its own stream
+                mem->seq_cp(0, 1, -1, -1);
+                decode(1, 3);
+                for (int r = 0; r < 4; ++r) {
+                    batch({ { { 0, text(next_pos(0), 2) }, { 1, text(next_pos(1), 2) } } });
+                }
             }
 
             mem->seq_add(1, 30, -1, 5);
