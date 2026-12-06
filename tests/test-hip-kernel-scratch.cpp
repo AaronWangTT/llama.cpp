@@ -82,7 +82,7 @@ static const char * const DEFAULT_PATTERNS[] = {
     "mul_mat_vec_qIL9ggml_type12E",
     "mul_mat_vec_qIL9ggml_type13E",
     "mul_mat_vec_qIL9ggml_type14E",
-    // qwen35moe.gdnpf_sync & qwen35moe.gdnpf_lds (147 vector registers with ROCm 10.1.0)
+    // qwen35moe.gdnpf_sync & qwen35moe.gdnpf_lds (147 vector registers with ROCm 10.1.0); the second pattern also takes q35moe_gdnpf_lds4
     "q35moe_gdnpf_sync",
     "q35moe_gdnpf_lds",
 #endif

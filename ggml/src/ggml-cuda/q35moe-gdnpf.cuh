@@ -276,15 +276,31 @@ static __global__ void q35moe_gdnpf_sync(
 // loads; the loads of the next 8 tokens run during the products). In shared memory the 16 k (q) values of a lane are one row of 20
 // floats: 4 reads of 16 bytes, the 8 rows of a warp in different banks. Each column gets the operations of q35moe_gdnpf_sync on the
 // same words in the same order (the same rows per lane, the same lane sums): the same bits.
+// qwen35moe.gdnpf_lds4: the same body with four contiguous state columns per lane (4*c .. 4*c + 3 of the 16 columns of its warp): a
+// block of 8 warps takes a whole value head (128 columns), the k and q values of a token serve four columns, v is one read and the
+// outputs of a lane one store. It runs at 2 blocks per WGP: the kernel issues fewer instructions per product than gdnpf_lds, which is
+// close to issue-bound (3 -> 2 blocks per WGP by LDS padding: +9% time), and under the 160 registers of 3 blocks per WGP it spills.
 constexpr int q35moe_gdnpf_lds_tokens = 8;
 constexpr int q35moe_gdnpf_lds_cols   = 2;                                    // state columns per lane
-constexpr int q35moe_gdnpf_lds_bcols  = q35moe_gdnpf_lds_cols * q35moe_gdnpf_cols_per_warp * q35moe_gdnpf_sync_warps; // 64 per block
+constexpr int q35moe_gdnpf_lds4_cols  = 4;                                    // state columns per lane of gdnpf_lds4
 constexpr int q35moe_gdnpf_lds_row    = 20;                                   // floats per k or q row of a lane: 16 + 4
 constexpr int q35moe_gdnpf_lds_kq     = 8 * q35moe_gdnpf_lds_row;              // floats of k (or q) of one token
-constexpr int q35moe_gdnpf_lds_tok    = 2 * q35moe_gdnpf_lds_kq + q35moe_gdnpf_lds_bcols + 4; // k, q, v of the block columns, beta, expf(g), 2 pad
 
-__launch_bounds__(ggml_cuda_get_physical_warp_size() * q35moe_gdnpf_sync_warps, 2)
-static __global__ void q35moe_gdnpf_lds(
+// columns per block with NC state columns per lane: 64 (NC 2) or 128 (NC 4)
+template <int NC>
+static constexpr int q35moe_gdnpf_lds_bcols() {
+    return NC * q35moe_gdnpf_cols_per_warp * q35moe_gdnpf_sync_warps;
+}
+
+// floats per token in shared memory: k, q, v of the block columns, beta, expf(g), 2 pad
+template <int NC>
+static constexpr int q35moe_gdnpf_lds_tok() {
+    return 2 * q35moe_gdnpf_lds_kq + q35moe_gdnpf_lds_bcols<NC>() + 4;
+}
+
+template <int NC>
+static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
+        float4 * smem4,
         const float * q, const float * k, const float * v, const float * g, const float * beta,
         const float * curr_state, float * dst, float * state,
         int64_t H, int64_t n_tokens,
@@ -301,23 +317,21 @@ static __global__ void q35moe_gdnpf_lds(
     constexpr int rows_per_lane = S_v / lanes_per_col;
     constexpr int n_warps       = q35moe_gdnpf_sync_warps;
     constexpr int n_thr         = warp_size * n_warps;
-    constexpr int NC            = q35moe_gdnpf_lds_cols;
-    constexpr int BC            = q35moe_gdnpf_lds_bcols;
+    constexpr int BC            = q35moe_gdnpf_lds_bcols<NC>();
     constexpr uint32_t n_slices = S_v / BC;
     constexpr int NT            = q35moe_gdnpf_lds_tokens;
     constexpr int ROW           = q35moe_gdnpf_lds_row;
     constexpr int KQ            = q35moe_gdnpf_lds_kq;
-    constexpr int TOK           = q35moe_gdnpf_lds_tok;
+    constexpr int TOK           = q35moe_gdnpf_lds_tok<NC>();
     constexpr int n_kq4         = NT * 2 * S_v / 4 / n_thr; // float4 loads of q and k per thread and stage
     constexpr int n_v4          = NT * BC / 4;
     static_assert(lanes_per_col == 8 && rows_per_lane == 16, "q35moe_gdnpf_reduce8 takes 8 lanes, a lane row is 16 floats");
     static_assert(n_kq4 * 4 * n_thr == NT * 2 * S_v && n_v4 <= n_thr && NT <= n_thr && S_v % BC == 0, "load map");
     static_assert(TOK % 4 == 0 && ROW % 4 == 0, "16-byte reads");
 
-    __shared__ float4 smem4[NT * TOK / 4];
     float * sm = (float *) smem4;
 
-    // the head map of q35moe_gdnpf<true>, 2 column slices per head
+    // the head map of q35moe_gdnpf<true>, S_v/BC column slices per head
     const uint32_t sequence = blockIdx.y;
     const uint32_t grp      = blockIdx.z / n_slices;
     const uint32_t half     = gridDim.x / 2;
@@ -328,12 +342,15 @@ static __global__ void q35moe_gdnpf_lds(
     const int tid         = threadIdx.y * warp_size + lane;
     const int col_in_warp = lane / lanes_per_col;
     const int lane_in_col = lane - col_in_warp * lanes_per_col;
-    // column c of the lane: col_blk[c] = 8*warp + col_in_warp + 4*c
+    // column c of the lane: col_blk[c] = 8*warp + col_in_warp + 4*c (NC 2), 16*warp + 4*col_in_warp + c (NC 4: the 4 columns of a
+    // lane are contiguous, v is one 16-byte read and the attention output one 16-byte store per token)
+    constexpr bool contig = NC == 4;
     int col_blk[NC];
     int col[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
-        col_blk[c] = threadIdx.y * (NC * cols_per_warp) + col_in_warp + c * cols_per_warp;
+        col_blk[c] = contig ? threadIdx.y * (NC * cols_per_warp) + col_in_warp * NC + c
+                            : threadIdx.y * (NC * cols_per_warp) + col_in_warp + c * cols_per_warp;
         col[c]     = slice * BC + col_blk[c];
     }
 
@@ -418,60 +435,127 @@ static __global__ void q35moe_gdnpf_lds(
     };
 
     const auto token = [&](const int tt, const int t) {
-        const float * row = sm + tt * TOK;
+        if constexpr (!contig) {
+            const float * row = sm + tt * TOK;
 
-        const float beta_val = row[2 * KQ + BC];
+            const float beta_val = row[2 * KQ + BC];
 
-        float k_reg[rows_per_lane];
-        float q_reg[rows_per_lane];
+            float k_reg[rows_per_lane];
+            float q_reg[rows_per_lane];
 #pragma unroll
-        for (int r4 = 0; r4 < rows_per_lane / 4; r4++) {
-            const float4 k4 = *(const float4 *) (row + lane_in_col * ROW + 4 * r4);
-            const float4 q4 = *(const float4 *) (row + KQ + lane_in_col * ROW + 4 * r4);
-            k_reg[4 * r4 + 0] = k4.x; k_reg[4 * r4 + 1] = k4.y; k_reg[4 * r4 + 2] = k4.z; k_reg[4 * r4 + 3] = k4.w;
-            q_reg[4 * r4 + 0] = q4.x; q_reg[4 * r4 + 1] = q4.y; q_reg[4 * r4 + 2] = q4.z; q_reg[4 * r4 + 3] = q4.w;
-        }
+            for (int r4 = 0; r4 < rows_per_lane / 4; r4++) {
+                const float4 k4 = *(const float4 *) (row + lane_in_col * ROW + 4 * r4);
+                const float4 q4 = *(const float4 *) (row + KQ + lane_in_col * ROW + 4 * r4);
+                k_reg[4 * r4 + 0] = k4.x; k_reg[4 * r4 + 1] = k4.y; k_reg[4 * r4 + 2] = k4.z; k_reg[4 * r4 + 3] = k4.w;
+                q_reg[4 * r4 + 0] = q4.x; q_reg[4 * r4 + 1] = q4.y; q_reg[4 * r4 + 2] = q4.z; q_reg[4 * r4 + 3] = q4.w;
+            }
 
-        const float g_val = row[2 * KQ + BC + 1];
+            const float g_val = row[2 * KQ + BC + 1];
 
-        float kv_shard[NC];
-#pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            kv_shard[c] = 0.0f;
-        }
-#pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
+            float kv_shard[NC];
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                kv_shard[c] = fmaf(s_shard[c][r], k_reg[r], kv_shard[c]);
+                kv_shard[c] = 0.0f;
             }
-        }
-        float delta_col[NC];
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            const float kv_col = q35moe_gdnpf_reduce8(kv_shard[c]);
-            delta_col[c] = fmaf(-g_val, kv_col, row[2 * KQ + col_blk[c]]) * beta_val;
-        }
-
-        float attn_partial[NC];
+            for (int r = 0; r < rows_per_lane; r++) {
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            attn_partial[c] = 0.0f;
-        }
-#pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
+                for (int c = 0; c < NC; ++c) {
+                    kv_shard[c] = fmaf(s_shard[c][r], k_reg[r], kv_shard[c]);
+                }
+            }
+            float delta_col[NC];
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                s_shard[c][r]   = fmaf(g_val, s_shard[c][r], k_reg[r] * delta_col[c]);
-                attn_partial[c] = fmaf(s_shard[c][r], q_reg[r], attn_partial[c]);
+                const float kv_col = q35moe_gdnpf_reduce8(kv_shard[c]);
+                delta_col[c] = fmaf(-g_val, kv_col, row[2 * KQ + col_blk[c]]) * beta_val;
             }
-        }
+
+            float attn_partial[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                attn_partial[c] = 0.0f;
+            }
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    s_shard[c][r]   = fmaf(g_val, s_shard[c][r], k_reg[r] * delta_col[c]);
+                    attn_partial[c] = fmaf(s_shard[c][r], q_reg[r], attn_partial[c]);
+                }
+            }
 
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            const float attn_col = q35moe_gdnpf_reduce8(attn_partial[c]);
+            for (int c = 0; c < NC; ++c) {
+                const float attn_col = q35moe_gdnpf_reduce8(attn_partial[c]);
+                if (lane_in_col == 0) {
+                    attn_data[t * S_v * H + col[c]] = attn_col * scale;
+                }
+            }
+        } else {
+            // NC 4: the same statements per column; v of the 4 contiguous columns in one read, q read in float4 chunks in the
+            // loop of the attention sums (fewer registers), the 4 outputs of a lane in one store
+            const float * row = sm + tt * TOK;
+
+            const float beta_val = row[2 * KQ + BC];
+            const float g_val    = row[2 * KQ + BC + 1];
+
+            float k_reg[rows_per_lane];
+#pragma unroll
+            for (int r4 = 0; r4 < rows_per_lane / 4; r4++) {
+                const float4 k4 = *(const float4 *) (row + lane_in_col * ROW + 4 * r4);
+                k_reg[4 * r4 + 0] = k4.x; k_reg[4 * r4 + 1] = k4.y; k_reg[4 * r4 + 2] = k4.z; k_reg[4 * r4 + 3] = k4.w;
+            }
+            const float4 v4 = *(const float4 *) (row + 2 * KQ + col_blk[0]);
+            const float v_col[NC] = { v4.x, v4.y, v4.z, v4.w };
+
+            float kv_shard[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                kv_shard[c] = 0.0f;
+            }
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    kv_shard[c] = fmaf(s_shard[c][r], k_reg[r], kv_shard[c]);
+                }
+            }
+            float delta_col[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float kv_col = q35moe_gdnpf_reduce8(kv_shard[c]);
+                delta_col[c] = fmaf(-g_val, kv_col, v_col[c]) * beta_val;
+            }
+
+            float attn_partial[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                attn_partial[c] = 0.0f;
+            }
+#pragma unroll
+            for (int r4 = 0; r4 < rows_per_lane / 4; r4++) {
+                const float4 q4 = *(const float4 *) (row + KQ + lane_in_col * ROW + 4 * r4);
+                const float q_reg[4] = { q4.x, q4.y, q4.z, q4.w };
+#pragma unroll
+                for (int rr = 0; rr < 4; rr++) {
+                    const int r = 4 * r4 + rr;
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        s_shard[c][r]   = fmaf(g_val, s_shard[c][r], k_reg[r] * delta_col[c]);
+                        attn_partial[c] = fmaf(s_shard[c][r], q_reg[rr], attn_partial[c]);
+                    }
+                }
+            }
+
+            float attn_col[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                attn_col[c] = q35moe_gdnpf_reduce8(attn_partial[c]);
+            }
             if (lane_in_col == 0) {
-                attn_data[t * S_v * H + col[c]] = attn_col * scale;
+                *(float4 *) (attn_data + t * S_v * H + col[0]) =
+                    make_float4(attn_col[0] * scale, attn_col[1] * scale, attn_col[2] * scale, attn_col[3] * scale);
             }
         }
     };
@@ -507,6 +591,39 @@ static __global__ void q35moe_gdnpf_lds(
             state[col[c] * S_v + i] = s_shard[c][r];
         }
     }
+}
+
+__launch_bounds__(ggml_cuda_get_physical_warp_size() * q35moe_gdnpf_sync_warps, 2)
+static __global__ void q35moe_gdnpf_lds(
+        const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const float * curr_state, float * dst, float * state,
+        int64_t H, int64_t n_tokens,
+        int64_t sq1, int64_t sq2, int64_t sq3,
+        int64_t sv1, int64_t sv2, int64_t sv3,
+        int64_t sb1, int64_t sb2, int64_t sb3,
+        const uint3 neqk1_magic, const uint3 rq3_magic,
+        float scale) {
+    constexpr int NC = q35moe_gdnpf_lds_cols;
+    __shared__ float4 smem4[q35moe_gdnpf_lds_tokens * q35moe_gdnpf_lds_tok<NC>() / 4];
+    q35moe_gdnpf_lds_body<NC>(smem4, q, k, v, g, beta, curr_state, dst, state, H, n_tokens,
+        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+}
+
+// at least 4 waves per SIMD (256 vector registers or fewer, 2 blocks per WGP): under the 160 of 3 blocks per WGP the 4 columns spill
+__launch_bounds__(ggml_cuda_get_physical_warp_size() * q35moe_gdnpf_sync_warps, 4)
+static __global__ void q35moe_gdnpf_lds4(
+        const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const float * curr_state, float * dst, float * state,
+        int64_t H, int64_t n_tokens,
+        int64_t sq1, int64_t sq2, int64_t sq3,
+        int64_t sv1, int64_t sv2, int64_t sv3,
+        int64_t sb1, int64_t sb2, int64_t sb3,
+        const uint3 neqk1_magic, const uint3 rq3_magic,
+        float scale) {
+    constexpr int NC = q35moe_gdnpf_lds4_cols;
+    __shared__ float4 smem4[q35moe_gdnpf_lds_tokens * q35moe_gdnpf_lds_tok<NC>() / 4];
+    q35moe_gdnpf_lds_body<NC>(smem4, q, k, v, g, beta, curr_state, dst, state, H, n_tokens,
+        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
 }
 
 // the model of the mark (ggml_gdnpf_model_*) if the node takes the kernel, else 0
@@ -571,9 +688,19 @@ static void q35moe_gdnpf_launch(
             if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_LDS)) {
                 GGML_LOG_INFO("Q35MOE_GDNPF_LDS_HIT heads=%lld tokens=%lld sequences=%lld\n", (long long) H, (long long) n_tokens, (long long) n_seqs);
             }
-            const dim3 grid_lds(8, n_seqs, (S_v / q35moe_gdnpf_lds_bcols) * (H / 8));
-            q35moe_gdnpf_lds<<<grid_lds, block_sync, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
-                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale);
+            if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS4)) {
+                // gdnpf_lds4: 4 state columns per lane, one block per value head
+                if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_LDS4)) {
+                    GGML_LOG_INFO("Q35MOE_GDNPF_LDS4_HIT heads=%lld tokens=%lld sequences=%lld\n", (long long) H, (long long) n_tokens, (long long) n_seqs);
+                }
+                const dim3 grid_lds4(8, n_seqs, (S_v / q35moe_gdnpf_lds_bcols<q35moe_gdnpf_lds4_cols>()) * (H / 8));
+                q35moe_gdnpf_lds4<<<grid_lds4, block_sync, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
+                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale);
+            } else {
+                const dim3 grid_lds(8, n_seqs, (S_v / q35moe_gdnpf_lds_bcols<q35moe_gdnpf_lds_cols>()) * (H / 8));
+                q35moe_gdnpf_lds<<<grid_lds, block_sync, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
+                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale);
+            }
         } else {
             q35moe_gdnpf_sync<<<grid_sync, block_sync, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
                 sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale);
