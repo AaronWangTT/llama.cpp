@@ -608,8 +608,20 @@ static bool qwen4_hc_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
 // tokens after final-layer output slicing and falls through to qwen4_hc_pre_q8.
 //
 
-template <bool pin_y, bool pfq8, bool actq8, bool inline_norm = false>
-__launch_bounds__(256, 4)
+// qwen4.hc_up_occ (pin_y only): occ is a bit mask of the parts below; the entry runs all of them (qwen4_hc_up_occ_all), 0 is the kernel
+// without the entry. Each part only changes register allocation, the time a load is issued, or where a read-only word is read from:
+// the same statements run on the same words in the same order.
+//   QWEN4_HCUP_LB6      __launch_bounds__(256, 6): at most 160 VGPRs, so 3 blocks of 8 warps per WGP instead of 2 (168 VGPRs before)
+//   QWEN4_HCUP_NORM_LDS inline_norm: the block's w_norm slice (hc x 128 floats) and the inv_rms of its tokens (32 x hc) are read into
+//                       shared memory at block start instead of global loads after the barrier of every ih
+//   QWEN4_HCUP_PF_W     the stage-0 w_up loads of the next ih are issued before the stage-1 products (into the then dead xq/xd)
+//   QWEN4_HCUP_PF_X     the x loads of the next ih are issued before the sigmoid loop (into the then dead xr)
+//   QWEN4_HCUP_RFL      the warp index through readfirstlane: wave-uniform address terms in scalar registers
+enum : int { QWEN4_HCUP_LB6 = 1, QWEN4_HCUP_NORM_LDS = 2, QWEN4_HCUP_PF_W = 4, QWEN4_HCUP_PF_X = 8, QWEN4_HCUP_RFL = 16 };
+constexpr int qwen4_hc_up_occ_all = QWEN4_HCUP_LB6 | QWEN4_HCUP_NORM_LDS | QWEN4_HCUP_PF_W | QWEN4_HCUP_PF_X | QWEN4_HCUP_RFL;
+
+template <bool pin_y, bool pfq8, bool actq8, bool inline_norm = false, int occ = 0>
+__launch_bounds__(256, (occ & QWEN4_HCUP_LB6) ? 6 : 4)
 static __global__ void qwen4_hc_up_pre_q8(
         const char * __restrict__ w_up,
         const int * __restrict__ y_lo,
@@ -630,6 +642,10 @@ static __global__ void qwen4_hc_up_pre_q8(
     typedef tile<16,  8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_A;
     typedef tile<16,  8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_B;
     typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR>          tile_C;
+    static_assert(occ == 0 || pin_y, "qwen4_hc_up_pre_q8: occ needs pin_y");
+    constexpr bool  norm_lds  = inline_norm && (occ & QWEN4_HCUP_NORM_LDS);
+    constexpr bool  pf_w      = (occ & QWEN4_HCUP_PF_W) != 0;
+    constexpr bool  pf_x      = (occ & QWEN4_HCUP_PF_X) != 0;
 
     constexpr int   I         = 128;
     constexpr int   J         = 32;
@@ -651,7 +667,7 @@ static __global__ void qwen4_hc_up_pre_q8(
     const int64_t n_embd4 = n_embd / 4;
     const int64_t e0_4    = e0 / 4;
 
-    const int w    = threadIdx.y; // 0..7 (= wr)
+    const int w    = (occ & QWEN4_HCUP_RFL) ? __builtin_amdgcn_readfirstlane((int) threadIdx.y) : (int) threadIdx.y; // 0..7 (= wr)
     const int lane = threadIdx.x; // 0..31
     const int t    = w * 32 + lane;
 
@@ -660,6 +676,9 @@ static __global__ void qwen4_hc_up_pre_q8(
     int * ys1     = ys0 + J * ys_stride;
     int * scratch = pin_y ? (ys1 + J * ys_stride) : ys1; // 4608 ints = 18,432 bytes (>= 32*132 floats = 16,896 bytes)
     float * sm    = (float *) scratch;
+    // norm_lds: hc x 128 floats of w_norm (float4 aligned: the area starts at 27,648 bytes), then inv_rms of the 32 tokens x hc
+    float * s_wn  = (float *) (scratch + 4608);
+    float * s_rms = s_wn + hc * I;
 
     const int * yt = y_lo + (size_t) col_low * ys_stride;
 
@@ -749,21 +768,57 @@ static __global__ void qwen4_hc_up_pre_q8(
     half  xd[2];
     float4 xr[4];
 
+    // pf_x: the x loads of the loop below, issued one ih earlier
+    auto load_x_regs = [&](const int ih) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int tl = p * 8 + w;
+            if (tl < j_sup) {
+                const int64_t x_idx4 = ((int64_t) (col_low + tl) * hc + ih) * n_embd4 + e0_4 + lane;
+                xr[p] = x4[x_idx4];
+            } else {
+                xr[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+    };
+
+    if constexpr (norm_lds) {
+        // the same words as the global reads of the epilogue below; tokens past j_sup are not read (their slots are never used)
+        for (int i = t; i < (int) hc * (I / 4); i += 256) {
+            ((float4 *) s_wn)[i] = ((const float4 *) w_norm)[(i / (I / 4)) * n_embd4 + e0_4 + i % (I / 4)];
+        }
+        for (int i = t; i < J * (int) hc; i += 256) {
+            if (i / (int) hc < j_sup) {
+                s_rms[i] = inv_rms[(int64_t) col_low * hc + i];
+            }
+        }
+    }
+    if constexpr (pf_w) {
+        load_xs_regs(xq, xd, e0, 0);
+    }
+    if constexpr (pf_x) {
+        load_x_regs(0);
+    }
+
     for (int ih = 0; ih < (int) hc; ++ih) {
         const int row0 = ih * (int) n_embd + e0;
         float gate_acc[NJ * tile_C::ne] = { 0.0f };
 
         if constexpr (pin_y) {
-            load_xs_regs(xq, xd, row0, 0);
+            if constexpr (!pf_w) {
+                load_xs_regs(xq, xd, row0, 0);
+            }
             // Issue coalesced float4 x[ih] loads before stage 0 so DDR5 latency overlaps with BOTH WMMA stages!
+            if constexpr (!pf_x) {
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int tl = p * 8 + w;
-                if (tl < j_sup) {
-                    const int64_t x_idx4 = ((int64_t) (col_low + tl) * hc + ih) * n_embd4 + e0_4 + lane;
-                    xr[p] = x4[x_idx4];
-                } else {
-                    xr[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (int p = 0; p < 4; ++p) {
+                    const int tl = p * 8 + w;
+                    if (tl < j_sup) {
+                        const int64_t x_idx4 = ((int64_t) (col_low + tl) * hc + ih) * n_embd4 + e0_4 + lane;
+                        xr[p] = x4[x_idx4];
+                    } else {
+                        xr[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    }
                 }
             }
             if (ih > 0) {
@@ -776,6 +831,12 @@ static __global__ void qwen4_hc_up_pre_q8(
             __syncthreads();
             store_xs_smem(xq, xd, scratch);
             __syncthreads();
+            if constexpr (pf_w) {
+                // xq/xd are free after the store: the next stage-0 loads run during the stage-1 products
+                if (ih + 1 < (int) hc) {
+                    load_xs_regs(xq, xd, row0 + (int) n_embd, 0);
+                }
+            }
             compute_stage(scratch, ys1, gate_acc);
         } else {
             for (int s = 0; s < ns; ++s) {
@@ -817,13 +878,13 @@ static __global__ void qwen4_hc_up_pre_q8(
         __syncthreads();
         if constexpr (inline_norm) {
             // Exact 2-mul order matching qwen4_hc_post_norm_q8 lines 106-110: (scale * res_v) * w_norm (0-ULP).
-            const float4 w4 = ((const float4 *) w_norm)[ih * n_embd4 + e0_4 + lane];
+            const float4 w4 = norm_lds ? ((const float4 *) s_wn)[ih * (I / 4) + lane] : ((const float4 *) w_norm)[ih * n_embd4 + e0_4 + lane];
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const int tl = p * 8 + w;
                 float4 xv = xr[p];
                 if (tl < j_sup) {
-                    const float sc = inv_rms[(int64_t) (col_low + tl) * hc + ih];
+                    const float sc = norm_lds ? s_rms[tl * (int) hc + ih] : inv_rms[(int64_t) (col_low + tl) * hc + ih];
                     xv.x = (sc * xv.x) * w4.x;
                     xv.y = (sc * xv.y) * w4.y;
                     xv.z = (sc * xv.z) * w4.z;
@@ -836,6 +897,12 @@ static __global__ void qwen4_hc_up_pre_q8(
             for (int p = 0; p < 4; ++p) {
                 const int tl = p * 8 + w;
                 ((float4 *) (sm + tl * sm_stride))[lane] = xr[p];
+            }
+        }
+        if constexpr (pf_x) {
+            // xr is free after the store: the next x loads run during the sigmoid loop
+            if (ih + 1 < (int) hc) {
+                load_x_regs(ih + 1);
             }
         }
         __syncthreads();
@@ -1060,36 +1127,52 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     const dim3 block(32, 8, 1);
     const bool pin_y = (ns == 2);
     const size_t smem = (size_t) ((pin_y ? 2 : 1) * 32 * MMQ_TILE_Y_K + 128 * 36) * sizeof(int);
+    // qwen4.hc_up_occ: pin_y only; the shared memory of the inline_norm operands must fit (hc * 640 bytes more)
+    const size_t smem_norm = use_inline_norm ? (size_t) (hc * 128 + 32 * hc) * sizeof(float) : 0;
+    const bool   occ_on    = pin_y && ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_OCC) &&
+                             smem + smem_norm <= ggml_cuda_info().devices[ctx.device].smpb;
+    const int occ = occ_on ? (use_inline_norm ? qwen4_hc_up_occ_all : (qwen4_hc_up_occ_all & ~QWEN4_HCUP_NORM_LDS)) : 0;
+    const size_t smem_occ = smem + ((occ & QWEN4_HCUP_NORM_LDS) ? smem_norm : 0);
+    if (occ != 0 && ggml_kperf_trace(GGML_KPERF_QWEN4_HC_UP_OCC)) {
+        GGML_LOG_INFO("QWEN4_HC_UP_OCC_HIT %s occ=%d inorm=%d smem=%zu\n", dst->name, occ, (int) use_inline_norm, smem_occ);
+    }
 
-    auto launch = [&](auto tag_pin, auto tag_inorm) {
+    auto launch = [&](auto tag_pin, auto tag_inorm, auto tag_occ) {
         constexpr bool P = decltype(tag_pin)::value;
         constexpr bool N = decltype(tag_inorm)::value;
+        constexpr int  O = decltype(tag_occ)::value;
+        const size_t sm_b = O ? smem_occ : smem;
         if (y_act != nullptr) {
             if (y_pf != nullptr) {
-                qwen4_hc_up_pre_q8<P, true, true, N><<<grid, block, smem, ctx.stream()>>>(
+                qwen4_hc_up_pre_q8<P, true, true, N, O><<<grid, block, sm_b, ctx.stream()>>>(
                     (const char *) w_up->data, y_lo_ptr, x_src_ptr, w_n_ptr, rms_ptr, (float *) dst->data,
                     y_pf, y_act, n_embd, hc, nt, stride_row_x, ns, scale);
             } else {
-                qwen4_hc_up_pre_q8<P, false, true, N><<<grid, block, smem, ctx.stream()>>>(
+                qwen4_hc_up_pre_q8<P, false, true, N, O><<<grid, block, sm_b, ctx.stream()>>>(
                     (const char *) w_up->data, y_lo_ptr, x_src_ptr, w_n_ptr, rms_ptr, (float *) dst->data,
                     nullptr, y_act, n_embd, hc, nt, stride_row_x, ns, scale);
             }
         } else if (y_pf != nullptr) {
-            qwen4_hc_up_pre_q8<P, true, false, N><<<grid, block, smem, ctx.stream()>>>(
+            qwen4_hc_up_pre_q8<P, true, false, N, O><<<grid, block, sm_b, ctx.stream()>>>(
                 (const char *) w_up->data, y_lo_ptr, x_src_ptr, w_n_ptr, rms_ptr, (float *) dst->data,
                 y_pf, nullptr, n_embd, hc, nt, stride_row_x, ns, scale);
         } else {
-            qwen4_hc_up_pre_q8<P, false, false, N><<<grid, block, smem, ctx.stream()>>>(
+            qwen4_hc_up_pre_q8<P, false, false, N, O><<<grid, block, sm_b, ctx.stream()>>>(
                 (const char *) w_up->data, y_lo_ptr, x_src_ptr, w_n_ptr, rms_ptr, (float *) dst->data,
                 nullptr, nullptr, n_embd, hc, nt, stride_row_x, ns, scale);
         }
     };
+    using O0 = std::integral_constant<int, 0>;
+    using OA = std::integral_constant<int, qwen4_hc_up_occ_all>;
+    using OB = std::integral_constant<int, qwen4_hc_up_occ_all & ~QWEN4_HCUP_NORM_LDS>;
+    using T1 = std::true_type;
+    using F0 = std::false_type;
     if (pin_y) {
-        if (use_inline_norm) { launch(std::true_type{}, std::true_type{});  }
-        else                 { launch(std::true_type{}, std::false_type{}); }
+        if (use_inline_norm) { if (occ) { launch(T1{}, T1{}, OA{}); } else { launch(T1{}, T1{}, O0{}); } }
+        else                 { if (occ) { launch(T1{}, F0{}, OB{}); } else { launch(T1{}, F0{}, O0{}); } }
     } else {
-        if (use_inline_norm) { launch(std::false_type{}, std::true_type{});  }
-        else                 { launch(std::false_type{}, std::false_type{}); }
+        if (use_inline_norm) { launch(F0{}, T1{}, O0{});  }
+        else                 { launch(F0{}, F0{}, O0{}); }
     }
     CUDA_CHECK(cudaGetLastError());
     return k - i;
