@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -382,6 +384,102 @@ static bool raw_topk_check(const cert_cfg & tc, const std::vector<int32_t> & got
     return diff == 0;
 }
 
+// ggml_backend_qwen4_qsa_topk_debug (HIP backend, test only): runs a qwen4.qsa_indexer_topk node with coarse kernel 0 (cert_v2),
+// 1 (qwen4.qsa_coarse_v3) or 2 (v3 without stores, stage 2 only), copies s_coarse, k_norm, the 4 control words and the fallback
+// flags and, with qwen4.qsa_topk_stream2, the group maxima (null: no copy), and times stage 2 (null: no timing)
+typedef bool (*qsa_topk_debug_fn)(ggml_backend_t backend, ggml_tensor * node, int coarse, void * s_coarse, void * k_norm, void * ctrl, void * fb_tok,
+                                  void * gmax, float * stage2_ms);
+static qsa_topk_debug_fn g_topk_debug = nullptr;
+
+// qwen4.qsa_coarse_v3 against cert_v2 on one node, bit for bit: the s_coarse entries that stage 3 reads (the range of the token
+// with a range mask, the whole padded row otherwise), with qwen4.qsa_topk_stream2 the group maxima of the groups that intersect that
+// range, k_norm, k_max_norms, the overflow / fallback words and flags; and the top-k rows (as sorted lists) of both runs and of the
+// graph run. Unwritten entries read as NaN (the debug run fills the workspace with 0xFF first).
+static bool cmp_coarse_v3(ggml_backend_t backend, ggml_tensor * node, const char * name, const int64_t n_batch, const int64_t n_rows,
+        const int64_t n_pool, const int32_t k_top, const std::vector<int32_t> * m_range, const std::vector<int32_t> & graph_topk) {
+    const int64_t s_stride = (n_pool + 7) & ~int64_t(7);
+    const int variants[2] = { 0, 1 };
+    const int n_var = 2;
+    const bool    stream2  = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2);
+    const int64_t g_stride = ((s_stride / 8) + 7) & ~int64_t(7); // QSA_GM = 8
+    std::vector<uint16_t> s[2], gm[2];
+    std::vector<uint32_t> kn[2];
+    std::vector<int32_t>  fb[2], topk[2];
+    uint32_t ctrl[2][4] = {};
+    for (int v = 0; v < n_var; ++v) {
+        s[v].resize(size_t(n_rows) * s_stride);
+        kn[v].resize(size_t(2) * n_pool);
+        fb[v].resize(n_rows);
+        topk[v].resize(size_t(n_rows) * k_top);
+        gm[v].resize(stream2 ? size_t(n_rows) * g_stride : 0);
+        if (!g_topk_debug(backend, node, variants[v], s[v].data(), kn[v].data(), ctrl[v], fb[v].data(), stream2 ? gm[v].data() : nullptr, nullptr)) {
+            printf("FAIL v3 %-28s: debug run of coarse kernel %d refused\n", name, variants[v]);
+            return false;
+        }
+        ggml_backend_tensor_get(node, topk[v].data(), 0, topk[v].size() * sizeof(int32_t));
+    }
+    // the slots of the boundary winners come from shared-memory atomics in stage 3 (and stage 4), so the order inside a row
+    // can change from run to run: compare each row as a sorted list (-1 entries included)
+    auto sort_rows = [&](std::vector<int32_t> & a) {
+        for (int64_t r = 0; r < n_rows; ++r) {
+            std::sort(a.begin() + r * k_top, a.begin() + (r + 1) * k_top);
+        }
+    };
+    std::vector<int32_t> graph_sorted = graph_topk;
+    sort_rows(graph_sorted);
+    for (int v = 0; v < n_var; ++v) {
+        sort_rows(topk[v]);
+    }
+
+    bool all_ok = true;
+    for (int v = 1; v < n_var; ++v) {
+        size_t n_cmp = 0, s_diff = 0, s_unset = 0, g_cmp = 0, g_diff = 0, g_unset = 0;
+        for (int64_t r = 0; r < n_rows; ++r) {
+            int64_t p_lo = 0;
+            int64_t p_hi = s_stride;
+            if (m_range) {
+                const int64_t t  = r % n_batch;
+                const int64_t p0 = (*m_range)[2 * t + 0];
+                const int64_t nv = (*m_range)[2 * t + 1];
+                p_lo = std::min<int64_t>(std::max<int64_t>(p0, 0), n_pool);
+                p_hi = std::min<int64_t>(std::max<int64_t>(p0 + std::max<int64_t>(nv, 0), p_lo), n_pool);
+            }
+            for (int64_t p = p_lo; p < p_hi; ++p) {
+                const uint16_t a = s[0][size_t(r) * s_stride + p];
+                const uint16_t b = s[v][size_t(r) * s_stride + p];
+                s_diff  += a != b;
+                s_unset += (a == 0xFFFF) + (b == 0xFFFF);
+            }
+            n_cmp += size_t(p_hi - p_lo);
+            // the groups that stage 3 reads: those that intersect [p_lo, p_hi)
+            if (stream2) {
+                for (int64_t g = p_lo / 8; g < (p_hi + 7) / 8; ++g) {
+                    const uint16_t a = gm[0][size_t(r) * g_stride + g];
+                    const uint16_t b = gm[v][size_t(r) * g_stride + g];
+                    g_diff  += a != b;
+                    g_unset += (a == 0xFFFF) + (b == 0xFFFF);
+                    g_cmp++;
+                }
+            }
+        }
+        const size_t kn_diff = std::inner_product(kn[0].begin(), kn[0].end(), kn[v].begin(), size_t(0), std::plus<>(), std::not_equal_to<>());
+        size_t kn_unset = 0;
+        for (const uint32_t u : kn[v]) {
+            kn_unset += u == 0xFFFFFFFFu;
+        }
+        const bool ctrl_eq = std::memcmp(ctrl[0], ctrl[v], sizeof(ctrl[0])) == 0;
+        const bool fb_eq   = fb[0] == fb[v];
+        const bool topk_eq = topk[0] == topk[v] && topk[v] == graph_sorted;
+        const bool ok = s_diff == 0 && s_unset == 0 && n_cmp > 0 && kn_diff == 0 && kn_unset == 0 && ctrl_eq && fb_eq && topk_eq &&
+                        g_diff == 0 && g_unset == 0 && (!stream2 || g_cmp > 0);
+        printf("%s v3 %-28s: s_coarse %zu entries diff=%zu unset=%zu, gmax %zu diff=%zu unset=%zu, k_norm diff=%zu unset=%zu, ctrl %s (kovf=%u fb_any=%u), fb %s, top-k %s\n",
+               ok ? "PASS" : "FAIL", name, n_cmp, s_diff, s_unset, g_cmp, g_diff, g_unset, kn_diff, kn_unset, ctrl_eq ? "eq" : "DIFF",
+               ctrl[v][2], ctrl[v][3], fb_eq ? "eq" : "DIFF", topk_eq ? "eq" : "DIFF");
+        all_ok &= ok;
+    }
+    return all_ok;
+}
+
 static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const cert_cfg & tc) {
     constexpr int64_t D = 128;
     const int64_t k_storage_ne0 = 2 * D;
@@ -561,6 +659,7 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
 
     // Build Reference graph: gather_pooled + lightning_indexer -> score + ggml_top_k(score, k_top)
     // Build Certified graph: ggml_qwen4_try_qsa_indexer_topk(..., k_top)
+    bool coarse_ok = true;
     auto run_graph = [&](bool certified, std::vector<int32_t> & out_topk, std::vector<float> & out_score) -> bool {
         ggml_init_params p = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx = ggml_init(p);
@@ -614,6 +713,10 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
         if (score_t) {
             out_score.resize(size_t(tc.n_pool) * n_rows);
             ggml_backend_tensor_get(score_t, out_score.data(), 0, out_score.size() * sizeof(float));
+        }
+        if (certified) {
+            coarse_ok = cmp_coarse_v3(backend, topk_t, tc.name, tc.n_batch, n_rows, tc.n_pool, tc.k_top,
+                                      tc.range_mask ? &m_range : nullptr, out_topk);
         }
 
         ggml_backend_buffer_free(buf);
@@ -672,7 +775,7 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     const bool ok = (set_mismatches == 0 && dup_errors == 0 && inv_errors == 0);
     printf("%s %-28s: row_mis=%-4zu dup=%zu inv=%zu (rows=%ld k=%d pool=%ld live=%zu upper half=%zu)\n",
            ok ? "PASS" : "FAIL", tc.name, set_mismatches, dup_errors, inv_errors, long(n_rows), tc.k_top, long(tc.n_pool), n_live, n_live_upper);
-    return raw_topk_check(tc, got_topk, n_rows) && ok;
+    return raw_topk_check(tc, got_topk, n_rows) && ok && coarse_ok;
 }
 
 // qwen4.qsa_kcompact: the T < 8 indexer that reads pooled keys from persistent split tables (qs I8 [128, n_slot], d F16 [4, n_slot],
@@ -1338,12 +1441,104 @@ static void run_bench(ggml_backend_t backend, ggml_backend_dev_t dev) {
     }
 }
 
+// time of the coarse kernel (stage 2 of qwen4.qsa_indexer_topk, events) with cert_v2, qwen4.qsa_coarse_v3 and v3w (v3 without its
+// epilogue: no s_coarse stores, outputs not valid; the ceiling of the WMMA part), through the debug hook; Q8_0 keys, a full range
+// mask as at depth; median of the calls of 3 alternating rounds; TF/s = 2 * T * 4 * 128 * n_pool / time
+static void run_coarse_bench(ggml_backend_t backend, ggml_backend_dev_t dev, const int64_t only_pool = 0, const int64_t only_T = 0) {
+    if (!g_topk_debug) {
+        return;
+    }
+    printf("\n=== LATENCY: coarse kernel of qwen4.qsa_indexer_topk, cert_v2 vs qwen4.qsa_coarse_v3 (Q8_0, range mask, stage 2 time) ===\n");
+    printf("%8s %6s | %8s %8s %8s | %9s | %5s %5s %5s (TF/s)\n", "n_pool", "T", "v2(ms)", "v3(ms)", "v3w(ms)",
+           "v2-v3(ms)", "v2", "v3", "v3w");
+    struct bcfg { int64_t n_pool; int64_t T; };
+    std::vector<bcfg> cfgs = {
+        {  50176, 1024 }, { 126976, 1024 }, { 127616, 1024 },
+        {   4096, 1024 }, {   8192, 1024 }, {  26240, 1024 },
+        {  50176,    8 }, {  50176,   16 }, {  50176,   32 }, {  50176,   48 }, {  50176,   64 }, {  50176,  256 },
+        { 126976,    8 }, { 126976,   16 }, { 126976,   48 }, { 126976,  256 },
+        {   2048,    8 }, {   2048,   16 }, {   2048,   48 }, {   2048,  1024 },
+        {   4096,    8 }, {   4096,   16 }, {   4096,   48 }, {   8192,    8 }, {   8192,   16 },
+    };
+    if (only_pool > 0) {
+        cfgs = { { only_pool, only_T } };
+    }
+    constexpr int64_t D = 128;
+    for (const auto & bc : cfgs) {
+        const int64_t n_cells = bc.n_pool * 4;
+        std::mt19937 rng(778);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        std::vector<float> q_h(D * 4 * bc.T);
+        for (float & v : q_h) v = nd(rng);
+        std::vector<float> k_f32(2 * D * n_cells);
+        for (float & v : k_f32) v = nd(rng);
+        const size_t k_bytes = ggml_row_size(GGML_TYPE_Q8_0, 2 * D) * n_cells;
+        std::vector<uint8_t> k_raw(k_bytes);
+        ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref(k_f32.data(), k_raw.data(), k_f32.size());
+        std::vector<int32_t> cells_h(bc.n_pool);
+        for (int64_t p = 0; p < bc.n_pool; ++p) cells_h[p] = int32_t(p * 4 + 3);
+        std::vector<float> w_h(4 * bc.T, 1.0f / std::sqrt(128.0f));
+        std::vector<int32_t> m_h(2 * bc.T);
+        for (int64_t t = 0; t < bc.T; ++t) {
+            m_h[2 * t + 0] = 0;
+            m_h[2 * t + 1] = int32_t(bc.n_pool);
+        }
+
+        ggml_init_params p = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * q       = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, 4, bc.T, 1);
+        ggml_tensor * k_store = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2 * D, n_cells);
+        ggml_tensor * k_pool  = ggml_view_2d(ctx, k_store, D, n_cells, k_store->nb[1], ggml_row_size(GGML_TYPE_Q8_0, D));
+        ggml_tensor * cells   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, bc.n_pool);
+        ggml_tensor * w       = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, bc.T, 1, 1);
+        ggml_tensor * m       = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, bc.T, 1, 1);
+        ggml_tensor * dst     = ggml_qwen4_try_qsa_indexer_topk(ctx, q, k_pool, cells, w, m, 512);
+        if (!dst || !ggml_backend_dev_supports_op(dev, dst)) {
+            printf("%8ld %6ld | refused\n", long(bc.n_pool), long(bc.T));
+            ggml_free(ctx);
+            continue;
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(q,       q_h.data(),     0, ggml_nbytes(q));
+        ggml_backend_tensor_set(k_store, k_raw.data(),   0, k_bytes);
+        ggml_backend_tensor_set(cells,   cells_h.data(), 0, ggml_nbytes(cells));
+        ggml_backend_tensor_set(w,       w_h.data(),     0, ggml_nbytes(w));
+        ggml_backend_tensor_set(m,       m_h.data(),     0, ggml_nbytes(m));
+
+        const int iters = bc.T * bc.n_pool >= (int64_t(1) << 25) ? 5 : 20;
+        std::vector<float> ms[3];
+        for (int round = 0; round < 3; ++round) {
+            for (int v = 0; v < 3; ++v) {
+                float t = 0.0f;
+                g_topk_debug(backend, dst, v, nullptr, nullptr, nullptr, nullptr, nullptr, &t);
+                for (int i = 0; i < iters; ++i) {
+                    g_topk_debug(backend, dst, v, nullptr, nullptr, nullptr, nullptr, nullptr, &t);
+                    ms[v].push_back(t);
+                }
+                ggml_backend_synchronize(backend);
+            }
+        }
+        double med[3];
+        for (int v = 0; v < 3; ++v) {
+            std::sort(ms[v].begin(), ms[v].end());
+            med[v] = ms[v][ms[v].size() / 2];
+        }
+        const double gflop = 2.0 * double(bc.T) * 4 * 128 * double(bc.n_pool) * 1e-9;
+        printf("%8ld %6ld | %8.3f %8.3f %8.3f | %9.3f | %5.2f %5.2f %5.2f\n", long(bc.n_pool), long(bc.T), med[0], med[1], med[2],
+               med[0] - med[1], gflop / med[0], gflop / med[1], gflop / med[2]);
+        fflush(stdout);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: hip-qsa-indexer BACKEND_DIR [--bench]\n");
+        fprintf(stderr, "usage: hip-qsa-indexer BACKEND_DIR [--bench | --bench-coarse [N_POOL T]]\n");
         return 2;
     }
-    const bool do_bench = (argc >= 3 && std::strcmp(argv[2], "--bench") == 0);
+    const bool do_bench    = (argc >= 3 && std::strcmp(argv[2], "--bench") == 0);
+    const bool bench_coarse = (argc >= 3 && std::strcmp(argv[2], "--bench-coarse") == 0);
     ggml_backend_dev_t dev = nullptr;
     ggml_backend_t backend = open_hip(argv[1], &dev);
     if (!backend) {
@@ -1381,6 +1576,13 @@ int main(int argc, char ** argv) {
     };
 
     ggml_kperf_set_model("qwen4exp");
+    if (bench_coarse) {
+        // only the coarse kernel timing (no cases)
+        g_topk_debug = (qsa_topk_debug_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_qwen4_qsa_topk_debug");
+        run_coarse_bench(backend, dev, argc >= 5 ? std::atoll(argv[3]) : 0, argc >= 5 ? std::atoll(argv[4]) : 0);
+        ggml_backend_free(backend);
+        return g_topk_debug ? 0 : 1;
+    }
     const bool wmma_on = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA);
     const bool topk_trace = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK) && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK);
     if (topk_trace) {
@@ -1459,6 +1661,14 @@ int main(int argc, char ** argv) {
         { "cert_q8_range_mono_131072",   GGML_TYPE_Q8_0, 4,   32, 1, 131072, 524288, 512, false, CERT_MONO_INCREASING, 438, true },
     };
     if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
+        g_topk_debug = (qsa_topk_debug_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_qwen4_qsa_topk_debug");
+        if (!g_topk_debug) {
+            fprintf(stderr, "FAIL: the HIP backend has no ggml_backend_qwen4_qsa_topk_debug\n");
+            ggml_backend_free(backend);
+            return 1;
+        }
+        printf("qwen4.qsa_coarse_v3 %s (the v3 lines compare it with cert_v2 on each CERT case)\n",
+               ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_V3) ? "on" : "off");
         for (const auto & cc : cert_cases) {
             ok &= run_cert_case(backend, dev, cc);
         }
@@ -1503,8 +1713,9 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL 25 + 38 CERT (+5x DET) + 13 GUARD + 16 KCMP + 18 KCMP GUARD CASES PASSED\n");
+    printf("ALL 25 + 38 CERT (+5x DET, each also v3 vs cert_v2) + 13 GUARD + 16 KCMP + 18 KCMP GUARD CASES PASSED\n");
     if (do_bench) {
+        run_coarse_bench(backend, dev);
         run_bench(backend, dev);
         run_kcmp_bench(backend, dev);
     }

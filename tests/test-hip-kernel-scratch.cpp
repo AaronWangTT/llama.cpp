@@ -56,6 +56,8 @@ static const char * const DEFAULT_PATTERNS[] = {
     "qwen4_qsa_indexer_wmma",
     "qwen4_qsa_pack_q_f16_bound",
     "qwen4_qsa_indexer_wmma_cert_v2",
+    // qwen4.qsa_coarse_v3: the keys of 32 pools per warp stay in 128 vector registers
+    "qwen4_qsa_indexer_wmma_cert_v3",
     "qwen4_qsa_stream_topk_refine",
     "qwen4_qsa_exact_fallback_row",
     // qwen4.hc_fuse, qwen4.hc_up_pre, qwen4.hc_post_nof32, qwen4.hc_down_q8 & qwen4.ple_conv

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -1725,6 +1726,383 @@ static __device__ __forceinline__ void qsa_phase_clock(uint32_t * trace_stats, l
     t_ph = t;
 }
 
+// The 64 values [64*hk, 64*hk + 64) of a pooled key as qsa_load_k_tile_h2 gives them for c4 = 16*hk .. 16*hk + 15,
+// with all loads issued before the first use (Q8_0: 2 scales and 16 unaligned 32-bit loads).
+template <ggml_type TYPE_K>
+static __device__ __forceinline__ void qsa_load_k_half_h2(
+        const char * __restrict__ K_table,
+        const int32_t cell,
+        const int     n_cells,
+        const size_t  nbk1,
+        const int     hk,
+        half2       * kh) {
+    if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+        if (cell >= 0 && cell < n_cells) {
+            const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(K_table + int64_t(cell) * nbk1) + 2 * hk;
+            half     dh[2];
+            uint32_t q4[16];
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                dh[b] = blk[b].d;
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    __builtin_memcpy(&q4[b * 8 + c], reinterpret_cast<const char *>(blk[b].qs) + c * 4, sizeof(uint32_t));
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const float  d  = __half2float(dh[j >> 3]);
+                const int8_t q0 = int8_t(q4[j]);
+                const int8_t q1 = int8_t(q4[j] >> 8);
+                const int8_t q2 = int8_t(q4[j] >> 16);
+                const int8_t q3 = int8_t(q4[j] >> 24);
+                kh[2 * j + 0] = make_half2(d * q0, d * q1);
+                kh[2 * j + 1] = make_half2(d * q2, d * q3);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                kh[j] = make_half2(0.0f, 0.0f);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            qsa_load_k_tile_h2<TYPE_K>(K_table, cell, n_cells, nbk1, 16 * hk + j, kh[2 * j + 0], kh[2 * j + 1]);
+        }
+    }
+}
+
+static __device__ __forceinline__ half2 qsa_xor16_h2(const half2 v) {
+    float f;
+    __builtin_memcpy(&f, &v, sizeof(f));
+    f = kcmp_xor_lane<16>(f);
+    half2 r;
+    __builtin_memcpy(&r, &f, sizeof(r));
+    return r;
+}
+
+// Stage 2 with qwen4.qsa_coarse_v3: the scorer of qwen4_qsa_indexer_wmma_cert_v2 with the keys in registers.
+// 8 warps x 32 pools per block; a warp keeps the B fragments of its 32 pools (128 VGPRs) for all tokens.
+// Tokens go in steps of 16: Q (4 heads), W and the ranges of the next step go through a 2-stage LDS ring, one barrier per step.
+// The epilogue uses selects; each lane stores its halves.
+// Each output has the operations of cert_v2: the same F16 keys and norm chains, WMMA chains (A = Q, B = K, et = 0..7 from 0),
+// head sum in order h = 0..3 and epilogue. Only the range-mask skip differs (steps of 16 tokens x 256 pools): skipped entries
+// are outside the range of their token, which stage 3 does not read.
+// RANGE: compact I32 range mask (else dense F16). STORE = false: no epilogue (test hook only: the ceiling of the WMMA part,
+// outputs not valid).
+template <ggml_type TYPE_K, bool RANGE, bool STORE>
+__launch_bounds__(256, 1)
+static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
+        const half    * __restrict__ Q_packed,
+        const float   * __restrict__ W_packed,
+        const char    * __restrict__ K_table,
+        const int32_t * __restrict__ pool_cells,
+        const char    * __restrict__ M,
+        half          * __restrict__ s_coarse,
+        float2        * __restrict__ k_norm,
+        uint32_t      * __restrict__ k_max_norms,
+        int32_t       * __restrict__ global_k_overflow,
+        int32_t       * __restrict__ fallback_tok,
+        const int n_batch,
+        const int n_pool,
+        const int s_stride,
+        const int n_cells,
+        const int nem3,
+        const bool range_mask,
+        const size_t nbk1,
+        const size_t nbm1, const size_t nbm3,
+        half          * __restrict__ gmax,     // optional: [n_rows, g_stride] max of each QSA_GM stored scores
+        const int g_stride) {
+#if defined(AMD_WMMA_256B_AVAILABLE)
+    constexpr int MMA_DIM = 16;
+    constexpr int NWARPS  = 8;
+    constexpr int TN      = 2;                      // 16-pool tiles per warp
+    constexpr int BN      = NWARPS * TN * MMA_DIM;  // 256 pools per block
+    constexpr int TS      = 16;                     // tokens per step
+    constexpr int N_ET    = QSA_IDX_EMBD / MMA_DIM;
+    constexpr int N_C16   = QSA_IDX_EMBD / 8;       // 16 B chunks per head row
+
+    using tile_qk = ggml_cuda_mma::tile<MMA_DIM, MMA_DIM, float, ggml_cuda_mma::DATA_LAYOUT_J_MAJOR>;
+    constexpr ggml_cuda_mma::data_layout input_layout = ggml_cuda_mma::get_input_data_layout();
+    using tile_ab = ggml_cuda_mma::tile<MMA_DIM, MMA_DIM / 2, half2, input_layout>;
+    static_assert(tile_ab::ne == 8 && tile_qk::ne == 8, "RDNA3 WMMA layout: 16 halves of one row per lane, 8 floats of one column");
+    static_assert(TS * 4 * N_C16 == 4 * NWARPS * WARP_SIZE, "4 int4 of Q per thread and step");
+    static_assert(QSA_GM == 8 && MMA_DIM % QSA_GM == 0, "a group maximum is the max over 8 adjacent lanes (xor 1, 2, 4)");
+    GGML_UNUSED(range_mask); // RANGE
+
+    const int i_lane   = threadIdx.x;
+    const int i_warp   = threadIdx.y;
+    const int tid      = i_warp * WARP_SIZE + i_lane;
+    const int lrow     = i_lane % 16;  // pool row of B, token row of A
+    const int hk       = i_lane / 16;  // half of the key this lane loads; parity of the output tokens
+    const int start_kv = blockIdx.x * BN;
+    const int i_stream = blockIdx.z;
+
+    // [stage][h][token][chunk]; chunk c of token t at c ^ t (the 16 lanes of an A load read 16 different banks groups)
+    __shared__ int4  q_ring[2][4 * TS * N_C16];
+    __shared__ __align__(16) float w_ring[2][4 * TS];  // [stage][h][8 * (t & 1) + t / 2]: the 8 tokens of a lane are contiguous
+    __shared__ int2  pr_ring[2][TS];     // [stage][8 * (t & 1) + t / 2]
+    __shared__ int   act_ring[2];
+
+    // Phase 1: the keys of the 32 pools of the warp into B fragments + k_norm + k_max_norms (cert_v2 arithmetic).
+    tile_ab Bk[TN][N_ET];
+    {
+        float local_max_n = 0.0f;
+        float local_max_e = 0.0f;
+        bool  local_bad   = false;
+#pragma unroll
+        for (int tn = 0; tn < TN; ++tn) {
+            const int     i_kv = start_kv + i_warp * (TN * MMA_DIM) + tn * MMA_DIM + lrow;
+            const int32_t cell = (i_kv < n_pool) ? pool_cells[i_kv] : -1;
+            half2 kv[32];
+            qsa_load_k_half_h2<TYPE_K>(K_table, cell, n_cells, nbk1, hk, kv);
+
+            float n_sq = 0.0f;
+            float e_sq = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const float2 fl = __half22float2(kv[2 * j + 0]);
+                const float2 fh = __half22float2(kv[2 * j + 1]);
+                half  h0, h1, h2s, h3;
+                float r0, r1, r2, r3;
+                qsa_f32_to_f16_ftz(fl.x, h0,  r0, local_bad);
+                qsa_f32_to_f16_ftz(fl.y, h1,  r1, local_bad);
+                qsa_f32_to_f16_ftz(fh.x, h2s, r2, local_bad);
+                qsa_f32_to_f16_ftz(fh.y, h3,  r3, local_bad);
+                kv[2 * j + 0] = make_half2(h0,  h1);
+                kv[2 * j + 1] = make_half2(h2s, h3);
+
+                if (i_stream == 0 && cell >= 0 && cell < n_cells) {
+                    n_sq = fmaf(fl.x, fl.x, fmaf(fl.y, fl.y, fmaf(fh.x, fh.x, fmaf(fh.y, fh.y, n_sq))));
+                    e_sq = fmaf(r0,   r0,   fmaf(r1,   r1,   fmaf(r2,   r2,   fmaf(r3,   r3,   e_sq))));
+                }
+            }
+
+            // lanes l and l + 16 hold the two halves of one key: half2 p of the key is kv[p - 32*hk] of lane hk
+#pragma unroll
+            for (int p = 0; p < 32; ++p) {
+                const half2 other = qsa_xor16_h2(kv[p]);
+                Bk[tn][p / 8 + 0].x[p % 8] = hk == 0 ? kv[p] : other;
+                Bk[tn][p / 8 + 4].x[p % 8] = hk == 0 ? other : kv[p];
+            }
+
+            if (i_stream == 0) {
+                n_sq += kcmp_xor_lane<16>(n_sq);
+                e_sq += kcmp_xor_lane<16>(e_sq);
+                if (hk == 0 && i_kv < n_pool) {
+                    const float nk = sqrtf(n_sq);
+                    const float ek = sqrtf(e_sq);
+                    k_norm[i_kv] = make_float2(nk, ek);
+                    local_max_n  = fmaxf(local_max_n, nk);
+                    local_max_e  = fmaxf(local_max_e, ek);
+                }
+            }
+        }
+        if (i_stream == 0) {
+            if (local_bad) {
+                *global_k_overflow = 1;
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                local_max_n = fmaxf(local_max_n, __shfl_xor(local_max_n, off, 32));
+                local_max_e = fmaxf(local_max_e, __shfl_xor(local_max_e, off, 32));
+            }
+            if (i_lane == 0) {
+                if (local_max_n > 0.0f) {
+                    atomicMax(&k_max_norms[0], __float_as_uint(local_max_n));
+                }
+                if (local_max_e > 0.0f) {
+                    atomicMax(&k_max_norms[1], __float_as_uint(local_max_e));
+                }
+            }
+        }
+    }
+
+    // Phase 2: token steps. The loads of step s + 1 are in flight during the WMMAs of step s.
+    const char * m_stream = M + (i_stream % nem3) * nbm3;
+    const int64_t row0    = int64_t(i_stream) * n_batch;
+    const int n_steps     = (n_batch + TS - 1) / TS;
+
+    int4  q_pf[4];
+    float w_pf   = 0.0f;
+    int2  pr_pf  = make_int2(0, 0);
+    bool  act_pf = false;
+
+    auto fetch = [&](const int s) {
+        const int t0 = s * TS;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i       = tid + k * (NWARPS * WARP_SIZE);
+            const int i_batch = t0 + (i >> 6);
+            q_pf[k] = i_batch < n_batch
+                ? reinterpret_cast<const int4 *>(Q_packed + (row0 + i_batch) * (4 * QSA_IDX_EMBD))[i & 63]
+                : make_int4(0, 0, 0, 0);
+        }
+        if (tid < 4 * TS) {
+            const int i_batch = t0 + (tid >> 2);
+            w_pf = i_batch < n_batch ? W_packed[(row0 + i_batch) * 4 + (tid & 3)] : 0.0f;
+        } else if (RANGE && i_warp == 2) {
+            const int i_batch = t0 + i_lane;
+            act_pf = false;
+            if (i_lane < TS && i_batch < n_batch) {
+                pr_pf = *reinterpret_cast<const int2 *>(m_stream + i_batch * nbm1);
+                const int64_t p0 = pr_pf.x;
+                const int64_t p1 = int64_t(pr_pf.x) + (pr_pf.y > 0 ? int64_t(pr_pf.y) : 0);
+                act_pf = p1 > start_kv && p0 < start_kv + BN;
+            } else {
+                pr_pf = make_int2(0, 0);
+            }
+        }
+    };
+    auto stash = [&](const int st) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * (NWARPS * WARP_SIZE);
+            const int t = i >> 6;
+            const int h = (i >> 4) & 3;
+            const int c = i & 15;
+            q_ring[st][(h * TS + t) * N_C16 + (c ^ t)] = q_pf[k];
+        }
+        if (tid < 4 * TS) {
+            const int t = tid >> 2;
+            w_ring[st][(tid & 3) * TS + 8 * (t & 1) + t / 2] = w_pf;
+        } else if (RANGE && i_warp == 2) {
+            if (i_lane < TS) {
+                pr_ring[st][8 * (i_lane & 1) + i_lane / 2] = pr_pf;
+            }
+            const bool any_act = __ballot(act_pf) != 0;
+            if (i_lane == 0) {
+                act_ring[st] = any_act ? 1 : 0;
+            }
+        }
+    };
+
+    fetch(0);
+    stash(0);
+    __syncthreads();
+
+    for (int s = 0; s < n_steps; ++s) {
+        const int  st       = s & 1;
+        const bool has_next = s + 1 < n_steps;
+        if (has_next) {
+            fetch(s + 1);
+        }
+
+        if (!RANGE || act_ring[st] != 0) {
+            tile_qk score[TN]; // zero-initialized
+            // one head at a time: with the heads interleaved the B fragments do not fit in the registers
+#pragma unroll 1
+            for (int h = 0; h < 4; ++h) {
+                const int4 * qa = q_ring[st] + (h * TS + lrow) * N_C16;
+                tile_qk qk[TN]; // zero-initialized
+#pragma unroll
+                for (int et = 0; et < N_ET; ++et) {
+                    tile_ab Aq;
+                    const int4 a_lo = qa[(2 * et + 0) ^ lrow];
+                    const int4 a_hi = qa[(2 * et + 1) ^ lrow];
+                    __builtin_memcpy(Aq.x + 0, &a_lo, sizeof(int4));
+                    __builtin_memcpy(Aq.x + 4, &a_hi, sizeof(int4));
+#pragma unroll
+                    for (int tn = 0; tn < TN; ++tn) {
+                        ggml_cuda_mma::mma(qk[tn], Aq, Bk[tn][et]);
+                    }
+                }
+
+                const float4 w_lo = *reinterpret_cast<const float4 *>(&w_ring[st][h * TS + 8 * hk + 0]);
+                const float4 w_hi = *reinterpret_cast<const float4 *>(&w_ring[st][h * TS + 8 * hk + 4]);
+                const float  wv[8] = { w_lo.x, w_lo.y, w_lo.z, w_lo.w, w_hi.x, w_hi.y, w_hi.z, w_hi.w };
+#pragma unroll
+                for (int l = 0; l < tile_qk::ne; ++l) {
+                    const float w_val = wv[l];
+#pragma unroll
+                    for (int tn = 0; tn < TN; ++tn) {
+                        const float v = qk[tn].x[l];
+                        score[tn].x[l] += (v > 0.0f ? v : 0.0f) * w_val;
+                    }
+                }
+            }
+
+            if constexpr (!STORE) {
+                // keep all scores alive with one store that does not happen for finite scores
+                float sum = 0.0f;
+#pragma unroll
+                for (int tn = 0; tn < TN; ++tn) {
+#pragma unroll
+                    for (int l = 0; l < tile_qk::ne; ++l) {
+                        sum += score[tn].x[l];
+                    }
+                }
+                if (__float_as_uint(sum) == 0x7fc0dead) {
+                    s_coarse[tid] = __float2half(sum);
+                }
+            }
+            // the values and flags of the cert_v2 epilogue, with selects instead of branches
+            const int t0 = s * TS;
+            uint32_t fb_bits = 0; // bit l: token get_i(l) needs the exact fallback
+#pragma unroll
+            for (int l = 0; l < (STORE ? tile_qk::ne : 0); ++l) {
+                const int    t_loc   = tile_qk::get_i(l);
+                const int    i_batch = t0 + t_loc;
+                const bool   tok_ok  = i_batch < n_batch;
+                const half * m_row   = reinterpret_cast<const half *>(m_stream + i_batch * nbm1);
+                const int2   pr      = RANGE ? pr_ring[st][8 * hk + l] : make_int2(0, 0);
+                bool fb = false;
+#pragma unroll
+                for (int tn = 0; tn < TN; ++tn) {
+                    const int  k_loc   = i_warp * (TN * MMA_DIM) + tn * MMA_DIM + tile_qk::get_j(l);
+                    const int  i_kv    = start_kv + k_loc;
+                    const bool in_pool = i_kv < n_pool;
+                    float mv;
+                    if constexpr (RANGE) {
+                        mv = (i_kv >= pr.x && i_kv < pr.x + pr.y) ? 0.0f : -INFINITY;
+                    } else {
+                        mv = (tok_ok && in_pool) ? __half2float(m_row[i_kv]) : 0.0f;
+                        fb = fb || (in_pool && !(mv == -INFINITY) && !isfinite(mv));
+                    }
+                    const float sf  = score[tn].x[l] + mv;
+                    const bool  ovf = sf != -INFINITY && !(fabsf(sf) <= 65504.0f);
+                    fb = fb || (in_pool && ovf);
+                    const half sh = !in_pool ? __float2half(-INFINITY) : (ovf ? __float2half(0.0f) : __float2half(sf));
+                    if (tok_ok && i_kv < s_stride) {
+                        s_coarse[size_t(i_stream * n_batch + i_batch) * s_stride + i_kv] = sh;
+                    }
+                    if (gmax != nullptr) {
+                        // qwen4.qsa_topk_stream2: the max of the QSA_GM stored scores of 8 adjacent lanes, as cert_v2 writes it
+                        // (the stored values are never NaN or -0, so the order of fmaxf does not matter)
+                        float m = __half2float(sh);
+                        m = fmaxf(m, kcmp_xor_lane<1>(m));
+                        m = fmaxf(m, kcmp_xor_lane<2>(m));
+                        m = fmaxf(m, kcmp_xor_lane<4>(m));
+                        if (lrow % QSA_GM == 0 && tok_ok && i_kv < s_stride) {
+                            gmax[size_t(i_stream * n_batch + i_batch) * g_stride + i_kv / QSA_GM] = __float2half(m);
+                        }
+                    }
+                }
+                fb_bits |= (tok_ok && fb) ? 1u << l : 0u;
+            }
+            if (fb_bits != 0) {
+#pragma unroll
+                for (int l = 0; l < tile_qk::ne; ++l) {
+                    if (fb_bits & (1u << l)) {
+                        fallback_tok[i_stream * n_batch + t0 + tile_qk::get_i(l)] = 1;
+                    }
+                }
+            }
+        }
+
+        if (has_next) {
+            stash(st ^ 1);
+        }
+        __syncthreads();
+    }
+#else
+    GGML_UNUSED_VARS(Q_packed, W_packed, K_table, pool_cells, M, s_coarse, k_norm, k_max_norms, global_k_overflow, fallback_tok,
+        n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax, g_stride);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
+}
+
 // Stage 3: 1-Pass Reverse Streaming Dynamic-Threshold Top-K + Certified Boundary Capture & LDS-Q Refine.
 // 1 block (256 threads) per token row -> zero cross-block concurrency, 100% deterministic, <= 28.8 KiB LDS (2 blocks/CU).
 // CLK (trace only, needs trace_stats): phase split into trace_stats[QSA_TK_ST_T_*].
@@ -3208,6 +3586,14 @@ static __global__ void qwen4_qsa_exact_fallback_row(
     }
 }
 
+// qwen4.qsa_coarse_v3 takes the shapes of the 64x128 cert_v2 instance
+static bool qsa_coarse_v3_on(const int n_batch, const int n_pool) {
+    return n_batch >= 48 && n_pool >= 4096 && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_V3);
+}
+
+// test only: qwen4_qsa_indexer_topk_debug sets it for one launch and clears it, nullptr otherwise
+static const qwen4_qsa_topk_debug * qsa_topk_debug_req = nullptr;
+
 template <ggml_type TYPE_K>
 void launch_cert_v2_typed(
         ggml_backend_cuda_context & ctx,
@@ -3271,7 +3657,59 @@ void launch_cert_v2_typed(
     }
 
     // Stage 2: Persistent-K FP16 WMMA coarse scorer (reads K_table exactly 1x, coalesced int4 s_coarse stores).
-    if (n_batch < 48 || n_pool < 4096) {
+    const qwen4_qsa_topk_debug * dbg = qsa_topk_debug_req;
+    const bool dbg_copy = dbg != nullptr && (dbg->s_coarse || dbg->k_norm || dbg->ctrl || dbg->fb_tok || dbg->gmax);
+    if (dbg_copy && gmax != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(gmax, 0xFF, sz_gmax, stream));
+    }
+    if (dbg_copy) {
+        // an entry that stage 2 does not write reads as NaN, a value it never stores
+        CUDA_CHECK(cudaMemsetAsync(s_coarse, 0xFF, sz_s_coarse, stream));
+        CUDA_CHECK(cudaMemsetAsync(k_norm, 0xFF, sz_k_norm, stream));
+    }
+    cudaEvent_t dbg_ev[2] = { nullptr, nullptr };
+    if (dbg != nullptr && dbg->stage2_ms != nullptr) {
+        CUDA_CHECK(hipEventCreate(&dbg_ev[0]));
+        CUDA_CHECK(hipEventCreate(&dbg_ev[1]));
+        CUDA_CHECK(cudaEventRecord(dbg_ev[0], stream));
+    }
+    auto dbg_stage2_done = [&]() {
+        if (dbg_ev[0] != nullptr) {
+            CUDA_CHECK(cudaEventRecord(dbg_ev[1], stream));
+            CUDA_CHECK(cudaEventSynchronize(dbg_ev[1]));
+            CUDA_CHECK(hipEventElapsedTime(dbg->stage2_ms, dbg_ev[0], dbg_ev[1]));
+            CUDA_CHECK(cudaEventDestroy(dbg_ev[0]));
+            CUDA_CHECK(cudaEventDestroy(dbg_ev[1]));
+        }
+    };
+    auto launch_v3 = [&](auto store) {
+        constexpr bool STORE = decltype(store)::value;
+        const dim3 block(32, 8);
+        const dim3 grid((n_pool + 255) / 256, 1, n_stream);
+        if (range_mask) {
+            ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, true, STORE>,
+                ggml_cuda_kernel_launch_params(grid, block, 0, stream),
+                q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,
+                n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax, g_stride);
+        } else {
+            ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, false, STORE>,
+                ggml_cuda_kernel_launch_params(grid, block, 0, stream),
+                q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,
+                n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax, g_stride);
+        }
+    };
+    if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+        // test hook: v3 without epilogue, stage 2 only (timing)
+        if (dbg != nullptr && dbg->coarse == 2) {
+            launch_v3(std::false_type());
+            CUDA_CHECK(cudaGetLastError());
+            dbg_stage2_done();
+            return;
+        }
+    }
+    if (dbg != nullptr ? dbg->coarse == 1 : qsa_coarse_v3_on(n_batch, n_pool)) {
+        launch_v3(std::true_type());
+    } else if (n_batch < 48 || n_pool < 4096) {
         constexpr int BM = 32, BN = 64, WM = 2, WN = 2;
         const dim3 block(32, WM * WN);
         const dim3 grid((n_pool + BN - 1) / BN, 1, n_stream);
@@ -3289,6 +3727,7 @@ void launch_cert_v2_typed(
             n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax, g_stride);
     }
     CUDA_CHECK(cudaGetLastError());
+    dbg_stage2_done();
 
     // Stage 3: 1-pass reverse streaming dynamic-threshold Top-K + certified boundary-band refine.
     // qwen4.qsa_topk_stream2 first: the rows it cannot finish (row_todo) then take the streaming kernel.
@@ -3323,6 +3762,25 @@ void launch_cert_v2_typed(
             n_batch, n_pool, n_cells, nem3, k_top, range_mask,
             nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
         CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (dbg_copy) {
+        if (dbg->s_coarse) {
+            CUDA_CHECK(cudaMemcpyAsync(dbg->s_coarse, s_coarse, size_t(n_rows) * s_stride * sizeof(half), cudaMemcpyDeviceToHost, stream));
+        }
+        if (dbg->k_norm) {
+            CUDA_CHECK(cudaMemcpyAsync(dbg->k_norm, k_norm, size_t(n_pool) * sizeof(float2), cudaMemcpyDeviceToHost, stream));
+        }
+        if (dbg->ctrl) {
+            CUDA_CHECK(cudaMemcpyAsync(dbg->ctrl, ctrl, 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+        }
+        if (dbg->gmax && gmax != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(dbg->gmax, gmax, size_t(n_rows) * g_stride * sizeof(half), cudaMemcpyDeviceToHost, stream));
+        }
+        if (dbg->fb_tok) {
+            CUDA_CHECK(cudaMemcpyAsync(dbg->fb_tok, fb_tok, size_t(n_rows) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
     // Trace-only stats readback: never runs when GGML_KPERF_TRACE does not enable qwen4.qsa_indexer_topk,
@@ -3467,7 +3925,7 @@ void qwen4_qsa_indexer_topk_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
         GGML_LOG_INFO("QWEN4_QSA_INDEXER_TOPK_HIT %s T=%d H=%d pool=%d k=%d s=%d K %s mode=%s range=%d\n",
             dst->name, n_batch, n_head, n_pool, k_top, n_stream, ggml_type_name(k_table->type),
-            (n_batch < 48 || n_pool < 4096) ? "v2_persk32x64" : "v2_persk64x128", int(range_mask));
+            qsa_coarse_v3_on(n_batch, n_pool) ? "v3_kreg16x256" : (n_batch < 48 || n_pool < 4096) ? "v2_persk32x64" : "v2_persk64x128", int(range_mask));
     }
 
     switch (k_table->type) {
@@ -3494,6 +3952,17 @@ void qwen4_qsa_indexer_topk_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
         default:
             GGML_ABORT("unsupported k_table type in qwen4_qsa_indexer_topk_launch");
     }
+}
+
+bool qwen4_qsa_indexer_topk_debug(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const qwen4_qsa_topk_debug & dbg) {
+    if (!qwen4_qsa_indexer_topk_supported(ctx.device, dst) || dbg.coarse < 0 || dbg.coarse > 2 ||
+            (dbg.coarse == 2 && dst->src[1]->type != GGML_TYPE_Q8_0)) {
+        return false;
+    }
+    qsa_topk_debug_req = &dbg;
+    qwen4_qsa_indexer_topk_launch(ctx, dst);
+    qsa_topk_debug_req = nullptr;
+    return true;
 }
 
 #endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)

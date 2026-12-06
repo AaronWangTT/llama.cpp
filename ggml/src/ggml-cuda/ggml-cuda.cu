@@ -7606,6 +7606,21 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+// test only (hip-qsa-indexer): runs the qwen4.qsa_indexer_topk node with coarse kernel 0 (cert_v2) or 1 (qwen4.qsa_coarse_v3),
+// copies its stage 2 outputs to the host and times stage 2 (see qwen4_qsa_topk_debug); false if the node or the kernel is not taken
+static bool ggml_backend_cuda_qwen4_qsa_topk_debug(ggml_backend_t backend, ggml_tensor * node, int coarse,
+        void * s_coarse, void * k_norm, void * ctrl, void * fb_tok, void * gmax, float * stage2_ms) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    const qwen4_qsa_topk_debug dbg = { coarse, s_coarse, k_norm, ctrl, fb_tok, gmax, stage2_ms };
+    return qwen4_qsa_indexer_topk_debug(*cuda_ctx, node, dbg);
+}
+#endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -7634,6 +7649,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_set_inputs_n_async") == 0) {
         return (void *)ggml_backend_cuda_set_inputs_n_async;
     }
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if (strcmp(name, "ggml_backend_qwen4_qsa_topk_debug") == 0) {
+        return (void *)ggml_backend_cuda_qwen4_qsa_topk_debug;
+    }
+#endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
     return nullptr;
 }
 
