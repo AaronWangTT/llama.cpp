@@ -292,6 +292,15 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "FAIL: %d of %d dense-pipe hits ran with hip.mmq_dense_valu (%d with hip.mmq_dense_fma)\n", n_valu, n_hits, n_fma);
         ok = false;
     }
+    // with the entries on, every hit runs them (a hit without them is a guard or a dispatch that drops the entry)
+    if (ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_FMA) && n_fma != n_hits) {
+        fprintf(stderr, "FAIL: hip.mmq_dense_fma is on, %d of %d dense-pipe hits ran with it\n", n_fma, n_hits);
+        ok = false;
+    }
+    if (ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_VALU) && n_valu != n_hits) {
+        fprintf(stderr, "FAIL: hip.mmq_dense_valu is on, %d of %d dense-pipe hits ran with it\n", n_valu, n_hits);
+        ok = false;
+    }
     if (!ok) {
         fprintf(stderr, "FAIL hip-mmq-dense-pipe\n");
         return 1;
