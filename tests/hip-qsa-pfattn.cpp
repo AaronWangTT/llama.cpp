@@ -31,6 +31,7 @@ static unsigned g_pf_tiles    = 0;   // QWEN4_QSA_PFATTN_STATS of the last pfatt
 static unsigned g_pf_fast_a   = 0;
 static unsigned g_pf_fallback = 0;
 static int      g_pf_stats    = 0;   // number of stats lines seen
+static int      g_pf_pipe     = -1;  // pipe= of the last QWEN4_QSA_PFATTN_HIT line (0: the loop of qwen4.qsa_pfattn, 1: qwen4.qsa_pfattn_pipe)
 
 ggml_backend_t open_hip(const char * libdir) {
     ggml_backend_load_all_from_path(libdir);
@@ -336,9 +337,13 @@ void run_case(ggml_backend_t backend, const CaseCfg & cfg, uint32_t seed, int & 
     }
     g_pf_tiles = g_pf_fast_a = g_pf_fallback = 0;
     g_pf_stats = 0;
+    g_pf_pipe  = -1;
     const RunResult l2 = run_graph(backend, cfg, q_host, k_host, v_host, pool_idxs, tail_idxs, top_k, score, true);
     const unsigned want_tiles = unsigned(((cfg.T + 7) / 8) * cfg.n_stream);
-    const bool path_ok = !cfg.want_all_fast_a || (g_pf_stats == 1 && g_pf_tiles == want_tiles && g_pf_fast_a == want_tiles);
+    // Q8_0 K/V takes qwen4.qsa_pfattn_pipe unless GGML_KPERF_OFF names it (ctest hip-qsa-pfattn-pipe-off), F16 K/V never
+    const bool want_pipe = cfg.kv_type == GGML_TYPE_Q8_0 && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PFATTN_PIPE);
+    const bool pipe_ok   = g_pf_pipe == (want_pipe ? 1 : 0);
+    const bool path_ok = pipe_ok && (!cfg.want_all_fast_a || (g_pf_stats == 1 && g_pf_tiles == want_tiles && g_pf_fast_a == want_tiles));
 
     if (l1.out.size() != l2.out.size()) {
         fprintf(stderr, "FAIL %-28s: size mismatch %zu vs %zu\n", cfg.name, l1.out.size(), l2.out.size());
@@ -396,9 +401,10 @@ void run_case(ggml_backend_t backend, const CaseCfg & cfg, uint32_t seed, int & 
         cpu_ok = false;
     }
     const bool ok = nan_mismatch == 0 && (cfg.expect_bitexact_vs_l1 ? (bit_diffs == 0) : (max_abs < 2e-3f)) && path_ok && cpu_ok;
-    printf("%s %-28s: bit_diffs=%zu nan_mismatch=%zu max_abs=%.3e (l1=%.6f l2=%.6f @s%d.t%d.h%d.d%d) tiles=%u fast_a=%u fallback=%u%s\n",
+    printf("%s %-28s: bit_diffs=%zu nan_mismatch=%zu max_abs=%.3e (l1=%.6f l2=%.6f @s%d.t%d.h%d.d%d) tiles=%u fast_a=%u fallback=%u pipe=%d%s%s\n",
            ok ? "PASS" : "FAIL", cfg.name, bit_diffs, nan_mismatch, max_abs,
-           l1.out[worst_i], l2.out[worst_i], ws, wt, wh, wd, g_pf_tiles, g_pf_fast_a, g_pf_fallback,
+           l1.out[worst_i], l2.out[worst_i], ws, wt, wh, wd, g_pf_tiles, g_pf_fast_a, g_pf_fallback, g_pf_pipe,
+           pipe_ok ? "" : (want_pipe ? " (expected qwen4.qsa_pfattn_pipe)" : " (expected the qwen4.qsa_pfattn loop)"),
            cfg.want_all_fast_a ? (path_ok ? " (all tiles on fast path A)" : " (expected all tiles on fast path A)") : "");
     if (!ok) {
         ++n_fail;
@@ -527,6 +533,10 @@ static void pfattn_trace_cb(ggml_log_level level, const char * text, void * user
     if (strstr(text, "Q35MOE_PFPLANAR_HIT ")) g_pfplanar_hits++;
     if (strstr(text, "Q35MOE_PFSLICE_HIT "))  g_pfslice_hits++;
     if (strstr(text, "QWEN35_PFQPRE_HIT "))   g_q35_pfqpre_hits++;
+    if (const char * hit = strstr(text, "QWEN4_QSA_PFATTN_HIT ")) {
+        const char * pp = strstr(hit, " pipe=");
+        g_pf_pipe = pp ? atoi(pp + 6) : -1;
+    }
     if (const char * st = strstr(text, "QWEN4_QSA_PFATTN_STATS ")) {
         const char * t = strstr(st, " tiles=");
         unsigned tiles = 0, fast_a = 0, fallback = 0;
@@ -770,6 +780,10 @@ int main(int argc, char ** argv) {
         { "q4_q8_256k_T96_fastA_3dig", 96, 262400, 2, 1, 4,  65600, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false, true, true },
         { "q4_q8_500k_T96_fastA",      96, 507904, 2, 1, 4, 126976, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false, true, true },
         { "q4_q8_512k_T40_fastA_s2",   40, 524288, 2, 2, 4, 131072, 512, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false, true, true },
+        // Tiles of 1 to 3 row blocks (8 picks of 4 cells + 3 tails per query): the gathers issued ahead of the last block re-read it
+        // (qwen4.qsa_pfattn_pipe); Stream-K at T=16 (4 tiles), whole tiles at T=192 (48 tiles)
+        { "q4_q8_8k_T16_short_tiles",   16,   8192, 2, 1, 4,   2048,   8, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, false },
+        { "q4_q8_8k_T192_short_tiles", 192,   8192, 2, 1, 4,   2048,   8, 3, GGML_TYPE_Q8_0, true,  true,  false, false, false, true  },
     };
 
     uint32_t seed = 1001;

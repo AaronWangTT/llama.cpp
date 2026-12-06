@@ -403,6 +403,9 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 set_tests_properties(hip-qsa-indexer PROPERTIES FIXTURES_REQUIRED qsa_topk_s2_ref
                     ENVIRONMENT "HIP_QSA_TOPK_RAW_REF=${CMAKE_CURRENT_BINARY_DIR}/hip-qsa-topk-s2-ref.bin")
                 llama_test(hip-qwen4-kcmp LABEL hip-gfx1103)
+                # the loop of qwen4.qsa_pfattn for Q8_0 K/V (the reference of qwen4.qsa_pfattn_pipe), also 0-ULP vs hip.sparse_wmma
+                llama_test(hip-qsa-pfattn NAME hip-qsa-pfattn-pipe-off LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
+                set_tests_properties(hip-qsa-pfattn-pipe-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_pfattn_pipe")
             endif()
         endif()
         llama_test(test-hip-kernel-scratch LABEL behavior ARGS $<TARGET_FILE:ggml-hip>)

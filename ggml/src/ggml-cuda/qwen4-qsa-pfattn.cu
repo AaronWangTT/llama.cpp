@@ -812,6 +812,7 @@ static __global__ void qwen4_qsa_build_tile_sparse(
 //   - Overlapped store_vt(V0) + load_v(V1) before softmax, plus Tier-1 warp_active skip when mw == {0,0,0,0}.
 //   - Grid order (n_head_kv, n_tiles_stream, n_stream) on !use_stream_k for adjacent-tile L2 KV sharing.
 //   - Stream-K schedule (tiles_efficiency_percent < 75, T >= 5) using upstream flash_attn_stream_k_fixup_{uniform,general}.
+//   - qwen4.qsa_pfattn_pipe (Q8_0): two register sets of gathered K/V quarters, each issued two phases before its LDS store.
 // ------------------------------------------------------------------------------------------------------------------
 
 #define QWEN4_PF_STRIDE     (128 + 4)
@@ -1002,6 +1003,71 @@ static __device__ __forceinline__ void qwen4_pf_q8_load_v(
     Rq.d = d16;
 }
 
+// qwen4.qsa_pfattn_pipe: the 8 rows a warp gathers of a 64-row block (rows y*4+q and 32+y*4+q) are wave-uniform: one per-lane load
+// brings them (lanes 0-7) and the 4 mask words of the warp pair (lanes 8-11, tile_mask_eo), v_readlane moves them to scalar registers.
+// Byte offsets equal __umul24(row, stride_b) of the loads above (stride_b < 2^24, qwen4_pf_offsets_fit).
+static __device__ __forceinline__ uint32_t qwen4_pf_row_off(const int32_t row, const uint32_t stride_b) {
+    return (uint32_t(row) & 0xFFFFFFu) * stride_b;
+}
+
+static __device__ __forceinline__ void qwen4_pf_rows_readlane(int32_t (&rows)[8], uint4 & mw, const int32_t vrows) {
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        rows[q] = __builtin_amdgcn_readlane(vrows, q);
+    }
+    mw.x = uint32_t(__builtin_amdgcn_readlane(vrows,  8));
+    mw.y = uint32_t(__builtin_amdgcn_readlane(vrows,  9));
+    mw.z = uint32_t(__builtin_amdgcn_readlane(vrows, 10));
+    mw.w = uint32_t(__builtin_amdgcn_readlane(vrows, 11));
+}
+
+// qwen4_pf_q8_load_ks / qwen4_pf_q8_load_v with the rows in scalar registers. The scale is loaded as 4 bytes (the scale and 2 quants
+// of the same block): with 16-bit loads the compiler packs the scales of two register sets into the halves of one VGPR (d16 / d16_hi),
+// and the store of one set then waits for the newer load of the other. The stores read bytes 0-1 only.
+static __device__ __forceinline__ void qwen4_pf_q8_load_ks_u(
+        qwen4_pf_q8 & Rq, const char * const __restrict__ K, const uint32_t stride_b, const int32_t (&rows)[8], const int s) {
+    const int      lane    = threadIdx.x;
+    const bool     lo_half = (lane < 16);
+    const int      e       = 16 * s + (lane & 15);
+    const uint32_t blk_off = uint32_t((e >> 2) * int(sizeof(block_q8_0)));
+    const uint32_t qs_off  = blk_off + uint32_t(sizeof(half) + (e & 3) * 8);
+
+    uint32_t o[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint32_t a = qwen4_pf_row_off(rows[q],     stride_b);
+        const uint32_t b = qwen4_pf_row_off(rows[4 + q], stride_b);
+        o[q] = lo_half ? a : b;
+    }
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        __builtin_memcpy(Rq.qs[q], K + (o[q] + qs_off), sizeof(Rq.qs[q]));
+    }
+    const int      qd = lane & 3;
+    const uint32_t od = (qd == 0) ? o[0] : ((qd == 1) ? o[1] : ((qd == 2) ? o[2] : o[3]));
+    __builtin_memcpy(&Rq.d, K + (od + blk_off), sizeof(Rq.d));
+}
+
+static __device__ __forceinline__ void qwen4_pf_q8_load_v_u(
+        qwen4_pf_q8 & Rq, const char * const __restrict__ V, const uint32_t stride_b, const int32_t * const rows) {
+    const int      lane    = threadIdx.x;
+    const uint32_t blk_off = uint32_t((lane >> 2) * int(sizeof(block_q8_0)));
+    const uint32_t qs_off  = blk_off + uint32_t(sizeof(half) + (lane & 3) * 8);
+
+    uint32_t o[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        o[q] = qwen4_pf_row_off(rows[q], stride_b);
+    }
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        __builtin_memcpy(Rq.qs[q], V + (o[q] + qs_off), sizeof(Rq.qs[q]));
+    }
+    const int      qd = lane & 3;
+    const uint32_t od = (qd == 0) ? o[0] : ((qd == 1) ? o[1] : ((qd == 2) ? o[2] : o[3]));
+    __builtin_memcpy(&Rq.d, V + (od + blk_off), sizeof(Rq.d));
+}
+
 static __device__ __forceinline__ half2 qwen4_pf_q8_deq_pair(const uint32_t qs_word, const half2 d, const bool hi) {
     const uint32_t p = ggml_hip_perm(0x64646464u, qs_word ^ 0x80808080u, hi ? 0x04030402u : 0x04010400u);
     half2 h;
@@ -1072,7 +1138,43 @@ static bool qwen4_pf_offsets_fit(const ggml_tensor * t) {
            t->ne[1] * int64_t(t->nb[1]) + 1024 <= INT32_MAX;
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool x_q8, bool use_stream_k>
+// Q of the tile (ncols1 tokens x ncols2 heads) into LDS as scaled F16, with opaque thread IDs so Q-load temporaries do not stay live
+// across the K/V loop.
+template<int DKQ, int ncols1, int ncols2>
+static __device__ __forceinline__ void qwen4_pf_load_q_tile(
+        half2 * const __restrict__ tile_Q, const float2 * const __restrict__ Q_f2, const float scale,
+        const int jt, const int32_t ne01, const int stride_Q1, const int stride_Q2) {
+    constexpr int ncols         = ncols1 * ncols2;
+    constexpr int nwarps        = 8;
+    constexpr int warp_size     = 32;
+    constexpr int stride_tile_Q = QWEN4_PF_STRIDE;
+
+    const uint32_t qx = qwen4_pf_opaque(threadIdx.x) & (warp_size - 1);
+    const uint32_t qy = qwen4_pf_opaque(threadIdx.y) & (nwarps - 1);
+    const half2 scale_h2 = make_half2(scale, scale);
+#pragma unroll
+    for (int jc0 = 0; jc0 < ncols; jc0 += nwarps) {
+        const int jc = jc0 + qy;
+        const int j  = jc / ncols2;
+        const int c  = jc % ncols2;
+        if (jt * ncols1 + j < ne01) {
+#pragma unroll
+            for (int k0 = 0; k0 < DKQ / 2; k0 += warp_size) {
+                const int    k   = k0 + qx;
+                const float2 tmp = Q_f2[(jt * ncols1 + j) * stride_Q1 + c * stride_Q2 + k];
+                tile_Q[jc * stride_tile_Q + k] = scale_h2 * make_half2(tmp.x, tmp.y);
+            }
+        } else {
+#pragma unroll
+            for (int k0 = 0; k0 < DKQ / 2; k0 += warp_size) {
+                const int k = k0 + qx;
+                tile_Q[jc * stride_tile_Q + k] = make_half2(0.0f, 0.0f);
+            }
+        }
+    }
+}
+
+template<int DKQ, int DV, int ncols1, int ncols2, bool x_q8, bool use_stream_k, bool pipe>
 static __device__ __forceinline__ void qwen4_qsa_pfattn_process_tile(
         const char     * __restrict__ Q_ptr,
         const char     * __restrict__ K_ptr,
@@ -1142,33 +1244,216 @@ static __device__ __forceinline__ void qwen4_qsa_pfattn_process_tile(
     float KQ_rowsum = 0.0f;
     float KQ_max    = -FLT_MAX / 2.0f;
 
-    if (kb0_start < kb0_stop_eff) {
-        // Load Q into LDS with opaque thread IDs so Q-load temporaries do not stay live across the K/V loop.
-        {
-            const uint32_t qx = qwen4_pf_opaque(threadIdx.x) & (warp_size - 1);
-            const uint32_t qy = qwen4_pf_opaque(threadIdx.y) & (nwarps - 1);
-            const half2 scale_h2 = make_half2(scale, scale);
+    if constexpr (pipe) {
+        if (kb0_start < kb0_stop_eff) {
+            qwen4_pf_load_q_tile<DKQ, ncols1, ncols2>(tile_Q, Q_f2, scale, jt, ne01, stride_Q1, stride_Q2);
+
+            const int j0 = (threadIdx.y / np) * cols_per_warp;
+            const int r0 = (threadIdx.y % np) * T_A_KQ::I;
+
+            // qwen4.qsa_pfattn_pipe (Q8_0 K/V): two register sets of gathered quarters (K half 0, K half 1, V rows 0-31,
+            // V rows 32-63), each load issued two phases before its LDS store, so a gather overlaps two WMMA phases instead of one:
+            //   K0(b) store -> V0(b) load | K1(b) store -> V1(b) load | V0(b) store -> K0(b+1) load | V1(b) store -> K1(b+1) load.
+            // The rows, LDS tiles, stores, WMMA, mask, softmax and combine are those of the loop below (bit-identical results).
+            // The vmcnt counter retires loads in order, so nothing else may wait on it inside the loop: the 8 row indices and the
+            // 4 mask words of a block come in one per-lane load (lanes 0-7 rows, lanes 8-11 mask words of the warp pair) issued
+            // between the gathers and read back with v_readlane, and the loads of the block after the last one re-read the last
+            // block (clamped index) so that every iteration has the same loads in flight.
+            static_assert(x_q8, "qwen4.qsa_pfattn_pipe is written for Q8_0 K/V");
+            constexpr int nkeep = 2;
+
+            const int  lr      = threadIdx.x & 7;
+            const int  idx_row = (lr < 4 ? 0 : nrows - 4) + int(threadIdx.y) * 4 + lr;
+            const bool mw_lane = threadIdx.x >= 8 && threadIdx.x < 12;
+            const int  mw_off  = int(threadIdx.y / np) * 4 + (int(threadIdx.x) & 3);
+            const int  kb_last = kb0_stop_eff - 1;
+            const auto load_rows = [&](const int kb) -> int32_t {
+                const int32_t * src = mw_lane ? (const int32_t *) (mask_eo + int64_t(kb) * 16 + mw_off) : indices + kb * nbatch_fa + idx_row;
+                return *src;
+            };
+
+            int32_t rows[8];
+            uint4   mw_next;
+            int32_t vrows = load_rows(kb0_start);
+            qwen4_pf_rows_readlane(rows, mw_next, vrows);
+
+            qwen4_pf_q8 S0, S1;
+            qwen4_pf_q8_load_ks_u(S0, K_base, stride_K_b, rows, 0);
+            vrows = load_rows(min(kb0_start + 1, kb_last));
+            qwen4_pf_q8_load_ks_u(S1, K_base, stride_K_b, rows, 1);
+
+            qwen4_pf_sync_lds(); // the Q tile is visible; an LDS-only fence keeps the gathers in flight
+
+            qwen4_pf_frags<T_B_KQ, 2 * nkeep> Q_R;
 #pragma unroll
-            for (int jc0 = 0; jc0 < ncols; jc0 += nwarps) {
-                const int jc = jc0 + qy;
-                const int j  = jc / ncols2;
-                const int c  = jc % ncols2;
-                if (jt * ncols1 + j < ne01) {
+            for (int s = 0; s < 2; ++s) {
 #pragma unroll
-                    for (int k0 = 0; k0 < DKQ / 2; k0 += warp_size) {
-                        const int    k   = k0 + qx;
-                        const float2 tmp = Q_f2[(jt * ncols1 + j) * stride_Q1 + c * stride_Q2 + k];
-                        tile_Q[jc * stride_tile_Q + k] = scale_h2 * make_half2(tmp.x, tmp.y);
-                    }
-                } else {
-#pragma unroll
-                    for (int k0 = 0; k0 < DKQ / 2; k0 += warp_size) {
-                        const int k = k0 + qx;
-                        tile_Q[jc * stride_tile_Q + k] = make_half2(0.0f, 0.0f);
-                    }
+                for (int i = 0; i < nkeep; ++i) {
+                    load_ldmatrix(Q_R.at(s * nkeep + i), tile_Q + j0 * stride_tile_Q + s * (DKQ / 4) + i * T_A_KQ::J, stride_tile_Q);
                 }
             }
+
+            int kb0 = kb0_start;
+            do {
+                const int  k_VKQ_0      = kb0 * nbatch_fa;
+                const bool is_last_uniq = (kb0 + 1 >= kb0_uniq_stop);
+                const int  kb_n2        = min(kb0 + 2, kb_last);
+                T_C_KQ KQ_C[nbatch_fa / (np * T_C_KQ::J)];
+
+                const uint4 mw          = mw_next;
+                const bool  warp_active = (mw.x | mw.y | mw.z | mw.w) != 0u;
+
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    T_B_KQ Q_B0;
+                    if (warp_active) {
+                        load_ldmatrix(Q_B0, tile_Q + j0 * stride_tile_Q + s * (DKQ / 4) + nkeep * T_A_KQ::J, stride_tile_Q);
+                    }
+
+                    if (s == 0) {
+                        qwen4_pf_q8_store_ks(tile_KV, S0);
+                    } else {
+                        qwen4_pf_q8_store_ks(tile_KV, S1);
+                    }
+                    qwen4_pf_sync_lds();
+
+                    if (s == 0) {
+                        qwen4_pf_q8_load_v_u(S0, V_base, stride_V_b, rows + 0);
+                    } else {
+                        qwen4_pf_q8_load_v_u(S1, V_base, stride_V_b, rows + 4);
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+
+                    if (warp_active) {
+#pragma unroll
+                        for (int k_KQ_0 = 0; k_KQ_0 < DKQ / 4; k_KQ_0 += T_A_KQ::J) {
+                            const int ks = k_KQ_0 / T_A_KQ::J;
+                            T_B_KQ Q_B;
+                            if (ks < nkeep) {
+                                Q_B = Q_R.at(s * nkeep + ks);
+                            } else if (ks == nkeep) {
+                                Q_B = Q_B0;
+                            } else {
+                                load_ldmatrix(Q_B, tile_Q + j0 * stride_tile_Q + s * (DKQ / 4) + k_KQ_0, stride_tile_Q);
+                            }
+#pragma unroll
+                            for (int h = 0; h < 2; ++h) {
+                                T_A_KQ K_A;
+                                load_ldmatrix(K_A, tile_KV + (h * nrows + r0) * QWEN4_PF_STRIDE_KS + k_KQ_0, QWEN4_PF_STRIDE_KS);
+                                mma(KQ_C[h], K_A, Q_B);
+                            }
+                        }
+                    }
+
+                    qwen4_pf_sync_lds();
+                }
+
+                // V0 to LDS, then the rows of the next block (its index load is older than the V1 gather) and its K half 0.
+                {
+                    const int valid_v0 = is_last_uniq ? (n_uniq - (k_VKQ_0 + int(threadIdx.y) * 4)) : 4;
+                    qwen4_pf_q8_store_vt(tile_KV, S0, valid_v0);
+                    qwen4_pf_rows_readlane(rows, mw_next, vrows);
+                    qwen4_pf_q8_load_ks_u(S0, K_base, stride_K_b, rows, 0);
+                    vrows = load_rows(kb_n2);
+                }
+
+                T_B_VKQ B[2];
+                if (warp_active) {
+                    {
+                        const bool     q1_sel = ((threadIdx.x & 15) >= 8);
+                        const bool     odd    = (threadIdx.x >= 16);
+                        const uint32_t m_q    = q1_sel ? (odd ? mw.w : mw.z) : (odd ? mw.y : mw.x);
+                        const int      b_base = (threadIdx.y & 1) * 8;
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                            for (int l = 0; l < 8; ++l) {
+                                KQ_C[h].x[l] += ((m_q >> (h * 16 + b_base + l)) & 1u) ? 0.0f : -INFINITY;
+                            }
+                        }
+                    }
+
+                    float KQ_max_new = KQ_max;
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            KQ_max_new = fmaxf(KQ_max_new, KQ_C[h].x[l] + FATTN_KQ_MAX_OFFSET);
+                        }
+                    }
+                    KQ_max_new = fmaxf(KQ_max_new, qwen4_pf_swap16(KQ_max_new));
+
+                    float KQ_rowsum_add = 0.0f;
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            KQ_C[h].x[l] = qwen4_pf_expf_nonpos(KQ_C[h].x[l] - KQ_max_new);
+                            KQ_rowsum_add += KQ_C[h].x[l];
+                        }
+                    }
+
+                    {
+                        const float KQ_max_diff = KQ_max - KQ_max_new;
+                        float       KQ_max_scale = qwen4_pf_expf_nonpos(KQ_max_diff);
+                        KQ_max = KQ_max_new;
+                        *((uint32_t *) &KQ_max_scale) *= KQ_max_diff >= SOFTMAX_FTZ_THRESHOLD;
+                        KQ_rowsum = KQ_max_scale * KQ_rowsum + KQ_rowsum_add;
+
+                        const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale, KQ_max_scale);
+#pragma unroll
+                        for (int i = 0; i < (DV / 2) / T_C_VKQ::J; ++i) {
+#pragma unroll
+                            for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                                VKQ_C[i].x[l] *= KQ_max_scale_h2;
+                            }
+                        }
+                    }
+
+                    B[0] = qwen4_pf_get_half2<T_B_VKQ>(KQ_C[0]);
+                    B[1] = qwen4_pf_get_half2<T_B_VKQ>(KQ_C[1]);
+                }
+
+                qwen4_pf_sync_lds();
+
+                if (warp_active) {
+#pragma unroll
+                    for (int i_VKQ_0 = 0; i_VKQ_0 < DV; i_VKQ_0 += T_A_VKQ::I) {
+                        const half2 * src = tile_KV + qwen4_pf_pair_pos(i_VKQ_0 / 2 + threadIdx.x % 16) * QWEN4_PF_STRIDE_VT + r0 / 2;
+                        T_A_VKQ A;
+                        ggml_cuda_memcpy_1<16>(A.x +  0, src);
+                        ggml_cuda_memcpy_1<16>(A.x +  4, src + 4);
+                        ggml_cuda_memcpy_1<16>(A.x +  8, src + nrows / 2);
+                        ggml_cuda_memcpy_1<16>(A.x + 12, src + nrows / 2 + 4);
+                        mma(VKQ_C[i_VKQ_0 / T_A_VKQ::I], A, B[0]);
+                    }
+                }
+                qwen4_pf_sync_lds();
+
+                {
+                    const int valid_v1 = is_last_uniq ? (n_uniq - (k_VKQ_0 + nrows + int(threadIdx.y) * 4)) : 4;
+                    qwen4_pf_q8_store_vt(tile_KV, S1, valid_v1);
+                    qwen4_pf_sync_lds();
+
+                    qwen4_pf_q8_load_ks_u(S1, K_base, stride_K_b, rows, 1);
+                    if (warp_active) {
+#pragma unroll
+                        for (int i_VKQ_0 = 0; i_VKQ_0 < DV; i_VKQ_0 += T_A_VKQ::I) {
+                            const half2 * src = tile_KV + qwen4_pf_pair_pos(i_VKQ_0 / 2 + threadIdx.x % 16) * QWEN4_PF_STRIDE_VT + r0 / 2;
+                            T_A_VKQ A;
+                            ggml_cuda_memcpy_1<16>(A.x +  0, src);
+                            ggml_cuda_memcpy_1<16>(A.x +  4, src + 4);
+                            ggml_cuda_memcpy_1<16>(A.x +  8, src + nrows / 2);
+                            ggml_cuda_memcpy_1<16>(A.x + 12, src + nrows / 2 + 4);
+                            mma(VKQ_C[i_VKQ_0 / T_A_VKQ::I], A, B[1]);
+                        }
+                    }
+                    qwen4_pf_sync_lds();
+                }
+            } while (++kb0 < kb0_stop_eff);
         }
+    } else if (kb0_start < kb0_stop_eff) {
+        qwen4_pf_load_q_tile<DKQ, ncols1, ncols2>(tile_Q, Q_f2, scale, jt, ne01, stride_Q1, stride_Q2);
 
         const int j0 = (threadIdx.y / np) * cols_per_warp;
         const int r0 = (threadIdx.y % np) * T_A_KQ::I;
@@ -1516,8 +1801,8 @@ static __device__ __forceinline__ void qwen4_qsa_pfattn_process_tile(
 } // namespace
 
 // Exported global kernel name matched by tests/test-hip-kernel-scratch.cpp:
-//   qwen4_qsa_pfattn_f16ILi256ELi256ELi8ELi8E (matches all 4 {F16, Q8_0} x {whole-tile, Stream-K} instantiations)
-template<int DKQ, int DV, int ncols1, int ncols2, bool x_q8, bool use_stream_k>
+//   qwen4_qsa_pfattn_f16ILi256ELi256ELi8ELi8E (matches all 6 {F16, Q8_0, Q8_0 + qwen4.qsa_pfattn_pipe} x {whole-tile, Stream-K} instantiations)
+template<int DKQ, int DV, int ncols1, int ncols2, bool x_q8, bool use_stream_k, bool pipe>
 __launch_bounds__(256, 1)
 __global__ void qwen4_qsa_pfattn_f16(
         const char     * __restrict__ Q_ptr,
@@ -1547,7 +1832,7 @@ __global__ void qwen4_qsa_pfattn_f16(
         const int jt             = blockIdx.y;
         const int sequence       = blockIdx.z;
         const int n_tiles_stream = gridDim.y;
-        qwen4_qsa_pfattn_process_tile<DKQ, DV, ncols1, ncols2, x_q8, false>(
+        qwen4_qsa_pfattn_process_tile<DKQ, DV, ncols1, ncols2, x_q8, false, pipe>(
             Q_ptr, K_ptr, V_ptr, tile_rows, tile_mask_eo, tile_counts, dst_ptr, nullptr, tile_Q, scale,
             ne01, ne02, nb01, nb02, nb03, stride_K_b, nb12, nb13, stride_V_b, nb22, nb23,
             stride_rows, stride_k_tiles, n_tiles_stream, jt, z_KV, sequence, 0, stride_k_tiles, false, false);
@@ -1574,7 +1859,7 @@ __global__ void qwen4_qsa_pfattn_f16(
             const int rem_z    =  rem_seq - (iter_k * iter_j) * z_KV;
             const int jt       =  rem_z / iter_k;
 
-            qwen4_qsa_pfattn_process_tile<DKQ, DV, ncols1, ncols2, x_q8, true>(
+            qwen4_qsa_pfattn_process_tile<DKQ, DV, ncols1, ncols2, x_q8, true, pipe>(
                 Q_ptr, K_ptr, V_ptr, tile_rows, tile_mask_eo, tile_counts, dst_ptr, dst_meta, tile_Q, scale,
                 ne01, ne02, nb01, nb02, nb03, stride_K_b, nb12, nb13, stride_V_b, nb22, nb23,
                 stride_rows, stride_k_tiles, iter_j, jt, z_KV, sequence, kb0_start, kb0_stop, needs_fixup, is_fixup);
@@ -1731,10 +2016,13 @@ void qwen4_qsa_pfattn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     GGML_ASSERT((reinterpret_cast<uintptr_t>(k->data) % kv_align) == 0);
     GGML_ASSERT((reinterpret_cast<uintptr_t>(v->data) % kv_align) == 0);
 
+    // qwen4.qsa_pfattn_pipe: Kernel B with the Q8_0 K/V gathers issued two phases ahead (else the loop of qwen4.qsa_pfattn)
+    const bool pipe = k->type == GGML_TYPE_Q8_0 && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PFATTN_PIPE);
+
     const bool do_trace = ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_PFATTN);
     if (do_trace) {
-        GGML_LOG_INFO("QWEN4_QSA_PFATTN_HIT %s T=%d kv=%d s=%d n_sel=%d K %s sk=%d nb=%d\n",
-            dst->name, n_seq_tokens, n_kv, n_stream, n_sel, ggml_type_name(k->type), int(use_stream_k), nblocks_sk);
+        GGML_LOG_INFO("QWEN4_QSA_PFATTN_HIT %s T=%d kv=%d s=%d n_sel=%d K %s sk=%d nb=%d pipe=%d\n",
+            dst->name, n_seq_tokens, n_kv, n_stream, n_sel, ggml_type_name(k->type), int(use_stream_k), nblocks_sk, int(pipe));
     }
     // Trace only: which tile-build path ran (no stats buffer and no host sync when the trace is off or the stream is captured).
     bool stats_readback = false;
@@ -1781,10 +2069,11 @@ void qwen4_qsa_pfattn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     {
         const dim3 grid  = use_stream_k ? dim3(nblocks_sk, 1, 1) : dim3(n_head_kv, n_tiles_stream, n_stream);
         const dim3 block(32, 8, 1);
-        const auto launch_b = [&](auto tag_q8, auto tag_sk) {
+        const auto launch_b = [&](auto tag_q8, auto tag_sk, auto tag_pipe) {
             constexpr bool q8 = decltype(tag_q8)::value;
             constexpr bool sk = decltype(tag_sk)::value;
-            ggml_cuda_kernel_launch(qwen4_qsa_pfattn_f16<256, 256, 8, 8, q8, sk>,
+            constexpr bool pp = decltype(tag_pipe)::value;
+            ggml_cuda_kernel_launch(qwen4_qsa_pfattn_f16<256, 256, 8, 8, q8, sk, pp>,
                 ggml_cuda_kernel_launch_params(grid, block, QWEN4_PF_NBYTES_LDS, stream),
                 (const char *) q->data, (const char *) k->data, (const char *) v->data,
                 tile_rows, tile_mask_eo, tile_counts, (float *) dst->data, dst_meta,
@@ -1794,12 +2083,15 @@ void qwen4_qsa_pfattn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
                 uint32_t(v->nb[1]), int64_t(v->nb[2]), int64_t(v->nb[3]),
                 stride_rows, stride_k_tiles);
         };
-        if (k->type == GGML_TYPE_Q8_0) {
-            if (use_stream_k) launch_b(std::true_type{},  std::true_type{});
-            else              launch_b(std::true_type{},  std::false_type{});
+        if (k->type == GGML_TYPE_Q8_0 && pipe) {
+            if (use_stream_k) launch_b(std::true_type{},  std::true_type{},  std::true_type{});
+            else              launch_b(std::true_type{},  std::false_type{}, std::true_type{});
+        } else if (k->type == GGML_TYPE_Q8_0) {
+            if (use_stream_k) launch_b(std::true_type{},  std::true_type{},  std::false_type{});
+            else              launch_b(std::true_type{},  std::false_type{}, std::false_type{});
         } else {
-            if (use_stream_k) launch_b(std::false_type{}, std::true_type{});
-            else              launch_b(std::false_type{}, std::false_type{});
+            if (use_stream_k) launch_b(std::false_type{}, std::true_type{},  std::false_type{});
+            else              launch_b(std::false_type{}, std::false_type{}, std::false_type{});
         }
         CUDA_CHECK(cudaGetLastError());
     }
