@@ -3104,8 +3104,9 @@ private:
     }
 
     // host.ckpt_pinned_flow: when the next checkpoint of the slot would get pageable memory, the oldest pinned checkpoint of the least recently
-    // used idle slot, else of the oldest state of the prompt cache, else of the slot itself moves to pageable memory and its pinned buffer goes
-    // back to the pool; the bytes stay the same, also where the checkpoint is shared
+    // used idle slot, else of the oldest state of the prompt cache, else of the slot itself, else of another active slot (--parallel > 1: a slot
+    // that starts while another one holds the whole budget) moves to pageable memory and its pinned buffer goes back to the pool; the bytes stay
+    // the same, also where the checkpoint is shared (checkpoints are made here, on the thread of the event loop, and their copies are synchronous)
     void ckpt_pinned_flow(server_slot & slot_cur) {
         if (!ckpt_pool_tgt->pinned_full(llama_state_seq_get_size_ext(ctx_tgt, slot_cur.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY))) {
             return;
@@ -3121,6 +3122,11 @@ private:
             }
         }
         cand.emplace_back(slot_cur.id, &slot_cur.prompt);
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.id != slot_cur.id) {
+                cand.emplace_back(slot.id, &slot.prompt);
+            }
+        }
 
         for (const auto & [id, prompt] : cand) {
             for (const auto & ckpt : prompt->checkpoints) {
@@ -3137,7 +3143,10 @@ private:
                     SLT_INF(slot_cur, "HOST_CKPT_PINNED_FLOW %s %d checkpoint n_tokens %" PRId64 " to pageable memory, %s, %.2f ms\n", id < 0 ? "cache" : "slot", id,
                             ckpt->n_tokens, ckpt->data_tgt.is_pinned() ? "still pinned" : "done", (ggml_time_us() - t_start) / 1000.0);
                 }
-                return;
+                // a pinned buffer of another size stays where it is (unpin() does nothing), the next pinned checkpoint is tried
+                if (!ckpt->data_tgt.is_pinned()) {
+                    return;
+                }
             }
         }
     }

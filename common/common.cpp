@@ -2591,7 +2591,8 @@ size_t common_state_pool::n_pinned() const {
 bool common_state_pool::pinned_full(size_t n) const {
     std::lock_guard<std::mutex> lock(mutex);
 
-    return buft != nullptr && size > 0 && n == size && pinned.empty() && (n_pin + 1)*size > size_pinned_max;
+    // n_pin == 0: no pinned buffer exists (the budget is below the pool size), there is none to take
+    return buft != nullptr && size > 0 && n == size && pinned.empty() && n_pin > 0 && (n_pin + 1)*size > size_pinned_max;
 }
 
 void common_state_pool::unpin(common_state_data & data) {
@@ -2599,8 +2600,8 @@ void common_state_pool::unpin(common_state_data & data) {
 
     const size_t n = data.size();
 
-    // a pinned buffer of another pool size stays (the pool would not take it back)
-    if (!data.is_pinned() || n != size) {
+    // a pinned buffer of another pool size stays (the pool would not take it back), nothing before the size of the pool is known
+    if (!data.is_pinned() || size == 0 || n != size) {
         return;
     }
 

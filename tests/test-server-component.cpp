@@ -715,6 +715,23 @@ static void test_common_state_pool(testing & t) {
         t.assert_true("unpin takes the free pageable buffer", !b.is_pinned() && pool.n_free() == 1 && pool.n_pinned() == 2);
     });
 
+    t.test("no pinned buffer to take", [](testing & t) {
+        // a budget below the pool size: no pinned buffer exists, the pool is not full of them
+        common_state_pool pool(2, ggml_backend_cpu_buffer_type(), 999);
+        common_state_data a = pool.get(1000);
+        t.assert_true("pageable", !a.is_pinned() && pool.n_pinned() == 0);
+        t.assert_true("not full without pinned buffers", !pool.pinned_full(1000));
+
+        // unpin() before the pool has a size: empty pinned data stays where it is
+        common_state_pool pool0(2, ggml_backend_cpu_buffer_type(), 2*1000);
+        common_state_data b(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 64));
+        b.clear();
+        pool0.unpin(b);
+        t.assert_true("nothing taken", b.is_pinned() && pool0.n_free() == 0 && pool0.n_pinned() == 0);
+        pool0.clear();
+        t.assert_equal("no pinned buffer after clear", (size_t) 0, pool0.n_pinned());
+    });
+
     t.test("state data in pinned memory", [](testing & t) {
         common_state_data a(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 64));
         t.assert_true("pinned", a.is_pinned() && a.size() == 64);
