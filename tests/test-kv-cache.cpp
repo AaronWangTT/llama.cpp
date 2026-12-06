@@ -329,12 +329,78 @@ static void test_attn_mask_rows(uint32_t n_pos) {
     GGML_ASSERT(n_checked > 300);
 }
 
+// Randomized equivalence test: seq_pos_tok_le_sorted() must match seq_pos_tok_le() identically
+// across empty sequences, holes, duplicate (M-RoPE) positions, p < 0, and large gaps (> 64).
+static void test_seq_pos_tok_le_sorted() {
+    std::mt19937 rng(0x5017ed42u);
+    for (int trial = 0; trial < 200; ++trial) {
+        llama_kv_cells cells;
+        cells.resize(256);
+        const llama_seq_id s = trial % 4;
+
+        // Populate cells with a mix of empty trial (trial == 0), duplicate positions, and holes
+        if (trial > 0) {
+            const int n_ins = 1 + (int) (rng() % 180);
+            for (int c = 0; c < n_ins; ++c) {
+                llama_pos p = (llama_pos) (rng() % 400);
+                if (rng() % 4 == 0 && c > 0) {
+                    // Force duplicate positions (M-RoPE style)
+                    p = (llama_pos) ((c / 3) * 5);
+                }
+                const llama_token tok = (llama_token) (1000 + c * 7 + (trial % 13));
+                cells.pos_set((uint32_t) c, p);
+                cells.seq_add((uint32_t) c, s);
+                cells.ext_set((uint32_t) c, { 0, 0, tok });
+            }
+            // Also inject some deletions to create holes
+            if (rng() % 2 == 0) {
+                const llama_pos p0 = (llama_pos) (rng() % 200);
+                const llama_pos p1 = p0 + 1 + (llama_pos) (rng() % 120);
+                for (uint32_t c = 0; c < cells.size(); ++c) {
+                    if (!cells.is_empty(c) && cells.seq_has(c, s) && cells.pos_get(c) >= p0 && cells.pos_get(c) < p1) {
+                        cells.rm(c);
+                    }
+                }
+            }
+        }
+
+        const uint32_t n_tokens = 1 + (uint32_t) (rng() % 96);
+        const uint32_t n_prev   = 1 + (uint32_t) (rng() % 5);
+        std::vector<llama_pos> pos_arr(n_tokens);
+        llama_pos cur = (llama_pos) (rng() % 5); // starts near 0 so pos - d hits p < 0
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const int step_kind = rng() % 10;
+            if (step_kind == 0) {
+                // duplicate query position
+            } else if (step_kind < 7) {
+                cur += 1 + (llama_pos) (rng() % 3);
+            } else {
+                // large jump > 64 to exercise the upper_bound re-seed branch
+                cur += 65 + (llama_pos) (rng() % 90);
+            }
+            pos_arr[i] = cur;
+        }
+
+        std::vector<llama_token> got((size_t) n_tokens * n_prev, LLAMA_TOKEN_NULL);
+        cells.seq_pos_tok_le_sorted(s, pos_arr.data(), n_tokens, n_prev, got.data());
+
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            for (uint32_t j = 0; j < n_prev; ++j) {
+                const llama_pos p = pos_arr[i] - (llama_pos) (n_prev - j);
+                const llama_token want = p < 0 ? LLAMA_TOKEN_NULL : cells.seq_pos_tok_le(s, p);
+                GGML_ASSERT(got[(size_t) i * n_prev + j] == want);
+            }
+        }
+    }
+}
+
 int main() {
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
         GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);
     }
     test_seq_rm_pos();
+    test_seq_pos_tok_le_sorted();
 
     llama_backend_init();
 

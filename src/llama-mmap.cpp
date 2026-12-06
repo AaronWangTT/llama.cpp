@@ -1131,29 +1131,41 @@ void llama_prefetch(llama_memory_ranges mr) {
     }
 #else
     size_t idx = 0;
-#if defined(__linux__) && defined(SYS_process_madvise) && defined(SYS_pidfd_open)
-    // Batch up to UIO_MAXIOV (1024) page-aligned ranges per process_madvise syscall on Linux 5.10+
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SYS_process_madvise) && defined(SYS_pidfd_open)
+    // Batch up to IOV_MAX page-aligned ranges per process_madvise syscall on Linux
     // (cuts ~16,300 madvise syscalls/ubatch on PLE tables down to ~16 syscalls); falls back cleanly
     // to per-range madvise() on kernels or sandboxes where pidfd_open/process_madvise is unavailable.
     if (mr.size() > 1) {
         static std::atomic<bool> use_pmadvise{ true };
         if (use_pmadvise.load(std::memory_order_relaxed)) {
-            const pid_t cur_pid = getpid();
-            static thread_local pid_t tl_pid = 0;
-            static thread_local int   tl_fd  = -1;
-            if (tl_pid != cur_pid) {
-                if (tl_fd >= 0) {
-                    close(tl_fd);
+            struct tl_pidfd_guard {
+                pid_t pid = 0;
+                int   fd  = -1;
+                ~tl_pidfd_guard() {
+                    if (fd >= 0) {
+                        close(fd);
+                    }
                 }
-                tl_fd  = (int) syscall(SYS_pidfd_open, cur_pid, 0u);
-                tl_pid = cur_pid;
-                if (tl_fd < 0 && (errno == ENOSYS || errno == EPERM || errno == EACCES)) {
+            };
+            const pid_t cur_pid = getpid();
+            static thread_local tl_pidfd_guard tl_pidfd;
+            if (tl_pidfd.pid != cur_pid) {
+                if (tl_pidfd.fd >= 0) {
+                    close(tl_pidfd.fd);
+                }
+                tl_pidfd.fd  = (int) syscall(SYS_pidfd_open, cur_pid, 0u);
+                tl_pidfd.pid = cur_pid;
+                if (tl_pidfd.fd < 0 && (errno == ENOSYS || errno == EPERM || errno == EACCES)) {
                     use_pmadvise.store(false, std::memory_order_relaxed);
                 }
             }
-            const int pidfd = tl_fd;
+            const int pidfd = tl_pidfd.fd;
             if (pidfd >= 0) {
+#ifdef IOV_MAX
+                constexpr size_t MAX_IOV = (size_t) IOV_MAX;
+#else
                 constexpr size_t MAX_IOV = 1024;
+#endif
                 struct iovec iov[MAX_IOV];
                 while (idx < mr.size()) {
                     const size_t n_batch = std::min(MAX_IOV, mr.size() - idx);

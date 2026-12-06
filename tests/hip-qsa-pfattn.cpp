@@ -694,12 +694,67 @@ int main(int argc, char ** argv) {
     }
     run_guard_tests(backend);
     run_null_kv_rows_tests(backend, n_fail);
+
+    // force entire 64-row KV tiles to be masked (-inf) for a warp while V holds -1.0f and -0.0f,
+    // verifying Layer 2 Tier-1 warp_active skip matches Layer 1 (hip.sparse_wmma) bit-for-bit on F16 and Q8_0 K/V.
+    for (ggml_type kv_t : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        CaseCfg cfg = {
+            kv_t == GGML_TYPE_F16 ? "neg_v_masked_tile_f16" : "neg_v_masked_tile_q8",
+            96, 16384, 2, 1, 4, 4096, 128, 0, kv_t, true, true, false, false, false, false
+        };
+        std::vector<float>   q_host, score;
+        std::vector<uint8_t> k_host, v_host;
+        std::vector<int32_t> pool_idxs, tail_idxs, top_k;
+        build_inputs(cfg, 7777 + (uint32_t) kv_t, q_host, k_host, v_host, pool_idxs, tail_idxs, top_k, score);
+
+        // Queries 0..1 of each 8-query tile pick pools [0..127]; queries 2..7 pick disjoint pools [2048..2175].
+        // Each warp sees 8 entire 64-row tiles 100% masked while the other queries in the tile keep those rows live.
+        for (int tok = 0; tok < cfg.T; ++tok) {
+            const int tile_q = tok % 8;
+            const int base_p = (tile_q < 2) ? 0 : 2048;
+            for (int i = 0; i < cfg.n_top_pool; ++i) {
+                top_k[size_t(tok) * cfg.n_top_pool + i] = base_p + i;
+            }
+        }
+        // Fill V with explicit -1.0f and -0.0f to test whether 0 * (-V) differs between Layer 1 and Layer 2 skip.
+        const size_t row_bytes = ggml_row_size(kv_t, 256);
+        std::vector<float> v_neg(256);
+        for (int d = 0; d < 256; ++d) {
+            v_neg[d] = (d & 1) ? -0.0f : -1.0f;
+        }
+        const size_t n_kv_rows = size_t(cfg.n_head_kv) * cfg.n_kv;
+        for (size_t r = 0; r < n_kv_rows; ++r) {
+            if (kv_t == GGML_TYPE_F16) {
+                ggml_fp32_to_fp16_row(v_neg.data(), reinterpret_cast<ggml_fp16_t *>(v_host.data() + r * row_bytes), 256);
+            } else {
+                quantize_row_q8_0_ref(v_neg.data(), reinterpret_cast<block_q8_0 *>(v_host.data() + r * row_bytes), 256);
+            }
+        }
+        const RunResult l1 = run_graph(backend, cfg, q_host, k_host, v_host, pool_idxs, tail_idxs, top_k, score, false);
+        const RunResult l2 = run_graph(backend, cfg, q_host, k_host, v_host, pool_idxs, tail_idxs, top_k, score, true);
+        size_t bit_diffs = 0;
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < l1.out.size(); ++i) {
+            uint32_t ua, ub;
+            std::memcpy(&ua, &l1.out[i], 4);
+            std::memcpy(&ub, &l2.out[i], 4);
+            if (ua != ub) {
+                ++bit_diffs;
+                max_abs = std::max(max_abs, std::fabs(l1.out[i] - l2.out[i]));
+            }
+        }
+        printf("%s %-28s: bit_diffs=%zu max_abs=%.3e\n", bit_diffs == 0 ? "PASS" : "FAIL", cfg.name, bit_diffs, max_abs);
+        if (bit_diffs != 0) {
+            ++n_fail;
+        }
+    }
+
     if (n_fail > 0) {
         fprintf(stderr, "FAILED %d cases\n", n_fail);
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL %zu + 10 GUARD + 6 NULL-KV-ROWS CASES PASSED\n", sizeof(cases) / sizeof(cases[0]));
+    printf("ALL %zu + 10 GUARD + 6 NULL-KV-ROWS + 2 NEG-V-MASKED CASES PASSED\n", sizeof(cases) / sizeof(cases[0]));
 
     if (do_bench) {
         run_bench_scan(backend);

@@ -701,9 +701,8 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
     return ok;
 }
 
-static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_lo, int n_tok, bool with_post_nof32, bool sc_is_output = false) {
+static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_lo, int n_tok, bool with_post_nof32, bool sc_is_output = false, int64_t hc = 4, bool mark_gate = true) {
     const int64_t n_embd = 2048;
-    const int64_t hc     = 4;
     const int64_t hc_dim = hc * n_embd;
 
     std::vector<float> h_x(n_embd * n_tok), h_res(hc_dim * n_tok), h_inj((n_lo + hc) * n_tok), h_wn(hc_dim);
@@ -774,7 +773,7 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
         ggml_tensor * lo   = ggml_silu(gctx, ggml_view_2d(gctx, ldi, n_lo, n_tok, ldi->nb[1], 0));
         ggml_tensor * inj1 = ggml_view_2d(gctx, ldi, hc, n_tok, ldi->nb[1], n_lo * sizeof(float));
         ggml_tensor * gate = ggml_mul_mat(gctx, twup, lo);
-        if (mark) {
+        if (mark && mark_gate) {
             ggml_q35moe_fuse_mark_entry(gate, GGML_KPERF_QWEN4_HC_UP_PRE);
         }
         ggml_tensor * mix = ggml_dsv4_hc_pre_gated(gctx,
@@ -819,24 +818,24 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
     ggml_backend_buffer_free(wbuf);
     ggml_free(wctx);
 
-    char tag[128];
+    char tag[160];
     bool ok = true;
-    snprintf(tag, sizeof(tag), "hc_down_q8(nlo=%lld,T=%d,nf32=%d,out=%d).inj", (long long) n_lo, n_tok, int(with_post_nof32), int(sc_is_output));
+    snprintf(tag, sizeof(tag), "hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d).inj", (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate));
     ok &= bit_exact(tag, fi, ri);
-    snprintf(tag, sizeof(tag), "hc_down_q8(nlo=%lld,T=%d,nf32=%d,out=%d).mix", (long long) n_lo, n_tok, int(with_post_nof32), int(sc_is_output));
+    snprintf(tag, sizeof(tag), "hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d).mix", (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate));
     ok &= bit_exact(tag, fm, rm);
-    const int want_down = sc_is_output ? 0 : 1;
-    const int want_nf32 = with_post_nof32 ? 1 : 0;
+    const int want_down = (!sc_is_output && mark_gate) ? 1 : 0;
+    const int want_nf32 = (with_post_nof32 && mark_gate) ? 1 : 0;
     if (g_down_q8_hits != want_down || g_up_pre_loq8_hits != want_down || g_post_nof32_hits != want_nf32 || g_up_pre_inorm_hits != want_nf32) {
-        fprintf(stderr, "FAIL hc_down_q8(nlo=%lld,T=%d,nf32=%d,out=%d): down=%d loq8=%d nf32=%d inorm=%d (want %d,%d,%d,%d)\n",
-                (long long) n_lo, n_tok, int(with_post_nof32), int(sc_is_output),
+        fprintf(stderr, "FAIL hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d): down=%d loq8=%d nf32=%d inorm=%d (want %d,%d,%d,%d)\n",
+                (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate),
                 g_down_q8_hits, g_up_pre_loq8_hits, g_post_nof32_hits, g_up_pre_inorm_hits,
                 want_down, want_down, want_nf32, want_nf32);
         ok = false;
     }
     if (ok) {
-        printf("PASS hc_down_q8(nlo=%lld,T=%d,nf32=%d,out=%d) bit-exact (down=%d loq8=%d nf32=%d inorm=%d)\n",
-               (long long) n_lo, n_tok, int(with_post_nof32), int(sc_is_output),
+        printf("PASS hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d) bit-exact (down=%d loq8=%d nf32=%d inorm=%d)\n",
+               (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate),
                g_down_q8_hits, g_up_pre_loq8_hits, g_post_nof32_hits, g_up_pre_inorm_hits);
     }
     return ok;
@@ -868,6 +867,7 @@ int main(int argc, char ** argv) {
     for (int t : { 64, 65, 100, 128, 130, 1020 }) {
         ok &= test_hc_up_pre(rocm, cpu, 256, t, true);
     }
+    ok &= test_hc_up_pre(rocm, cpu, 128, 128, true);  // standalone n_lo == 128
     ok &= test_hc_up_pre(rocm, cpu, 256, 64,  false);
     ok &= test_hc_up_pre(rocm, cpu, 512, 65,  true);
     ok &= test_hc_up_pre(rocm, cpu, 512, 128, false);
@@ -875,12 +875,14 @@ int main(int argc, char ** argv) {
         ok &= test_hc_post_nof32(rocm, cpu, t, false);
     }
     ok &= test_hc_post_nof32(rocm, cpu, 128, true);
-    for (int t : { 64, 65, 96, 128, 1024 }) {
+    for (int t : { 64, 65, 96, 128, 200, 300, 1024 }) { // T=200 partial jt>0, T=300 odd n_jt=3 (G=2 early return)
         ok &= test_hc_down_q8(rocm, cpu, 256, t, true, false);
     }
-    ok &= test_hc_down_q8(rocm, cpu, 256, 128, false, false); // Layer-0 style non-pfq8 xn
-    ok &= test_hc_down_q8(rocm, cpu, 128, 128, true,  false); // general n_lo == 128
-    ok &= test_hc_down_q8(rocm, cpu, 256, 128, true,  true);  // negative guard: sc marked OUTPUT declines cleanly
+    ok &= test_hc_down_q8(rocm, cpu, 256, 128, false, false);        // Layer-0 style non-pfq8 xn
+    ok &= test_hc_down_q8(rocm, cpu, 128, 128, true,  false);        // general n_lo == 128
+    ok &= test_hc_down_q8(rocm, cpu, 256, 128, false, false, 12);    // hc=12 > 8 exercises inj_q p=1
+    ok &= test_hc_down_q8(rocm, cpu, 256, 128, true,  true);         // negative guard: sc marked OUTPUT declines cleanly
+    ok &= test_hc_down_q8(rocm, cpu, 256, 128, true,  false, 4, false); // negative guard: unmarked gate declines cleanly
     for (ggml_type wt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 }) {
         ok &= test_ple_conv(rocm, cpu, wt, 1,  1, false);
         ok &= test_ple_conv(rocm, cpu, wt, 4,  1, false);

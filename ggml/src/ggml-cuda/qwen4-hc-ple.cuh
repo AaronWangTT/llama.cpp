@@ -1099,11 +1099,11 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
 // 2c. qwen4.hc_down_q8: I=64 x J=128 Q8_0 MMQ for hc_*_down_inject + scale + SiLU + Q8_1(D4)
 //     straight into ctx.qwen4_hc_lo.q8 for qwen4_hc_up_pre_q8.
 //
-// Grid (n_lo/64, (T+127)/128, 1) runs all 4 I-tiles (rows 0..63, 64..127, 128..191, 192..255+hc)
-// of each 128-token J-tile concurrently on adjacent CUs so xn Q8_1 hits L2 across all 4 I-tiles,
-// eliminates the 5th 4/64 tail tile (-20% blocks) via 8-warp-parallel inject on the last I-tile
-// (1 MMA col-tile per warp, 0% idle warps), and writes Q8_1(D4) directly in the epilogue (disjoint
-// 64-row halves of each 128-elem block_q8_1_mmq), eliminating SCALE + SILU + quantize_mmq_q8_1.
+// Swizzled grid (G, n_lo/64, n_jg) runs all 4 I-tiles (rows 0..63, 64..127, 128..191, 192..255+hc)
+// of each G=2 group of 128-token J-tiles concurrently so W stays L2-warm across adjacent J-tiles while
+// all 4 I-tiles share xn Q8_1 in L2, eliminates the 5th 4/64 tail tile (-20% blocks) via 8-warp-parallel
+// inject on the last I-tile (1 MMA col-tile per warp, 0% idle warps), and writes Q8_1(D4) directly in
+// the epilogue (disjoint 64-row halves of each 128-elem block_q8_1_mmq), eliminating SCALE + SILU + quantize_mmq_q8_1.
 // LDS: xs (80*36 ints = 11,520 B) + ys (128*36 ints = 18,432 B) = 29,952 B (< 32 KiB -> 2 blocks/CU).
 // Sync note: arithmetic order mirrors mmq_dense_pipe_compute() (K in 128-elem stages / 32-elem Q8_0 blocks,
 // int32->float magic subtraction), scale.cu (scale * x), unary.cu (ggml_cuda_op_silu_single), and q35moe_pfq8_store.
@@ -1162,9 +1162,11 @@ static __global__ void qwen4_hc_down_q8_kernel(
     float * sm = (float *) qwen4_hc_down_smem;     // epilogue: 64 * 68 floats = 17,408 B (<= 29,952 B)
 
     if (do_inj) {
-        for (int i = t; i < 16 * xs_stride; i += 256) {
+        // Zero only padding rows [hc, 16) and synchronize before stage 0 writes [0, hc) (no LDS WAW race).
+        for (int i = (int) hc * xs_stride + t; i < 16 * xs_stride; i += 256) {
             xs[I * xs_stride + i] = 0;
         }
+        __syncthreads();
     }
 
     // 32-bit unaligned load helper (1 global_load_dword on RDNA3 instead of 2 ushorts).
@@ -1528,7 +1530,9 @@ static int qwen4_hc_down_q8_try(ggml_backend_cuda_context & ctx, const ggml_cgra
                 }
                 const bool ok_inj_view = (n->op == GGML_OP_VIEW && n->view_src == sc &&
                         n->view_offs >= (size_t) n_lo * sizeof(float) &&
-                        n->ne[0] <= hc && n->nb[1] == sc->nb[1]);
+                        n->ne[0] > 0 && n->ne[0] <= hc &&
+                        n->view_offs + (size_t) n->ne[0] * sizeof(float) <= (size_t) (n_lo + hc) * sizeof(float) &&
+                        n->ne[1] <= nt && n->ne[2] == 1 && n->ne[3] == 1 && n->nb[1] == sc->nb[1]);
                 if (!ok_inj_view) {
                     return 0;
                 }
