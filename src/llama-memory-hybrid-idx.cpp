@@ -1304,6 +1304,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             for (int64_t i = 0; i < ggml_nelements(k_idxs); ++i) {
                 kst->wrote(ki[i]);
             }
+        } else {
+            // the rows this graph writes are not known: trust no slot, every pool is copied again in this step
+            kst->invalidate();
         }
         for (uint32_t i = 0; i < n_new_g; ++i) {
             kst->wrote(nrep[i]);

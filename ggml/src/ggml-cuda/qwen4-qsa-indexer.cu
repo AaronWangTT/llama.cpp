@@ -343,11 +343,11 @@ static __global__ void qwen4_qsa_indexer_kcmp(
     // Phase 1: load K_VECS_PER_WARP pooled keys ONCE into registers (exact F32).
     float4 k_reg[K_VECS_PER_WARP];
     if (all_slot) {
-        int32_t u[K_VECS_PER_WARP];
-        half    dh[K_VECS_PER_WARP];
+        uint32_t u[K_VECS_PER_WARP];
+        half     dh[K_VECS_PER_WARP];
 #pragma unroll
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-            u[k]  = cmp_qs[int64_t(code[k]) * QS_I32 + i_lane];
+            u[k]  = uint32_t(cmp_qs[int64_t(code[k]) * QS_I32 + i_lane]);
             dh[k] = cmp_d[int64_t(code[k]) * N_BLK + (i_lane >> 3)];
         }
 #pragma unroll
@@ -359,8 +359,8 @@ static __global__ void qwen4_qsa_indexer_kcmp(
 #pragma unroll
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
             if (code[k] >= 0) {
-                const int32_t u = cmp_qs[int64_t(code[k]) * QS_I32 + i_lane];
-                const float   d = __half2float(cmp_d[int64_t(code[k]) * N_BLK + (i_lane >> 3)]);
+                const uint32_t u = uint32_t(cmp_qs[int64_t(code[k]) * QS_I32 + i_lane]);
+                const float    d = __half2float(cmp_d[int64_t(code[k]) * N_BLK + (i_lane >> 3)]);
                 k_reg[k] = make_float4(d * int8_t(u & 0xff), d * int8_t((u >> 8) & 0xff), d * int8_t((u >> 16) & 0xff), d * int8_t(u >> 24));
                 continue;
             }
@@ -861,11 +861,16 @@ bool qwen4_qsa_indexer_kcmp_supported(int device, const ggml_tensor * dst) {
     if (info.warp_size != 32 || info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
         return false;
     }
-    const ggml_tensor * q         = dst->src[0];
-    const ggml_tensor * k_table   = dst->src[1];
-    const ggml_tensor * pool_mask = dst->src[4];
-    const ggml_tensor * cmp_qs    = dst->src[5];
-    const ggml_tensor * cmp_d     = dst->src[6];
+    const ggml_tensor * q          = dst->src[0];
+    const ggml_tensor * k_table    = dst->src[1];
+    const ggml_tensor * pool_cells = dst->src[2];
+    const ggml_tensor * pool_mask  = dst->src[4];
+    const ggml_tensor * cmp_qs     = dst->src[5];
+    const ggml_tensor * cmp_d      = dst->src[6];
+    // the launch keeps n_pool and n_cells in int
+    if (pool_cells->ne[0] > INT32_MAX || k_table->ne[1] > INT32_MAX) {
+        return false;
+    }
     if (dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) || q->ne[0] != QSA_IDX_EMBD || k_table->ne[0] != QSA_IDX_EMBD) {
         return false;
     }
