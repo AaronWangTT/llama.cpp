@@ -57,7 +57,49 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t V;
     uintptr_t end;
     bool      offset; // qwen35moe.pfoffset placed the copies
+    uintptr_t rows;   // hip.fa_rows_f16: the identity row list of the compact copies (int32 [n_rows])
+    int64_t   n_rows; // hip.fa_rows_f16: rows of the compact copies (the rows of all row lists), 0: the copies hold all rows of K and V
 };
+
+// hip.fa_rows_f16: with K/V row lists (kv_rows, a unified KV cache) the kernels read only the listed rows of K and V, so the F16 copies of Q8_0 K and V
+// hold only these rows: row i of the copies is row kv_rows[i] (row 0 for a negative row, the padding, as the kernels read it), i over the n_slices lists
+// one after the other, and the kernel gets the identity list 0 .. n_rows-1 instead of kv_rows. Per mask column it reads the same values (the F16 product
+// of the conversion that it replaces: dequantize_block_q8_0_f16 or the planar conversion), through the same kernel with the same launch; the copies
+// and their conversion are sized by the listed rows instead of all rows of the K/V view (the cells of the cache: a shallow sequence next to a deep one).
+// Returns n_rows, or 0 for copies of all rows: only for a copy of both K and V of Q8_0 that the contiguous or the planar conversion makes (one stream,
+// contiguously allocated, not V as a view of K), gfx1103, and only when the lists have fewer rows than K/V.
+static inline int64_t ggml_cuda_flash_attn_ext_f16_n_rows(const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V, const int device) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (kv_rows == nullptr || !need_f16_K || !need_f16_V || !ggml_kperf_on(GGML_KPERF_HIP_FA_ROWS_F16)) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || !fp16_available(cc)) {
+        return 0;
+    }
+    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    if (V_is_K_view || kv_rows->type != GGML_TYPE_I32 || kv_rows->ne[2] != 1 || kv_rows->ne[3] != 1) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { K, V }) {
+        if (t->type != GGML_TYPE_Q8_0 || t->ne[0] % QK8_0 != 0 || t->ne[3] != 1 || t->nb[0] != ggml_type_size(t->type) ||
+                !ggml_is_contiguously_allocated(t) || t->ne[2] > 65535) {
+            return 0;
+        }
+    }
+    const int64_t n_rows = kv_rows->ne[0]*kv_rows->ne[1];
+    if (n_rows <= 0 || n_rows >= K->ne[1] || n_rows >= V->ne[1]) {
+        return 0;
+    }
+    return n_rows;
+#else
+    GGML_UNUSED_VARS(dst, need_f16_K, need_f16_V, device);
+    return 0;
+#endif // defined(GGML_USE_HIP)
+}
 
 // qwen35moe.pfoffset: the F16 copies of quantized K/V of head size 256 with 8 query heads per KV head (the prefill attention of qwen35moe) start 128 bytes
 // past a 256-byte boundary. A K row is 512 bytes and the pfvalu kernel loads K in stages of 256 bytes per row: from a 256-byte aligned copy these loads
@@ -124,6 +166,9 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     const size_t offset = (need_f16_K && K->type != GGML_TYPE_F16) || (need_f16_V && V->type != GGML_TYPE_F16) ? ggml_cuda_flash_attn_ext_f16_offset(dst, device) : 0;
     data.offset = offset != 0;
 
+    // hip.fa_rows_f16: copies of the listed rows only
+    data.n_rows = ggml_cuda_flash_attn_ext_f16_n_rows(dst, need_f16_K, need_f16_V, device);
+
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
         if (offset) {
@@ -132,7 +177,7 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
         } else {
         data.K   = data.end;
         }
-        data.end += ggml_nelements(K)*ggml_type_size(GGML_TYPE_F16);
+        data.end += (data.n_rows > 0 ? data.n_rows*K->ne[0]*K->ne[2] : ggml_nelements(K))*ggml_type_size(GGML_TYPE_F16);
     }
 
     if (need_f16_V && V->type != GGML_TYPE_F16) {
@@ -146,8 +191,15 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
             } else {
             data.V   = data.end;
             }
-            data.end += ggml_nelements(V)*ggml_type_size(GGML_TYPE_F16);
+            data.end += (data.n_rows > 0 ? data.n_rows*V->ne[0]*V->ne[2] : ggml_nelements(V))*ggml_type_size(GGML_TYPE_F16);
         }
+    }
+
+    if (data.n_rows > 0) {
+        // the identity row list of the copies, 16-byte aligned like the lists that the pfvalu kernel loads 4 rows at a time from
+        data.end  = GGML_PAD(data.end, 128);
+        data.rows = data.end;
+        data.end += data.n_rows*sizeof(int32_t);
     }
 
     return data;
@@ -1418,7 +1470,47 @@ void launch_fattn(
         GGML_LOG_INFO("Q35MOE_PFPLANAR_HIT %s q=%lld rows=%lld heads=%lld\n", KQV->name, (long long) Q->ne[1], (long long) K->ne[1], (long long) K->ne[2]);
     }
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
+    // the K/V row lists that the kernel reads, see hip.fa_rows_f16 below
+    const int32_t * rows_data = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
+
+    // hip.fa_rows_f16: the F16 copies hold only the listed rows, in the layout of the conversion that they replace; the kernel reads them through the
+    // identity list (ggml_cuda_flash_attn_ext_f16_n_rows)
+    const bool rows_f16 = f16_extra.n_rows > 0;
+#if defined(GGML_USE_HIP)
+    if (rows_f16) {
+        GGML_ASSERT(need_f16_K && need_f16_V && !V_is_K_view && rows_data != nullptr && f16_extra.K != 0 && f16_extra.V != 0 && f16_extra.rows != 0);
+        const int64_t n_rows = f16_extra.n_rows;
+        half    * K_f16  = (half *) f16_extra.K;
+        half    * V_f16  = (half *) f16_extra.V;
+        int32_t * rows_c = (int32_t *) f16_extra.rows;
+        ggml_cuda_q8_0_to_f16_rows(K_data, rows_data, K_f16, rows_c,  n_rows, K->ne[2], K->ne[0], K->nb[1], K->nb[2], planar, main_stream);
+        ggml_cuda_q8_0_to_f16_rows(V_data, rows_data, V_f16, nullptr, n_rows, V->ne[2], V->ne[0], V->nb[1], V->nb[2], planar, main_stream);
+        if (planar) {
+            nb11 = K->ne[0] * sizeof(half);
+            nb12 = n_rows   * nb11;
+            nb13 = K->ne[2] * nb12;
+            nb21 = V->ne[0] * sizeof(half);
+            nb22 = n_rows   * nb21;
+            nb23 = V->ne[2] * nb22;
+        } else {
+            nb12 = K->ne[0] * sizeof(half);
+            nb11 = K->ne[2] * nb12;
+            nb13 = n_rows   * nb11;
+            nb22 = V->ne[0] * sizeof(half);
+            nb21 = V->ne[2] * nb22;
+            nb23 = n_rows   * nb21;
+        }
+        K_data    = (const char *) K_f16;
+        V_data    = (const char *) V_f16;
+        rows_data = rows_c;
+        if (ggml_kperf_trace(GGML_KPERF_HIP_FA_ROWS_F16)) {
+            GGML_LOG_INFO("HIP_FA_ROWS_F16_HIT %s q=%lld rows=%lld of %lld slices=%lld planar=%d\n", KQV->name, (long long) Q->ne[1],
+                (long long) n_rows, (long long) K->ne[1], (long long) kv_rows->ne[1], int(planar));
+        }
+    }
+#endif // defined(GGML_USE_HIP)
+
+    if (!rows_f16 && need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
 
@@ -1454,7 +1546,7 @@ void launch_fattn(
         K_data = (char *) K_f16;
     }
 
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
+    if (!rows_f16 && need_f16_V && V->type != GGML_TYPE_F16) {
         if (V_is_K_view) {
             V_data = K_data;
             nb21   = nb11;
@@ -1688,7 +1780,7 @@ void launch_fattn(
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
-        kv_rows ? (const int *) kv_rows->data : nullptr,
+        rows_data,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],

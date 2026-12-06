@@ -16,6 +16,12 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type);
 // Q8_0 rows of n_heads heads of 256 values to F16 with the heads apart: head h of row r at y + (h*n_rows + r)*256.
 // The values are those of the F16 conversion of the rows (ggml_get_to_fp16_cuda), only their places differ.
 void ggml_cuda_q8_0_to_f16_planar(const void * vx, half * y, int64_t n_rows, int64_t n_heads, cudaStream_t stream);
+
+// hip.fa_rows_f16: the Q8_0 rows rows[0 .. n_rows-1] (a negative row is row 0) of n_heads heads of ne0 values each, at s_row bytes per row and s_head
+// bytes per head from vx, to the F16 rows 0 .. n_rows-1 of y: head h of row i at y + (h*n_rows + i)*ne0 (planar) or y + (i*n_heads + h)*ne0.
+// The values are those of ggml_cuda_q8_0_to_f16_planar and of the contiguous F16 conversion (one F16 product per value); rows_out (can be null) gets 0 .. n_rows-1.
+void ggml_cuda_q8_0_to_f16_rows(const void * vx, const int32_t * rows, half * y, int32_t * rows_out, int64_t n_rows, int64_t n_heads, int64_t ne0,
+        int64_t s_row, int64_t s_head, bool planar, cudaStream_t stream);
 #endif // defined(GGML_USE_HIP)
 
 to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);
