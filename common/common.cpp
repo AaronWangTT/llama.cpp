@@ -2588,6 +2588,38 @@ size_t common_state_pool::n_pinned() const {
     return n_pin;
 }
 
+bool common_state_pool::pinned_full(size_t n) const {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    return buft != nullptr && size > 0 && n == size && pinned.empty() && (n_pin + 1)*size > size_pinned_max;
+}
+
+void common_state_pool::unpin(common_state_data & data) {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    const size_t n = data.size();
+
+    // a pinned buffer of another pool size stays (the pool would not take it back)
+    if (!data.is_pinned() || n != size) {
+        return;
+    }
+
+    common_state_data res;
+    if (!buffers.empty()) {
+        res = std::move(buffers.back());
+        buffers.pop_back();
+    } else {
+        res = common_state_data(n);
+    }
+    memcpy(res.data(), data.data(), n);
+
+    std::swap(res, data);
+
+    // as in put(): a pinned buffer has the pool size
+    res.resize(size);
+    pinned.push_back(std::move(res));
+}
+
 common_state_hasher::common_state_hasher(size_t n) : h(0x9e3779b97f4a7c15ull ^ n) {}
 
 void common_state_hasher::add(const uint8_t * p, size_t n) {

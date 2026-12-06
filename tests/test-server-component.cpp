@@ -679,6 +679,42 @@ static void test_common_state_pool(testing & t) {
         t.assert_equal("two of them pinned", (size_t) 2, pool.n_pinned());
     });
 
+    // host.ckpt_pinned_flow
+    t.test("a pinned buffer moves to pageable memory", [](testing & t) {
+        common_state_pool pool(2, ggml_backend_cpu_buffer_type(), 2*1000);
+
+        t.assert_true("not full before the first buffer", !pool.pinned_full(1000));
+        common_state_data a = pool.get(1000);
+        t.assert_true("not full with budget left", !pool.pinned_full(1000));
+        common_state_data b = pool.get(1000);
+        t.assert_true("pinned", a.is_pinned() && b.is_pinned());
+        t.assert_true("full: budget used, none free", pool.pinned_full(1000));
+        t.assert_true("not for another size", !pool.pinned_full(999));
+
+        for (int i = 0; i < 1000; i++) {
+            a.data()[i] = (uint8_t) (i * 7);
+        }
+        const uint8_t * ptr = a.data();
+        pool.unpin(a);
+        bool same = a.size() == 1000;
+        for (int i = 0; same && i < 1000; i++) {
+            same = a.data()[i] == (uint8_t) (i * 7);
+        }
+        t.assert_true("the data is pageable with the same bytes", !a.is_pinned() && same);
+        t.assert_true("the pinned buffer is free", !pool.pinned_full(1000) && pool.n_free() == 1 && pool.n_pinned() == 2);
+
+        common_state_data c = pool.get(1000);
+        t.assert_true("and goes to the next buffer", c.is_pinned() && c.data() == ptr && pool.n_free() == 0);
+
+        pool.unpin(a);
+        t.assert_true("pageable data stays", !a.is_pinned() && pool.n_free() == 0);
+
+        pool.put(std::move(a));
+        t.assert_equal("the pageable buffer is kept", (size_t) 1, pool.n_free());
+        pool.unpin(b);
+        t.assert_true("unpin takes the free pageable buffer", !b.is_pinned() && pool.n_free() == 1 && pool.n_pinned() == 2);
+    });
+
     t.test("state data in pinned memory", [](testing & t) {
         common_state_data a(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 64));
         t.assert_true("pinned", a.is_pinned() && a.size() == 64);

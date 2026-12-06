@@ -3103,6 +3103,45 @@ private:
         return true;
     }
 
+    // host.ckpt_pinned_flow: when the next checkpoint of the slot would get pageable memory, the oldest pinned checkpoint of the least recently
+    // used idle slot, else of the oldest state of the prompt cache, else of the slot itself moves to pageable memory and its pinned buffer goes
+    // back to the pool; the bytes stay the same, also where the checkpoint is shared
+    void ckpt_pinned_flow(server_slot & slot_cur) {
+        if (!ckpt_pool_tgt->pinned_full(llama_state_seq_get_size_ext(ctx_tgt, slot_cur.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY))) {
+            return;
+        }
+
+        std::vector<std::pair<int, const server_prompt *>> cand; // slot id (-1: prompt cache), state
+        for (auto * slot : get_free_slots(slots.size(), slot_cur.id)) {
+            cand.emplace_back(slot->id, &slot->prompt);
+        }
+        if (prompt_cache) {
+            for (const auto & state : prompt_cache->states) {
+                cand.emplace_back(-1, &state.prompt);
+            }
+        }
+        cand.emplace_back(slot_cur.id, &slot_cur.prompt);
+
+        for (const auto & [id, prompt] : cand) {
+            for (const auto & ckpt : prompt->checkpoints) {
+                if (!ckpt->data_tgt.is_pinned()) {
+                    continue;
+                }
+
+                const int64_t t_start = ggml_time_us();
+
+                // the checkpoints are made by common_prompt_checkpoint_init(), not const objects
+                ckpt_pool_tgt->unpin(const_cast<common_prompt_checkpoint &>(*ckpt).data_tgt);
+
+                if (ggml_kperf_trace(GGML_KPERF_HOST_CKPT_PINNED_FLOW)) {
+                    SLT_INF(slot_cur, "HOST_CKPT_PINNED_FLOW %s %d checkpoint n_tokens %" PRId64 " to pageable memory, %s, %.2f ms\n", id < 0 ? "cache" : "slot", id,
+                            ckpt->n_tokens, ckpt->data_tgt.is_pinned() ? "still pinned" : "done", (ggml_time_us() - t_start) / 1000.0);
+                }
+                return;
+            }
+        }
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -3169,6 +3208,10 @@ private:
 
         // note: the time includes the wait for the batches that are still queued on the device
         const int64_t t_start = ggml_time_us();
+
+        if (ckpt_pool_tgt && ggml_kperf_on(GGML_KPERF_HOST_CKPT_PINNED_FLOW)) {
+            ckpt_pinned_flow(slot);
+        }
 
         const size_t n_free_tgt = ckpt_pool_tgt ? ckpt_pool_tgt->n_free() : 0;
 

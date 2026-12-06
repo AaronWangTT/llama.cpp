@@ -1418,6 +1418,13 @@ struct common_state_pool {
     // pinned buffers that exist (free or in use)
     size_t n_pinned() const;
 
+    // host.ckpt_pinned_flow: a buffer of n bytes would be pageable because the pinned budget is used and no pinned buffer is free
+    bool pinned_full(size_t n) const;
+
+    // host.ckpt_pinned_flow: the bytes of a pinned buffer of the pool size move to pageable memory (a free pageable buffer of the pool if there
+    // is one), the pinned buffer becomes a free one of the pool; nothing for other data
+    void unpin(common_state_data & data);
+
 private:
     // a new pinned buffer of the pool size, an empty one when the budget is used or the allocation fails; the mutex is held
     common_state_data new_pinned();
