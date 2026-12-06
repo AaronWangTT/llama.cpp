@@ -909,8 +909,8 @@ static void q35moe_gdnpf_launch(
         }
         const dim3 grid_sync(8, n_seqs, (S_v / (cols_per_warp * q35moe_gdnpf_sync_warps)) * (H / 8));
         const dim3 block_sync(32, q35moe_gdnpf_sync_warps, 1);
-        // gdnpf_lds: float4 loads of q, k and v rows
-        const bool a16 = (((uintptr_t) q_d | (uintptr_t) k_d | (uintptr_t) v_d) % 16) == 0 &&
+        // gdnpf_lds: float4 loads of q, k and v rows, float4 stores of the output
+        const bool a16 = (((uintptr_t) q_d | (uintptr_t) k_d | (uintptr_t) v_d | (uintptr_t) dst_d) % 16) == 0 &&
             (sq1 | sq2 | sq3 | sv1 | sv2 | sv3) % 4 == 0;
         if (!qwen35 && a16 && ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS)) {
             if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_LDS)) {
