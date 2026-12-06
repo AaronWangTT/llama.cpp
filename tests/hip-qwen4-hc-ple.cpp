@@ -31,6 +31,7 @@ static int g_up_pre_loq8_hits  = 0;
 static int g_post_nof32_hits   = 0;
 static int g_down_q8_hits      = 0;
 static int g_up_occ_hits       = 0; // qwen4.hc_up_occ kernel launches
+static int g_down_split_hits   = 0; // qwen4.hc_down_split kernel launches
 
 static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
@@ -55,6 +56,9 @@ static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_dat
     }
     if (strstr(text, "QWEN4_HC_UP_OCC_HIT ")) {
         g_up_occ_hits++;
+    }
+    if (strstr(text, "QWEN4_HC_DOWN_SPLIT_HIT ")) {
+        g_down_split_hits++;
     }
     const char * p = strstr(text, "qwen35moe.pfq8: graph of ");
     if (p) {
@@ -955,8 +959,9 @@ static bool bench_hc_chain(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, i
     h = fnv_bytes(h, y_inj.data(), y_inj.size() * sizeof(float));
     h = fnv_bytes(h, y_mm.data(),  y_mm.size()  * sizeof(float));
     std::sort(ms.begin(), ms.end());
-    printf("BENCH hc_chain T=%d reps=%d median %.4f ms min %.4f ms hash %016llx (down=%d inorm=%d loq8=%d occ=%d)\n", n_tok, reps,
-           ms[ms.size() / 2], ms[0], (unsigned long long) h, g_down_q8_hits, g_up_pre_inorm_hits, g_up_pre_loq8_hits, g_up_occ_hits);
+    printf("BENCH hc_chain T=%d reps=%d median %.4f ms min %.4f ms hash %016llx (down=%d inorm=%d loq8=%d occ=%d split=%d)\n", n_tok, reps,
+           ms[ms.size() / 2], ms[0], (unsigned long long) h, g_down_q8_hits, g_up_pre_inorm_hits, g_up_pre_loq8_hits, g_up_occ_hits,
+           g_down_split_hits);
 
     ggml_backend_sched_free(sched);
     ggml_free(gctx);
@@ -972,7 +977,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
         return 2;
     }
-    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32,qwen4.hc_down_q8,qwen4.hc_up_occ", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32,qwen4.hc_down_q8,qwen4.hc_up_occ,qwen4.hc_down_split", 1);
     ggml_log_set(pfq8_log_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_load_all_from_path(argv[1]);
@@ -1027,13 +1032,16 @@ int main(int argc, char ** argv) {
     ok &= test_ple_conv_mode_ab_parity(rocm, cpu, GGML_TYPE_F16, 17);
     ok &= test_ple_conv_mode_ab_parity(rocm, cpu, GGML_TYPE_F32, 17);
 
-    // qwen4.hc_up_occ: its kernels ran when the entry is on and never when it is off
-    const bool occ_on = ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_OCC);
-    if ((g_up_occ_hits > 0) != occ_on) {
-        fprintf(stderr, "FAIL qwen4.hc_up_occ hits=%d (entry %s)\n", g_up_occ_hits, occ_on ? "on" : "off");
+    // qwen4.hc_up_occ and qwen4.hc_down_split: their kernels ran when the entry is on and never when it is off
+    const bool occ_on   = ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_OCC);
+    const bool split_on = ggml_kperf_on(GGML_KPERF_QWEN4_HC_DOWN_SPLIT);
+    if ((g_up_occ_hits > 0) != occ_on || (g_down_split_hits > 0) != split_on) {
+        fprintf(stderr, "FAIL qwen4.hc_up_occ hits=%d (entry %s), qwen4.hc_down_split hits=%d (entry %s)\n",
+                g_up_occ_hits, occ_on ? "on" : "off", g_down_split_hits, split_on ? "on" : "off");
         ok = false;
     }
-    printf("qwen4.hc_up_occ hits=%d (entry %s)\n", g_up_occ_hits, occ_on ? "on" : "off");
+    printf("qwen4.hc_up_occ hits=%d (entry %s), qwen4.hc_down_split hits=%d (entry %s)\n",
+           g_up_occ_hits, occ_on ? "on" : "off", g_down_split_hits, split_on ? "on" : "off");
 
     ggml_backend_free(rocm);
     ggml_backend_free(cpu);

@@ -1192,7 +1192,13 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
 // int32->float magic subtraction), scale.cu (scale * x), unary.cu (ggml_cuda_op_silu_single), and q35moe_pfq8_store.
 //
 
-__launch_bounds__(256, 4)
+// qwen4.hc_down_split (split = true): the inject rows get their own blocks, dispatched after all row-tile blocks (1D grid: the
+// G_lin x n_ib_lin x n_jg row-tile blocks in the order of the 3D grid, then one inject block per J-tile). A row-tile block then has
+// no inject work (the last row tile was 25% longer than the others) and the kernel fits in 160 VGPRs (211 with the inject MMA in the
+// loop of the row tiles), so __launch_bounds__(256, 6) gives 3 blocks of 8 warps per WGP instead of 2. Each output keeps its accumulator, K order and
+// statements: the same bits. G_lin and n_ib_lin are only read with split.
+template <bool split = false>
+__launch_bounds__(256, split ? 6 : 4)
 static __global__ void qwen4_hc_down_q8_kernel(
         const char * __restrict__ w_di,
         const int * __restrict__ y_xn,
@@ -1204,7 +1210,9 @@ static __global__ void qwen4_hc_down_q8_kernel(
         const int     stride_row_x,
         const int     ns,
         const int     n_jt,
-        const float   scale_hc) {
+        const float   scale_hc,
+        const int     G_lin,
+        const int     n_ib_lin) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
     using namespace ggml_cuda_mma;
     typedef tile<16,  8, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_A;
@@ -1223,12 +1231,32 @@ static __global__ void qwen4_hc_down_q8_kernel(
     constexpr int   magic_i   = 0x4B400000;
     constexpr float magic_f   = 12582912.0f;
 
-    const int  jt      = blockIdx.z * gridDim.x + blockIdx.x;
-    const int  ib      = blockIdx.y;               // 0 .. n_lo/64 - 1
-    if (jt >= n_jt) {
-        return;
+    int  jt, ib;
+    bool do_inj, do_lo = true;
+    if constexpr (split) {
+        const int n_main = G_lin * n_ib_lin * ((n_jt + G_lin - 1) / G_lin);
+        const int b      = blockIdx.x;
+        if (b < n_main) {
+            const int rem = b % (G_lin * n_ib_lin);
+            ib = rem / G_lin;
+            jt = (b / (G_lin * n_ib_lin)) * G_lin + rem % G_lin;
+        } else {
+            ib    = n_ib_lin;
+            jt    = b - n_main;
+            do_lo = false;
+        }
+        if (jt >= n_jt) {
+            return;
+        }
+        do_inj = !do_lo;
+    } else {
+        jt = blockIdx.z * gridDim.x + blockIdx.x;
+        ib = blockIdx.y;               // 0 .. n_lo/64 - 1
+        if (jt >= n_jt) {
+            return;
+        }
+        do_inj = (ib == (int) gridDim.y - 1);
     }
-    const bool do_inj  = (ib == (int) gridDim.y - 1);
     const int  row0    = ib * I;
     const int  col_low = jt * J;
     const int  j_sup   = min(J, (int) (n_tokens - col_low));
@@ -1278,14 +1306,16 @@ static __global__ void qwen4_hc_down_q8_kernel(
 
     auto load_stage = [&](stage_regs & r, const int s) {
         const char * xs_base = w_di + (size_t) s * 4 * sizeof(block_q8_0);
+        if (do_lo) {
 #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            const char * xp = xs_base + (size_t) (row0 + p * 8) * stride_row_x * sizeof(block_q8_0);
-            r.xq[p] = load_i32_u(xp + o_xq);
-        }
-        {
-            const char * xp = xs_base + (size_t) row0 * stride_row_x * sizeof(block_q8_0);
-            r.xd = *(const half *) (xp + o_xd);
+            for (int p = 0; p < 8; ++p) {
+                const char * xp = xs_base + (size_t) (row0 + p * 8) * stride_row_x * sizeof(block_q8_0);
+                r.xq[p] = load_i32_u(xp + o_xq);
+            }
+            {
+                const char * xp = xs_base + (size_t) row0 * stride_row_x * sizeof(block_q8_0);
+                r.xd = *(const half *) (xp + o_xd);
+            }
         }
         if (do_inj) {
 #pragma unroll
@@ -1322,11 +1352,13 @@ static __global__ void qwen4_hc_down_q8_kernel(
     };
 
     auto store_stage = [&](const stage_regs & r) {
+        if (do_lo) {
 #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            xs[(p * 8 + w) * xs_stride + lane] = r.xq[p];
+            for (int p = 0; p < 8; ++p) {
+                xs[(p * 8 + w) * xs_stride + lane] = r.xq[p];
+            }
+            ((float *) xs)[(t / 4) * xs_stride + 32 + t % 4] = __half2float(r.xd);
         }
-        ((float *) xs)[(t / 4) * xs_stride + 32 + t % 4] = __half2float(r.xd);
         if (do_inj) {
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
@@ -1369,6 +1401,7 @@ static __global__ void qwen4_hc_down_q8_kernel(
         const float * yf = (const float *) ys;
 #pragma unroll 1
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+          if (do_lo) {
             tile_A A;
             load_ldmatrix(A, xs + (wr * tile_A::I) * xs_stride + k01, xs_stride);
             float dA[tile_C::ne];
@@ -1395,6 +1428,7 @@ static __global__ void qwen4_hc_down_q8_kernel(
                     sum[jj * tile_C::ne + l] += c * dA[l] * dB;
                 }
             }
+          }
             // All 8 warps compute 1 inject MMA tile (16 cols each = 128 cols total, 0% idle warps!).
             if (do_inj) {
                 tile_A Ai;
@@ -1435,6 +1469,9 @@ static __global__ void qwen4_hc_down_q8_kernel(
                 dst_sc[(int64_t) (col_low + tl) * stride_sc + n_lo + ri] = scale_hc * sum_inj[l];
             }
         }
+    }
+    if (!do_lo) {
+        return;
     }
 
     // Epilogue: emit 64 lo rows into their disjoint 64-element half (iqs_base = 0 or 64) of block_q8_1_mmq
@@ -1679,17 +1716,30 @@ static int qwen4_hc_down_q8_try(ggml_backend_cuda_context & ctx, const ggml_cgra
     const int   ns           = (int) (K / 128);
     const int   stride_row_x = (int) (w_di->nb[1] / ggml_type_size(w_di->type));
     const float scale_hc     = ggml_get_op_params_f32(sc, 0);
+    // qwen4.hc_down_split: the inject rows in their own blocks, 3 blocks per WGP (G = 2 as before: G = 1 the same, G = 4 slower in situ)
+    const bool split = ggml_kperf_on(GGML_KPERF_QWEN4_HC_DOWN_SPLIT);
+    if (split && ggml_kperf_trace(GGML_KPERF_QWEN4_HC_DOWN_SPLIT)) {
+        GGML_LOG_INFO("QWEN4_HC_DOWN_SPLIT_HIT %s n_jt=%lld n_ib=%lld\n", mm_down->name, (long long) n_jt, (long long) n_ib);
+    }
     // Swizzled grid (G, n_ib, n_jg) matching mmq_dense_pipe col_group so G=2 adjacent J-tiles share W
     // while all 4 I-tiles share xn Q8_1 in the 2 MiB L2 cache.
     const int64_t G    = std::min<int64_t>(n_jt, 2);
     const int64_t n_jg = (n_jt + G - 1) / G;
-    const dim3  grid((unsigned) G, (unsigned) n_ib, (unsigned) n_jg);
     const dim3  block(32, 8, 1);
     constexpr size_t smem = (size_t) (80 * 36 + J * MMQ_TILE_Y_K) * sizeof(int);
 
-    qwen4_hc_down_q8_kernel<<<grid, block, smem, ctx.stream()>>>(
-        (const char *) w_di->data, y_xn_ptr, (float *) sc->data, y_lo_q8,
-        n_lo, hc, nt, stride_row_x, ns, (int) n_jt, scale_hc);
+    if (split) {
+        // 1D grid: the G x n_ib x n_jg row-tile blocks in the order of the 3D grid below, then the n_jt inject blocks
+        const dim3 grid((unsigned) (G * n_ib * n_jg + n_jt), 1, 1);
+        qwen4_hc_down_q8_kernel<true><<<grid, block, smem, ctx.stream()>>>(
+            (const char *) w_di->data, y_xn_ptr, (float *) sc->data, y_lo_q8,
+            n_lo, hc, nt, stride_row_x, ns, (int) n_jt, scale_hc, (int) G, (int) n_ib);
+    } else {
+        const dim3 grid((unsigned) G, (unsigned) n_ib, (unsigned) n_jg);
+        qwen4_hc_down_q8_kernel<false><<<grid, block, smem, ctx.stream()>>>(
+            (const char *) w_di->data, y_xn_ptr, (float *) sc->data, y_lo_q8,
+            n_lo, hc, nt, stride_row_x, ns, (int) n_jt, scale_hc, 0, 0);
+    }
     CUDA_CHECK(cudaGetLastError());
     return k_silu - i;
 }
