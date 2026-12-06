@@ -171,7 +171,9 @@ top_k_rows_kernel(const float * __restrict__ src, int * __restrict__ dst, const 
         // fewer than k keys in these 4 bins: count the other keys, one LDS atomic per distinct top byte of a warp.
         // an opaque 0 in the top bytes, so that the ones of the loop above are not kept in a register per key until here
         uint32_t zero = 0;
+#if defined(__gfx1103__)
         asm volatile("" : "+v"(zero));
+#endif // defined(__gfx1103__)
 #pragma unroll
         for (int j = 0; j < VPT; ++j) {
             const uint32_t d = (key[j] ^ zero) >> 24;
@@ -208,9 +210,11 @@ top_k_rows_kernel(const float * __restrict__ src, int * __restrict__ dst, const 
                 atomicAdd(&h[((key[j] >> shift) & (TKR_NBINS - 1)) * TKR_NSUB + sub], 1);
             }
         }
-        // the select of the pass before read this buffer before its last barrier
-        for (int i = tid; i < TKR_NBINS * TKR_NSUB; i += blockDim.x) {
-            hist[(pass + 1) & 1][i] = 0;
+        // the select of the pass before read this buffer before its last barrier; the last pass has no next histogram
+        if (pass < 3) {
+            for (int i = tid; i < TKR_NBINS * TKR_NSUB; i += blockDim.x) {
+                hist[(pass + 1) & 1][i] = 0;
+            }
         }
         __syncthreads();
 
@@ -259,7 +263,9 @@ top_k_rows_kernel(const float * __restrict__ src, int * __restrict__ dst, const 
     // an opaque copy of thr, so that the compares of the count loop are not kept in scalar registers until here
     const int col_base = warp * (TKR_WARP * VPT) + (int) __builtin_amdgcn_mbcnt_lo(0xFFFFFFFFu, 0u);
     uint32_t thr_w = thr;
+#if defined(__gfx1103__)
     asm volatile("" : "+s"(thr_w));
+#endif // defined(__gfx1103__)
 #pragma unroll
     for (int j = 0; j < VPT; ++j) {
         const bool     gt = key[j] > thr_w;

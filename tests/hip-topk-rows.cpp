@@ -404,6 +404,7 @@ int main(int argc, char ** argv) {
     const std::string tmp = std::string("/tmp/hip-topk-rows.") + std::to_string(getpid());
     if (!run_stock_child("/proc/self/exe", dir, do_bench ? "--stock-bench" : "--stock-cases", tmp, rows_path)) {
         fprintf(stderr, "FAIL: the stock child process failed\n");
+        unlink(tmp.c_str());
         return 1;
     }
 
