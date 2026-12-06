@@ -500,7 +500,7 @@ void run_guard_tests(ggml_backend_t backend) {
     }
 
     // 8. stride_rows > QSA_QMASK_MAX_ROWS (61440) must be refused by device supports_op
-    ggml_tensor * big = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, 100000, 32, 256, 0); // 8 * 8192 = 65536 > 61440
+    ggml_tensor * big = make_op(256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 96, 131072, 32, 256, 0); // 8 * 8192 = 65536 > 61440 (n_kv a multiple of 256, so the stride check refuses it)
     if (big != nullptr && ggml_backend_dev_supports_op(dev, big)) {
         fprintf(stderr, "FAIL guard_stride_rows: expected supports_op == false\n");
         std::exit(1);
@@ -839,7 +839,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL %zu + 10 GUARD + 6 NULL-KV-ROWS + 2 NEG-V-MASKED CASES PASSED\n", sizeof(cases) / sizeof(cases[0]));
+    printf("ALL %zu + 12 GUARD + 6 NULL-KV-ROWS + 2 NEG-V-MASKED CASES PASSED\n", sizeof(cases) / sizeof(cases[0]));
 
     if (do_bench) {
         run_bench_scan(backend);

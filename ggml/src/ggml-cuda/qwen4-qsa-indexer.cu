@@ -2440,8 +2440,17 @@ void launch_cert_v2_typed(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    // Trace-only stats readback: never runs when GGML_KPERF_TRACE does not enable qwen4.qsa_indexer_topk.
-    if (do_trace) {
+    // Trace-only stats readback: never runs when GGML_KPERF_TRACE does not enable qwen4.qsa_indexer_topk,
+    // nor while the stream is captured into a HIP graph (a synchronize there aborts the capture).
+    bool stats_readback = do_trace;
+#ifdef USE_CUDA_GRAPH
+    if (stats_readback) {
+        cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
+        stats_readback = capture_status == cudaStreamCaptureStatusNone;
+    }
+#endif // USE_CUDA_GRAPH
+    if (stats_readback) {
         uint32_t st[6] = { 0 };
         CUDA_CHECK(cudaMemcpyAsync(st, trace_stats, sizeof(st), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
