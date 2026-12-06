@@ -1594,10 +1594,11 @@ private:
         ckpt_pool_tgt.reset();
         ckpt_pool_dft.reset();
         if (ggml_kperf_on(GGML_KPERF_HOST_CKPT_REUSE)) {
-            // host.ckpt_pinned: up to 2 GiB of pinned checkpoint buffers per target context; pinned memory counts against the GTT limit of an integrated GPU
-            // (Qwen3.6-35B-A3B and Qwen3.5-4B on one gfx1103 take 33.9 GiB without them); Qwen3.5-4B needs about 32 buffers of 50.3 MiB
-            ggml_backend_buffer_type_t buft_pinned = ggml_kperf_on(GGML_KPERF_HOST_CKPT_PINNED) ? ckpt_pinned_buft() : nullptr;
-            ckpt_pool_tgt = std::make_shared<common_state_pool>(8, buft_pinned, buft_pinned ? 2048ull*1024*1024 : 0);
+            // host.ckpt_pinned: up to --checkpoint-pinned-mib (default 2 GiB) of pinned checkpoint buffers per target context; pinned memory counts
+            // against the GTT limit of an integrated GPU (Qwen3.6-35B-A3B and Qwen3.5-4B on one gfx1103 take 33.9 GiB without them)
+            const size_t size_pinned_max = (size_t) params_base.checkpoint_pinned_mib * 1024 * 1024;
+            ggml_backend_buffer_type_t buft_pinned = ggml_kperf_on(GGML_KPERF_HOST_CKPT_PINNED) && size_pinned_max > 0 ? ckpt_pinned_buft() : nullptr;
+            ckpt_pool_tgt = std::make_shared<common_state_pool>(8, buft_pinned, buft_pinned ? size_pinned_max : 0);
             ckpt_pool_dft = std::make_shared<common_state_pool>(8);
 
             const size_t ckpt_size = llama_init->warmup_state_size_partial;

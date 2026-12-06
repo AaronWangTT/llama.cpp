@@ -675,6 +675,7 @@ struct common_params {
     std::vector<int32_t> checkpoint_offsets;     // context checkpoints that many tokens before the end of the prompt, empty = default
     bool    checkpoint_mid_prompt = false; // context checkpoints between the batches of a prompt, min step apart
     bool    checkpoint_keep_system = false; // context checkpoint at the end of a prefix shared with another state, the first checkpoint stays
+    int32_t checkpoint_pinned_mib = 2048; // max pinned host memory for the context checkpoints of the target context (host.ckpt_pinned), 0 = none
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 

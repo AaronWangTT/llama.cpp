@@ -1737,6 +1737,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_KEEP_SYSTEM").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-pinned-mib"}, "N",
+        string_format("max pinned host memory in MiB for the context checkpoints of the model; more checkpoints use pageable memory. Pinned memory of an integrated GPU counts toward its GTT limit (default: %d, 0 = none)", params.checkpoint_pinned_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("checkpoint-pinned-mib must be non-negative");
+            }
+            params.checkpoint_pinned_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_PINNED_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
