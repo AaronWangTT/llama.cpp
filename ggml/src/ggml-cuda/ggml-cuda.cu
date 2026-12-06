@@ -88,6 +88,7 @@
 #include "ggml-cuda/q35moe-lfuse.cuh"
 #include "ggml-cuda/q35moe-attnpre.cuh"
 #include "ggml-cuda/qwen4-qsa-pfattn.cuh"
+#include "ggml-cuda/qwen4-qsa-dec.cuh"
 #include "ggml-cuda/qwen4-qsa-indexer.cuh"
 #include "ggml-cuda/qwen4-hc-ple.cuh"
 #endif
@@ -3136,6 +3137,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 q35moe_ffnm_launch(ctx, dst);
             } else if (qwen4_qsa_pfattn_supported(ctx.device, dst)) {
                 qwen4_qsa_pfattn_launch(ctx, dst);
+            } else if (qwen4_qsa_dec_supported(ctx.device, dst)) {
+                qwen4_qsa_dec_launch(ctx, dst);
             } else if (qwen4_qsa_indexer_supported(ctx.device, dst)) {
                 qwen4_qsa_indexer_launch(ctx, dst);
             } else if (qwen4_qsa_indexer_topk_supported(ctx.device, dst)) {
@@ -7203,6 +7206,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 q35moe_mvfn_supported(dev_ctx->device, op) || q35moe_mvf_supported(dev_ctx->device, op) ||
                 qwen35_convpf_supported(dev_ctx->device, op) || q35moe_ffn1_supported(dev_ctx->device, op) ||
                 q35moe_ffnm_supported(dev_ctx->device, op) || qwen4_qsa_pfattn_supported(dev_ctx->device, op) ||
+                qwen4_qsa_dec_supported(dev_ctx->device, op) ||
                 qwen4_qsa_indexer_supported(dev_ctx->device, op) || qwen4_qsa_indexer_topk_supported(dev_ctx->device, op) ||
                 qwen4_ple_conv_supported(dev_ctx->device, op);
 #endif

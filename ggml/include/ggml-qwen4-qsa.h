@@ -30,6 +30,23 @@ GGML_API ggml_tensor * ggml_qwen4_try_qsa_pfattn(
         float          scale);
 GGML_API bool ggml_qwen4_is_qsa_pfattn(const ggml_tensor * op);
 
+// Direct QSA decode attention for 1 to 4 tokens per stream: the same inputs, op params and output as qwen4.qsa_pfattn.
+// The HIP backend builds the K/V row list and mask of hip.fasparse_dec straight from top_k, pool_idxs and tail_idxs
+// (no [n_kv, T] F16 mask, no fill/top_k_mask/compaction kernels) and runs the same fagqa/fagqa4 dispatch.
+GGML_API bool ggml_qwen4_qsa_dec_enabled();
+GGML_API ggml_tensor * ggml_qwen4_try_qsa_dec(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+        ggml_tensor  * k,
+        ggml_tensor  * v,
+        ggml_tensor  * pool_idxs,
+        ggml_tensor  * tail_idxs,
+        ggml_tensor  * top_k,
+        ggml_tensor  * score,
+        int32_t        n_sel,
+        float          scale);
+GGML_API bool ggml_qwen4_is_qsa_dec(const ggml_tensor * op);
+
 // Direct k-pool lightning indexer bypassing gather_pooled: reads pooled keys directly from
 // k_table via pool_cells (Q8_0, F16, BF16, or F32) and scores all n_head heads against Q.
 //

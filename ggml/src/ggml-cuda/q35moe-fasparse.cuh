@@ -429,6 +429,58 @@ static bool ggml_cuda_flash_attn_ext_hip_fasparse_dec_eligible(
     return true;
 }
 
+// Runs fagqa (1 token) or fagqa4 (2 to 4 tokens) of hip.fasparse_dec on a compacted row list rows [n_pack, n_seq] and mask
+// [n_pack, T, 1, n_seq]. KV_max [n_seq] is the result of the mask scan if the caller has it, nullptr runs the scan.
+// dst is an op that _eligible() accepted: get_alloc_size() gave it no F16 K/V buffers, so a refusal here aborts.
+static void ggml_cuda_flash_attn_ext_hip_fasparse_dec_rows(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, int32_t * rows, half * mask, const int64_t n_pack,
+        const int * KV_max, const char * entry_name) {
+    const ggml_tensor * Q = dst->src[0];
+    const int64_t T       = Q->ne[1];
+    const int64_t n_seq   = Q->ne[3];
+
+    ggml_tensor rows_tmp = {};
+    rows_tmp.type  = GGML_TYPE_I32;
+    rows_tmp.ne[0] = n_pack;
+    rows_tmp.ne[1] = n_seq;
+    rows_tmp.ne[2] = 1;
+    rows_tmp.ne[3] = 1;
+    rows_tmp.nb[0] = sizeof(int32_t);
+    rows_tmp.nb[1] = rows_tmp.nb[0]*rows_tmp.ne[0];
+    rows_tmp.nb[2] = rows_tmp.nb[1]*rows_tmp.ne[1];
+    rows_tmp.nb[3] = rows_tmp.nb[2];
+    rows_tmp.data  = rows;
+
+    ggml_tensor mask_tmp = {};
+    mask_tmp.type  = GGML_TYPE_F16;
+    mask_tmp.ne[0] = n_pack;
+    mask_tmp.ne[1] = T;
+    mask_tmp.ne[2] = 1;
+    mask_tmp.ne[3] = n_seq;
+    mask_tmp.nb[0] = sizeof(half);
+    mask_tmp.nb[1] = mask_tmp.nb[0]*mask_tmp.ne[0];
+    mask_tmp.nb[2] = mask_tmp.nb[1]*mask_tmp.ne[1];
+    mask_tmp.nb[3] = mask_tmp.nb[2];
+    mask_tmp.data  = mask;
+
+    ggml_tensor dst_tmp = *dst;
+    dst_tmp.src[3] = &mask_tmp;
+    dst_tmp.src[5] = &rows_tmp;
+
+    static bool logged_use_t1 = false;
+    static bool logged_use_t4 = false;
+    const bool dispatched = (T == 1)
+        ? ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(ctx, &dst_tmp, true, entry_name, false, &logged_use_t1, KV_max)
+        : ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
+              ctx, &dst_tmp, true, entry_name, ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4VALU), false, &logged_use_t4, KV_max);
+    if (!dispatched) {
+        // get_alloc_size() skipped F16 K/V buffer allocation when _eligible() returned true;
+        // falling back to stock here would overwrite adjacent compute buffers.
+        GGML_ABORT("%s: eligible op refused at dispatch (T=%lld kv=%lld pack=%lld seq=%lld)",
+            entry_name, (long long) T, (long long) dst->src[1]->ne[1], (long long) n_pack, (long long) n_seq);
+    }
+}
+
 // hip.fasparse_dec: compact sparse FLASH_ATTN_EXT (n_kv_max > 0, no row list, D256, GQA 8) for 1 to 4 tokens
 // into a compact row list + mask and dispatch to q35moe_fagqa (1 tok) or q35moe_fagqa4 (2..4 tok) directly on F16 or Q8_0 K/V.
 static bool ggml_cuda_flash_attn_ext_hip_fasparse_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -456,51 +508,12 @@ static bool ggml_cuda_flash_attn_ext_hip_fasparse_dec(ggml_backend_cuda_context 
         default: GGML_ABORT("hip.fasparse_dec: unexpected token count %lld", (long long) T);
     }
 
-    ggml_tensor rows_tmp = {};
-    rows_tmp.type  = GGML_TYPE_I32;
-    rows_tmp.ne[0] = n_pack;
-    rows_tmp.ne[1] = n_seq;
-    rows_tmp.ne[2] = 1;
-    rows_tmp.ne[3] = 1;
-    rows_tmp.nb[0] = sizeof(int32_t);
-    rows_tmp.nb[1] = rows_tmp.nb[0]*rows_tmp.ne[0];
-    rows_tmp.nb[2] = rows_tmp.nb[1]*rows_tmp.ne[1];
-    rows_tmp.nb[3] = rows_tmp.nb[2];
-    rows_tmp.data  = rows_buf.ptr;
-
-    ggml_tensor mask_tmp = {};
-    mask_tmp.type  = GGML_TYPE_F16;
-    mask_tmp.ne[0] = n_pack;
-    mask_tmp.ne[1] = T;
-    mask_tmp.ne[2] = 1;
-    mask_tmp.ne[3] = n_seq;
-    mask_tmp.nb[0] = sizeof(half);
-    mask_tmp.nb[1] = mask_tmp.nb[0]*mask_tmp.ne[0];
-    mask_tmp.nb[2] = mask_tmp.nb[1]*mask_tmp.ne[1];
-    mask_tmp.nb[3] = mask_tmp.nb[2];
-    mask_tmp.data  = mask_buf.ptr;
-
-    ggml_tensor dst_tmp = *dst;
-    dst_tmp.src[3] = &mask_tmp;
-    dst_tmp.src[5] = &rows_tmp;
-
     if (ggml_kperf_trace(GGML_KPERF_HIP_FASPARSE_DEC)) {
         GGML_LOG_INFO("HIP_FASPARSE_DEC_HIT kv=%lld pack=%lld tokens=%lld sequences=%d K %s\n",
             (long long) n_kv_full, (long long) n_pack, (long long) T, n_seq, ggml_type_name(K->type));
     }
 
-    static bool logged_use_t1 = false;
-    static bool logged_use_t4 = false;
-    const bool dispatched = (T == 1)
-        ? ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(ctx, &dst_tmp, true, "hip.fasparse_dec", false, &logged_use_t1)
-        : ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
-              ctx, &dst_tmp, true, "hip.fasparse_dec", ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4VALU), false, &logged_use_t4);
-    if (!dispatched) {
-        // get_alloc_size() skipped F16 K/V buffer allocation when _eligible() returned true;
-        // falling back to stock here would overwrite adjacent compute buffers.
-        GGML_ABORT("hip.fasparse_dec: eligible op refused at dispatch (T=%lld kv=%lld pack=%lld seq=%d)",
-            (long long) T, (long long) n_kv_full, (long long) n_pack, n_seq);
-    }
+    ggml_cuda_flash_attn_ext_hip_fasparse_dec_rows(ctx, dst, rows_buf.ptr, mask_buf.ptr, n_pack, nullptr, "hip.fasparse_dec");
     return true;
 }
 

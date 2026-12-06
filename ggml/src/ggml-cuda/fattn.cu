@@ -954,3 +954,15 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
+
+#ifdef GGML_USE_HIP
+bool ggml_cuda_flash_attn_ext_hip_fasparse_dec_ok(const int device, const ggml_tensor * dst, const bool check_ptrs, int64_t * n_pack) {
+    return ggml_cuda_flash_attn_ext_hip_fasparse_dec_eligible(device, dst, check_ptrs, n_pack);
+}
+
+void ggml_cuda_flash_attn_ext_hip_fasparse_dec_run(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, int32_t * rows, half * mask, const int64_t n_pack,
+        const int * KV_max, const char * entry_name) {
+    ggml_cuda_flash_attn_ext_hip_fasparse_dec_rows(ctx, dst, rows, mask, n_pack, KV_max, entry_name);
+}
+#endif // GGML_USE_HIP

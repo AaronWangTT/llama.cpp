@@ -218,6 +218,12 @@ void qsa_pfattn_cpu(ggml_tensor * dst, int ith, int, void *) {
     }
 }
 
+// qwen4.qsa_dec_direct has the same reference; its own function tells the two ops apart
+void qsa_dec_cpu(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_ASSERT(dst->src[0]->ne[1] <= 4);
+    qsa_pfattn_cpu(dst, ith, nth, userdata);
+}
+
 } // namespace
 
 bool ggml_qwen4_qsa_pfattn_enabled() {
@@ -262,6 +268,45 @@ bool ggml_qwen4_is_qsa_pfattn(const ggml_tensor * op) {
     ggml_custom_op_params p;
     std::memcpy(&p, op->op_params, sizeof(p));
     return p.fun == qsa_pfattn_cpu;
+}
+
+bool ggml_qwen4_qsa_dec_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN4_QSA_DEC_DIRECT);
+}
+
+ggml_tensor * ggml_qwen4_try_qsa_dec(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+        ggml_tensor  * k,
+        ggml_tensor  * v,
+        ggml_tensor  * pool_idxs,
+        ggml_tensor  * tail_idxs,
+        ggml_tensor  * top_k,
+        ggml_tensor  * score,
+        int32_t        n_sel,
+        float          scale) {
+    if (!ggml_qwen4_qsa_dec_enabled() || !layout_ok(q, k, v, pool_idxs, tail_idxs, top_k, score, n_sel) || q->ne[1] > 4) {
+        return nullptr;
+    }
+
+    ggml_tensor * args[7] = { q, k, v, pool_idxs, tail_idxs, top_k, score };
+    const int n_args = score != nullptr ? 7 : 6;
+    ggml_tensor * dst = ggml_custom_4d(
+            ctx, GGML_TYPE_F32, v->ne[0], q->ne[2], q->ne[1], q->ne[3],
+            args, n_args, qsa_dec_cpu, 1, nullptr);
+
+    ggml_set_op_params_i32(dst, ggml_qwen4_qsa_pfattn_slot_n_sel, n_sel);
+    ggml_set_op_params_f32(dst, ggml_qwen4_qsa_pfattn_slot_scale, scale);
+    return dst;
+}
+
+bool ggml_qwen4_is_qsa_dec(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    ggml_custom_op_params p;
+    std::memcpy(&p, op->op_params, sizeof(p));
+    return p.fun == qsa_dec_cpu;
 }
 
 namespace {

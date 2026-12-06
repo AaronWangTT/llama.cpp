@@ -774,8 +774,10 @@ static q35moe_fagqa4_kernel_t q35moe_fagqa4_kernel(const bool q8, const bool bur
 
 // The plan of launch_fattn and the launches for flash_attn_ext_f16<256, 256, ncols1, ncols2, false, false, false>, with q35moe_fagqa4_wmma in its place.
 // name: the kperf entry, for the log. Q8_0 K/V only with ncols2 8. valu: the caller's entry of the pfvalu parts (qwen35moe.fa4valu) is on.
+// KV_max_pre: the result of the mask scan [Q->ne[3]] if the caller has it already, nullptr runs the scan.
 template<int ncols1, int ncols2>
-static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool q8, const char * name, const bool valu_on, bool * logged_use_flag = nullptr) {
+static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool q8, const char * name, const bool valu_on, bool * logged_use_flag = nullptr,
+        const int * KV_max_pre = nullptr) {
     constexpr int DKQ    = 256;
     constexpr int DV     = 256;
     constexpr int ncols  = ncols1*ncols2;
@@ -895,8 +897,9 @@ static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_cont
     cudaStream_t stream = ctx.stream();
 
     // The mask scan of launch_fattn, a list of K/V rows can end with padding.
-    ggml_cuda_pool_alloc<int> KV_max(pool, Q->ne[3]);
-    {
+    ggml_cuda_pool_alloc<int> KV_max(pool);
+    if (KV_max_pre == nullptr) {
+        KV_max.alloc(Q->ne[3]);
         const dim3 blocks_num_KV_max(1, Q->ne[3], 1);
         const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, stream),
@@ -914,7 +917,7 @@ static void ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch(ggml_backend_cuda_cont
     const dim3 block_dim(warp_size, nwarps, 1);
     ggml_cuda_kernel_launch(kernel, ggml_cuda_kernel_launch_params(blocks_num, block_dim, 0, stream),
         (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data,
-        (const int *) KV_max.ptr, (const int *) rows->data, (float *) dst->data, dst_tmp_meta.ptr, ggml_get_op_params_f32(dst, 0),
+        KV_max_pre ? KV_max_pre : (const int *) KV_max.ptr, (const int *) rows->data, (float *) dst->data, dst_tmp_meta.ptr, ggml_get_op_params_f32(dst, 0),
         int32_t(Q->ne[1]), int32_t(Q->ne[2]), int32_t(Q->ne[3]), int32_t(Q->nb[1]), int32_t(Q->nb[2]), int32_t(Q->nb[3]),
         int32_t(n_kv), int32_t(K->ne[2]),
         int32_t(K->nb[1]), int32_t(K->nb[2]),
@@ -1030,7 +1033,7 @@ static q35moe_fagqa4_plan q35moe_fagqa4_plan_rows(
 // Core dispatcher shared by qwen35moe.fagqa4 (explicit row list) and hip.fasparse_dec (compacted sparse mask).
 static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16, const char * entry_name,
-        const bool valu_on, const bool log_refusal, bool * logged_use_flag = nullptr) {
+        const bool valu_on, const bool log_refusal, bool * logged_use_flag = nullptr, const int * KV_max_pre = nullptr) {
     constexpr int DKQ    = 256;
     constexpr int ncols2 = 8;
 
@@ -1054,9 +1057,9 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa4_dispatch(
     }
 
     if (plan.ncols1 == 2) {
-        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<2, ncols2>(ctx, dst, plan.q8, entry_name, valu_on, logged_use_flag);
+        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<2, ncols2>(ctx, dst, plan.q8, entry_name, valu_on, logged_use_flag, KV_max_pre);
     } else {
-        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<4, ncols2>(ctx, dst, plan.q8, entry_name, valu_on, logged_use_flag);
+        ggml_cuda_flash_attn_ext_q35moe_fagqa4_launch<4, ncols2>(ctx, dst, plan.q8, entry_name, valu_on, logged_use_flag, KV_max_pre);
     }
 
     return true;

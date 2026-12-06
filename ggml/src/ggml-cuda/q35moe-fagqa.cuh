@@ -842,9 +842,10 @@ static q35moe_fagqa_plan q35moe_fagqa_plan_rows(
 }
 
 // Core dispatcher shared by qwen35moe.fagqa (explicit row list) and hip.fasparse_dec (compacted sparse mask).
+// KV_max_pre: the result of the mask scan [Q->ne[3]] if the caller has it already, nullptr runs the scan.
 static bool ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool mma_f16, const char * entry_name,
-        const bool log_refusal, bool * logged_use_flag = nullptr) {
+        const bool log_refusal, bool * logged_use_flag = nullptr, const int * KV_max_pre = nullptr) {
     constexpr int DKQ    = 256;
     constexpr int DV     = 256;
     constexpr int ncols1 = 2;
@@ -891,8 +892,9 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(
     cudaStream_t stream = ctx.stream();
 
     // The mask scan of launch_fattn, a list of K/V rows can end with padding.
-    ggml_cuda_pool_alloc<int> KV_max(pool, Q->ne[3]);
-    {
+    ggml_cuda_pool_alloc<int> KV_max(pool);
+    if (KV_max_pre == nullptr) {
+        KV_max.alloc(Q->ne[3]);
         const dim3 blocks_num_KV_max(1, Q->ne[3], 1);
         const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, stream),
@@ -908,7 +910,7 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(
     ggml_cuda_kernel_launch(q8 ? q35moe_fagqa_wmma<true> : q35moe_fagqa_wmma<false>,
         ggml_cuda_kernel_launch_params(blocks_num, block_dim, 0, stream),
         (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data,
-        (const int *) KV_max.ptr, (const int *) rows->data, (float *) dst->data, dst_tmp_meta.ptr, ggml_get_op_params_f32(dst, 0),
+        KV_max_pre ? KV_max_pre : (const int *) KV_max.ptr, (const int *) rows->data, (float *) dst->data, dst_tmp_meta.ptr, ggml_get_op_params_f32(dst, 0),
         Q->ne[2], Q->ne[3], Q->nb[2], Q->nb[3],
         n_kv, K->ne[2],
         K->nb[1], K->nb[2],

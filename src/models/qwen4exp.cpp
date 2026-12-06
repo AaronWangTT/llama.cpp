@@ -1545,6 +1545,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             }
         }
     }
+
+    // qwen4.qsa_dec_direct: 1 to 4 tokens per stream build the K/V row list of hip.fasparse_dec straight from the picks,
+    // without the [n_kv, T] top_k_mask. The device accepts the op only when the reference op below takes hip.fasparse_dec.
+    if (cur == nullptr && cparams.flash_attn && cparams.offload_kqv && cparams.fused_top_k_mask &&
+            hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap &&
+            n_stream > 0 && q->ne[2] % n_stream == 0 && t_seq >= 1 && t_seq <= 4 &&
+            v->nb[1] <= v->nb[2] && ggml_qwen4_qsa_dec_enabled()) {
+        if (ggml_backend_dev_t dev = qwen4exp_rocm_dev(cparams, model, loras, il)) {
+            ggml_tensor * q_p = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2] / n_stream, n_stream,
+                    q->nb[1], q->nb[2], q->nb[2] * (q->ne[2] / n_stream), 0);
+            q_p = ggml_permute(ctx0, q_p, 0, 2, 1, 3);
+            ggml_tensor * k_p = ggml_permute(ctx0, k, 0, 2, 1, 3);
+            ggml_tensor * v_p = ggml_permute(ctx0, v, 0, 2, 1, 3);
+
+            ggml_tensor * cand = ggml_qwen4_try_qsa_dec(
+                    ctx0, q_p, k_p, v_p,
+                    inp_kpool->pool_idxs, inp_kpool->tail_idxs, sel_in.top_k, sel_in.score,
+                    static_cast<int32_t>(inp_kpool->n_sel), kq_scale);
+            if (cand != nullptr && ggml_backend_dev_supports_op(dev, cand)) {
+                cur = ggml_reshape_2d(ctx0, cand, cand->ne[0] * cand->ne[1], cand->ne[2] * cand->ne[3]);
+                cb(cur, "kqv_out", il);
+            }
+        }
+    }
 #endif
 
     if (cur == nullptr) {
