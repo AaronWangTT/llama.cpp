@@ -295,13 +295,139 @@ static __device__ __forceinline__ float qsa_dpp_reduce_sum32(float x) {
 static_assert(sizeof(block_q8_0) == 2 + QK8_0 && QK8_0 == 32, "qwen4_qsa_indexer_kcmp copies Q8_0 blocks of 32 values with the scale first");
 static_assert(QSA_IDX_EMBD == 4 * WARP_SIZE, "qwen4_qsa_indexer_kcmp: each lane holds 4 values of a key");
 
-// qwen4.qsa_kcompact: qwen4_qsa_indexer_vec<.., Q8_0> for one stream that reads each pooled key from a split copy
-// (cmp_qs: 128 quant bytes, cmp_d: 4 scales per slot) and refreshes stale slots from K_table in the same pass.
-// Per pool code v: v >= 0 reads slot v, -1 reads K_table at pool_cells, v <= -2 reads K_table and copies the row into slot -2 - v.
-// The codes of a warp are uniform: when all of them are slots, the slot loads issue back to back.
-// Same dequantization expression as qsa_load_k_f32 and same lane pairs in the reduction: 0-ULP equal to qwen4_qsa_indexer_vec.
-template <int WARPS_PER_BLOCK, int K_VECS_PER_WARP>
-static __global__ void qwen4_qsa_indexer_kcmp(
+// qwen4.qsa_kcompact tables in groups of 4 slots: cmp_qs holds 512 B per group, the 16 B at 16*l are the quant bytes 4l..4l+3
+// of the 4 slots in slot order (one 16 B load gives lane l its part of 4 keys); cmp_d holds 16 scales per group, [block][slot].
+static __device__ __forceinline__ int64_t kcmp_qs_i32(const int64_t slot, const int lane) {
+    return (slot >> 2) * QSA_IDX_EMBD + lane * 4 + (slot & 3);
+}
+
+static __device__ __forceinline__ int64_t kcmp_d_half(const int64_t slot, const int blk) {
+    return (slot >> 2) * (4 * (QSA_IDX_EMBD / QK8_0)) + blk * 4 + (slot & 3);
+}
+
+// the expression of qsa_load_k_f32<GGML_TYPE_Q8_0> on 4 stored quant bytes
+static __device__ __forceinline__ float4 kcmp_deq(const uint32_t u, const half dh) {
+    const float d = __half2float(dh);
+    return make_float4(d * int8_t(u & 0xff), d * int8_t((u >> 8) & 0xff), d * int8_t((u >> 16) & 0xff), d * int8_t(u >> 24));
+}
+
+typedef uint32_t kcmp_u32x4 __attribute__((ext_vector_type(4)));
+typedef uint32_t kcmp_u32x2 __attribute__((ext_vector_type(2)));
+
+// lane part of the 4 keys of group g (streamed once, so non-temporal)
+static __device__ __forceinline__ void kcmp_load_group(uint4 & qs, uint2 & d, const int32_t * cmp_qs, const half * cmp_d, const int64_t g, const int lane) {
+    const kcmp_u32x4 q4 = __builtin_nontemporal_load(reinterpret_cast<const kcmp_u32x4 *>(cmp_qs + kcmp_qs_i32(4 * g, lane)));
+    const kcmp_u32x2 d2 = __builtin_nontemporal_load(reinterpret_cast<const kcmp_u32x2 *>(cmp_d + kcmp_d_half(4 * g, lane >> 3)));
+    qs = make_uint4(q4.x, q4.y, q4.z, q4.w);
+    d  = make_uint2(d2.x, d2.y);
+}
+
+// keys of 4 pools whose codes are not one group in slot order: slots one by one, and the K_table row for a code < 0
+// (copied into slot -2 - code for a code <= -2)
+static __device__ __forceinline__ void kcmp_keys_slow(
+        float4 * k, const int32_t * code, const int64_t i0,
+        const char * __restrict__ K_table, const int32_t * __restrict__ pool_cells, int32_t * cmp_qs, half * cmp_d,
+        const int n_pool, const int n_cells, const size_t nbk1, const int lane) {
+    if (code[0] >= 0 && code[1] >= 0 && code[2] >= 0 && code[3] >= 0) {
+        uint32_t u[4];
+        half     dh[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            u[j]  = uint32_t(cmp_qs[kcmp_qs_i32(code[j], lane)]);
+            dh[j] = cmp_d[kcmp_d_half(code[j], lane >> 3)];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            k[j] = kcmp_deq(u[j], dh[j]);
+        }
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (code[j] >= 0) {
+            k[j] = kcmp_deq(uint32_t(cmp_qs[kcmp_qs_i32(code[j], lane)]), cmp_d[kcmp_d_half(code[j], lane >> 3)]);
+            continue;
+        }
+        const int64_t i_kv = i0 + j;
+        const int32_t cell = (i_kv < n_pool) ? pool_cells[i_kv] : -1;
+        half   dh = __float2half(0.0f);
+        int8_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+        if (cell >= 0 && cell < n_cells) {
+            // the expression of qsa_load_k_f32<GGML_TYPE_Q8_0>, with the bytes kept for the copy
+            const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(K_table + int64_t(cell) * nbk1) + (lane >> 3);
+            dh = blk->d;
+            const int8_t * qs = blk->qs + (lane & 7) * 4;
+            q0 = qs[0];
+            q1 = qs[1];
+            q2 = qs[2];
+            q3 = qs[3];
+            const float d = __half2float(dh);
+            k[j] = make_float4(d * q0, d * q1, d * q2, d * q3);
+        } else {
+            k[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        if (code[j] <= -2) {
+            const int64_t slot = -2 - int64_t(code[j]);
+            cmp_qs[kcmp_qs_i32(slot, lane)] = int32_t(uint32_t(uint8_t(q0)) | uint32_t(uint8_t(q1)) << 8 |
+                                                      uint32_t(uint8_t(q2)) << 16 | uint32_t(uint8_t(q3)) << 24);
+            if ((lane & 7) == 0) {
+                cmp_d[kcmp_d_half(slot, lane >> 3)] = dh;
+            }
+        }
+    }
+}
+
+// x of lane ^ O (the lane pairs of warp_reduce_sum)
+template <int O>
+static __device__ __forceinline__ float kcmp_xor_lane(const float x) {
+    if constexpr (O == 16) {
+        return __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(x), __float_as_uint(x), 0x76543210u, 0xfedcba98u, false, false));
+    } else {
+        return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x160 + O, 0xF, 0xF, true));
+    }
+}
+
+// one step of a transposed butterfly: N sums per lane -> N/2, the lane with bit O set keeps the upper half.
+// Each kept sum adds the same two lanes as warp_reduce_sum at that step, so every final sum has its bits
+// (the add may swap its operands: equal bits except a NaN payload, and the relu after it maps any NaN to 0).
+template <int O, int N>
+static __device__ __forceinline__ void kcmp_tr_step(float * v, const int lane) {
+    const bool hi = (lane & O) != 0;
+#pragma unroll
+    for (int j = 0; j < N / 2; ++j) {
+        const float send = hi ? v[j] : v[j + N / 2];
+        const float keep = hi ? v[j + N / 2] : v[j];
+        v[j] = keep + kcmp_xor_lane<O>(send);
+    }
+}
+
+// the 4 codes of pools i0 .. i0 + 3 (-1 past n_pool); true when they are the slots of one group in order
+static __device__ __forceinline__ bool kcmp_codes(int32_t * code, const int32_t * __restrict__ pool_slot, const int64_t i0, const int n_pool, const bool slot_vec) {
+    if (slot_vec && i0 + 3 < n_pool) {
+        const int4 c4 = *reinterpret_cast<const int4 *>(pool_slot + i0);
+        code[0] = c4.x;
+        code[1] = c4.y;
+        code[2] = c4.z;
+        code[3] = c4.w;
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            code[j] = (i0 + j < n_pool) ? pool_slot[i0 + j] : -1;
+        }
+    }
+    return code[0] >= 0 && (code[0] & 3) == 0 && code[1] == code[0] + 1 && code[2] == code[0] + 2 && code[3] == code[0] + 3;
+}
+
+// qwen4.qsa_kcompact: qwen4_qsa_indexer_vec<.., Q8_0> for one stream that reads each pooled key from the compact tables
+// and refreshes stale slots from K_table in the same pass. Per pool code v: v >= 0 reads slot v, -1 reads K_table at
+// pool_cells, v <= -2 reads K_table and copies the row into slot -2 - v.
+// A warp scores chunks of 4 pools with a grid stride. The codes of a chunk load two chunks ahead and its table bytes one
+// chunk ahead; a chunk whose codes are one group in slot order loads 16 B + 8 B per lane.
+// Same dequantization expression as qsa_load_k_f32, same lane pairs in the reductions and the same head order:
+// 0-ULP equal to qwen4_qsa_indexer_vec. n_head == 4 uses a transposed reduction (16 sums per lane), else one butterfly per
+// head and key.
+template <int WARPS_PER_BLOCK>
+static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_indexer_kcmp(
         const float   * __restrict__ Q,
         const char    * __restrict__ K_table,
         const int32_t * __restrict__ pool_cells,
@@ -321,124 +447,164 @@ static __global__ void qwen4_qsa_indexer_kcmp(
         const size_t nbk1,
         const size_t nbw1,
         const size_t nbm1) {
-    constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * K_VECS_PER_WARP;
-    constexpr int QS_I32 = QSA_IDX_EMBD / 4;
-    constexpr int N_BLK  = QSA_IDX_EMBD / QK8_0;
+    const int     i_warp   = __builtin_amdgcn_readfirstlane(threadIdx.y);
+    const int     i_lane   = threadIdx.x;
+    const int64_t n_chunk  = (int64_t(n_pool) + 3) / 4;
+    const int64_t stride   = int64_t(gridDim.x) * WARPS_PER_BLOCK;
+    const bool    slot_vec = (reinterpret_cast<uintptr_t>(pool_slot) % sizeof(int4)) == 0;
 
-    const int i_warp         = __builtin_amdgcn_readfirstlane(threadIdx.y);
-    const int i_lane         = threadIdx.x;
-    const int tid            = threadIdx.y * WARP_SIZE + i_lane;
-    const int start_kv_block = blockIdx.x * K_VECS_PER_BLOCK;
-    const int start_kv       = start_kv_block + i_warp * K_VECS_PER_WARP;
-
-    int32_t code[K_VECS_PER_WARP];
-    bool all_slot = true;
-#pragma unroll
-    for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-        const int i_kv = start_kv + k;
-        code[k] = (i_kv < n_pool) ? pool_slot[i_kv] : -1;
-        all_slot = all_slot && code[k] >= 0;
+    int64_t c = int64_t(blockIdx.x) * WARPS_PER_BLOCK + i_warp;
+    if (c >= n_chunk) {
+        return;
     }
 
-    // Phase 1: load K_VECS_PER_WARP pooled keys ONCE into registers (exact F32).
-    float4 k_reg[K_VECS_PER_WARP];
-    if (all_slot) {
-        uint32_t u[K_VECS_PER_WARP];
-        half     dh[K_VECS_PER_WARP];
+    // token 0 of the n_head == 4 path: q, w and the range mask stay in registers
+    const bool h4 = n_head == 4;
+    float4 q_first[4];
+    float  w_first[4];
+    if (h4) {
 #pragma unroll
-        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-            u[k]  = uint32_t(cmp_qs[int64_t(code[k]) * QS_I32 + i_lane]);
-            dh[k] = cmp_d[int64_t(code[k]) * N_BLK + (i_lane >> 3)];
+        for (int h = 0; h < 4; ++h) {
+            q_first[h] = reinterpret_cast<const float4 *>(reinterpret_cast<const char *>(Q) + h * nbq1)[i_lane];
+            w_first[h] = W[h];
         }
-#pragma unroll
-        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-            const float d = __half2float(dh[k]);
-            k_reg[k] = make_float4(d * int8_t(u[k] & 0xff), d * int8_t((u[k] >> 8) & 0xff), d * int8_t((u[k] >> 16) & 0xff), d * int8_t(u[k] >> 24));
+    }
+    int2 r_first = make_int2(0, 0);
+    if (range_mask) {
+        r_first = *reinterpret_cast<const int2 *>(M);
+    }
+
+    int32_t code[4], code_nxt[4];
+    bool grp     = kcmp_codes(code,     pool_slot, 4 * c,            n_pool, slot_vec);
+    bool grp_nxt = kcmp_codes(code_nxt, pool_slot, 4 * (c + stride), n_pool, slot_vec);
+    // a chunk that is not a group loads group 0 (the bytes are not used), so the wait counts stay static
+    uint4 qs_cur;
+    uint2 d_cur;
+    kcmp_load_group(qs_cur, d_cur, cmp_qs, cmp_d, grp ? int64_t(code[0]) >> 2 : 0, i_lane);
+
+#pragma unroll 1
+    for (; c < n_chunk; c += stride) {
+        const int64_t i0 = 4 * c;
+        uint4 qs_nxt;
+        uint2 d_nxt;
+        kcmp_load_group(qs_nxt, d_nxt, cmp_qs, cmp_d, grp_nxt ? int64_t(code_nxt[0]) >> 2 : 0, i_lane);
+        int32_t code_nn[4];
+        const bool grp_nn = kcmp_codes(code_nn, pool_slot, 4 * (c + 2 * stride), n_pool, slot_vec);
+
+        float4 k[4];
+        if (grp) {
+            k[0] = kcmp_deq(qs_cur.x, __ushort_as_half(uint16_t(d_cur.x & 0xffff)));
+            k[1] = kcmp_deq(qs_cur.y, __ushort_as_half(uint16_t(d_cur.x >> 16)));
+            k[2] = kcmp_deq(qs_cur.z, __ushort_as_half(uint16_t(d_cur.y & 0xffff)));
+            k[3] = kcmp_deq(qs_cur.w, __ushort_as_half(uint16_t(d_cur.y >> 16)));
+        } else {
+            kcmp_keys_slow(k, code, i0, K_table, pool_cells, cmp_qs, cmp_d, n_pool, n_cells, nbk1, i_lane);
         }
-    } else {
+
+        for (int i_batch = 0; i_batch < n_batch; ++i_batch) {
+            const char  * q_tok   = reinterpret_cast<const char *>(Q) + i_batch * nbq2;
+            const float * w_tok   = reinterpret_cast<const float *>(reinterpret_cast<const char *>(W) + i_batch * nbw1);
+            const char  * m_row   = M + i_batch * nbm1;
+            float       * dst_row = reinterpret_cast<float *>(reinterpret_cast<char *>(dst) + i_batch * nb1);
+            if (h4) {
+                float4 qh[4];
+                float  wh[4];
+                if (i_batch == 0) {
 #pragma unroll
-        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-            if (code[k] >= 0) {
-                const uint32_t u = uint32_t(cmp_qs[int64_t(code[k]) * QS_I32 + i_lane]);
-                const float    d = __half2float(cmp_d[int64_t(code[k]) * N_BLK + (i_lane >> 3)]);
-                k_reg[k] = make_float4(d * int8_t(u & 0xff), d * int8_t((u >> 8) & 0xff), d * int8_t((u >> 16) & 0xff), d * int8_t(u >> 24));
-                continue;
-            }
-            const int     i_kv = start_kv + k;
-            const int32_t cell = (i_kv < n_pool) ? pool_cells[i_kv] : -1;
-            half   dh = __float2half(0.0f);
-            int8_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
-            if (cell >= 0 && cell < n_cells) {
-                // the expression of qsa_load_k_f32<GGML_TYPE_Q8_0>, with the bytes kept for the copy
-                const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(K_table + int64_t(cell) * nbk1) + (i_lane >> 3);
-                dh = blk->d;
-                const int8_t * qs = blk->qs + (i_lane & 7) * 4;
-                q0 = qs[0];
-                q1 = qs[1];
-                q2 = qs[2];
-                q3 = qs[3];
-                const float d = __half2float(dh);
-                k_reg[k] = make_float4(d * q0, d * q1, d * q2, d * q3);
-            } else {
-                k_reg[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            }
-            if (code[k] <= -2) {
-                const int64_t slot = -2 - int64_t(code[k]);
-                cmp_qs[slot * QS_I32 + i_lane] = int32_t(uint32_t(uint8_t(q0)) | uint32_t(uint8_t(q1)) << 8 |
-                                                         uint32_t(uint8_t(q2)) << 16 | uint32_t(uint8_t(q3)) << 24);
+                    for (int h = 0; h < 4; ++h) {
+                        qh[h] = q_first[h];
+                        wh[h] = w_first[h];
+                    }
+                } else {
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        qh[h] = reinterpret_cast<const float4 *>(q_tok + h * nbq1)[i_lane];
+                        wh[h] = w_tok[h];
+                    }
+                }
+                // v[4*j + h]: partial dot product of key j and head h
+                float v[16];
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float qk = 0.0f;
+                        ggml_cuda_mad(qk, qh[h].x, k[j].x);
+                        ggml_cuda_mad(qk, qh[h].y, k[j].y);
+                        ggml_cuda_mad(qk, qh[h].z, k[j].z);
+                        ggml_cuda_mad(qk, qh[h].w, k[j].w);
+                        v[4 * j + h] = qk;
+                    }
+                }
+                kcmp_tr_step<16, 16>(v, i_lane);
+                kcmp_tr_step<8, 8>(v, i_lane);
+                kcmp_tr_step<4, 4>(v, i_lane);
+                kcmp_tr_step<2, 2>(v, i_lane);
+                v[0] += kcmp_xor_lane<1>(v[0]);
+                // lane l holds the sum of head (l >> 1) & 3 of key l >> 3; lane 8*j takes the 4 heads of key j (row_shl 2, 4, 6)
+                float sum = v[0];
+                sum = (sum > 0.0f) ? sum : 0.0f;
+                const float s1 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, sum), 0x102, 0xF, 0xF, true));
+                const float s2 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, sum), 0x104, 0xF, 0xF, true));
+                const float s3 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, sum), 0x106, 0xF, 0xF, true));
                 if ((i_lane & 7) == 0) {
-                    cmp_d[slot * N_BLK + (i_lane >> 3)] = dh;
+                    float score = 0.0f;
+                    score += sum * wh[0];
+                    score += s1 * wh[1];
+                    score += s2 * wh[2];
+                    score += s3 * wh[3];
+                    const int64_t i_kv = i0 + (i_lane >> 3);
+                    if (i_kv < n_pool) {
+                        const int p = int(i_kv);
+                        float m_val;
+                        if (range_mask && i_batch == 0) {
+                            m_val = (p >= r_first.x && p < r_first.x + r_first.y) ? 0.0f : -INFINITY;
+                        } else {
+                            m_val = qsa_mask_val(m_row, range_mask, p);
+                        }
+                        dst_row[p] = score + m_val;
+                    }
                 }
-            }
-        }
-    }
-
-    __shared__ float dst_shared[K_VECS_PER_BLOCK];
-
-    // Phase 2: as qwen4_qsa_indexer_vec, with the DPP reduction.
-    for (int i_batch = 0; i_batch < n_batch; ++i_batch) {
-        float score_k[K_VECS_PER_WARP] = { 0.0f };
-        const char  * q_tok = reinterpret_cast<const char *>(Q) + i_batch * nbq2;
-        const float * w_tok = reinterpret_cast<const float *>(reinterpret_cast<const char *>(W) + i_batch * nbw1);
-
-        for (int h = 0; h < n_head; ++h) {
-            const float  w_val = w_tok[h];
-            const float4 q_vec = reinterpret_cast<const float4 *>(q_tok + h * nbq1)[i_lane];
-
+            } else {
+                float score_k[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (int h = 0; h < n_head; ++h) {
+                    const float  w_val = w_tok[h];
+                    const float4 q_vec = reinterpret_cast<const float4 *>(q_tok + h * nbq1)[i_lane];
 #pragma unroll
-            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-                float qk = 0.0f;
-                ggml_cuda_mad(qk, q_vec.x, k_reg[k].x);
-                ggml_cuda_mad(qk, q_vec.y, k_reg[k].y);
-                ggml_cuda_mad(qk, q_vec.z, k_reg[k].z);
-                ggml_cuda_mad(qk, q_vec.w, k_reg[k].w);
-                float sum = qsa_dpp_reduce_sum32(qk);
+                    for (int j = 0; j < 4; ++j) {
+                        float qk = 0.0f;
+                        ggml_cuda_mad(qk, q_vec.x, k[j].x);
+                        ggml_cuda_mad(qk, q_vec.y, k[j].y);
+                        ggml_cuda_mad(qk, q_vec.z, k[j].z);
+                        ggml_cuda_mad(qk, q_vec.w, k[j].w);
+                        float sum = qsa_dpp_reduce_sum32(qk);
+                        if (i_lane == 0) {
+                            sum = (sum > 0.0f) ? sum : 0.0f;
+                            score_k[j] += sum * w_val;
+                        }
+                    }
+                }
                 if (i_lane == 0) {
-                    sum = (sum > 0.0f) ? sum : 0.0f;
-                    score_k[k] += sum * w_val;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int64_t i_kv = i0 + j;
+                        if (i_kv < n_pool) {
+                            dst_row[i_kv] = score_k[j] + qsa_mask_val(m_row, range_mask, int(i_kv));
+                        }
+                    }
                 }
             }
         }
 
-        if (i_lane == 0) {
+        grp     = grp_nxt;
+        grp_nxt = grp_nn;
 #pragma unroll
-            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-                dst_shared[i_warp * K_VECS_PER_WARP + k] = score_k[k];
-            }
+        for (int j = 0; j < 4; ++j) {
+            code[j]     = code_nxt[j];
+            code_nxt[j] = code_nn[j];
         }
-        __syncthreads();
-
-        if (tid < K_VECS_PER_BLOCK) {
-            const int i_kv = start_kv_block + tid;
-            if (i_kv < n_pool) {
-                const char * m_row   = M + i_batch * nbm1;
-                float      * dst_row = reinterpret_cast<float *>(reinterpret_cast<char *>(dst) + i_batch * nb1);
-                dst_row[i_kv] = dst_shared[tid] + qsa_mask_val(m_row, range_mask, i_kv);
-            }
-        }
-        if (i_batch + 1 < n_batch) {
-            __syncthreads();
-        }
+        qs_cur = qs_nxt;
+        d_cur  = d_nxt;
     }
 }
 
@@ -877,8 +1043,8 @@ bool qwen4_qsa_indexer_kcmp_supported(int device, const ggml_tensor * dst) {
     if (pool_mask->type == GGML_TYPE_I32 && (pool_mask->nb[1] % 8) != 0) {
         return false;
     }
-    // the tables are persistent, so their data is known here; the other pointers are checked at launch
-    if ((reinterpret_cast<uintptr_t>(cmp_qs->data) % sizeof(int32_t)) != 0 || (reinterpret_cast<uintptr_t>(cmp_d->data) % sizeof(half)) != 0) {
+    // the tables are persistent, so their data is known here (16 B and 8 B group loads); the other pointers are checked at launch
+    if ((reinterpret_cast<uintptr_t>(cmp_qs->data) % 16) != 0 || (reinterpret_cast<uintptr_t>(cmp_d->data) % 8) != 0) {
         return false;
     }
     return (k_table->nb[1] % 2) == 0;
@@ -903,21 +1069,27 @@ void qwen4_qsa_indexer_kcmp_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     GGML_ASSERT(q->ne[3] == 1 && n_batch < ggml_qwen4_qsa_vec_max_t);
     GGML_ASSERT((reinterpret_cast<uintptr_t>(q->data) % 16) == 0);
     GGML_ASSERT((reinterpret_cast<uintptr_t>(k_table->data) % 2) == 0);
-    GGML_ASSERT((reinterpret_cast<uintptr_t>(cmp_qs->data) % sizeof(int32_t)) == 0);
-    GGML_ASSERT((reinterpret_cast<uintptr_t>(cmp_d->data) % sizeof(half)) == 0);
+    GGML_ASSERT((reinterpret_cast<uintptr_t>(cmp_qs->data) % 16) == 0);
+    GGML_ASSERT((reinterpret_cast<uintptr_t>(cmp_d->data) % 8) == 0);
     GGML_ASSERT(!range_mask || (reinterpret_cast<uintptr_t>(pool_mask->data) % 8) == 0);
 
+    // one warp per chunk of 4 pools, at most the blocks that are resident at once; the warps loop over the other chunks
+    // (780M scan, n_pool 6400 .. 126976: within 2% of the best grid of 2 .. 32 blocks per CU)
+    constexpr int WARPS = 8;
+    int max_blocks_per_sm = 1;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, qwen4_qsa_indexer_kcmp<WARPS>, WARPS * WARP_SIZE, 0));
+    const int64_t n_chunk  = (int64_t(n_pool) + 3) / 4;
+    const int64_t n_blocks = std::min<int64_t>((n_chunk + WARPS - 1) / WARPS,
+                                               int64_t(std::max(max_blocks_per_sm, 1)) * ggml_cuda_info().devices[ctx.device].nsm);
+
     if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
-        GGML_LOG_INFO("QWEN4_QSA_KCMP_HIT %s T=%d H=%d pool=%d slots=%lld range=%d\n",
-            dst->name, n_batch, n_head, n_pool, (long long) cmp_qs->ne[1], int(range_mask));
+        GGML_LOG_INFO("QWEN4_QSA_KCMP_HIT %s T=%d H=%d pool=%d slots=%lld range=%d blocks=%lld (%d per SM)\n",
+            dst->name, n_batch, n_head, n_pool, (long long) cmp_qs->ne[1], int(range_mask), (long long) n_blocks, max_blocks_per_sm);
     }
 
-    constexpr int WARPS = 8;
-    constexpr int KV_W  = 4;
-    constexpr int KV_B  = WARPS * KV_W;
     const dim3 block(WARP_SIZE, WARPS);
-    const dim3 grid((n_pool + KV_B - 1) / KV_B, 1, 1);
-    ggml_cuda_kernel_launch(qwen4_qsa_indexer_kcmp<WARPS, KV_W>,
+    const dim3 grid(unsigned(n_blocks), 1, 1);
+    ggml_cuda_kernel_launch(qwen4_qsa_indexer_kcmp<WARPS>,
         ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream()),
         reinterpret_cast<const float *>(q->data), reinterpret_cast<const char *>(k_table->data),
         reinterpret_cast<const int32_t *>(pool_cells->data), reinterpret_cast<const int32_t *>(pool_slot->data),

@@ -93,7 +93,7 @@ void llama_memory_hybrid_idx::kcmp_init(const llama_model & model, const layer_f
     const int64_t  qk      = ggml_blck_size(GGML_TYPE_Q8_0);
 
     const uint64_t n_slot_seq = kpool > 0 ? kv_size / kpool : 0;
-    const uint64_t n_slot     = n_slot_seq * n_seq;
+    const uint64_t n_slot     = (n_slot_seq * n_seq + 3) / 4 * 4; // whole groups of 4 slots
 
     // the QSA layers, as build_qsa_store asserts them
     std::vector<int32_t> layers;
@@ -210,11 +210,16 @@ size_t llama_memory_hybrid_idx::kcmp_check(size_t * n_checked) const {
                 }
                 ++n_ok;
                 const uint8_t * row  = rows.data() + (size_t) c*k->nb[1] + off;
+                // groups of 4 slots, see ggml_qwen4_try_qsa_indexer_kcmp
+                const size_t g = slot >> 2;
+                const size_t j = slot & 3;
                 bool same = true;
                 for (int64_t b = 0; b < n_blk && same; ++b) {
                     const uint8_t * blk = row + b*(sizeof(ggml_fp16_t) + qk);
-                    same = std::memcmp(blk, d.data() + (slot*n_blk + b)*sizeof(ggml_fp16_t), sizeof(ggml_fp16_t)) == 0 &&
-                           std::memcmp(blk + sizeof(ggml_fp16_t), qs.data() + slot*n_embd + b*qk, qk) == 0;
+                    same = std::memcmp(blk, d.data() + (g*4*n_blk + b*4 + j)*sizeof(ggml_fp16_t), sizeof(ggml_fp16_t)) == 0;
+                    for (int64_t i = 0; i < qk && same; i += 4) {
+                        same = std::memcmp(blk + sizeof(ggml_fp16_t) + i, qs.data() + g*4*n_embd + (b*qk + i)*4 + j*4, 4) == 0;
+                    }
                 }
                 n_bad += !same;
             }

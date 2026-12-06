@@ -189,6 +189,7 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
     // qwen4.qsa_kcompact: compact copies of the pooled keys of a QSA layer, one slot per (sequence, pool), see llama_kpool_cmp_state
+    // the slots form groups of 4 (layout in ggml_qwen4_try_qsa_indexer_kcmp); n_slot is rounded up to a multiple of 4
     struct kcmp_layer {
         ggml_tensor * qs = nullptr; // I8  [indexer_head_size, n_slot]
         ggml_tensor * d  = nullptr; // F16 [indexer_head_size/QK8_0, n_slot]

@@ -590,9 +590,10 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     return ok;
 }
 
-// qwen4.qsa_kcompact: the T < 8 indexer that reads pooled keys from persistent split tables (qs I8 [128, n_slot], d F16 [4, n_slot])
-// through per-pool codes (slot, -1 = k_table, -2 - slot = k_table and copy into slot).
-enum kcmp_map { KCMP_ID, KCMP_GAP, KCMP_RAND };
+// qwen4.qsa_kcompact: the T < 8 indexer that reads pooled keys from persistent split tables (qs I8 [128, n_slot], d F16 [4, n_slot],
+// groups of 4 slots) through per-pool codes (slot, -1 = k_table, -2 - slot = k_table and copy into slot).
+// KCMP_SHIFT: pool p in slot p + 1, so no 4 pools of a chunk are one group in slot order.
+enum kcmp_map { KCMP_ID, KCMP_GAP, KCMP_RAND, KCMP_SHIFT };
 
 struct kcmp_cfg {
     const char * name;
@@ -605,6 +606,8 @@ struct kcmp_cfg {
     bool         shared;  // some pools share one cell under different slots
     bool         range_mask;
     uint32_t     seed;
+    int64_t      n_head   = 4;
+    int64_t      slot_off = 0; // pool_slot starts this many I32 into its buffer
 };
 
 struct kcmp_fixture {
@@ -669,6 +672,9 @@ struct kcmp_fixture {
             const int64_t region = n_real + 37;
             n_slot = 2 * region;
             for (int64_t p = 0; p < n_real; ++p) slots[p] = int32_t(p < n_real / 2 ? p : region + p);
+        } else if (tc.map == KCMP_SHIFT) {
+            n_slot = n_real + 1;
+            for (int64_t p = 0; p < n_real; ++p) slots[p] = int32_t(p + 1);
         } else {
             n_slot = 2 * n_real + 5;
             std::vector<int32_t> perm(n_slot);
@@ -677,6 +683,7 @@ struct kcmp_fixture {
             for (int64_t p = 0; p < n_real; ++p) slots[p] = perm[p];
         }
         for (int64_t p = n_real; p < tc.n_pool; ++p) slots[p] = -1;
+        n_slot = (n_slot + 3) / 4 * 4; // the tables hold whole groups of 4 slots
 
         ggml_init_params ip = { ggml_tensor_overhead() * 8, nullptr, true };
         pctx    = ggml_init(ip);
@@ -705,7 +712,7 @@ struct kcmp_fixture {
     bool step(const std::vector<int32_t> & codes, std::vector<float> & out_cmp, std::vector<float> & out_vec, std::vector<float> & out_stock) {
         std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
         std::uniform_real_distribution<float> wdist(0.05f, 0.25f);
-        const int64_t T = tc.n_batch, H = 4;
+        const int64_t T = tc.n_batch, H = tc.n_head;
         std::vector<float> q_h(D * H * T), w_h(H * T);
         for (float & v : q_h) v = dist(rng);
         for (float & v : w_h) v = wdist(rng);
@@ -727,7 +734,8 @@ struct kcmp_fixture {
         ggml_tensor * q      = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, T, 1);
         ggml_tensor * k_pool = ggml_view_2d(ctx, k_store, D, tc.n_cells, k_store->nb[1], ggml_row_size(GGML_TYPE_Q8_0, D));
         ggml_tensor * c_t    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tc.n_pool);
-        ggml_tensor * s_t    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tc.n_pool);
+        ggml_tensor * s_buf  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tc.n_pool + tc.slot_off);
+        ggml_tensor * s_t    = ggml_view_1d(ctx, s_buf, tc.n_pool, tc.slot_off * sizeof(int32_t));
         ggml_tensor * w      = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, H, T, 1, 1);
         ggml_tensor * m16    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, tc.n_pool, T, 1, 1);
         ggml_tensor * mr     = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, T, 1, 1);
@@ -740,17 +748,29 @@ struct kcmp_fixture {
             ggml_free(ctx);
             return false;
         }
-        ggml_tensor * gathered = ggml_reshape_3d(ctx, ggml_get_rows(ctx, k_pool, c_t), D, 1, tc.n_pool);
-        ggml_tensor * d_stock  = ggml_lightning_indexer(ctx, q, gathered, w, m16);
+        // the stock op runs n_head 4 only on the vec kernel (other head counts: refused or MMA); there d_vec is the reference
+        ggml_tensor * d_stock = nullptr;
+        if (H == 4) {
+            ggml_tensor * gathered = ggml_reshape_3d(ctx, ggml_get_rows(ctx, k_pool, c_t), D, 1, tc.n_pool);
+            d_stock = ggml_lightning_indexer(ctx, q, gathered, w, m16);
+        }
 
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, d_cmp);
         ggml_build_forward_expand(gf, d_vec);
-        ggml_build_forward_expand(gf, d_stock);
+        if (d_stock) {
+            ggml_build_forward_expand(gf, d_stock);
+        }
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
         ggml_backend_tensor_set(q,   q_h.data(),   0, ggml_nbytes(q));
         ggml_backend_tensor_set(c_t, cells.data(), 0, ggml_nbytes(c_t));
         ggml_backend_tensor_set(s_t, codes.data(), 0, ggml_nbytes(s_t));
+        if ((reinterpret_cast<uintptr_t>(s_t->data) % 16 == 0) != (tc.slot_off % 4 == 0)) {
+            fprintf(stderr, "FAIL %s: pool_slot alignment is not the one the case asks for\n", tc.name);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return false;
+        }
         ggml_backend_tensor_set(w,   w_h.data(),   0, ggml_nbytes(w));
         ggml_backend_tensor_set(m16, m_h.data(),   0, ggml_nbytes(m16));
         ggml_backend_tensor_set(mr,  m_r.data(),   0, ggml_nbytes(mr));
@@ -762,7 +782,11 @@ struct kcmp_fixture {
         out_stock.resize(n);
         ggml_backend_tensor_get(d_cmp,   out_cmp.data(),   0, n * sizeof(float));
         ggml_backend_tensor_get(d_vec,   out_vec.data(),   0, n * sizeof(float));
-        ggml_backend_tensor_get(d_stock, out_stock.data(), 0, n * sizeof(float));
+        if (d_stock) {
+            ggml_backend_tensor_get(d_stock, out_stock.data(), 0, n * sizeof(float));
+        } else {
+            out_stock = out_vec;
+        }
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
 
@@ -780,13 +804,22 @@ struct kcmp_fixture {
         return true;
     }
 
+    // exp_qs / exp_d hold slot after slot; the device tables hold groups of 4 slots (ggml_qwen4_try_qsa_indexer_kcmp)
     size_t table_mismatches() {
         std::vector<uint8_t> qs(exp_qs.size()), d(exp_d.size());
         ggml_backend_tensor_get(t_qs, qs.data(), 0, qs.size());
         ggml_backend_tensor_get(t_d,  d.data(),  0, d.size());
         size_t bad = 0;
         for (int64_t s = 0; s < n_slot; ++s) {
-            bad += std::memcmp(&qs[s * D], &exp_qs[s * D], D) != 0 || std::memcmp(&d[s * NB * 2], &exp_d[s * NB * 2], NB * 2) != 0;
+            const int64_t g = s / 4, j = s % 4;
+            bool same = true;
+            for (int64_t i = 0; i < D; ++i) {
+                same &= qs[g * 4 * D + (i / 4) * 16 + j * 4 + i % 4] == exp_qs[s * D + i];
+            }
+            for (int64_t b = 0; b < NB; ++b) {
+                same &= std::memcmp(&d[(g * 4 * NB + b * 4 + j) * 2], &exp_d[(s * NB + b) * 2], 2) == 0;
+            }
+            bad += !same;
         }
         return bad;
     }
@@ -873,12 +906,12 @@ static bool run_kcmp_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
         ok &= fx.step(codes, o_cmp, o_vec, o_stock);
         check("reflag", true);
     }
-    printf("     %-30s n_pool=%ld (pad %ld) T=%ld slots=%ld mixed refresh=%ld\n",
-           tc.name, long(tc.n_pool), long(tc.n_pad), long(tc.n_batch), long(fx.n_slot), long(n_mixed));
+    printf("     %-30s n_pool=%ld (pad %ld) T=%ld H=%ld slots=%ld pool_slot+%ld mixed refresh=%ld\n",
+           tc.name, long(tc.n_pool), long(tc.n_pad), long(tc.n_batch), long(tc.n_head), long(fx.n_slot), long(tc.slot_off), long(n_mixed));
     return ok;
 }
 
-static bool run_kcmp_guards(ggml_backend_dev_t dev) {
+static bool run_kcmp_guards(ggml_backend_t backend, ggml_backend_dev_t dev) {
     bool all_ok = true;
     struct gcfg {
         const char * name;
@@ -925,12 +958,13 @@ static bool run_kcmp_guards(ggml_backend_dev_t dev) {
     g = {}; g.name = "kcmp_d_ne1";       g.d_ne1_delta = -1;    check(g);
     g = {}; g.name = "kcmp_slot_i64";    g.slot_type = GGML_TYPE_I64; check(g);
     g = {}; g.name = "kcmp_slot_len";    g.slot_delta = -1;     check(g);
-    g = {}; g.name = "kcmp_n_slot_max";  g.n_slot = int64_t(INT32_MAX) - 1; check(g);
+    g = {}; g.name = "kcmp_n_slot_max";  g.n_slot = int64_t(INT32_MAX) + 1; check(g);
+    g = {}; g.name = "kcmp_n_slot_mod4"; g.n_slot = 1022;      check(g);
     // the largest slot count the codes allow is accepted
     {
         ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
         ggml_context * ctx = ggml_init(p);
-        const int64_t n_slot = int64_t(INT32_MAX) - 2;
+        const int64_t n_slot = int64_t(INT32_MAX) - 3; // the largest multiple of 4 that is at most INT32_MAX - 2
         ggml_tensor * cand = ggml_qwen4_try_qsa_indexer_kcmp(ctx,
                 ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 1, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 128, 1024),
                 ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 256), ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 1, 1, 1),
@@ -940,6 +974,31 @@ static bool run_kcmp_guards(ggml_backend_dev_t dev) {
         printf("%s guard %-24s: %s\n", accepted ? "PASS" : "FAIL", "kcmp_n_slot_limit", accepted ? "accepted" : "REFUSED UNEXPECTEDLY");
         ggml_free(ctx);
         all_ok &= accepted;
+    }
+    // allocated tables: 16 B group loads of qs and 8 B loads of d need aligned table data
+    for (int off = 0; off < 3; ++off) {
+        ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        const int64_t n_slot = 64;
+        ggml_tensor * qs_buf = ggml_new_tensor_1d(ctx, GGML_TYPE_I8,  128 * n_slot + 16);
+        ggml_tensor * d_buf  = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 4 * n_slot + 8);
+        ggml_tensor * qs = ggml_view_2d(ctx, qs_buf, 128, n_slot, 128,   off == 1 ? 4 : 0);
+        ggml_tensor * d  = ggml_view_2d(ctx, d_buf,  4,   n_slot, 4 * 2, off == 2 ? 2 : 0);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_tensor * cand = ggml_qwen4_try_qsa_indexer_kcmp(ctx,
+                ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 1, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 128, 1024),
+                ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 256), ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 1, 1, 1),
+                ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, 1, 1, 1), qs, d, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 256));
+        const bool supported = buf != nullptr && cand != nullptr && ggml_backend_dev_supports_op(dev, cand);
+        const bool pass = off == 0 ? supported : !supported;
+        const char * name = off == 0 ? "kcmp_tables_aligned" : (off == 1 ? "kcmp_qs_data_off4" : "kcmp_d_data_off2");
+        printf("%s guard %-24s: %s\n", pass ? "PASS" : "FAIL", name,
+               off == 0 ? (supported ? "accepted" : "REFUSED UNEXPECTEDLY") : (supported ? "ACCEPTED UNEXPECTEDLY" : "refused cleanly"));
+        if (buf) {
+            ggml_backend_buffer_free(buf);
+        }
+        ggml_free(ctx);
+        all_ok &= pass;
     }
     return all_ok;
 }
@@ -1304,18 +1363,23 @@ int main(int argc, char ** argv) {
         { "kcmp_T7_1013_rand_f16",     7,  1013, 13,   4096, KCMP_RAND, true,  true,  false, 505 },
         { "kcmp_T7_1013_id_range",     7,  1013,  1,   4096, KCMP_ID,   true,  false, true,  506 },
         { "kcmp_T4_50240_rand_shared", 4, 50240, 64, 200960, KCMP_RAND, true,  true,  false, 507 },
+        { "kcmp_T1_50240_shift_range", 1, 50240, 64, 200960, KCMP_SHIFT, false, false, true, 508 },
+        { "kcmp_T3_8192_id_h6",        3,  8192, 64,  32768, KCMP_ID,   false, false, true,  509, 6 },
+        { "kcmp_T1_8192_gap_h2_f16",   1,  8192, 64,  32768, KCMP_GAP,  false, false, false, 510, 2 },
+        { "kcmp_T1_8189_id_slot_off1", 1,  8189, 61,  32768, KCMP_ID,   false, false, true,  511, 4, 1 },
+        { "kcmp_T5_4093_rand_slot_off3", 5, 4093, 29, 16384, KCMP_RAND, true,  true,  true,  512, 4, 3 },
     };
     for (const auto & kc : kcmp_cases) {
         ok &= run_kcmp_case(backend, dev, kc);
     }
-    ok &= run_kcmp_guards(dev);
+    ok &= run_kcmp_guards(backend, dev);
 
     if (!ok) {
         fprintf(stderr, "SOME CASES FAILED\n");
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL 19 + 27 CERT (+5x DET) + 13 GUARD + 7 KCMP + 14 KCMP GUARD CASES PASSED\n");
+    printf("ALL 19 + 27 CERT (+5x DET) + 13 GUARD + 12 KCMP + 18 KCMP GUARD CASES PASSED\n");
     if (do_bench) {
         run_bench(backend, dev);
         run_kcmp_bench(backend, dev);
