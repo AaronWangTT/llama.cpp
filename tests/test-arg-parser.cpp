@@ -111,6 +111,27 @@ static void test(void) {
         }
     }
 
+    {
+        // draft-mtp: the target model loads its MTP layers only when there is no draft model file, the draft model always does
+        const auto mparams_draft = [](const common_params & params) {
+            common_params draft = common_base_params_to_speculative(params);
+            return common_model_params_to_llama(draft);
+        };
+
+        common_params base;
+        assert(!common_model_params_to_llama(base).load_mtp);
+
+        base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        assert(common_model_params_to_llama(base).load_mtp);
+
+        base.speculative.draft.mparams.path = "mtp-draft.gguf";
+        assert(!common_model_params_to_llama(base).load_mtp);
+        assert(mparams_draft(base).load_mtp);
+
+        base.load_mtp = true;
+        assert(common_model_params_to_llama(base).load_mtp);
+    }
+
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
     for (int ex = 0; ex < LLAMA_EXAMPLE_COUNT; ex++) {
         try {
