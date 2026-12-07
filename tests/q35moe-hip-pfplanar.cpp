@@ -1,10 +1,15 @@
 // Fixture for qwen35moe.pfplanar (ggml/src/ggml-cuda/fattn-common.cuh, convert.cu).
 // FLASH_ATTN_EXT with Q8_0 K/V in the shapes of the prompt attention of qwen35moe (head size 256, GQA 8): launch_fattn writes the F16 copies of K and V with the KV heads apart for the prefill kernels from pfvalu on.
-// The fixture runs every case on ROCm0 with the entries on and counts the Q35MOE_PFPLANAR_HIT lines: one per op with 2 or more KV heads that a prefill kernel takes through the F16 copies (GQA 8, Q8_0 K/V, a row list, 9 or more tokens).
-// None for the others: one KV head (both layouts are the same bytes, the copies are still compared), 5 to 8 tokens (qwen35moe.fa8q8 reads the Q8_0 rows), F16 K/V (no copy), GQA 4 (the kernels of qwen35 get the row copies) and no row list (the base kernel gets the row copies).
-// After each op it reads both copies from the compute buffer, behind the output of the node where ggml_cuda_flash_attn_ext_get_f16_extra_data places them.
-// Then it runs itself again with GGML_KPERF_OFF=qwen35moe.pfplanar (the row conversion), with qwen35moe.pfkeep off and with qwen35moe.pfqpre off (the planar copies under the pfqpre and the pfvalu kernel) and with GGML_KPERF_OFF=all (the stock kernels).
-// Check 1: the planar copies hold, byte for byte, the values of the row conversion at their new places: head h of row r at (h*n_rows + r)*512 bytes of the copy, in the row copy at (r*n_heads + h)*512.
+// The fixture runs every case on ROCm0 with the entries on and counts the Q35MOE_PFPLANAR_HIT lines: one per op with 2 or more KV heads that a prefill kernel takes through the F16 copies
+// (GQA 8, Q8_0 K/V, a row list or, without one, a multiple of 64 cells that pfvalu reads as identity rows, 9 or more tokens).
+// None for the others: one KV head (both layouts are the same bytes, the copies are still compared), 5 to 8 tokens (qwen35moe.fa8q8 reads the Q8_0 rows), F16 K/V (no copy), GQA 4 (the kernels of qwen35 get the row copies).
+// After each op it reads both copies from the compute buffer, behind the output of the node where ggml_cuda_flash_attn_ext_get_f16_extra_data places them; the allocation of the node must end where the fixture places the end of the copies.
+// hip.fa_rows_f16: with a row list that names fewer rows than K/V has cells, the copies hold only the listed rows (copy row i is cell max(list[i], 0), the lists of all sequences one after the other)
+// and the identity list 0 .. n-1 (int32) follows the copy of V. The fixture places, guards and reads these compact copies, and checks the identity list.
+// Then it runs itself again with GGML_KPERF_OFF=qwen35moe.pfplanar,hip.fa_rows_f16 (the row conversion of all cells), with qwen35moe.pfkeep off and with qwen35moe.pfqpre off (the planar copies under the pfqpre and the pfvalu kernel),
+// with GGML_KPERF_OFF=all (the stock kernels) and with hip.fa_rows_f16 off (the planar copies of all cells).
+// Check 1: the planar copies hold, byte for byte, the values of the row conversion at their new places: head h of copy row i at (h*n_rows + i)*512 bytes of the copy, in the row copy of all cells at (r*n_heads + h)*512,
+// r = i, or the cell of list entry i for compact copies. The planar copies of all cells (hip.fa_rows_f16 off) must have the heads of the row conversion (a 64-bit hash per head): this covers the cells that no list names.
 // Check 2: a pattern written before the op to the 128 bytes before each copy and behind the copy of K is still there, also behind the copy of V where the node has room for it.
 // The pattern needs the padding of qwen35moe.pfoffset around two copies; an op without it has no pattern and prints -1 guard bytes.
 // Check 3: the attention output is the same bit for bit in all runs.
@@ -19,12 +24,12 @@
 // One condition alone refuses in the cases V a view of K, 16 query heads per KV head and data of only K or only V not 4-byte aligned: without that condition in the library these cases fail.
 // The type condition and the three conditions on the strides (heads 272 bytes apart, rows as long as their heads, no gaps) cannot be false alone, so their cases show only that the group refuses.
 // A type other than Q8_0 has no rows of 272 bytes for 256 values, and with one slice any two of the stride conditions give the third (ggml_nbytes).
-// Not reachable, so no case. More than one slice: ggml_flash_attn_ext_rows needs one slice, and without a row list no kernel asks for the planar copies (the case without a list).
+// Not reachable, so no case. More than one slice: ggml_flash_attn_ext_rows needs one slice; without a row list pfvalu can take K/V of more slices (identity rows), then the shape conditions refuse the planar copies (no case for it).
 // A copy of 2 GiB or more: the kernels from pfvalu on need qwen35_pf_offsets_fit for K and V, which is the smaller limit for Q8_0 rows without gaps.
 // The shape: head size 256 of K and V is what selects the kernel instance, and an op whose V has other rows or heads than K is not valid for any kernel, there is nothing to compare it with.
 // One more run has GGML_KPERF_OFF=qwen35moe.pfoffset: qwen35moe.pfplanar does not need that entry. The copies start 128-byte aligned behind the output, with no padding.
 // That run must log no Q35MOE_PFOFFSET_HIT line, take the planar copies for the same ops, and have the same bytes in the copies and in the output.
-// The reference runs write about 2.2 GB to TMPDIR (default /tmp), 1.2 GB of it the copies of the row conversion; the files are unlinked as soon as they are open.
+// The reference runs write about 2.4 GB to TMPDIR (default /tmp), 1.2 GB of it the copies of the row conversion; the files are unlinked as soon as they are open.
 //   q35moe-hip-pfplanar ABS_LIBDIR
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -120,10 +125,23 @@ static bool v_copy(const fa_case & fc) {
     return type_v_of(fc) != GGML_TYPE_F16 && fc.form != KV_V_IS_K;
 }
 
-// a prefill kernel of the 8 x 8 instance from pfvalu on takes the op and reads F16 copies: launch_fattn is asked for the planar copies.
-// Not with up to 8 tokens and Q8_0 K/V, qwen35moe.fa8q8 reads the Q8_0 rows then.
+static int64_t n_cells_of(const fa_case & fc) {
+    return fc.n_kv*fc.n_seq + fc.n_extra;
+}
+
+// a prefill kernel of the 8 x 8 instance from pfvalu on takes the op: it reads K/V through the row list, or without a list through identity rows if the cells are a multiple of 64
+static bool want_valu(const fa_case & fc) {
+    return fc.gqa % 8 == 0 && (fc.list || n_cells_of(fc) % 64 == 0);
+}
+
+// qwen35moe.fa8q8 takes the op: up to 8 tokens and Q8_0 K/V, it reads the Q8_0 rows and launch_fattn makes no F16 copy
+static bool want_fa8q8(const fa_case & fc) {
+    return want_valu(fc) && fc.n_tok <= 8 && fc.type == GGML_TYPE_Q8_0 && type_v_of(fc) == GGML_TYPE_Q8_0;
+}
+
+// a prefill kernel from pfvalu on takes the op and reads F16 copies: launch_fattn is asked for the planar copies
 static bool want_asked(const fa_case & fc) {
-    return fc.list && fc.gqa % 8 == 0 && (fc.n_tok > 8 || fc.type != GGML_TYPE_Q8_0 || type_v_of(fc) != GGML_TYPE_Q8_0);
+    return want_valu(fc) && !want_fa8q8(fc);
 }
 
 // F16 copies exist and a prefill kernel from pfvalu on reads them: the copies are read back for the byte comparison
@@ -138,7 +156,7 @@ static bool want_planar(const fa_case & fc) {
 
 // qwen35moe.pfoffset places the copies of the op: launch_fattn makes a copy, 8 query heads per KV head. Not with qwen35moe.fa8q8, which gets no copy.
 static bool want_offset(const fa_case & fc) {
-    return fc.gqa == 8 && (k_copy(fc) || v_copy(fc)) && (!fc.list || want_asked(fc));
+    return fc.gqa == 8 && (k_copy(fc) || v_copy(fc)) && !want_fa8q8(fc);
 }
 
 // The conditions that refuse the planar copies of an op that asks for them, in the order of launch_fattn and of ggml_cuda_flash_attn_ext_f16_planar and joined by " + "; empty if none does.
@@ -167,8 +185,26 @@ static std::string planar_refusal(const ggml_tensor * q, const ggml_tensor * k, 
     return res;
 }
 
-static int64_t n_cells_of(const fa_case & fc) {
-    return fc.n_kv*fc.n_seq + fc.n_extra;
+// hip.fa_rows_f16 (ggml_cuda_flash_attn_ext_f16_n_rows): the rows of the compact copies, 0 if the copies hold all cells.
+// A row list that names fewer rows than K and V have, copies of both K and V of Q8_0 (not with qwen35moe.fa8q8, not V a view of K), rows of whole blocks
+// without gaps in the layout of the KV cache (the heads of a row side by side). The device (gfx1103) is not part of it, as in planar_refusal.
+static int64_t compact_rows(const fa_case & fc, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * rows) {
+    if (!fc.list || want_fa8q8(fc) || !ggml_kperf_on(GGML_KPERF_HIP_FA_ROWS_F16)) {
+        return 0;
+    }
+    if (v->view_src && (v->view_src == k || (v->view_src == k->view_src && v->view_offs == k->view_offs))) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { k, v }) {
+        if (t->type != GGML_TYPE_Q8_0 || t->ne[0] % 32 != 0 || t->ne[3] != 1 || t->nb[0] != ggml_type_size(t->type) || !ggml_is_contiguously_allocated(t) || t->ne[2] > 65535) {
+            return 0;
+        }
+        if (t->ne[2] > 1 && (t->nb[2] != ggml_row_size(t->type, t->ne[0]) || t->nb[1] != size_t(t->ne[2])*t->nb[2])) {
+            return 0;
+        }
+    }
+    const int64_t n = ggml_nelements(rows);
+    return n < k->ne[1] && n < v->ne[1] ? n : 0;
 }
 
 // random K/V of a type: F16 values in [-1, 1], or Q8_0 / Q4_0 blocks with a scale in [0.005, 0.02] and random bytes behind it (Q8_0: int8 values in [-128, 127]).
@@ -213,8 +249,11 @@ struct fa_result {
     std::vector<float>   out;
     std::vector<uint8_t> kc;             // the F16 copy of K, empty if it is not read or does not exist
     std::vector<uint8_t> vc;
+    int64_t              n_rows    = 0;  // rows of a copy: the cells of K/V, or the rows of the lists for the compact copies of hip.fa_rows_f16
+    std::vector<int32_t> rows;           // compact copies only: the row lists, copy row i is cell max(rows[i], 0)
     std::string          refusal;        // planar_refusal of the tensors of the op
     long                 guard_bad = -1; // guard bytes that the op changed, -1 if no pattern was written
+    long                 list_bad  = -1; // entries of the identity list of the compact copies that are not their index, -1 if there is no list or it was not read
     bool                 v_end     = false; // the guard behind the copy of V was there
 };
 
@@ -294,8 +333,11 @@ static fa_result run_case(ggml_backend_t be, const fa_case & fc, const uint32_t 
     // With qwen35moe.pfoffset, for 8 query heads per KV head: each copy 128 bytes past a 256-byte boundary, the node is 256 bytes longer per copy.
     // Then the guards are inside the node: the padding in front of each copy, and behind the copy of K the padding in front of the copy of V.
     // Behind the copy of V the node has 128 bytes only if the copy starts 128 bytes behind the end of the copy of K.
-    const bool   offset = fc.gqa == 8 && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFOFFSET);
-    const size_t n_copy = size_t(n_cells)*fc.nh*HS*sizeof(ggml_fp16_t);
+    // Compact copies (hip.fa_rows_f16) have the rows of the lists, and the identity list follows the copy of V, 128-byte aligned: the node ends there.
+    const bool    offset = fc.gqa == 8 && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFOFFSET);
+    const int64_t n_list = compact_rows(fc, k, v, r);
+    res.n_rows = n_list > 0 ? n_list : n_cells;
+    const size_t n_copy = size_t(res.n_rows)*fc.nh*HS*sizeof(ggml_fp16_t);
     uintptr_t end = (uintptr_t) o->data + ggml_nbytes(o);
     uintptr_t kp  = 0;
     uintptr_t vp  = 0;
@@ -307,8 +349,17 @@ static fa_result run_case(ggml_backend_t be, const fa_case & fc, const uint32_t 
         *place = offset ? GGML_PAD(end, 256) + 128 : end;
         end   += (offset ? 256 : 0) + n_copy;
     }
+    const uintptr_t end_v = end;
+    uintptr_t lp = 0; // the identity list
+    if (n_list > 0) {
+        end  = GGML_PAD(end, 128);
+        lp   = end;
+        end += size_t(n_list)*sizeof(int32_t);
+    }
+    // the guards and the reads must stay inside the node: its allocation must end where the places above end
+    check(!copies || end == (uintptr_t) o->data + ggml_backend_buffer_get_alloc_size(o->buffer, o), "the allocation of the op does not end where the fixture places the end of its copies");
     const bool guarded = copies && offset && k_copy(fc) && v_copy(fc);
-    res.v_end = guarded && vp + n_copy + GUARD <= end;
+    res.v_end = guarded && vp + n_copy + GUARD <= end_v;
     const uintptr_t guards[4] = { kp - GUARD, kp + n_copy, vp - GUARD, vp + n_copy };
     const int n_guards = !guarded ? 0 : res.v_end ? 4 : 3;
     if (guarded) {
@@ -317,6 +368,10 @@ static fa_result run_case(ggml_backend_t be, const fa_case & fc, const uint32_t 
         for (int g = 0; g < n_guards; ++g) {
             write_device(o, guards[g], pattern);
         }
+    }
+    if (copies && n_list > 0) {
+        // no entry of the list has this pattern: an identity list that an earlier op left at the same place does not count
+        write_device(o, lp, std::vector<uint8_t>(size_t(n_list)*sizeof(int32_t), GUARD_BYTE));
     }
 
     std::mt19937 gen(seed);
@@ -364,6 +419,9 @@ static fa_result run_case(ggml_backend_t be, const fa_case & fc, const uint32_t 
         if (fc.list) {
             ggml_backend_tensor_set(r, rows.data(), 0, ggml_nbytes(r));
         }
+        if (n_list > 0) {
+            res.rows = rows;
+        }
         ggml_backend_tensor_set(m, mask.data(), 0, ggml_nbytes(m));
     }
     check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
@@ -384,6 +442,16 @@ static fa_result run_case(ggml_backend_t be, const fa_case & fc, const uint32_t 
             res.guard_bad = std::max(res.guard_bad, 0L);
             for (const uint8_t x : g) {
                 res.guard_bad += x != GUARD_BYTE;
+            }
+        }
+        if (n_list > 0) {
+            std::vector<uint8_t> lb(size_t(n_list)*sizeof(int32_t));
+            read_device(o, lp, lb);
+            res.list_bad = 0;
+            for (int64_t i = 0; i < n_list; ++i) {
+                int32_t x;
+                std::memcpy(&x, lb.data() + i*sizeof(int32_t), sizeof(x));
+                res.list_bad += x != i;
             }
         }
     }
@@ -475,14 +543,16 @@ int main(int argc, char ** argv) {
     check(argc == 2 || (argc == 5 && std::strcmp(argv[2], "--ref") == 0), "usage: q35moe-hip-pfplanar ABS_LIBDIR");
     const bool ref        = argc == 5;
     const bool ref_all    = ref && std::strcmp(argv[3], "all") == 0;
-    const bool ref_planar = ref && std::strcmp(argv[3], "planar") == 0; // only qwen35moe.pfplanar off: the row conversion, the copies go to the file
+    const bool ref_planar = ref && std::strcmp(argv[3], "planar") == 0; // qwen35moe.pfplanar and hip.fa_rows_f16 off: the row conversion of all cells, the copies go to the file
     const bool ref_offset = ref && std::strcmp(argv[3], "offset") == 0; // only qwen35moe.pfoffset off: the planar copies at other places, their hashes go to the file
+    const bool ref_rows   = ref && std::strcmp(argv[3], "rows")   == 0; // only hip.fa_rows_f16 off: the planar copies of all cells, a hash per head goes to the file
     setenv("GGML_KPERF_TRACE", "qwen35moe.pfplanar,qwen35moe.pfvalu,qwen35moe.fa8q8,qwen35moe.pfoffset", 1);
     const bool on = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFPLANAR);
     check(ref ? on == !(ref_all || ref_planar) : on, ref ? "a reference run has the wrong entries off" : "qwen35moe.pfplanar is off (GGML_KPERF_OFF)");
     check(ref_all || (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFVALU) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8)), "qwen35moe.pfvalu or fa8q8 is off (GGML_KPERF_OFF)");
     check(ref_all || ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFOFFSET) == !ref_offset, "qwen35moe.pfoffset is off (GGML_KPERF_OFF), or on in the run that has it off");
     check(ref || (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQPRE) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFKEEP)), "qwen35moe.pfqpre or pfkeep is off (GGML_KPERF_OFF)");
+    check(ref_all || ggml_kperf_on(GGML_KPERF_HIP_FA_ROWS_F16) == !(ref_planar || ref_rows), "hip.fa_rows_f16 is off (GGML_KPERF_OFF), or on in a run that has it off");
 
     ggml_log_set(log_callback, nullptr);
     ggml_backend_load_all_from_path(argv[1]);
@@ -491,26 +561,48 @@ int main(int argc, char ** argv) {
     const std::vector<fa_case> cases = make_cases();
 
     if (ref) {
-        // per case: the output; in the run with only pfplanar off the copies, in the run with only pfoffset off their hashes.
-        // Then the numbers of hits, of "not used" lines, of changed guard bytes and of Q35MOE_PFOFFSET_HIT lines.
+        // per case: the output; in the run with pfplanar off the copies, in the run with only pfoffset off their hashes, in the run with only
+        // hip.fa_rows_f16 off a hash per head of the copies, head h of cell r at r*n_heads + h.
+        // Then the numbers of hits, of "not used" lines, of changed guard bytes, of Q35MOE_PFOFFSET_HIT lines and of bad identity list entries.
         FILE * f = std::fopen(argv[4], "wb");
         check(f != nullptr, "reference file");
         long guard_bad = 0;
+        long list_bad  = 0;
         for (size_t i = 0; i < cases.size(); ++i) {
-            const bool copies = (ref_planar || ref_offset) && with_copies(cases[i]);
-            const fa_result res = run_case(hip, cases[i], uint32_t(9000 + i), copies);
+            const fa_case & fc = cases[i];
+            const bool copies = (ref_planar || ref_offset || ref_rows) && with_copies(fc);
+            const fa_result res = run_case(hip, fc, uint32_t(9000 + i), copies);
             check(std::fwrite(res.out.data(), sizeof(float), res.out.size(), f) == res.out.size(), "write");
             if (ref_planar && copies) {
                 check(std::fwrite(res.kc.data(), 1, res.kc.size(), f) == res.kc.size(), "write");
                 check(std::fwrite(res.vc.data(), 1, res.vc.size(), f) == res.vc.size(), "write");
-                guard_bad += std::max(res.guard_bad, 0L);
             }
             if (ref_offset && copies) {
                 const uint64_t h[2] = { fnv(FNV_BASIS, res.kc.data(), res.kc.size()), fnv(FNV_BASIS, res.vc.data(), res.vc.size()) };
                 check(std::fwrite(h, sizeof(h), 1, f) == 1, "write");
             }
+            if (ref_rows && copies) {
+                const size_t hb     = HS*sizeof(ggml_fp16_t);
+                const bool   planar = want_planar(fc);
+                for (const std::vector<uint8_t> * pc : { &res.kc, &res.vc }) {
+                    if (pc->empty()) {
+                        continue;
+                    }
+                    std::vector<uint64_t> h(size_t(res.n_rows)*fc.nh);
+                    for (int64_t row = 0; row < res.n_rows; ++row) {
+                        for (int64_t hd = 0; hd < fc.nh; ++hd) {
+                            h[row*fc.nh + hd] = fnv(FNV_BASIS, pc->data() + (planar ? hd*res.n_rows + row : row*fc.nh + hd)*hb, hb);
+                        }
+                    }
+                    check(std::fwrite(h.data(), sizeof(uint64_t), h.size(), f) == h.size(), "write");
+                }
+            }
+            if (ref_planar || ref_rows) {
+                guard_bad += std::max(res.guard_bad, 0L);
+            }
+            list_bad += std::max(res.list_bad, 0L);
         }
-        const int counts[4] = { g_planar, g_unused, int(std::min(guard_bad, 1000000L)), g_offset };
+        const int counts[5] = { g_planar, g_unused, int(std::min(guard_bad, 1000000L)), g_offset, int(std::min(list_bad, 1000000L)) };
         check(std::fwrite(counts, sizeof(counts), 1, f) == 1, "write");
         check(std::fclose(f) == 0, "close");
         ggml_backend_free(hip);
@@ -522,9 +614,9 @@ int main(int argc, char ** argv) {
     const ssize_t n_exe = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     check(n_exe > 0, "own path");
     exe[n_exe] = '\0';
-    constexpr int N_REF = 5;
-    const char * modes[N_REF]    = { "planar", "keep", "qpre", "all", "offset" };
-    const char * off_list[N_REF] = { "qwen35moe.pfplanar", "qwen35moe.pfkeep", "qwen35moe.pfqpre", "all", "qwen35moe.pfoffset" };
+    constexpr int N_REF = 6;
+    const char * modes[N_REF]    = { "planar", "keep", "qpre", "all", "offset", "rows" };
+    const char * off_list[N_REF] = { "qwen35moe.pfplanar,hip.fa_rows_f16", "qwen35moe.pfkeep", "qwen35moe.pfqpre", "all", "qwen35moe.pfoffset", "hip.fa_rows_f16" };
     std::vector<FILE *> refs;
     const char * tmpdir = std::getenv("TMPDIR");
     for (int r = 0; r < N_REF; ++r) {
@@ -546,12 +638,14 @@ int main(int argc, char ** argv) {
     long n_hit_bad     = 0;
     long n_ask_bad     = 0; // cases whose trace lines or conditions do not explain the copies that the op took
     long n_copy_ops    = 0;
+    long n_compact     = 0; // of these: ops with the compact copies of hip.fa_rows_f16
     long n_v_end       = 0; // ops with the guard behind the copy of V, without the guard cases
     long n_skipped     = 0;
     long n_guard       = 0; // guard cases that ran
     long n_guard_ok    = 0; // of these: asked for the planar copies, took none, refused by the conditions of the case
     long n_guard_alone = 0; // of these: one condition alone refuses
     long n_guard_ops   = 0; // guard cases whose copies were compared
+    long n_list_bad    = 0; // entries of the identity lists that are not their index
     int  n_base        = 0; // cases that are not guard cases: they come first, the hashes are theirs
     int  n_want_offset = 0; // ops that ran and must have a Q35MOE_PFOFFSET_HIT line
     uint64_t hash       = FNV_BASIS;
@@ -579,9 +673,13 @@ int main(int argc, char ** argv) {
         // only the Q4_0 guard cases may be left out
         check(got.supported || !is_guard || fc.type == GGML_TYPE_Q4_0, "the backend does not take a guard case");
 
+        const int64_t n_cells = n_cells_of(fc);
+        const size_t  hb      = HS*sizeof(ggml_fp16_t); // bytes of a head
         long diff[N_REF] = {};
-        long copy_diff     = -1; // bytes of the copies that are not the bytes of the row conversion: at their planar place, or at the same place if the op takes no planar copies
-        long copy_diff_off = -1; // copies that are not the ones of the run with pfoffset off
+        long copy_diff      = -1; // bytes of the copies that are not the bytes of the row conversion: at their planar place, or at the same place if the op takes no planar copies
+        long copy_diff_off  = -1; // copies that are not the ones of the run with pfoffset off
+        long copy_diff_rows = -1; // heads of the planar copies of all cells (hip.fa_rows_f16 off) that are not the heads of the row conversion
+        std::vector<uint64_t> row_hash[2]; // a hash per head of the row conversion of K and of V, head h of cell r at r*n_heads + h
         for (size_t r = 0; r < refs.size(); ++r) {
             std::vector<float> want(got.out.size());
             check(std::fread(want.data(), sizeof(float), want.size(), refs[r]) == want.size(), "read");
@@ -589,21 +687,26 @@ int main(int argc, char ** argv) {
                 diff[r] += std::memcmp(&want[j], &got.out[j], sizeof(float)) != 0;
             }
             if (r == 0 && with_copies(fc) && got.supported) {
-                const int64_t n_rows = n_cells_of(fc);
-                const size_t  hb     = HS*sizeof(ggml_fp16_t); // bytes of a head
-                const bool    planar = want_planar(fc);
+                // the copies of the row conversion hold all cells; copy row i of the op is cell i, or the cell of list entry i for compact copies
+                const int64_t n_rows  = got.n_rows;
+                const bool    planar  = want_planar(fc);
+                const bool    compact = !got.rows.empty();
                 copy_diff = 0;
                 check(got.kc.size() == (k_copy(fc) ? size_t(n_rows)*fc.nh*hb : 0) && got.vc.size() == (v_copy(fc) ? size_t(n_rows)*fc.nh*hb : 0), "copy size");
-                for (const std::vector<uint8_t> * pc : { &got.kc, &got.vc }) {
-                    if (pc->empty()) {
+                check(compact ? int64_t(got.rows.size()) == n_rows && n_rows < n_cells : n_rows == n_cells, "rows of the copies");
+                for (int c = 0; c < 2; ++c) {
+                    const std::vector<uint8_t> & pc = c == 0 ? got.kc : got.vc;
+                    if (pc.empty()) {
                         continue;
                     }
-                    std::vector<uint8_t> rowc(pc->size());
+                    std::vector<uint8_t> rowc(size_t(n_cells)*fc.nh*hb);
                     check(std::fread(rowc.data(), 1, rowc.size(), refs[r]) == rowc.size(), "read");
                     for (int64_t row = 0; row < n_rows; ++row) {
+                        const int64_t cell = compact ? std::max(got.rows[row], 0) : row;
+                        check(cell < n_cells, "a row list names a cell behind K/V");
                         for (int64_t h = 0; h < fc.nh; ++h) {
-                            const uint8_t * b = rowc.data() + (row*fc.nh + h)*hb;
-                            const uint8_t * a = planar ? pc->data() + (h*n_rows + row)*hb : pc->data() + (b - rowc.data());
+                            const uint8_t * a = pc.data() + (planar ? h*n_rows + row : row*fc.nh + h)*hb;
+                            const uint8_t * b = rowc.data() + (cell*fc.nh + h)*hb;
                             if (std::memcmp(a, b, hb) != 0) {
                                 for (size_t j = 0; j < hb; ++j) {
                                     copy_diff += a[j] != b[j];
@@ -611,11 +714,16 @@ int main(int argc, char ** argv) {
                             }
                         }
                     }
+                    row_hash[c].resize(size_t(n_cells)*fc.nh);
+                    for (size_t j = 0; j < row_hash[c].size(); ++j) {
+                        row_hash[c][j] = fnv(FNV_BASIS, rowc.data() + j*hb, hb);
+                    }
                     if (!is_guard) {
-                        hash_copy = fnv(hash_copy, pc->data(), pc->size());
+                        hash_copy = fnv(hash_copy, pc.data(), pc.size());
                     }
                 }
                 n_copy_ops  += !is_guard;
+                n_compact   += !is_guard && compact;
                 n_guard_ops += is_guard;
             }
             if (r == 4 && with_copies(fc)) {
@@ -623,6 +731,20 @@ int main(int argc, char ** argv) {
                 check(std::fread(h, sizeof(h), 1, refs[r]) == 1, "read");
                 if (got.supported) {
                     copy_diff_off = (h[0] != fnv(FNV_BASIS, got.kc.data(), got.kc.size())) + (h[1] != fnv(FNV_BASIS, got.vc.data(), got.vc.size()));
+                }
+            }
+            if (r == 5 && with_copies(fc) && got.supported) {
+                copy_diff_rows = 0;
+                for (int c = 0; c < 2; ++c) {
+                    if (c == 0 ? !k_copy(fc) : !v_copy(fc)) {
+                        continue;
+                    }
+                    std::vector<uint64_t> h(size_t(n_cells)*fc.nh);
+                    check(std::fread(h.data(), sizeof(uint64_t), h.size(), refs[r]) == h.size(), "read");
+                    check(row_hash[c].size() == h.size(), "the row conversion for the run with hip.fa_rows_f16 off");
+                    for (size_t j = 0; j < h.size(); ++j) {
+                        copy_diff_rows += h[j] != row_hash[c][j];
+                    }
                 }
             }
         }
@@ -636,17 +758,20 @@ int main(int argc, char ** argv) {
             hash = fnv(hash, got.out.data(), got.out.size()*sizeof(float));
         }
         const std::string types = std::string(ggml_type_name(fc.type)) + (type_v_of(fc) != fc.type ? std::string("/") + ggml_type_name(type_v_of(fc)) : "");
-        std::printf("gqa %lld %-4s %s %6lld (%6lld cells used, %6lld cells), %4lld tokens, %lld KV heads, %lld sequences%s%s%s, planar copies asked for %d (expected %d), refused by: %s%s%s, pfplanar %d (expected %d): copies %ld bytes differ from the row conversion, %ld copies differ from the run with pfoffset off, %ld guard bytes changed; values that differ: %ld/%zu (pfplanar off), %ld (pfkeep off), %ld (pfqpre off), %ld (all off), %ld (pfoffset off), %ld not finite\n",
-            (long long) fc.gqa, types.c_str(), fc.list ? "list" : "no list", (long long) fc.n_kv, (long long) fc.n_used, (long long) n_cells_of(fc),
+        std::printf("gqa %lld %-4s %s %6lld (%6lld cells used, %6lld cells), %4lld tokens, %lld KV heads, %lld sequences%s%s%s, planar copies asked for %d (expected %d), refused by: %s%s%s, pfplanar %d (expected %d): copies of %lld rows%s, %ld bytes differ from the row conversion, %ld copies differ from the run with pfoffset off, %ld heads of all cells differ (fa_rows_f16 off), %ld guard bytes changed, %ld bad identity list entries; values that differ: %ld/%zu (pfplanar off), %ld (pfkeep off), %ld (pfqpre off), %ld (all off), %ld (pfoffset off), %ld (fa_rows_f16 off), %ld not finite\n",
+            (long long) fc.gqa, types.c_str(), fc.list ? "list" : "no list", (long long) fc.n_kv, (long long) fc.n_used, (long long) n_cells,
             (long long) fc.n_tok, (long long) fc.nh, (long long) fc.n_seq, fc.special ? ", special scales" : "", form_name(fc.form), got.supported ? "" : ", not supported: skipped",
             asked, want_asked(fc) ? 1 : 0, got.refusal.empty() ? "nothing" : got.refusal.c_str(), is_guard ? ", expected: " : "", is_guard ? fc.refusal : "",
-            hits, want_planar(fc) ? 1 : 0, copy_diff, copy_diff_off, got.guard_bad, diff[0], got.out.size(), diff[1], diff[2], diff[3], diff[4], n_nonfinite);
+            hits, want_planar(fc) ? 1 : 0, (long long) got.n_rows, got.rows.empty() ? "" : " (compact)", copy_diff, copy_diff_off, copy_diff_rows, got.guard_bad, got.list_bad,
+            diff[0], got.out.size(), diff[1], diff[2], diff[3], diff[4], diff[5], n_nonfinite);
         n_skipped     += !got.supported;
         n_want_offset += got.supported && want_offset(fc);
         n_v_end       += got.v_end && !is_guard;
-        n_diff += diff[0] + diff[1] + diff[2] + diff[3] + diff[4] + n_nonfinite + (copy_diff > 0 ? copy_diff : 0) + (copy_diff_off > 0 ? copy_diff_off : 0) + (got.guard_bad > 0 ? got.guard_bad : 0);
+        n_list_bad    += got.list_bad > 0 ? got.list_bad : 0;
+        n_diff += diff[0] + diff[1] + diff[2] + diff[3] + diff[4] + diff[5] + n_nonfinite + (copy_diff > 0 ? copy_diff : 0) + (copy_diff_off > 0 ? copy_diff_off : 0) +
+            (copy_diff_rows > 0 ? copy_diff_rows : 0) + (got.guard_bad > 0 ? got.guard_bad : 0);
     }
-    int ref_counts[N_REF][4];
+    int ref_counts[N_REF][5];
     for (size_t r = 0; r < refs.size(); ++r) {
         check(std::fread(ref_counts[r], sizeof(ref_counts[r]), 1, refs[r]) == 1, "read");
         check(std::fgetc(refs[r]) == EOF, "a reference file has more data than the cases");
@@ -659,22 +784,26 @@ int main(int argc, char ** argv) {
         n_want   += want_planar(fc) ? 1 : 0;
         n_copies += with_copies(fc) && fc.refusal == nullptr ? 1 : 0;
     }
-    std::printf("hash %016llx, copies hash %016llx (%ld ops, %ld with the guard behind V), pfplanar hits %d of %d ops (reference runs: pfplanar off %d, pfkeep off %d, pfqpre off %d, all off %d, pfoffset off %d), not used lines %d (reference runs %d / %d / %d / %d), guard bytes changed by the row conversion %d, cases skipped %ld\n",
-        (unsigned long long) hash, (unsigned long long) hash_copy, n_copy_ops, n_v_end, g_planar, n_want, ref_counts[0][0], ref_counts[1][0], ref_counts[2][0], ref_counts[3][0], ref_counts[4][0],
-        g_unused, ref_counts[0][1], ref_counts[1][1], ref_counts[2][1], ref_counts[4][1], ref_counts[0][2], n_skipped);
-    std::printf("hash of the guard cases %016llx: %ld cases ran, %ld of them asked for the planar copies, took none and were refused by their conditions (%ld by one condition alone), copies compared for %ld; pfoffset lines %d of %d ops (run with pfoffset off: %d)\n",
-        (unsigned long long) hash_guard, n_guard, n_guard_ok, n_guard_alone, n_guard_ops, g_offset, n_want_offset, ref_counts[4][3]);
+    std::printf("hash %016llx, copies hash %016llx (%ld ops, %ld with compact copies, %ld with the guard behind V), pfplanar hits %d of %d ops (reference runs: pfplanar off %d, pfkeep off %d, pfqpre off %d, all off %d, pfoffset off %d, fa_rows_f16 off %d), not used lines %d (reference runs %d / %d / %d / %d / %d), guard bytes changed by the row conversion %d, by the planar copies of all cells %d, cases skipped %ld\n",
+        (unsigned long long) hash, (unsigned long long) hash_copy, n_copy_ops, n_compact, n_v_end, g_planar, n_want, ref_counts[0][0], ref_counts[1][0], ref_counts[2][0], ref_counts[3][0], ref_counts[4][0], ref_counts[5][0],
+        g_unused, ref_counts[0][1], ref_counts[1][1], ref_counts[2][1], ref_counts[4][1], ref_counts[5][1], ref_counts[0][2], ref_counts[5][2], n_skipped);
+    std::printf("hash of the guard cases %016llx: %ld cases ran, %ld of them asked for the planar copies, took none and were refused by their conditions (%ld by one condition alone), copies compared for %ld; pfoffset lines %d of %d ops (run with pfoffset off: %d); bad identity list entries %ld (run with pfoffset off: %d)\n",
+        (unsigned long long) hash_guard, n_guard, n_guard_ok, n_guard_alone, n_guard_ops, g_offset, n_want_offset, ref_counts[4][3], n_list_bad, ref_counts[4][4]);
     check(n_hit_bad == 0, "an op did not take the planar copies as expected");
     check(n_ask_bad == 0, "the trace lines and the conditions of an op do not explain the copies that it took");
     check(n_guard > 0 && n_guard_ok == n_guard && n_guard_ops == n_guard, "a guard case was not refused by its conditions, or its copies were not compared");
     check(n_guard_alone > 0, "no guard case is refused by one condition alone");
     check(n_copy_ops == n_copies && n_v_end > 0, "the copies were not compared for each op with copies, or no op had the guard behind the copy of V");
+    check(n_compact > 0, "no op had the compact copies of hip.fa_rows_f16");
     check(ref_counts[0][0] == 0 && ref_counts[3][0] == 0, "a run with qwen35moe.pfplanar off took planar copies");
     check(ref_counts[1][0] == n_want && ref_counts[2][0] == n_want, "a run with pfkeep or pfqpre off did not take the planar copies for each op");
     check(ref_counts[4][0] == n_want, "the run with qwen35moe.pfoffset off did not take the planar copies for each op");
+    check(ref_counts[5][0] == n_want, "the run with hip.fa_rows_f16 off did not take the planar copies for each op");
     check(g_offset == n_want_offset && ref_counts[4][3] == 0, "qwen35moe.pfoffset did not place the copies as expected, or it did in the run that has it off");
-    check(g_unused == 0 && ref_counts[0][1] == 0 && ref_counts[1][1] == 0 && ref_counts[2][1] == 0 && ref_counts[4][1] == 0, "a prefill kernel is not used (occupancy)");
+    check(g_unused == 0 && ref_counts[0][1] == 0 && ref_counts[1][1] == 0 && ref_counts[2][1] == 0 && ref_counts[4][1] == 0 && ref_counts[5][1] == 0, "a prefill kernel is not used (occupancy)");
     check(ref_counts[0][2] == 0, "the row conversion changed guard bytes: the fixture reads the wrong places");
+    check(ref_counts[5][2] == 0, "the planar copies of all cells (hip.fa_rows_f16 off) changed guard bytes");
+    check(n_list_bad == 0 && ref_counts[0][4] == 0 && ref_counts[4][4] == 0 && ref_counts[5][4] == 0, "an identity list of the compact copies is not 0 .. n-1");
     check(n_diff == 0, "pfplanar is not bit-exact");
     std::printf("PASS bit-exact qwen35moe.pfplanar, %zu cases\n", cases.size());
     ggml_backend_free(hip);
