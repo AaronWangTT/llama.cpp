@@ -228,6 +228,12 @@ extern "C" {
         LLAMA_CONTEXT_TYPE_MTP     = 1,
     };
 
+    // how the MTP head of a model with hyper-connection streams (qwen4exp) norms its h input (nextn.hnorm)
+    enum llama_mtp_hnorm_type {
+        LLAMA_MTP_HNORM_TYPE_GLOBAL = 0, // one RMS norm over the whole h row (the reference model)
+        LLAMA_MTP_HNORM_TYPE_STREAM = 1, // one RMS norm per stream (MTP heads trained on the older llama.cpp graph)
+    };
+
     // the head on the block of a DFlash draft model
     enum llama_dflash_variant {
         LLAMA_DFLASH_VARIANT_NONE     = -1, // not a DFlash draft model
@@ -390,6 +396,7 @@ extern "C" {
         enum llama_pooling_type      pooling_type;      // whether to pool (sum) embedding results by sequence id
         enum llama_attention_type    attention_type;    // attention type to use for embeddings
         enum llama_flash_attn_type   flash_attn_type;   // when to enable Flash Attention
+        enum llama_mtp_hnorm_type    mtp_hnorm_type;    // MTP context: how the MTP head norms its h input [EXPERIMENTAL]
 
         // ref: https://github.com/ggml-org/llama.cpp/pull/2054
         float    rope_freq_base;   // RoPE base frequency, 0 = from model

@@ -4415,6 +4415,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SHORTLIST_N"));
     add_opt(common_arg(
+        {"--spec-mtp-hnorm"}, "{global,stream}",
+        string_format("draft-mtp: how the MTP head norms its h input on models with hyper-connection streams (qwen4exp): global is one RMS norm "
+                      "over the whole row as in the reference model, stream is one RMS norm per stream as llama.cpp did before, for MTP heads "
+                      "trained on that graph; applies to the built-in head and to --spec-draft-model, other models ignore it (default: %s)",
+                      params.speculative.draft.mtp_hnorm == LLAMA_MTP_HNORM_TYPE_STREAM ? "stream" : "global"),
+        [](common_params & params, const std::string & value) {
+            if (value == "global") {
+                params.speculative.draft.mtp_hnorm = LLAMA_MTP_HNORM_TYPE_GLOBAL;
+            } else if (value == "stream") {
+                params.speculative.draft.mtp_hnorm = LLAMA_MTP_HNORM_TYPE_STREAM;
+            } else {
+                throw std::invalid_argument("invalid value, must be one of: global, stream");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_MTP_HNORM"));
+    add_opt(common_arg(
         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
         "use --list-devices to see a list of available devices",

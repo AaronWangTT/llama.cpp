@@ -759,8 +759,17 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // hnorm (pre_fc_norm_hidden) is one RMS norm over the whole hc*n_embd row, the hc streams are split only after it (vLLM and
     // SGLang Qwen4 MTP, upstream #33778); per stream, the draft steps after the first one (h = the MTP block's own residual)
     // got streams of unequal size scaled to the same size
-    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
-    h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    ggml_tensor * h_norm = nullptr;
+    if (cparams.mtp_hnorm_type == LLAMA_MTP_HNORM_TYPE_STREAM) {
+        // one RMS norm per stream, as llama.cpp did before #33778 (MTP heads fine-tuned on that graph);
+        // the weight view goes into the graph first, so the norm and its multiply stay next to each other (fusion, as before #33778)
+        ggml_tensor * w = ggml_reshape_2d(ctx0, layer.nextn.hnorm, n_embd, hc);
+        ggml_build_forward_expand(gf, w);
+        h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), w, nullptr, LLM_NORM_RMS, il);
+    } else {
+        h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    }
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);

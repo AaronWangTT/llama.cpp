@@ -360,6 +360,9 @@ struct common_params_speculative_draft {
     std::string shortlist;
     int32_t     shortlist_n = 0;
 
+    // draft-mtp: how the MTP head norms its h input (only models with hyper-connection streams, e.g. qwen4exp, read it)
+    llama_mtp_hnorm_type mtp_hnorm = LLAMA_MTP_HNORM_TYPE_GLOBAL;
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;

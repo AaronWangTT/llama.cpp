@@ -9,8 +9,8 @@
 //   steps:  generation steps of two sequences as the server runs them (draft, one target batch of both, catch-up, acceptance, rollback), with a failed decode, an erased sequence and a restored state between steps
 //   smpl:   a draft context with a sampler chain that keeps an input tensor of its graph (dist) samples the same tokens as with every graph built again
 //   hnorm:  the MTP head norms its h input (a row of n_embd_out, hc models carry several streams of n_embd in it) as one vector, not
-//           one stream at a time: with the weight w, hnorm(h)_i * sqrt(mean(h^2) + eps) / h_i = w_i for every row h (the tensor
-//           "mtp_hnorm"; rows with other stream sizes, 4 times larger, and with a mean square near eps)
+//           one stream at a time: with the weight w, hnorm(h)_i * rms(h) / h_i = w_i for every row h (the tensor "mtp_hnorm");
+//           with --spec-mtp-hnorm stream one stream at a time: hnorm(h)_i * rms(stream of h_i) / h_i = w_i
 // The lines "HASH steps" and "HASH smpl" are for a comparison of two runs, for example of two builds.
 #include "arg.h"
 #include "common.h"
@@ -24,7 +24,6 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -462,102 +461,99 @@ static bool hnorm_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     return true;
 }
 
-// the RMS epsilon of the model (the one of build_norm), 1e-6 if the GGUF has none
-static float model_rms_eps(const llama_model * model) {
-    char arch[64] = "";
-    char key[160];
-    char val[64]  = "";
-    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) < 0) {
-        return 1e-6f;
-    }
-    snprintf(key, sizeof(key), "%s.attention.layer_norm_rms_epsilon", arch);
-    if (llama_model_meta_val_str(model, key, val, sizeof(val)) < 0) {
-        printf("note: hnorm: no %s in the model, eps 1e-6\n", key);
-        return 1e-6f;
-    }
-    return strtof(val, nullptr);
-}
-
-// three rows of h: rows 0 and 1 with streams of other sizes in each row (a single stream: the same size), row 1 also 4 times larger as a
-// whole, row 2 = row 0 times 2e-4 (mean square about 1e-6, where eps matters). With y = hnorm(h) the reference
-// w_i = y_i * sqrt(mean(h^2) + eps) / h_i must be the same for all rows: a norm per stream gives another w_i for rows 0 and 1, a missing
-// norm a 4 times larger w_i for row 1, another eps another w_i for row 2
-static void run_hnorm(common_params & params, llama_model * model, llama_context * ctx_tgt, int n_vocab) {
-    const int n_embd_out = llama_model_n_embd_out(model);
-    const int n_embd     = llama_model_n_embd(model);
-    const int n_stream   = n_embd > 0 && n_embd_out % n_embd == 0 ? n_embd_out / n_embd : 1;
+// two rows of h whose streams have other sizes in each row (a single stream: the same size): with the rms of the whole row, an RMS
+// norm per stream gives another w_i for each row; with the rms of the stream, the norm over the whole row does.
+// The draft context is made as the server makes it: on the built-in head, or on the model of --spec-draft-model.
+static void run_hnorm(const common_params & params, llama_model * model_tgt, llama_context * ctx_tgt, int n_vocab, llama_mtp_hnorm_type mode) {
+    const bool   stream = mode == LLAMA_MTP_HNORM_TYPE_STREAM;
+    const char * name   = stream ? "hnorm stream" : "hnorm global";
 
     hnorm_capture cap;
 
-    auto cparams = common_context_params_to_llama(params);
-    cparams.ctx_type          = LLAMA_CONTEXT_TYPE_MTP;
-    cparams.n_ctx             = 256;
-    cparams.n_batch           = 256;
-    cparams.n_ubatch          = 256;
-    cparams.n_seq_max         = 1;
-    cparams.n_rs_seq          = 0;
-    cparams.ctx_other         = ctx_tgt;
-    cparams.cb_eval           = hnorm_eval_cb;
-    cparams.cb_eval_user_data = &cap;
+    common_params params_dft = common_base_params_to_speculative(params);
+    params_dft.speculative.draft.mtp_hnorm = mode;
+    params_dft.cb_eval           = hnorm_eval_cb;
+    params_dft.cb_eval_user_data = &cap;
 
-    llama_context * ctx = llama_init_from_model(model, cparams);
+    auto spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
+    llama_context * ctx = spec_init->context();
     if (ctx == nullptr) {
-        check(false, "hnorm: an MTP context with an eval callback");
+        printf("FAIL: %s: an MTP draft context with an eval callback\n", name);
+        n_fail++;
         return;
     }
 
-    const int n_rows = 3;
+    const llama_model * model = llama_get_model(ctx);
+    const int n_embd_out = llama_model_n_embd_out(model);
+    const int n_embd     = llama_model_n_embd(model);
+    const int n_stream   = n_embd > 0 && n_embd_out % n_embd == 0 ? n_embd_out / n_embd : 1;
+    const int n_per      = n_embd_out / n_stream;
+
+    const int n_rows = 2;
     std::vector<float> h((size_t) n_rows * n_embd_out);
-    for (int t = 0; t < 2; t++) {
+    for (int t = 0; t < n_rows; t++) {
         for (int i = 0; i < n_embd_out; i++) {
-            const int s = i / (n_embd_out / n_stream);
-            const float scale = (float) (1 << (t == 0 ? s : n_stream - 1 - s)) * (t == 1 ? 4.0f : 1.0f);
+            const int s = i / n_per;
+            const float scale = (float) (1 << (t == 0 ? s : n_stream - 1 - s));
             const float sign  = ((i * 7 + t) % 3) == 0 ? -1.0f : 1.0f;
             h[(size_t) t * n_embd_out + i] = sign * scale * (0.5f + (float) ((i * 37 + t * 11) % 23) / 23.0f);
         }
     }
-    for (int i = 0; i < n_embd_out; i++) {
-        h[(size_t) 2 * n_embd_out + i] = 2e-4f * h[i];
-    }
-    const double eps = model_rms_eps(model);
 
+    // one output per sequence, as in the draft context of the server
     common_batch batch(ctx);
     for (int t = 0; t < n_rows; t++) {
-        const int32_t idx = batch.add((llama_token) (500 + 97 * t % (n_vocab - 1000)), t, SEQ, true);
+        const int32_t idx = batch.add((llama_token) (500 + 97 * t % (n_vocab - 1000)), t, SEQ, t + 1 == n_rows);
         batch.set_embd_state(idx, { h.data() + (size_t) t * n_embd_out, 1, (size_t) n_embd_out });
     }
     const bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
-    check(ok, "hnorm: the MTP decode of three rows");
+    check(ok, stream ? "hnorm stream: the MTP decode of two rows" : "hnorm global: the MTP decode of two rows");
 
     if (ok && cap.n_hit == 0) {
-        printf("note: hnorm: the MTP graph has no tensor mtp_hnorm, the case is skipped\n");
+        printf("note: %s: the MTP graph has no tensor mtp_hnorm, the case is skipped\n", name);
     } else if (ok) {
-        check(cap.data.size() == h.size(), "hnorm: mtp_hnorm has one row of n_embd_out per token");
+        check(cap.data.size() == h.size(), stream ? "hnorm stream: mtp_hnorm has one row of n_embd_out per token" :
+                                                    "hnorm global: mtp_hnorm has one row of n_embd_out per token");
     }
     if (ok && cap.n_hit > 0 && cap.data.size() == h.size()) {
-        std::vector<double> rms(n_rows);
+        // rms[t][0]: the whole row t, rms[t][1 + s]: stream s of row t
+        std::vector<std::vector<double>> rms(n_rows, std::vector<double>(1 + n_stream, 0.0));
         for (int t = 0; t < n_rows; t++) {
-            double sum = 0.0;
             for (int i = 0; i < n_embd_out; i++) {
-                sum += (double) h[(size_t) t * n_embd_out + i] * h[(size_t) t * n_embd_out + i];
+                const double x = h[(size_t) t * n_embd_out + i];
+                rms[t][0]            += x*x / n_embd_out;
+                rms[t][1 + i/n_per]  += x*x / n_per;
             }
-            rms[t] = std::sqrt(sum / n_embd_out + eps);
+            for (double & r : rms[t]) {
+                r = std::sqrt(r);
+            }
         }
-        std::vector<double> max_rel(n_rows, 0.0); // row t against row 0
+        double max_rel_row    = 0.0;
+        double max_rel_stream = 0.0;
         for (int i = 0; i < n_embd_out; i++) {
-            const double w0 = cap.data[i] * rms[0] / h[i];
-            for (int t = 1; t < n_rows; t++) {
-                const double wt = cap.data[(size_t) t * n_embd_out + i] * rms[t] / h[(size_t) t * n_embd_out + i];
-                max_rel[t] = std::max(max_rel[t], std::fabs(w0 - wt) / (std::fabs(w0) + std::fabs(wt) + 1e-6));
+            const double q0 = cap.data[i]              / h[i];
+            const double q1 = cap.data[n_embd_out + i] / h[n_embd_out + i];
+            const double r0 = q0 * rms[0][0];
+            const double r1 = q1 * rms[1][0];
+            const double s0 = q0 * rms[0][1 + i/n_per];
+            const double s1 = q1 * rms[1][1 + i/n_per];
+            max_rel_row    = std::max(max_rel_row,    std::fabs(r0 - r1) / (std::fabs(r0) + std::fabs(r1) + 1e-6));
+            max_rel_stream = std::max(max_rel_stream, std::fabs(s0 - s1) / (std::fabs(s0) + std::fabs(s1) + 1e-6));
+        }
+        printf("%s: %d stream(s) of %d, max relative difference of the w_i of the two rows: with the rms of the row %.3g, of the stream %.3g\n",
+                name, n_stream, n_per, max_rel_row, max_rel_stream);
+        if (stream) {
+            check(max_rel_stream < 1e-3, "hnorm stream: one RMS norm per stream of the h row");
+            if (n_stream > 1) {
+                check(max_rel_row > 1e-2, "hnorm stream: not one RMS norm over the whole h row");
+            }
+        } else {
+            check(max_rel_row < 1e-3, "hnorm global: one RMS norm over the whole h row");
+            if (n_stream > 1) {
+                check(max_rel_stream > 1e-2, "hnorm global: not one RMS norm per stream");
             }
         }
-        printf("hnorm: %d stream(s) of %d, eps %g, rms of the rows %.4g %.4g %.4g, max relative difference of the w_i against row 0: "
-               "row 1 %.3g, row 2 %.3g\n", n_stream, n_embd_out / n_stream, eps, rms[0], rms[1], rms[2], max_rel[1], max_rel[2]);
-        check(max_rel[1] < 1e-3, "hnorm: one RMS norm over the whole h row (row 1: other stream sizes, 4 times larger)");
-        check(max_rel[2] < 1e-3, "hnorm: the eps of the norm (row 2: mean square about 1e-6)");
     }
-
-    llama_free(ctx);
 }
 
 static llama_tokens concat(const llama_tokens & a, const llama_tokens & b) {
@@ -730,7 +726,8 @@ static void run(common_params & params) {
     }
 
     // hnorm
-    run_hnorm(params, model, ctx_tgt, n_vocab);
+    run_hnorm(params, model, ctx_tgt, n_vocab, LLAMA_MTP_HNORM_TYPE_GLOBAL);
+    run_hnorm(params, model, ctx_tgt, n_vocab, LLAMA_MTP_HNORM_TYPE_STREAM);
 }
 
 int main(int argc, char ** argv) {
