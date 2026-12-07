@@ -668,7 +668,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 }
 
 // an MTP draft model loaded with no_tok_embd_output has no token embedding and no output head, it takes those of the target
-// (cparams.model_io, the model of the ctx_other given at context creation)
+// (cparams.model_io, the model of the ctx_other given at context creation; the context constructor checks it and throws, the asserts
+// below are a backstop)
 static const llama_model & llama_model_qwen4exp_io_model(const llama_model & model, const llama_cparams & cparams) {
     if (model.tok_embd != nullptr && model.output != nullptr) {
         return model;

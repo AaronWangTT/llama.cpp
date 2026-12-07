@@ -303,8 +303,18 @@ llama_context::llama_context(
         if (params.ctx_type != LLAMA_CONTEXT_TYPE_MTP || params.ctx_other == nullptr) {
             throw std::runtime_error("a qwen4exp model without token embedding or output head needs an MTP context with ctx_other (this warning is normal during memory fitting)");
         }
+        const llama_model & io = params.ctx_other->get_model();
+        const int64_t n_embd  = hparams.n_embd;
+        const int64_t n_vocab = model.vocab.n_tokens();
+        const auto shape_ok = [&](const ggml_tensor * t) {
+            return t != nullptr && t->ne[0] == n_embd && t->ne[1] == n_vocab;
+        };
+        if (!shape_ok(io.tok_embd) || !shape_ok(io.output)) {
+            throw std::runtime_error(format("the model of ctx_other has no token embedding or output head of %" PRId64 " x %" PRId64
+                    " (n_embd x n_vocab of this model) to take", n_embd, n_vocab));
+        }
         // cparams.ctx_other stays unset: the MTP drafter reads a set ctx_other as memory shared with the target
-        cparams.model_io = &params.ctx_other->get_model();
+        cparams.model_io = &io;
     }
 
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
