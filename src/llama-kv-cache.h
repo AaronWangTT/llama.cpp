@@ -263,6 +263,11 @@ public:
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
 
+    // the cells keep their ext through a state save/restore also when the hparams of this cache do not ask for it:
+    // a cache that mirrors another one cell for cell (the QSA indexer cache of qwen4exp, whose hparams have no RoPE)
+    // keeps the ext of the other one; it changes the state format, so set it before the first state save or restore
+    void set_keep_cell_ext(bool keep);
+
     // for every token of the ubatch, the ids of the n tokens that precede it in its sequence
     // example for M-RoPE image case: tokens A B X X X C, where X is a 3-token image at pos 2 spanning positions 2..4:
     //   tok: A B X X X C
@@ -302,6 +307,9 @@ private:
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
+
+    // see set_keep_cell_ext()
+    bool keep_cell_ext = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;

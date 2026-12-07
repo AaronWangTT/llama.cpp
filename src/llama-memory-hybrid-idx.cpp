@@ -76,6 +76,14 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()),
     kcmp_bufs(no_alloc) {
+    // the idx cache mirrors the attention cache cell for cell (its cells get the ext of the same ubatches), so a restore keeps that
+    // ext as the attention cache does. The hparams of the idx cache have no RoPE and asked for it only with the PLE of the Qwen4
+    // trunk: without PLE (an MTP draft model file) the idx cells came back with x = y = 0, and a re-pool rotated their pooled keys
+    // to (t, 0, 0, t) instead of the M-RoPE position of the first member
+    if (mem_idx && get_mem_attn()->has_cell_ext()) {
+        mem_idx->set_keep_cell_ext(true);
+    }
+
     kcmp_init(model, filter_idx);
 
     // a pooled key is rotated to the 2D position of its first member (M-RoPE), which a restore keeps only if the idx cells keep their ext

@@ -58,6 +58,10 @@ struct mtp_run {
 
     common_speculative * spec = nullptr;
 
+    // the sizes of the draft context state and of the speculative state in the last fingerprint
+    size_t fp_n_dft  = 0;
+    size_t fp_n_spec = 0;
+
     mtp_run(common_params & params, llama_model * model, llama_context * ctx_tgt, llama_context * ctx_dft) :
         params(params), model(model), ctx_tgt(ctx_tgt), ctx_dft(ctx_dft) {
         llama_memory_clear(llama_get_memory(ctx_tgt), true);
@@ -91,6 +95,9 @@ struct mtp_run {
         std::vector<uint8_t> data;
         common_speculative_get_state(spec, SEQ, data);
         res.insert(res.end(), data.begin(), data.end());
+
+        fp_n_spec = data.size();
+        fp_n_dft  = res.size() - fp_n_spec;
 
         llama_tokens draft;
         common_speculative_begin(spec, SEQ, prompt);
@@ -605,6 +612,30 @@ static void run_hnorm(const common_params & params, llama_model * model_tgt, lla
     }
 }
 
+// which parts of two fingerprints differ (n_dft, n_spec: the sizes of the first two parts, see mtp_run::fingerprint)
+static std::string fingerprint_diff(const std::vector<uint8_t> & a, const std::vector<uint8_t> & b, size_t n_dft, size_t n_spec) {
+    if (a.size() != b.size() || n_dft + n_spec > a.size()) {
+        return "sizes " + std::to_string(a.size()) + " and " + std::to_string(b.size());
+    }
+    const size_t beg[3] = { 0, n_dft, n_dft + n_spec };
+    const size_t end[3] = { n_dft, n_dft + n_spec, a.size() };
+    const char * name[3] = { "draft context state", "speculative state", "draft tokens" };
+    std::string res;
+    for (int k = 0; k < 3; ++k) {
+        size_t n = 0;
+        size_t first = end[k];
+        for (size_t i = beg[k]; i < end[k]; ++i) {
+            if (a[i] != b[i]) {
+                first = std::min(first, i);
+                n++;
+            }
+        }
+        res += std::string(res.empty() ? "" : ", ") + name[k] + ": " + std::to_string(n) + " of " + std::to_string(end[k] - beg[k]) +
+            " bytes differ" + (n > 0 ? " (first at " + std::to_string(first - beg[k]) + ")" : "");
+    }
+    return res;
+}
+
 static llama_tokens concat(const llama_tokens & a, const llama_tokens & b) {
     llama_tokens res = a;
     res.insert(res.end(), b.begin(), b.end());
@@ -730,7 +761,11 @@ static void run(common_params & params) {
         check(loaded.tokens.size() == P.size(), "pcache: the loaded prompt is P");
 
         check(r.eval(S, (llama_pos) P.size()), "pcache: S after the loaded P");
-        check(r.fingerprint(concat(P, S), id_last) == fp_stay, "pcache: S after the loaded P gives the draft state of S after P in the sequence");
+        const auto fp_load = r.fingerprint(concat(P, S), id_last);
+        check(fp_load == fp_stay, "pcache: S after the loaded P gives the draft state of S after P in the sequence");
+        if (fp_load != fp_stay) {
+            printf("note: pcache: %s\n", fingerprint_diff(fp_stay, fp_load, r.fp_n_dft, r.fp_n_spec).c_str());
+        }
     }
 
     // steps

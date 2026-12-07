@@ -7,6 +7,9 @@
 // qwen4.kpool_persist: each ubatch also writes the idx cache of layer 1 as its graph would (a token id per written row, a hash of
 // the members and the position per pooled key), and a "P" line hashes the pooled keys of the pools the ubatch reads; these lines
 // must be the same with GGML_KPERF_OFF=qwen4.kpool_persist, which re-pools every pool after a restore.
+// A state write/read keeps the position, 2D position and token of every idx cell (the 2D position of a pool's first member is where
+// its pooled key is rotated), as the attention cache it mirrors does, also in the model of an MTP draft file (M-RoPE, no PLE),
+// and qwen4.kpool_persist keeps the pooled keys of every configuration.
 
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -25,10 +28,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <string>
@@ -42,6 +47,18 @@ struct config {
     bool     unified;
     uint32_t n_seq;
     uint32_t n_pos;
+    // the model of an MTP draft file of qwen4exp: M-RoPE (its attention cells keep their ext) and no PLE (the idx cache does not
+    // ask for an ext of its own); M-RoPE caches take no seq_add or seq_div. Else no RoPE and the PLE that keeps the idx ext.
+    bool     draft;
+};
+
+const config configs[] = {
+    { "order-unified",       true,  true,  3, 4, false },
+    { "pos-unified",         false, true,  3, 1, false },
+    { "order-streams",       true,  false, 2, 4, false },
+    { "order-one-seq",       true,  true,  1, 1, false },
+    { "draft-order-unified", true,  true,  3, 4, true  },
+    { "draft-order-streams", true,  false, 2, 4, true  },
 };
 
 struct tok {
@@ -150,6 +167,8 @@ int n_pad_skip = 0;
 int n_chunk_ok  = 0;
 int n_chunk_bad = 0;
 int n_chunk_one = 0; // chunked layouts whose last chunk holds one pool
+int n_ext_seq   = 0; // sequences restored by a state read
+int n_ext_bad   = 0; // of them, idx cells that came back with another position, 2D position or token
 
 uint64_t fnv(const void * data, size_t size) {
     uint64_t h = 1469598103934665603ull;
@@ -411,7 +430,26 @@ struct runner {
         batch({ { { s, t } } });
     }
 
+    // (position, y, x, token) of every cell of a sequence, sorted: the cells have other indices after a restore
+    static std::vector<std::array<int32_t, 4>> cells_ext(const llama_kv_cache * kv, llama_seq_id s) {
+        std::vector<std::array<int32_t, 4>> res;
+        const auto & cells = kv->get_cells(s);
+        for (const auto & [pos, c] : cells.seq_pos_get(s)) {
+            const auto & e = cells.ext_get(c);
+            res.push_back({ pos, e.y, e.x, e.tok });
+        }
+        std::sort(res.begin(), res.end());
+        return res;
+    }
+
     void state_roundtrip(llama_seq_id s) {
+        const llama_seq_id s0 = s < 0 ? 0 : s;
+        const llama_seq_id s1 = s < 0 ? (llama_seq_id) cfg.n_seq : s + 1;
+        std::vector<std::vector<std::array<int32_t, 4>>> before;
+        for (llama_seq_id q = s0; q < s1; ++q) {
+            before.push_back(cells_ext(mem->get_mem_idx(), q));
+        }
+
         io_write w;
         mem->state_write(w, s);
         if (s < 0) {
@@ -423,6 +461,28 @@ struct runner {
         mem->state_read(r, s);
         GGML_ASSERT(r.pos == w.buf.size());
         fprintf(out, "%s %d state %d bytes %zu\n", cfg.name, step, s, w.buf.size());
+
+        // the idx cells keep what they had, and what the attention cells they mirror have
+        for (llama_seq_id q = s0; q < s1; ++q) {
+            const auto idx  = cells_ext(mem->get_mem_idx(), q);
+            const auto attn = cells_ext(mem->get_mem_attn(), q);
+            const auto & ref = before[q - s0];
+            ++n_ext_seq;
+            if (idx != ref || attn != ref) {
+                ++n_ext_bad;
+                size_t i = 0;
+                while (i < idx.size() && i < ref.size() && idx[i] == ref[i]) {
+                    ++i;
+                }
+                fprintf(stderr, "FAIL: %s step %d: state %d, sequence %d: %zu idx cells (%zu before, %zu attention cells, attention %s)",
+                        cfg.name, step, s, q, idx.size(), ref.size(), attn.size(), attn == ref ? "kept" : "differs");
+                if (i < idx.size() && i < ref.size()) {
+                    fprintf(stderr, ", first difference pos %d y %d x %d tok %d, was pos %d y %d x %d tok %d",
+                            idx[i][0], idx[i][1], idx[i][2], idx[i][3], ref[i][0], ref[i][1], ref[i][2], ref[i][3]);
+                }
+                fprintf(stderr, "\n");
+            }
+        }
     }
 
     void run() {
@@ -476,15 +536,17 @@ struct runner {
                 }
             }
 
-            mem->seq_add(1, 30, -1, 5);
-            decode(1, 6);
-            mem->seq_add(1, 60, -1, -2);
-            decode(1, 6);
+            if (!cfg.draft) {
+                mem->seq_add(1, 30, -1, 5);
+                decode(1, 6);
+                mem->seq_add(1, 60, -1, -2);
+                decode(1, 6);
 
-            // stale pools of sequence 1 are marked before the pools that the tokens of sequence 0 complete: the list is sorted after
-            for (int r = 0; r < 4; ++r) {
-                mem->seq_add(1, mem->seq_pos_max(1) - 10, -1, 1);
-                batch({ { { 0, text(next_pos(0), 2) }, { 1, text(next_pos(1), 2) } } });
+                // stale pools of sequence 1 are marked before the pools that the tokens of sequence 0 complete: the list is sorted after
+                for (int r = 0; r < 4; ++r) {
+                    mem->seq_add(1, mem->seq_pos_max(1) - 10, -1, 1);
+                    batch({ { { 0, text(next_pos(0), 2) }, { 1, text(next_pos(1), 2) } } });
+                }
             }
             if (cfg.n_seq >= 3) {
                 prefill(2, 9, 4);
@@ -494,8 +556,10 @@ struct runner {
             }
         }
 
-        mem->seq_div(0, 10, 50, 2);
-        decode(0, 5);
+        if (!cfg.draft) {
+            mem->seq_div(0, 10, 50, 2);
+            decode(0, 5);
+        }
 
         state_roundtrip(0);
         decode(0, 5);
@@ -566,14 +630,9 @@ int run_child(bool inc, bool persist, int fd) {
 
     FILE * out = fdopen(fd, "w");
 
-    const config cfgs[] = {
-        { "order-unified",  true,  true,  3, 4 },
-        { "pos-unified",    false, true,  3, 1 },
-        { "order-streams",  true,  false, 2, 4 },
-        { "order-one-seq",  true,  true,  1, 1 },
-    };
+    for (const auto & cfg : configs) {
+        const int hits_persist0 = hits_persist;
 
-    for (const auto & cfg : cfgs) {
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
         auto & hp = model->hparams;
         hp = {};
@@ -588,19 +647,26 @@ int run_child(bool inc, bool persist, int fd) {
         hp.indexer_kpool_row      = 2;
         hp.indexer_top_k          = 64;
         hp.indexer_kpool_by_order = cfg.by_order;
-        // the cells keep their ext (2D position) through a state restore, as with the PLE of the real model; qwen4.kpool_persist needs it
-        hp.ple_n_heads            = 1;
+        if (cfg.draft) {
+            // as an MTP draft model file of qwen4exp: M-RoPE, no PLE
+            hp.rope_type   = LLAMA_ROPE_TYPE_IMROPE;
+            hp.ple_n_heads = 0;
+        } else {
+            // the cells keep their ext (2D position) through a state restore, as with the PLE of the real model
+            hp.ple_n_heads = 1;
+        }
         model->layers.resize(hp.n_layer_all);
 
         runner r(cfg, *model, out);
         r.run();
-        fprintf(out, "%s steps %d\n", cfg.name, r.step);
+        fprintf(out, "%s steps %d persist restores %d\n", cfg.name, r.step, hits_persist - hits_persist0);
     }
 
     // the fast path ran for every set_input_kpool call, the reference for none: the line is the same for both
     fprintf(out, "calls %d pad_skip %d trace %s\n", n_calls, n_pad_skip, hits == (inc ? n_calls : 0) ? "as expected" : "WRONG");
     fprintf(out, "persist restores %d\n", hits_persist);
     fprintf(out, "pos chunks %d bad %d one-pool tails %d\n", n_chunk_ok + n_chunk_bad, n_chunk_bad, n_chunk_one);
+    fprintf(out, "restored sequences %d with other idx cells %d\n", n_ext_seq, n_ext_bad);
     fclose(out);
 
     llama_backend_free();
@@ -676,6 +742,12 @@ int main() {
         return 1;
     }
 
+    // every restore keeps the position, 2D position and token of the idx cells (the children print the cells that did not)
+    if (ref.find(" with other idx cells 0\n") == std::string::npos || ref.find("restored sequences 0 ") != std::string::npos) {
+        fprintf(stderr, "FAIL: a state restore did not keep the ext of the idx cells, or no sequence was restored\n");
+        return 1;
+    }
+
     if (ref.find(" pad_skip 0 ") != std::string::npos) {
         fprintf(stderr, "FAIL: no padded new entry had to skip a pooled key\n");
         return 1;
@@ -701,7 +773,33 @@ int main() {
             i < p_inc.size() ? p_inc[i].c_str() : "<end>", i < p_nop.size() ? p_nop[i].c_str() : "<end>");
         return 1;
     }
-    if (inc.find("persist restores 0\n") != std::string::npos || nop.find("persist restores 0\n") == std::string::npos) {
+    // the restores that kept their pooled keys, per configuration and in all: every one with the entry on, none with it off
+    const auto persist_counts = [](const std::string & s) {
+        std::vector<std::pair<std::string, int>> res;
+        const std::string key = "persist restores ";
+        size_t a = 0;
+        while ((a = s.find(key, a)) != std::string::npos) {
+            const size_t b = s.rfind('\n', a);
+            const size_t l = b == std::string::npos ? 0 : b + 1;
+            res.emplace_back(s.substr(l, a - l), atoi(s.c_str() + a + key.size()));
+            a += key.size();
+        }
+        return res;
+    };
+    bool persist_ok = true;
+    for (const auto & [what, n] : persist_counts(inc)) {
+        if (n == 0) {
+            fprintf(stderr, "FAIL: qwen4.kpool_persist kept the pooled keys of no restore: %s\n", what.empty() ? "all" : what.c_str());
+            persist_ok = false;
+        }
+    }
+    for (const auto & [what, n] : persist_counts(nop)) {
+        if (n != 0) {
+            fprintf(stderr, "FAIL: GGML_KPERF_OFF=qwen4.kpool_persist kept the pooled keys of %d restores: %s\n", n, what.empty() ? "all" : what.c_str());
+            persist_ok = false;
+        }
+    }
+    if (!persist_ok || persist_counts(inc).size() != std::size(configs) + 1) {
         fprintf(stderr, "FAIL: the trace lines of qwen4.kpool_persist do not match the path\n");
         return 1;
     }
