@@ -251,7 +251,7 @@ struct test_case {
     const char * name;
     int          post;  // pfattnpost kernels
     int          nof32; // producers without an F32 output
-    int          made;  // Q8_1 copies, taken = the products that took one (every copy is taken but by a product with the row fallback of MMQ)
+    int          made;  // Q8_1 copies, taken = the products that took one
     int          taken;
     std::function<void(graph &, const model &, const data &, bool)> build;
     bool         hash2 = false; // in the second hash, so that the first one stays the hash of the first version of the fixture
@@ -502,11 +502,11 @@ static const test_case cases[] = {
         check(ggml_prec_set_src(prod, GGML_PREC_Q8, 1), "precision");
         g.out(prod);
     }, true },
-    // 2000 rows are no multiple of 128: ggml_cuda_mul_mat_q() takes its row fallback and not the copy, so the guard keeps the F32 output
-    { "gated norm, an output weight of 2000 rows", 0, 0, 1, 0, [](graph & g, const model & m, const data & d, bool mark) {
+    // 2000 rows are no multiple of 128: ggml_cuda_mul_mat_q() takes its row fallback, which reads the same Q8_1 layout, so the product takes the copy and the producer writes no F32 output
+    { "gated norm, an output weight of 2000 rows", 0, 1, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
         g.out(mm(g, m, W_SSM_OUT_2000, gnorm(g, m, d, mark)));
     }, true },
-    { "attention end, an output weight of 2000 rows", 1, 0, 1, 0, [](graph & g, const model & m, const data & d, bool mark) {
+    { "attention end, an output weight of 2000 rows", 1, 1, 1, 1, [](graph & g, const model & m, const data & d, bool mark) {
         g.out(mm(g, m, W_ATTN_OUT_2000, attn_end(g, d, 256, mark)));
     }, true },
     { "two attention ends", 2, 2, 2, 2, [](graph & g, const model & m, const data & d, bool mark) {
