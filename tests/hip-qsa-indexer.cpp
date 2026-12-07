@@ -398,8 +398,8 @@ static qsa_topk_debug_fn g_topk_debug = nullptr;
 // qwen4.qsa_coarse_v3 and v3 with qwen4.qsa_coarse_epi (v3e) against cert_v2 on one node, bit for bit: the s_coarse entries that
 // stage 3 reads (the range of the token
 // with a range mask, the whole padded row otherwise), with qwen4.qsa_topk_stream2 the group maxima of the groups that intersect that
-// range, k_norm, k_max_norms, the overflow / fallback words and flags; and the top-k rows (as sorted lists) of both runs and of the
-// graph run. Unwritten entries read as NaN (the debug run fills the workspace with 0xFF first).
+// range (-0 equal to +0), k_norm, k_max_norms, the overflow / fallback words and flags; and the top-k rows (as sorted lists) of both
+// runs and of the graph run. Unwritten entries read as NaN (the debug run fills the workspace with 0xFF first).
 static bool cmp_coarse_v3(ggml_backend_t backend, ggml_tensor * node, const char * name, const int64_t n_batch, const int64_t n_rows,
         const int64_t n_pool, const int32_t k_top, const std::vector<int32_t> * m_range, const std::vector<int32_t> & graph_topk) {
     const int64_t s_stride = (n_pool + 7) & ~int64_t(7);
@@ -439,7 +439,7 @@ static bool cmp_coarse_v3(ggml_backend_t backend, ggml_tensor * node, const char
 
     bool all_ok = true;
     for (int v = 1; v < n_var; ++v) {
-        size_t n_cmp = 0, s_diff = 0, s_unset = 0, g_cmp = 0, g_diff = 0, g_unset = 0;
+        size_t n_cmp = 0, s_diff = 0, s_unset = 0, g_cmp = 0, g_diff = 0, g_unset = 0, g_zsign = 0;
         for (int64_t r = 0; r < n_rows; ++r) {
             int64_t p_lo = 0;
             int64_t p_hi = s_stride;
@@ -457,12 +457,15 @@ static bool cmp_coarse_v3(ggml_backend_t backend, ggml_tensor * node, const char
                 s_unset += (a == 0xFFFF) + (b == 0xFFFF);
             }
             n_cmp += size_t(p_hi - p_lo);
-            // the groups that stage 3 reads: those that intersect [p_lo, p_hi)
+            // the groups that stage 3 reads: those that intersect [p_lo, p_hi). The kernels take the max of 8 halves in different
+            // operand orders, and the sign of max(-0, +0) is not fixed: -0 counts as +0 here (the same value, so the same cut and
+            // groups in stage 3); s_coarse above stays bit for bit
             if (stream2) {
                 for (int64_t g = p_lo / 8; g < (p_hi + 7) / 8; ++g) {
                     const uint16_t a = gm[0][size_t(r) * g_stride + g];
                     const uint16_t b = gm[v][size_t(r) * g_stride + g];
-                    g_diff  += a != b;
+                    g_zsign += a != b && (a | 0x8000u) == 0x8000u && (b | 0x8000u) == 0x8000u;
+                    g_diff  += (a == 0x8000u ? 0u : a) != (b == 0x8000u ? 0u : b);
                     g_unset += (a == 0xFFFF) + (b == 0xFFFF);
                     g_cmp++;
                 }
@@ -478,8 +481,8 @@ static bool cmp_coarse_v3(ggml_backend_t backend, ggml_tensor * node, const char
         const bool topk_eq = topk[0] == topk[v] && topk[v] == graph_sorted;
         const bool ok = s_diff == 0 && s_unset == 0 && n_cmp > 0 && kn_diff == 0 && kn_unset == 0 && ctrl_eq && fb_eq && topk_eq &&
                         g_diff == 0 && g_unset == 0 && (!stream2 || g_cmp > 0);
-        printf("%s %s %-28s: s_coarse %zu entries diff=%zu unset=%zu, gmax %zu diff=%zu unset=%zu, k_norm diff=%zu unset=%zu, ctrl %s (kovf=%u fb_any=%u), fb %s, top-k %s\n",
-               ok ? "PASS" : "FAIL", vname[v], name, n_cmp, s_diff, s_unset, g_cmp, g_diff, g_unset, kn_diff, kn_unset, ctrl_eq ? "eq" : "DIFF",
+        printf("%s %s %-28s: s_coarse %zu entries diff=%zu unset=%zu, gmax %zu diff=%zu (+-0 sign only: %zu) unset=%zu, k_norm diff=%zu unset=%zu, ctrl %s (kovf=%u fb_any=%u), fb %s, top-k %s\n",
+               ok ? "PASS" : "FAIL", vname[v], name, n_cmp, s_diff, s_unset, g_cmp, g_diff, g_zsign, g_unset, kn_diff, kn_unset, ctrl_eq ? "eq" : "DIFF",
                ctrl[v][2], ctrl[v][3], fb_eq ? "eq" : "DIFF", topk_eq ? "eq" : "DIFF");
         all_ok &= ok;
     }
