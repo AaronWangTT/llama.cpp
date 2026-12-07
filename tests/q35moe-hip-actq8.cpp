@@ -3,7 +3,8 @@
 // In the reference the routed experts read a copy of the norm output (another tensor with the same values), so their products quantize it with the scatter kernel.
 // The outputs (the sum, the norm, the shared expert products and the down product) must have the same bits.
 // The reference runs q35moe_pfq8_norm and the scatter kernel, the fused graph runs q35moe_actq8_norm, which repeats the statements of q35moe_pfq8_norm: a change of one kernel that is not made in the other fails here.
-// Cases in which a product must not take the blocks: the norm output is changed in place before the products, up reads another tensor, the add is not marked, weights with blocks without sums (Q6_K).
+// Cases in which the norm kernel must not write the blocks: the norm output is changed in place before the products (a node between the norm and the first product writes its memory), the add is not marked.
+// Cases in which a product must not take the blocks: up reads another tensor, weights with blocks without sums (Q6_K).
 // Case "another add and norm between gate and up": the blocks of the tokens are replaced after the gate product kept the column lists of qwen35moe.qshare without a Q8_1 copy. The up product takes the lists and must fill the copy with the scatter kernel first (ggml_cuda_qshare::q8_empty in mmq.cu); the model graph does not reach this.
 // Token 3 of every case is all zero: the scale of its blocks is not finite in the stock kernel.
 // The fixture sets GGML_KPERF_TRACE and counts the Q35MOE_ACTQ8_HIT lines of the norm kernel and of the products: the expected numbers with the entries on, none in the reference graphs.
@@ -243,7 +244,7 @@ static void build(graph & g, const weights & w, const data & d, const shape & s,
 static const test_case cases[] = {
     { "add, norm, gate, up, SwiGLU, down",            1, 2, {} },
     { "shared expert first",                          1, 2, { true, true, false, false } },
-    { "the norm output is scaled in place",           1, 0, { true, false, true, false } },
+    { "the norm output is scaled in place",           0, 0, { true, false, true, false } },
     { "up reads a copy of the norm output",           1, 1, { true, false, false, true } },
     { "the add is not marked",                        0, 0, { false, true, false, false } },
     { "another add and norm between gate and up",     2, 1, { true, false, false, false, true } },
