@@ -1784,6 +1784,15 @@ static __device__ __forceinline__ char * qsa_sbase_global(char * p) {
     return (char *) (__attribute__((address_space(1))) char *) u;
 }
 
+// two F16 values in one register (low half: element 0), for v_pk_max_f16
+typedef _Float16 qsa_h2v __attribute__((ext_vector_type(2)));
+
+// v of lane ^ O (O = 1, 2, 4: DPP row_xmask)
+template <int O>
+static __device__ __forceinline__ qsa_h2v qsa_xor_lane_h2v(const qsa_h2v v) {
+    return __builtin_bit_cast(qsa_h2v, kcmp_xor_lane<O>(__builtin_bit_cast(float, v)));
+}
+
 static __device__ __forceinline__ half2 qsa_xor16_h2(const half2 v) {
     float f;
     __builtin_memcpy(&f, &v, sizeof(f));
@@ -1805,7 +1814,9 @@ static __device__ __forceinline__ half2 qsa_xor16_h2(const half2 v) {
 // FAST (qwen4.qsa_coarse_epi, RANGE only, needs n_pool <= 2^26): a step whose 16 tokens are all < n_batch and whose ranges all
 // cover the 256 pools of the block (all < n_pool) stores with a short epilogue, see the comment there; any other step, and a
 // step in which a score is not finite or above 65504, takes the cert_v2 epilogue below.
-template <ggml_type TYPE_K, bool RANGE, bool STORE, bool FAST = false>
+// GMAX2 (qwen4.qsa_coarse_gmax2, with FAST): in the short epilogue the group maxima of the two 16-pool tiles of a lane are one
+// half2 max tree (v_pk_max_f16 over lanes xor 1, 2, 4, the same operand order) instead of two F32 trees on the converted halves.
+template <ggml_type TYPE_K, bool RANGE, bool STORE, bool FAST = false, bool GMAX2 = false>
 __launch_bounds__(256, 1)
 static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
         const half    * __restrict__ Q_packed,
@@ -2099,11 +2110,13 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                         for (int l = 0; l < tile_qk::ne; ++l) {
                             char * const s_row = qsa_sbase_global(s_base + size_t(2 * l) * row_b);
                             char * const g_row = qsa_sbase_global(g_base + size_t(2 * l) * grow_b);
+                            half sh2[TN];
 #pragma unroll
                             for (int tn = 0; tn < TN; ++tn) {
                                 const half sh = __float2half(score[tn].x[l] + 0.0f);
+                                sh2[tn] = sh;
                                 *reinterpret_cast<half *>(s_row + lane_b + tn * MMA_DIM * sizeof(half)) = sh;
-                                if (has_g) {
+                                if (!GMAX2 && has_g) {
                                     float m = __half2float(sh);
                                     m = fmaxf(m, kcmp_xor_lane<1>(m));
                                     m = fmaxf(m, kcmp_xor_lane<2>(m));
@@ -2111,6 +2124,23 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                                     if (lrow % QSA_GM == 0) {
                                         *reinterpret_cast<half *>(g_row + glane_b + tn * (MMA_DIM / QSA_GM) * sizeof(half)) = __float2half(m);
                                     }
+                                }
+                            }
+                            if (GMAX2 && has_g) {
+                                // the stored halves are finite (checked above), so the max picks one of them: the F32 tree on the
+                                // exact conversions picks the same value, also for subnormal halves (F16 denormals are not flushed)
+                                static_assert(TN == 2, "one half2 per lane: tile 0 low, tile 1 high");
+                                const half2 h2 = make_half2(sh2[0], sh2[1]);
+                                uint32_t    hb;
+                                __builtin_memcpy(&hb, &h2, sizeof(hb));
+                                qsa_h2v m = __builtin_bit_cast(qsa_h2v, hb);
+                                m = __builtin_elementwise_maxnum(m, qsa_xor_lane_h2v<1>(m));
+                                m = __builtin_elementwise_maxnum(m, qsa_xor_lane_h2v<2>(m));
+                                m = __builtin_elementwise_maxnum(m, qsa_xor_lane_h2v<4>(m));
+                                if (lrow % QSA_GM == 0) {
+                                    const uint32_t mb = __builtin_bit_cast(uint32_t, m);
+                                    *reinterpret_cast<uint16_t *>(g_row + glane_b) = uint16_t(mb);
+                                    *reinterpret_cast<uint16_t *>(g_row + glane_b + (MMA_DIM / QSA_GM) * sizeof(half)) = uint16_t(mb >> 16);
                                 }
                             }
                         }
@@ -3807,11 +3837,18 @@ void launch_cert_v2_typed(
             CUDA_CHECK(cudaEventDestroy(dbg_ev[1]));
         }
     };
+    // qwen4.qsa_coarse_gmax2: in the FAST instance, the group maxima as one half2 max tree per lane
+    const bool gmax2 = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_GMAX2);
     auto launch_v3 = [&](auto store, const bool fast, half * gmax_v3) {
         constexpr bool STORE = decltype(store)::value;
         const dim3 block(32, 8);
         const dim3 grid((n_pool + 255) / 256, 1, n_stream);
-        if (STORE && range_mask && fast && qsa_coarse_epi_ok(range_mask, n_pool)) {
+        if (STORE && range_mask && fast && gmax2 && qsa_coarse_epi_ok(range_mask, n_pool)) {
+            ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, true, STORE, STORE, STORE>,
+                ggml_cuda_kernel_launch_params(grid, block, 0, stream),
+                q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,
+                n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax_v3, g_stride);
+        } else if (STORE && range_mask && fast && qsa_coarse_epi_ok(range_mask, n_pool)) {
             ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, true, STORE, STORE>,
                 ggml_cuda_kernel_launch_params(grid, block, 0, stream),
                 q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,

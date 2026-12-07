@@ -304,6 +304,7 @@ enum cert_stress_mode {
     CERT_HUGE_SCORE_OVF,    // |Q|,|K| <= 65504 but dot*w > 65504 -> forces FP16 s_coarse overflow fallback
     CERT_CAUSAL_REAL,       // mirrors real Qwen4 causal ubatch (T=1024, nv = n_pool - 256 + t/4, large-norm real scale)
     CERT_FMA_TIE_1ULP,      // boundary pools 511 vs 512 differ by 1 ULP between FMA and non-FMA head weighting
+    CERT_SIGNED_ZERO,       // head weights +-1e-30 / +-1e-7 / 0 per token: stored scores -0, +0 and F16 subnormals of both signs in one group
 };
 
 struct cert_cfg {
@@ -612,6 +613,16 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
             for (int64_t d = 0; d < D; ++d) kr[d] = amp;
         }
         for (float & v : w_host) v = 1.0f;
+    } else if (tc.stress == CERT_SIGNED_ZERO) {
+        // per token (t % 4): w = {-1e-30, 0, 0, 0}: relu > 0 gives a tiny negative score (stored -0), relu = 0 gives +0;
+        // {1e-7, -1e-7, 0, 0} and {-1e-7, 1e-7, -1e-7, 1e-7}: F16 subnormals of both signs and zeros; {-1e-30, 1e-30, -1e-30, 0}
+        const float w_pat[4][4] = { { -1e-30f, 0.0f, 0.0f, 0.0f }, { 1e-7f, -1e-7f, 0.0f, 0.0f },
+                                    { -1e-7f, 1e-7f, -1e-7f, 1e-7f }, { -1e-30f, 1e-30f, -1e-30f, 0.0f } };
+        for (int64_t r = 0; r < n_rows; ++r) {
+            for (int64_t h = 0; h < tc.n_head; ++h) {
+                w_host[r * tc.n_head + h] = w_pat[(r % tc.n_batch) % 4][h % 4];
+            }
+        }
     } else if (tc.stress == CERT_FMA_TIE_1ULP) {
         // Craft rank 511 vs 512 pools whose 4-head weighted sum differs by 1 ULP between
         // contracted FMA (lightning_indexer_kernel_tile) and separate mul+add.
@@ -1667,6 +1678,9 @@ int main(int argc, char ** argv) {
         { "cert_q8_range_mono_131072",   GGML_TYPE_Q8_0, 4,   32, 1, 131072, 524288, 512, false, CERT_MONO_INCREASING, 438, true },
         // qwen4.qsa_coarse_epi: a last step of 8 tokens (1000 = 62 * 16 + 8) takes the cert_v2 epilogue, the steps before it the short one
         { "cert_q8_causal_T1000_8k",     GGML_TYPE_Q8_0, 4, 1000, 1,   8192,  32768, 512, false, CERT_CAUSAL_REAL,     439, true },
+        // -0, +0 and F16 subnormals of both signs among the stored scores and the group maxima (qwen4.qsa_coarse_epi, qwen4.qsa_coarse_gmax2)
+        { "cert_q8_signed_zero_8k",      GGML_TYPE_Q8_0, 4,   64, 1,   8192,  32768, 512, false, CERT_SIGNED_ZERO,     440, true },
+        { "cert_q8_signed_zero_dense",   GGML_TYPE_Q8_0, 4,   64, 1,   8192,  32768, 512, false, CERT_SIGNED_ZERO,     441 },
     };
     if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
         g_topk_debug = (qsa_topk_debug_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_qwen4_qsa_topk_debug");
@@ -1721,7 +1735,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL 25 + 39 CERT (+5x DET, each also v3 and v3e vs cert_v2) + 13 GUARD + 16 KCMP + 18 KCMP GUARD CASES PASSED\n");
+    printf("ALL 25 + 41 CERT (+5x DET, each also v3 and v3e vs cert_v2) + 13 GUARD + 16 KCMP + 18 KCMP GUARD CASES PASSED\n");
     if (do_bench) {
         run_coarse_bench(backend, dev);
         run_bench(backend, dev);
