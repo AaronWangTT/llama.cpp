@@ -315,6 +315,177 @@ static const ggml_tensor * qwen4_hc_pfq8_consumer(
     return nullptr;
 }
 
+// qwen4.ple_query: the hc_post before a PLE block and the PLE query chain that reads it. post = x*p + residual (written, as
+// qwen4_hc_post_norm_q8), query = rms_norm(post) * w_q (as qwen4_hc_post_norm_q8), prod = key * query (k_bin_bcast), s = sum_rows(prod):
+// the row sum in the order of reduce_rows_f32 with 128 threads (thread t adds the values t + 128*j and t + 1024 + 128*j into 8 partial
+// sums, adds those in order, block_reduce over 128 threads). query and prod are not written. Grid: (hc, n_tokens, 1), Block: 512, n_embd == 2048.
+__launch_bounds__(512, 1)
+static __global__ void qwen4_ple_query_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ inject,
+        const float * __restrict__ w_q,
+        const float * __restrict__ key,
+        float * __restrict__ dst_post,
+        float * __restrict__ dst_s,
+        const int64_t n_embd,
+        const int64_t hc,
+        const int64_t sp0,
+        const int64_t sp1,
+        const float   scale_out,
+        const float   eps) {
+    constexpr int block_size = 512;
+    constexpr int ncols      = 2048;
+    constexpr int rs_threads = 128;
+    const int     tid        = threadIdx.x;
+    const int     lane       = tid % WARP_SIZE;
+    const int64_t ih         = blockIdx.x;
+    const int64_t it         = blockIdx.y;
+    const int64_t n_embd4    = n_embd / 4;
+    const int64_t i4         = (it * hc + ih) * n_embd4 + tid;
+
+    __shared__ float s_sum[32];
+    __shared__ float s_prod[ncols];
+    __shared__ float s_red[rs_threads / WARP_SIZE];
+
+    const float v = inject[ih * sp0 + it * sp1];
+    const float p = (1.0f / (1.0f + expf(-v))) * scale_out;
+
+    const float4 xv = ((const float4 *) x)[it * n_embd4 + tid];
+    const float4 rv = ((const float4 *) residual)[i4];
+    float4 res_v;
+    res_v.x = fmaf(xv.x, p, rv.x);
+    res_v.y = fmaf(xv.y, p, rv.y);
+    res_v.z = fmaf(xv.z, p, rv.z);
+    res_v.w = fmaf(xv.w, p, rv.w);
+    ((float4 *) dst_post)[i4] = res_v;
+
+    float tmp = res_v.x*res_v.x + res_v.y*res_v.y + res_v.z*res_v.z + res_v.w*res_v.w;
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / (float) n_embd + eps);
+
+    const float4 m = ((const float4 *) w_q)[ih * n_embd4 + tid];
+    float4 q = make_float4(scale * res_v.x, scale * res_v.y, scale * res_v.z, scale * res_v.w);
+    q.x *= m.x;
+    q.y *= m.y;
+    q.z *= m.z;
+    q.w *= m.w;
+    const float4 k = ((const float4 *) key)[i4];
+    ((float4 *) s_prod)[tid] = make_float4(k.x * q.x, k.y * q.y, k.z * q.z, k.w * q.w);
+    __syncthreads();
+
+    if (tid < rs_threads) {
+        float sum = 0.0f;
+        float sum_temp[8] = { 0.0f };
+        for (int i = tid; i < ncols;) {
+            float temp[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                temp[j] = i < ncols ? s_prod[i] : 0.0f;
+                i += rs_threads;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sum_temp[j] += temp[j];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sum += sum_temp[j];
+        }
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) {
+            s_red[tid / WARP_SIZE] = sum;
+        }
+    }
+    __syncthreads();
+    if (tid < WARP_SIZE) {
+        float val = lane < rs_threads / WARP_SIZE ? s_red[lane] : 0.0f;
+        val = warp_reduce_sum(val);
+        if (tid == 0) {
+            dst_s[it * hc + ih] = val;
+        }
+    }
+}
+
+// Match the PLE query chain after the hc_post at i + 2: RESHAPE(post) -> RMS_NORM -> MUL(w_q) -> MUL(key, query) -> SUM_ROWS at i + 3 .. i + 7.
+// Returns the nodes to skip (7), 0 if not taken.
+static int qwen4_ple_query_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i,
+        const ggml_tensor * x, const ggml_tensor * res, const ggml_tensor * inj, ggml_tensor * post, const float scale_out,
+        const int64_t sp0, const int64_t sp1) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN4_PLE_QUERY) || i + 7 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * rsh  = cgraph->nodes[i + 3];
+    const ggml_tensor * norm = cgraph->nodes[i + 4];
+    const ggml_tensor * qry  = cgraph->nodes[i + 5];
+    const ggml_tensor * prod = cgraph->nodes[i + 6];
+    ggml_tensor *       srow = cgraph->nodes[i + 7];
+    if (rsh->op != GGML_OP_RESHAPE || rsh->src[0] != post || rsh->view_src != post || rsh->view_offs != 0 || !ggml_are_same_shape(rsh, post) ||
+            norm->op != GGML_OP_RMS_NORM || norm->src[0] != rsh ||
+            qry->op != GGML_OP_MUL || (qry->src[0] != norm && qry->src[1] != norm) ||
+            prod->op != GGML_OP_MUL || (prod->src[0] != qry && prod->src[1] != qry) ||
+            srow->op != GGML_OP_SUM_ROWS || srow->src[0] != prod) {
+        return 0;
+    }
+    const ggml_tensor * wq  = qry->src[0] == norm ? qry->src[1] : qry->src[0];
+    const ggml_tensor * key = prod->src[0] == qry ? prod->src[1] : prod->src[0];
+    const int64_t n_embd = post->ne[0];
+    const int64_t hc     = post->ne[1];
+    const int64_t nt     = post->ne[2];
+    // the row sum of reduce_rows_f32 runs with 128 threads when nrows / nsm >= 2 (sumrows.cu)
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    if (n_embd != 2048 || nt < q35moe_pfq8_min_tokens || (hc * nt) / nsm < 2) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { norm, qry, prod, key }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, post) || !ggml_is_contiguous(t)) {
+            return 0;
+        }
+    }
+    if (!q35moe_pfq8_aligned(key->data) || srow->type != GGML_TYPE_F32 || !ggml_is_contiguous(srow) ||
+            srow->ne[0] != 1 || srow->ne[1] != hc || srow->ne[2] != nt || srow->ne[3] != 1 ||
+            wq->type != GGML_TYPE_F32 || wq->ne[0] != n_embd || wq->ne[1] != hc || wq->ne[2] != 1 || wq->ne[3] != 1 ||
+            !ggml_is_contiguous(wq) || !q35moe_pfq8_aligned(wq->data)) {
+        return 0;
+    }
+    // key, w_q are read by all blocks: post must not overlap them, nor the row sums post
+    if (!q35moe_disjoint(post, key, false) || !q35moe_disjoint(post, wq, false) || !q35moe_disjoint(srow, post, false)) {
+        return 0;
+    }
+    // gallocr may give the row sums memory of x or res, which the hc_post frees and later blocks still read: then the kernel writes
+    // them into a pool buffer, copied into place after it
+    const bool srow_free =
+        q35moe_disjoint(srow, x, false) && q35moe_disjoint(srow, res, false) && q35moe_disjoint(srow, inj, false) &&
+        q35moe_disjoint(srow, key, false) && q35moe_disjoint(srow, wq, false);
+    // the reshape is a view of post (not listed): RMS_NORM, the two MUL and SUM_ROWS have no readers outside the chain
+    if (q35moe_use_count(cgraph, rsh) != 1) {
+        return 0;
+    }
+    const int idxs[7]    = { i, i + 1, i + 2, i + 4, i + 5, i + 6, i + 7 };
+    const ggml_op ops[7] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL, GGML_OP_SUM_ROWS };
+    const int outs[2]    = { i + 2, i + 7 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 7, ops, outs, 2)) {
+        return 0;
+    }
+    float eps = 0.0f;
+    memcpy(&eps, norm->op_params, sizeof(float));
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_PLE_QUERY)) {
+        GGML_LOG_INFO("QWEN4_PLE_QUERY_HIT %s hc=%lld tokens=%lld tmp=%d\n", srow->name, (long long) hc, (long long) nt, (int) !srow_free);
+    }
+    ggml_cuda_pool_alloc<float> s_tmp(ctx.pool());
+    float * dst_s = srow_free ? (float *) srow->data : s_tmp.alloc(hc * nt);
+    const dim3 grid((unsigned) hc, (unsigned) nt, 1);
+    qwen4_ple_query_f32<<<grid, 512, 0, ctx.stream()>>>(
+        (const float *) x->data, (const float *) res->data, (const float *) inj->data, (const float *) wq->data, (const float *) key->data,
+        (float *) post->data, dst_s, n_embd, hc, sp0, sp1, scale_out, eps);
+    CUDA_CHECK(cudaGetLastError());
+    if (!srow_free) {
+        CUDA_CHECK(cudaMemcpyAsync(srow->data, dst_s, ggml_nbytes(srow), cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+    return 7;
+}
+
 // Match UNARY(SIGMOID, marked) -> SCALE(bias==0) -> DSV4_HC_POST(no comb) [+ optional RMS_NORM -> MUL].
 // Returns nodes to skip (2 or 4), 0 if not taken.
 static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
@@ -446,6 +617,12 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
         }
     }
 
+    // qwen4.ple_query: the hc_post before a PLE block and the PLE query chain after it
+    if (n_embd == 2048) {
+        if (const int skip = qwen4_ple_query_try(ctx, cgraph, i, x, res, inj, post, scale_out, sp0, sp1)) {
+            return skip;
+        }
+    }
     // Fallback 3-node vectorized fusion: SIGMOID, SCALE, DSV4_HC_POST
     const int idxs3[3]    = { i, i + 1, i + 2 };
     const ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };

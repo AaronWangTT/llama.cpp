@@ -36,6 +36,8 @@ static int g_up_fma_hits       = 0; // qwen4.hc_up_fma kernel launches
 static int g_down_fma_hits     = 0; // qwen4.hc_down_fma kernel launches
 static int g_ple_tail_hits      = 0; // qwen4.ple_tail kernel launches
 static int g_ple_tail_nof32_hits = 0;
+static int g_ple_query_hits     = 0; // qwen4.ple_query kernel launches
+static int g_ple_query_tmp_hits = 0; // ... with the row sums through a pool buffer
 
 static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
@@ -69,6 +71,12 @@ static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_dat
     }
     if (strstr(text, "QWEN4_HC_DOWN_FMA_HIT ")) {
         g_down_fma_hits++;
+    }
+    if (strstr(text, "QWEN4_PLE_QUERY_HIT ")) {
+        g_ple_query_hits++;
+        if (strstr(text, "tmp=1")) {
+            g_ple_query_tmp_hits++;
+        }
     }
     if (strstr(text, "QWEN4_PLE_TAIL_HIT ")) {
         g_ple_tail_hits++;
@@ -990,6 +998,99 @@ static bool test_ple_tail(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bo
     return ok;
 }
 
+// qwen4.ple_query: sigmoid -> scale -> hc_post -> RESHAPE -> RMS_NORM -> MUL(w_q) -> MUL(key, query) -> SUM_ROWS; fused vs stock, bit for bit
+// alias: the row sums in the memory of x (gallocr may place them there: the hc_post is the last reader of x)
+static bool test_ple_query(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bool alias = false) {
+    const int64_t n_embd = 2048;
+    const int64_t hc     = 4;
+    const int64_t hc_dim = hc * n_embd;
+
+    std::vector<float> h_x(n_embd * n_tok), h_res(hc_dim * n_tok), h_inj(260 * n_tok), h_k(hc_dim * n_tok), h_wq(hc_dim);
+    fill_rand(h_x,   901 + n_tok, 0.5f);
+    fill_rand(h_res, 902 + n_tok, 0.5f);
+    fill_rand(h_inj, 903 + n_tok, 0.8f);
+    fill_rand(h_k,   904 + n_tok, 1.0f);
+    fill_rand(h_wq,  905 + n_tok, 1.0f);
+
+    ggml_context * wctx = ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true });
+    ggml_tensor * twq = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, n_embd, hc);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, rocm);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(twq, h_wq.data(), 0, ggml_nbytes(twq));
+
+    auto run_one = [&](bool mark, std::vector<float> & y_post, std::vector<float> & y_s) {
+        ggml_context * ictx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * tx   = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_tensor * tres = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
+        ggml_tensor * tli  = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, 260, n_tok);
+        ggml_tensor * tk   = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
+        ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, rocm);
+        ggml_backend_tensor_set(tx,   h_x.data(),   0, ggml_nbytes(tx));
+        ggml_backend_tensor_set(tres, h_res.data(), 0, ggml_nbytes(tres));
+        ggml_backend_tensor_set(tli,  h_inj.data(), 0, ggml_nbytes(tli));
+        ggml_backend_tensor_set(tk,   h_k.data(),   0, ggml_nbytes(tk));
+
+        ggml_context * gctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_tensor * inj  = ggml_view_2d(gctx, tli, hc, n_tok, tli->nb[1], 256 * sizeof(float));
+        ggml_tensor * sig  = ggml_sigmoid(gctx, inj);
+        if (mark) {
+            ggml_q35moe_fuse_mark_entry(sig, GGML_KPERF_QWEN4_HC_FUSE);
+        }
+        ggml_tensor * sc   = ggml_scale(gctx, sig, 2.0f);
+        ggml_tensor * post = ggml_dsv4_hc_post(gctx, tx, tres, sc, nullptr);
+        ggml_set_output(post);
+        ggml_tensor * qry  = ggml_mul(gctx, ggml_rms_norm(gctx, ggml_reshape_3d(gctx, post, n_embd, hc, n_tok), 1e-6f), twq);
+        ggml_tensor * s    = ggml_sum_rows(gctx, ggml_mul(gctx, tk, qry));
+        ggml_set_output(s);
+        ggml_build_forward_expand(gf, s);
+        ggml_build_forward_expand(gf, post);
+        if (alias) {
+            ggml_backend_tensor_alloc(ibuf, s, (char *) tx->data + GGML_PAD(ggml_nbytes(tx) / 2, 256));
+        }
+
+        ggml_backend_t backends[2] = { rocm, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
+        ggml_backend_sched_alloc_graph(sched, gf);
+        ggml_backend_sched_graph_compute(sched, gf);
+
+        y_post.resize(ggml_nelements(post));
+        y_s.resize(ggml_nelements(s));
+        ggml_backend_tensor_get(post, y_post.data(), 0, ggml_nbytes(post));
+        ggml_backend_tensor_get(s,    y_s.data(),    0, ggml_nbytes(s));
+
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(ibuf);
+        ggml_free(ictx);
+    };
+
+    std::vector<float> rp, rs, fp, fs;
+    run_one(false, rp, rs);
+    const int hits_before = g_ple_query_hits, tmp_before = g_ple_query_tmp_hits;
+    run_one(true, fp, fs);
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+
+    char tag[96];
+    bool ok = true;
+    snprintf(tag, sizeof(tag), "ple_query(T=%d, alias=%d).post", n_tok, (int) alias);
+    ok &= bit_exact(tag, fp, rp);
+    snprintf(tag, sizeof(tag), "ple_query(T=%d, alias=%d).s", n_tok, (int) alias);
+    ok &= bit_exact(tag, fs, rs);
+    const bool on = ggml_kperf_on(GGML_KPERF_QWEN4_PLE_QUERY);
+    const int hits = g_ple_query_hits - hits_before, tmp = g_ple_query_tmp_hits - tmp_before;
+    if (hits != (on ? 1 : 0) || tmp != (on && alias ? 1 : 0)) {
+        fprintf(stderr, "FAIL ple_query(T=%d, alias=%d): hits=%d tmp=%d (entry %s)\n", n_tok, (int) alias, hits, tmp, on ? "on" : "off");
+        ok = false;
+    }
+    if (ok) {
+        printf("PASS ple_query(T=%d, alias=%d) bit-exact (hits=%d tmp=%d)\n", n_tok, (int) alias, hits, tmp);
+    }
+    return ok;
+}
+
 // bench: the HC block chain of a Qwen4 prompt ubatch (hc_post_norm_q8 with nof32 -> hc_down_q8 -> hc_up_pre with the inline norm ->
 // a Q8_0 product that takes the pfq8 copy), n_tok tokens, reps graph runs after 2 warm-up runs. Prints the median ms per graph run and
 // an FNV-1a hash of the mixed output and the inject rows (the same bits must come out of every kernel variant).
@@ -1116,7 +1217,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
         return 2;
     }
-    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32,qwen4.hc_down_q8,qwen4.hc_up_occ,qwen4.hc_down_split,qwen4.hc_up_fma,qwen4.hc_down_fma,qwen4.ple_tail", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32,qwen4.hc_down_q8,qwen4.hc_up_occ,qwen4.hc_down_split,qwen4.hc_up_fma,qwen4.hc_down_fma,qwen4.ple_tail,qwen4.ple_query", 1);
     ggml_log_set(pfq8_log_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_load_all_from_path(argv[1]);
@@ -1166,6 +1267,11 @@ int main(int argc, char ** argv) {
         ok &= test_ple_tail(rocm, cpu, t, true);
     }
     ok &= test_ple_tail(rocm, cpu, 128, false);
+    for (int t : { 64, 65, 300, 1024 }) {
+        ok &= test_ple_query(rocm, cpu, t);
+    }
+    ok &= test_ple_query(rocm, cpu, 1024, true);
+    ok &= test_ple_query(rocm, cpu, 65, true);
     for (ggml_type wt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 }) {
         ok &= test_ple_conv(rocm, cpu, wt, 1,  1, false);
         ok &= test_ple_conv(rocm, cpu, wt, 4,  1, false);
