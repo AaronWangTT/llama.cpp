@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+#include <sys/stat.h>
+
 struct graft_params {
     std::string base;
     std::string donor;
@@ -30,6 +32,7 @@ struct graft_params {
     std::string out;
     std::string keep_base; // regex, empty: none
     int         hnorm_per_stream = -1; // -1: not given (an error), else the value of <arch>.nextn_hnorm_per_stream in the output
+    std::string link = "auto"; // other shards of a split model: hard, sym, auto (hard on the same filesystem, else sym)
     bool        dry_run = false;
 };
 
@@ -45,6 +48,7 @@ static void print_usage(const char * exe) {
     printf("  --nextn-hnorm-per-stream {true,false}\n");
     printf("                           required: the value of the key <arch>.nextn_hnorm_per_stream in the output (the hnorm mode the\n");
     printf("                           donor head was trained with), whatever the base or the donor say\n");
+    printf("  --link {hard,sym}        split model: how the other shards appear next to --out (default: hard on the same filesystem, else sym)\n");
     printf("  --dry-run                check and print the table, write nothing\n\n");
 }
 
@@ -231,7 +235,7 @@ static int run(const graft_params & params) {
         const bool ok = path.size() > suffix.size() && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0;
         return ok ? path.substr(0, path.size() - suffix.size()) : std::string();
     };
-    if (n_split > 1 && (split_prefix(params.base).empty() || (!params.dry_run && split_prefix(params.out).empty()))) {
+    if (n_split > 1 && (split_prefix(params.base).empty() || (!params.out.empty() && split_prefix(params.out).empty()))) {
         throw std::runtime_error("for a split model the base and --out must be named PREFIX" + split_name("", 0));
     }
 
@@ -358,9 +362,56 @@ static int run(const graft_params & params) {
         printf("split model: %" PRId64 " shards, only the first one changes, the others are linked next to --out\n", n_split);
     }
 
+    // the other shards of a split model do not change: check every link before anything is written, make them before shard 1 is in place
+    struct shard_link {
+        std::filesystem::path target;
+        std::filesystem::path link;
+        bool                  done = false; // the link is there already
+    };
+    std::vector<shard_link> links;
+    for (int64_t idx = 1; idx < n_split; idx++) {
+        shard_link sl;
+        sl.target = std::filesystem::absolute(split_name(split_prefix(params.base), idx));
+        sl.link   = params.out.empty() ? std::filesystem::path() : std::filesystem::path(split_name(split_prefix(params.out), idx));
+        if (!std::filesystem::exists(sl.target)) {
+            throw std::runtime_error("shard " + sl.target.string() + " not found");
+        }
+        if (!sl.link.empty() && (std::filesystem::exists(sl.link) || std::filesystem::is_symlink(sl.link))) {
+            std::error_code ec;
+            if (!std::filesystem::equivalent(sl.link, sl.target, ec)) {
+                throw std::runtime_error(sl.link.string() + " exists and is not the shard " + sl.target.string());
+            }
+            sl.done = true;
+        }
+        links.push_back(sl);
+    }
+    std::string link_mode = params.link;
+    if (link_mode == "auto" && !links.empty() && !links[0].link.empty()) {
+        struct stat st_target {};
+        struct stat st_dir {};
+        const std::filesystem::path dir = std::filesystem::absolute(links[0].link).parent_path();
+        const bool same_fs = stat(links[0].target.c_str(), &st_target) == 0 && stat(dir.c_str(), &st_dir) == 0 && st_target.st_dev == st_dir.st_dev;
+        link_mode = same_fs ? "hard" : "sym";
+    }
     if (params.dry_run) {
+        for (const auto & sl : links) {
+            printf("dry run: %s %s -> %s\n", sl.done ? "keep" : ("would " + link_mode + " link").c_str(), sl.link.string().c_str(), sl.target.string().c_str());
+        }
         gguf_free(ctx_out);
         return 0;
+    }
+
+    for (auto & sl : links) {
+        if (sl.done) {
+            printf("kept %s (the shard %s)\n", sl.link.string().c_str(), sl.target.string().c_str());
+            continue;
+        }
+        if (link_mode == "hard") {
+            std::filesystem::create_hard_link(sl.target, sl.link);
+        } else {
+            std::filesystem::create_symlink(sl.target, sl.link);
+        }
+        printf("linked %s -> %s (%s link)\n", sl.link.string().c_str(), sl.target.string().c_str(), link_mode.c_str());
     }
 
     const std::string tmp = params.out + ".partial";
@@ -371,6 +422,7 @@ static int run(const graft_params & params) {
     fout.write((const char *) meta.data(), meta.size());
 
     const size_t align = gguf_get_alignment(ctx_out);
+    size_t size_expected = meta.size();
     std::vector<uint8_t> buf(64u << 20);
     const std::vector<char> zeros(align, 0);
     for (const auto & r : rows) {
@@ -384,35 +436,32 @@ static int run(const graft_params & params) {
             done += m;
         }
         fout.write(zeros.data(), GGML_PAD(n, align) - n);
+        size_expected += GGML_PAD(n, align);
     }
     fout.close();
 
-    // read the new file back: same tensors, at the offsets the metadata gives
+    // read the new file back: its size, and the same tensors at the offsets the metadata gives
     {
+        const size_t size_file = std::filesystem::file_size(tmp);
+        if (size_file != size_expected) {
+            throw std::runtime_error("the new file has " + std::to_string(size_file) + " bytes, expected " + std::to_string(size_expected));
+        }
         gguf_file chk(tmp);
         if (gguf_get_n_tensors(chk.gguf) != (int64_t) rows.size() || gguf_get_n_kv(chk.gguf) != gguf_get_n_kv(ctx_out)) {
             throw std::runtime_error("the new file does not read back");
+        }
+        for (const auto & r : rows) {
+            const ggml_tensor * t = chk.tensor(r.name);
+            if (t == nullptr || !same_shape(t, r.t) || t->type != r.t->type || chk.offset(r.name) + ggml_nbytes(t) > size_file) {
+                throw std::runtime_error("the new file does not read back: tensor " + r.name);
+            }
         }
     }
     if (std::rename(tmp.c_str(), params.out.c_str()) != 0) {
         throw std::runtime_error("cannot rename " + tmp);
     }
     gguf_free(ctx_out);
-    printf("wrote %s\n", params.out.c_str());
-
-    // the other shards do not change: a symbolic link to each one of the base
-    for (int64_t idx = 1; idx < n_split; idx++) {
-        const std::filesystem::path target = std::filesystem::absolute(split_name(split_prefix(params.base), idx));
-        const std::filesystem::path link   = split_name(split_prefix(params.out), idx);
-        if (!std::filesystem::exists(target)) {
-            throw std::runtime_error("shard " + target.string() + " not found");
-        }
-        if (std::filesystem::is_symlink(link) && std::filesystem::read_symlink(link) == target) {
-            continue;
-        }
-        std::filesystem::create_symlink(target, link);
-        printf("linked %s -> %s\n", link.string().c_str(), target.string().c_str());
-    }
+    printf("wrote %s (%zu bytes)\n", params.out.c_str(), size_expected);
     return 0;
 }
 
@@ -443,6 +492,11 @@ int main(int argc, char ** argv) {
                     throw std::invalid_argument("--nextn-hnorm-per-stream must be true or false");
                 }
                 params.hnorm_per_stream = v == "true";
+            } else if (arg == "--link") {
+                params.link = next();
+                if (params.link != "hard" && params.link != "sym") {
+                    throw std::invalid_argument("--link must be hard or sym");
+                }
             } else if (arg == "--dry-run") {
                 params.dry_run = true;
             } else if (arg == "-h" || arg == "--help") {
