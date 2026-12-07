@@ -410,6 +410,45 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 llama_test(hip-qsa-pfattn NAME hip-qsa-pfattn-pipe-off LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 set_tests_properties(hip-qsa-pfattn-pipe-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_pfattn_pipe")
             endif()
+            # Standalone fixtures of the shared Qwen3.5 / Qwen3.6 kernels (q35moe-hip-*, qwen35-hip-*): built and registered like the hip-* fixtures,
+            # ctest -L hip-gfx1103-shared. Each one gets the directory of the backend libraries.
+            set(LLAMA_TEST_HIP_SHARED
+                q35moe-hip-actq8 q35moe-hip-attnpre q35moe-hip-fa4pipe q35moe-hip-fa4valu q35moe-hip-fa8q8 q35moe-hip-ffn q35moe-hip-gdnpf
+                q35moe-hip-lfuse q35moe-hip-pffuse q35moe-hip-pffuse2 q35moe-hip-pfkeep q35moe-hip-pfmmn q35moe-hip-pfplanar q35moe-hip-pfslice
+                q35moe-hip-qshare q35moe-hip-upq8 qwen35-hip-decode qwen35-hip-fagqa4 qwen35-hip-pffuse qwen35-hip-pfqpre)
+            foreach(hip_fixture ${LLAMA_TEST_HIP_SHARED} q35moe-hip-memops)
+                add_executable(${hip_fixture} ${hip_fixture}.cpp)
+                target_compile_features(${hip_fixture} PRIVATE cxx_std_17)
+                target_include_directories(${hip_fixture} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+                target_link_libraries(${hip_fixture} PRIVATE ggml ggml-base)
+                add_dependencies(${hip_fixture} ggml-hip)
+            endforeach()
+            # q35moe-hip-memops runs a real Qwen3.6-35B-A3B model through the llama API
+            target_link_libraries(q35moe-hip-memops PRIVATE llama)
+            set(LLAMA_CTEST_HIP_QWEN35MOE_MODEL "" CACHE FILEPATH "Qwen3.6-35B-A3B GGUF for the q35moe-hip-memops test (skipped without it)")
+            set(LLAMA_CTEST_HIP_CORPUS          "" CACHE FILEPATH "text of 4000 or more tokens for the q35moe-hip-memops test (skipped without it)")
+            if (LLAMA_CTEST_HIP_GFX1103)
+                foreach(hip_fixture ${LLAMA_TEST_HIP_SHARED})
+                    llama_test(${hip_fixture} LABEL hip-gfx1103-shared ARGS $<TARGET_FILE_DIR:ggml-hip>)
+                endforeach()
+                # the runs that the header of q35moe-hip-gdnpf asks for: both sync kernels off, and each entry off alone
+                foreach(variant
+                        "sync-off=qwen35moe.gdnpf_sync,qwen35.gdnpf_sync" "q35moe-sync-off=qwen35moe.gdnpf_sync" "qwen35-sync-off=qwen35.gdnpf_sync"
+                        "lds-off=qwen35moe.gdnpf_lds" "lds4-off=qwen35moe.gdnpf_lds4" "conv-off=qwen35moe.gdnpf_conv")
+                    string(REPLACE "=" ";" variant "${variant}")
+                    list(GET variant 0 variant_name)
+                    list(GET variant 1 variant_off)
+                    llama_test(q35moe-hip-gdnpf NAME q35moe-hip-gdnpf-${variant_name} LABEL hip-gfx1103-shared ARGS $<TARGET_FILE_DIR:ggml-hip>)
+                    set_tests_properties(q35moe-hip-gdnpf-${variant_name} PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=${variant_off}")
+                endforeach()
+                # without HIP graphs the second run of a graph runs node by node and must not see the copy that the first run kept
+                llama_test(q35moe-hip-qshare NAME q35moe-hip-qshare-nographs LABEL hip-gfx1103-shared ARGS $<TARGET_FILE_DIR:ggml-hip>)
+                set_tests_properties(q35moe-hip-qshare-nographs PROPERTIES ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1")
+                # the hashes of all scenarios with qwen35moe.gdn_replay on and off must be the same
+                llama_test_cmd(${CMAKE_CURRENT_SOURCE_DIR}/q35moe-hip-memops-ab.sh NAME q35moe-hip-memops LABEL hip-gfx1103-shared
+                    ARGS $<TARGET_FILE:q35moe-hip-memops> $<TARGET_FILE_DIR:ggml-hip> "${LLAMA_CTEST_HIP_QWEN35MOE_MODEL}" "${LLAMA_CTEST_HIP_CORPUS}")
+                set_tests_properties(q35moe-hip-memops PROPERTIES SKIP_RETURN_CODE 77)
+            endif()
         endif()
         llama_test(test-hip-kernel-scratch LABEL behavior ARGS $<TARGET_FILE:ggml-hip>)
     endif()
