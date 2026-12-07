@@ -226,7 +226,8 @@ static int run(const graft_params & params) {
     const std::regex keep_re(params.keep_base);
 
     std::vector<graft_row> rows;
-    int n_mtp = 0;
+    int n_mtp  = 0;
+    int n_kept = 0;
     for (int64_t i = 0; i < gguf_get_n_tensors(base.gguf); i++) {
         const std::string name = gguf_get_tensor_name(base.gguf, i);
         ggml_tensor * tb = base.tensor(name);
@@ -261,6 +262,7 @@ static int run(const graft_params & params) {
                 snprintf(buf, sizeof(buf), "kept: donor == base (dequantized, bit for bit)");
             }
             rows.push_back({ name, true, false, tb, buf });
+            n_kept++;
         } else {
             if (ts) {
                 const cmp_result ds = compare(donor, td, *stock, ts);
@@ -273,6 +275,9 @@ static int run(const graft_params & params) {
     }
     if (n_mtp == 0) {
         throw std::runtime_error("the base file has no MTP tensors (for a split model they must be in the first shard)");
+    }
+    if (has_keep && n_kept == 0) {
+        throw std::runtime_error("--keep-base '" + params.keep_base + "' matches no MTP tensor");
     }
     for (int64_t i = 0; i < gguf_get_n_tensors(donor.gguf); i++) {
         const std::string name = gguf_get_tensor_name(donor.gguf, i);
