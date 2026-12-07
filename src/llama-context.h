@@ -349,6 +349,14 @@ private:
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
+    // the graphs that a reserve of n_tokens tokens takes (sched_reserve, memory_update)
+    struct reserve_shape {
+        bool     store_only;   // qwen35moe.mtpstore_reserve: the graphs without outputs only store K and V (graph_store_only)
+        uint32_t n_outputs_pp; // outputs of the pp graph: 0 with store_only, else min(n_tokens, n_outputs_max)
+        uint32_t n_tokens_tg;  // tokens (all outputs) of the tg graph: max(n_seqs, min(n_tokens, n_outputs_max)) with store_only, else n_seqs
+    };
+    reserve_shape get_reserve_shape(uint32_t n_tokens, uint32_t n_seqs) const;
+
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
@@ -436,6 +444,10 @@ private:
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
+
+    // > 0: the reserve has no graph with outputs above this many tokens (see graph_store_only), set in sched_reserve()
+    uint32_t n_tokens_out_reserve = 0;
+    bool     warned_out_reserve   = false;
 
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {

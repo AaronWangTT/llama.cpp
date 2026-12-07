@@ -1100,6 +1100,9 @@ struct llama_model {
     // graph size budget: nodes on top of the per-tensor budget that grow with the context (e.g. a loop over chunks of the cells)
     virtual uint32_t graph_nodes_ctx(const llama_cparams & cparams) const { GGML_UNUSED(cparams); return 0; }
 
+    // true if a graph of this context without outputs only stores K and V (an MTP head with qwen35moe.mtpstore)
+    virtual bool graph_store_only(const llama_cparams & cparams) const { GGML_UNUSED(cparams); return false; }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 

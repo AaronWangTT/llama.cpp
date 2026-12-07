@@ -928,7 +928,11 @@ void llama_context::sched_reserve() {
     int n_inputs_tg        = -1;
     int n_input_tensors_tg = -1;
 
-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+    const reserve_shape rs = get_reserve_shape(n_tokens, n_seqs);
+
+    const bool     pp_store_only = rs.store_only;
+    const uint32_t n_outputs_pp  = rs.n_outputs_pp;
+    const uint32_t n_tokens_tg   = rs.n_tokens_tg;
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
@@ -955,7 +959,9 @@ void llama_context::sched_reserve() {
         n_inputs_pp        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_pp = this->n_input_tensors;
 
-        graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+        if (!pp_store_only) {
+            graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+        }
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -964,7 +970,11 @@ void llama_context::sched_reserve() {
         n_splits_tg = n_splits_pp;
         n_nodes_tg  = n_nodes_pp;
     } else {
-        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
+        // with pp_store_only the measure of the pp graph has no outputs, the expected size takes this graph too
+        std::vector<size_t> sizes_tg(backend_buf_exp_size.size(), 0);
+        const bool measure_tg = pp_store_only && model.no_alloc();
+
+        auto * gf = graph_reserve(n_tokens_tg, n_seqs, n_tokens_tg, mctx.get(), model.no_alloc(), measure_tg ? sizes_tg.data() : nullptr);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute tg buffers");
         }
@@ -973,6 +983,22 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+
+        if (pp_store_only) {
+            graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+        }
+        if (measure_tg) {
+            for (size_t i = 0; i < sizes_tg.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes_tg[i]);
+            }
+        }
+    }
+
+    // graph_reserve rounds the tokens up to a multiple of n_seqs
+    n_tokens_out_reserve = pp_store_only ? (n_tokens_tg + n_seqs - 1)/n_seqs*n_seqs : 0;
+    if (pp_store_only) {
+        LLAMA_LOG_INFO("%s: graphs without outputs only store K and V: pp graph reserved without outputs, graphs with outputs up to %u tokens\n",
+                __func__, n_tokens_out_reserve);
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -1020,7 +1046,7 @@ void llama_context::sched_reserve() {
 
         LLAMA_LOG_INFO("%s: graph%s: nodes = %s, splits = %s, input objects = %s, input tensors = %s\n",
                 __func__,
-                diff ? format(" (pp bs=%d, tg bs=%d)", n_tokens, n_seqs).c_str() : "",
+                diff ? format(" (pp bs=%d, tg bs=%d)", n_tokens, n_tokens_tg).c_str() : "",
                 val(n_nodes_pp, n_nodes_tg).c_str(),
                 val(n_splits_pp, n_splits_tg).c_str(),
                 val(n_inputs_pp, n_inputs_tg).c_str(),
@@ -1031,6 +1057,22 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+}
+
+llama_context::reserve_shape llama_context::get_reserve_shape(uint32_t n_tokens, uint32_t n_seqs) const {
+    // an MTP context whose graphs without outputs only store K and V runs its prompt ubatches without outputs (the catch-up
+    // after a target batch) and its draft steps with at most n_outputs_max tokens: the reserve takes these two graphs, a larger
+    // graph with outputs grows the compute buffer when it comes (see decode)
+    reserve_shape rs = {};
+    {
+        kperf_model_scope kperf_scope(llm_arch_name(model.arch));
+        rs.store_only = !cparams.training && ggml_kperf_on(GGML_KPERF_QWEN35MOE_MTPSTORE_RESERVE) && model.graph_store_only(cparams);
+    }
+
+    rs.n_outputs_pp = rs.store_only ? 0 : std::min(n_tokens, cparams.n_outputs_max);
+    rs.n_tokens_tg  = rs.store_only ? std::max(n_seqs, std::min(n_tokens, cparams.n_outputs_max)) : n_seqs;
+
+    return rs;
 }
 
 void llama_context::synchronize() {
@@ -1158,9 +1200,11 @@ bool llama_context::memory_update(bool optimize) {
         const uint32_t n_seqs = cparams.n_seq_max;
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
-        const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
+        // the pp graph of sched_reserve (without outputs for an MTP context whose graphs without outputs only store K and V);
+        // the compute buffer keeps the size of the tg graph from sched_reserve, ggml-alloc does not shrink it
+        const reserve_shape rs = get_reserve_shape(n_tokens, n_seqs);
 
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
+        auto * gf = graph_reserve(n_tokens, n_seqs, rs.n_outputs_pp, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }
@@ -2737,6 +2781,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
+        if (n_tokens_out_reserve > 0 && n_outputs > 0 && ubatch.n_tokens > n_tokens_out_reserve && !warned_out_reserve) {
+            LLAMA_LOG_WARN("%s: a ubatch of %u tokens with %d outputs is larger than the reserved graphs with outputs (%u tokens), the compute buffer can grow\n",
+                    __func__, ubatch.n_tokens, n_outputs, n_tokens_out_reserve);
+            warned_out_reserve = true;
+        }
+
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
@@ -3366,7 +3416,7 @@ ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     kperf_model_scope kperf_scope(llm_arch_name(model.arch));
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    GGML_ASSERT(n_outputs >= 1 || model.graph_store_only(cparams));
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs

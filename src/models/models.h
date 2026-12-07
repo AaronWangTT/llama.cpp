@@ -3169,6 +3169,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     uint32_t graph_nodes_per_tensor() const override { return 32; }
     // the re-pool chunks of build_qsa_store, their count grows with the cells
     uint32_t graph_nodes_ctx(const llama_cparams & cparams) const override;
+    bool graph_store_only(const llama_cparams & cparams) const override;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
@@ -3352,6 +3353,7 @@ struct llama_model_qwen35moe : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+    bool graph_store_only(const llama_cparams & cparams) const override;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);

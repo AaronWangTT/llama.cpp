@@ -1021,6 +1021,10 @@ static bool q35moe_mtpstore(const llama_cparams & cparams, const int64_t n_outpu
     return why == nullptr;
 }
 
+bool llama_model_qwen35moe::graph_store_only(const llama_cparams & cparams) const {
+    return cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && q35moe_mtpstore(cparams, 0);
+}
+
 // an MTP graph that keeps the whole head although a row list is set, once per reason (a string literal) with the graph it first happens for
 // the graph that reserves memory has one output per sequence, so the line also comes when no decode has that many outputs yet
 static void q35moe_log_rows_off(const char * why, const int64_t n_out, const int64_t n_rows) {

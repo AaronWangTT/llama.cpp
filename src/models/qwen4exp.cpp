@@ -707,6 +707,10 @@ static bool qwen4exp_mtpstore(const llama_cparams & cparams, const int64_t n_out
     return why == nullptr;
 }
 
+bool llama_model_qwen4exp::graph_store_only(const llama_cparams & cparams) const {
+    return cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && qwen4exp_mtpstore(cparams, 0);
+}
+
 static void qwen4exp_log_rows_off(const char * why, const int64_t n_out, const int64_t n_rows) {
     static std::mutex mutex;
     static std::vector<const char *> seen;
