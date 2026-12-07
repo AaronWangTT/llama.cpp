@@ -34,6 +34,8 @@ static int g_up_occ_hits       = 0; // qwen4.hc_up_occ kernel launches
 static int g_down_split_hits   = 0; // qwen4.hc_down_split kernel launches
 static int g_up_fma_hits       = 0; // qwen4.hc_up_fma kernel launches
 static int g_down_fma_hits     = 0; // qwen4.hc_down_fma kernel launches
+static int g_ple_tail_hits      = 0; // qwen4.ple_tail kernel launches
+static int g_ple_tail_nof32_hits = 0;
 
 static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
@@ -67,6 +69,12 @@ static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_dat
     }
     if (strstr(text, "QWEN4_HC_DOWN_FMA_HIT ")) {
         g_down_fma_hits++;
+    }
+    if (strstr(text, "QWEN4_PLE_TAIL_HIT ")) {
+        g_ple_tail_hits++;
+        if (strstr(text, "nof32=1")) {
+            g_ple_tail_nof32_hits++;
+        }
     }
     const char * p = strstr(text, "qwen35moe.pfq8: graph of ");
     if (p) {
@@ -859,6 +867,129 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
     return ok;
 }
 
+// qwen4.ple_tail: out = hidden + (gated + conv_out) -> grouped RMS_NORM -> MUL(w_norm) -> hc_*_down_inject product (pfq8), with the hc_up_pre
+// hand-off (nof32) when chain is set; fused vs stock, bit for bit
+static bool test_ple_tail(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bool chain) {
+    const int64_t n_embd = 2048;
+    const int64_t hc     = 4;
+    const int64_t n_lo   = 256;
+    const int64_t hc_dim = hc * n_embd;
+
+    std::vector<float> h_h(hc_dim * n_tok), h_g(hc_dim * n_tok), h_c(hc_dim * n_tok), h_wn(hc_dim);
+    std::vector<float> h_wdi_f(hc_dim * (n_lo + hc)), h_wup_f(n_lo * hc_dim);
+    fill_rand(h_h,     801 + n_tok, 0.5f);
+    fill_rand(h_g,     802 + n_tok, 0.3f);
+    fill_rand(h_c,     803 + n_tok, 0.3f);
+    fill_rand(h_wn,    804 + n_tok, 0.3f);
+    fill_rand(h_wdi_f, 805 + n_tok, 0.2f);
+    fill_rand(h_wup_f, 806 + n_tok, 0.2f);
+
+    std::vector<uint8_t> h_wdi_q8(ggml_row_size(GGML_TYPE_Q8_0, hc_dim) * (n_lo + hc));
+    std::vector<uint8_t> h_wup_q8(ggml_row_size(GGML_TYPE_Q8_0, n_lo) * hc_dim);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, h_wdi_f.data(), h_wdi_q8.data(), 0, n_lo + hc, hc_dim, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, h_wup_f.data(), h_wup_q8.data(), 0, hc_dim, n_lo, nullptr);
+
+    ggml_context * wctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+    ggml_tensor * twn  = ggml_new_tensor_2d(wctx, GGML_TYPE_F32,  n_embd, hc);
+    ggml_tensor * twdi = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, hc_dim, n_lo + hc);
+    ggml_set_name(twdi, "blk.1.hc_attn_down_inject.weight");
+    ggml_tensor * twup = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, n_lo, hc_dim);
+    ggml_set_name(twup, "blk.1.hc_attn_up.weight");
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, rocm);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(twn,  h_wn.data(),     0, ggml_nbytes(twn));
+    ggml_backend_tensor_set(twdi, h_wdi_q8.data(), 0, ggml_nbytes(twdi));
+    ggml_backend_tensor_set(twup, h_wup_q8.data(), 0, ggml_nbytes(twup));
+
+    auto run_one = [&](bool mark, std::vector<float> & y_out, std::vector<float> & y_ldi, std::vector<float> & y_mix) {
+        ggml_context * ictx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * th = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
+        ggml_tensor * tg = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
+        ggml_tensor * tc = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
+        ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, rocm);
+        ggml_backend_tensor_set(th, h_h.data(), 0, ggml_nbytes(th));
+        ggml_backend_tensor_set(tg, h_g.data(), 0, ggml_nbytes(tg));
+        ggml_backend_tensor_set(tc, h_c.data(), 0, ggml_nbytes(tc));
+
+        ggml_context * gctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_tensor * tail = ggml_add(gctx, tg, tc);
+        if (mark) {
+            ggml_q35moe_fuse_mark_entry(tail, GGML_KPERF_QWEN4_PLE_TAIL);
+        }
+        ggml_tensor * out = ggml_add(gctx, th, tail);
+        ggml_set_output(out); // the residual stream stays live (the next hc_post reads it)
+        ggml_tensor * xn  = ggml_mul(gctx, ggml_rms_norm(gctx, out, 1e-6f), twn);
+        ggml_tensor * xnf = ggml_reshape_2d(gctx, xn, hc_dim, n_tok);
+        ggml_tensor * ldi = ggml_scale(gctx, ggml_mul_mat(gctx, twdi, xnf), 1.0f / (float) hc);
+        ggml_tensor * mix = nullptr;
+        if (chain) {
+            ggml_tensor * lo   = ggml_silu(gctx, ggml_view_2d(gctx, ldi, n_lo, n_tok, ldi->nb[1], 0));
+            ggml_tensor * gate = ggml_mul_mat(gctx, twup, lo);
+            if (mark) {
+                ggml_q35moe_fuse_mark_entry(gate, GGML_KPERF_QWEN4_HC_UP_PRE);
+            }
+            mix = ggml_dsv4_hc_pre_gated(gctx,
+                    ggml_reshape_3d(gctx, xnf,  n_embd, hc, n_tok),
+                    ggml_reshape_3d(gctx, gate, n_embd, hc, n_tok), 1.0f / (float) hc);
+        }
+        ggml_build_forward_expand(gf, out);
+        ggml_build_forward_expand(gf, ldi);
+        if (mix) {
+            ggml_build_forward_expand(gf, mix);
+        }
+
+        ggml_backend_t backends[2] = { rocm, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
+        ggml_backend_sched_alloc_graph(sched, gf);
+        ggml_backend_sched_graph_compute(sched, gf);
+
+        y_out.resize(ggml_nelements(out));
+        y_ldi.resize(ggml_nelements(ldi));
+        ggml_backend_tensor_get(out, y_out.data(), 0, ggml_nbytes(out));
+        ggml_backend_tensor_get(ldi, y_ldi.data(), 0, ggml_nbytes(ldi));
+        if (mix) {
+            y_mix.resize(ggml_nelements(mix));
+            ggml_backend_tensor_get(mix, y_mix.data(), 0, ggml_nbytes(mix));
+        }
+
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(ibuf);
+        ggml_free(ictx);
+    };
+
+    std::vector<float> ro, rl, rm, fo, fl, fm;
+    run_one(false, ro, rl, rm);
+    const int hits_before = g_ple_tail_hits, nof32_before = g_ple_tail_nof32_hits;
+    run_one(true, fo, fl, fm);
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+
+    char tag[96];
+    bool ok = true;
+    snprintf(tag, sizeof(tag), "ple_tail(T=%d,chain=%d).out", n_tok, (int) chain);
+    ok &= bit_exact(tag, fo, ro);
+    snprintf(tag, sizeof(tag), "ple_tail(T=%d,chain=%d).down", n_tok, (int) chain);
+    ok &= bit_exact(tag, fl, rl);
+    if (chain) {
+        snprintf(tag, sizeof(tag), "ple_tail(T=%d,chain=1).mixed", n_tok);
+        ok &= bit_exact(tag, fm, rm);
+    }
+    const bool on = ggml_kperf_on(GGML_KPERF_QWEN4_PLE_TAIL);
+    const int hits = g_ple_tail_hits - hits_before, nof32 = g_ple_tail_nof32_hits - nof32_before;
+    const bool want_nof32 = on && chain && ggml_kperf_on(GGML_KPERF_QWEN4_HC_POST_NOF32);
+    if (hits != (on ? 1 : 0) || (nof32 > 0) != want_nof32) {
+        fprintf(stderr, "FAIL ple_tail(T=%d,chain=%d): hits=%d nof32=%d (entry %s)\n", n_tok, (int) chain, hits, nof32, on ? "on" : "off");
+        ok = false;
+    }
+    if (ok) {
+        printf("PASS ple_tail(T=%d, chain=%d) bit-exact (hits=%d nof32=%d)\n", n_tok, (int) chain, hits, nof32);
+    }
+    return ok;
+}
+
 // bench: the HC block chain of a Qwen4 prompt ubatch (hc_post_norm_q8 with nof32 -> hc_down_q8 -> hc_up_pre with the inline norm ->
 // a Q8_0 product that takes the pfq8 copy), n_tok tokens, reps graph runs after 2 warm-up runs. Prints the median ms per graph run and
 // an FNV-1a hash of the mixed output and the inject rows (the same bits must come out of every kernel variant).
@@ -985,7 +1116,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
         return 2;
     }
-    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32,qwen4.hc_down_q8,qwen4.hc_up_occ,qwen4.hc_down_split,qwen4.hc_up_fma,qwen4.hc_down_fma", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32,qwen4.hc_down_q8,qwen4.hc_up_occ,qwen4.hc_down_split,qwen4.hc_up_fma,qwen4.hc_down_fma,qwen4.ple_tail", 1);
     ggml_log_set(pfq8_log_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_load_all_from_path(argv[1]);
@@ -1031,6 +1162,10 @@ int main(int argc, char ** argv) {
     ok &= test_hc_down_q8(rocm, cpu, 256, 128, false, false, 12);    // hc=12 > 8 exercises inj_q p=1
     ok &= test_hc_down_q8(rocm, cpu, 256, 128, true,  true);         // negative guard: sc marked OUTPUT declines cleanly
     ok &= test_hc_down_q8(rocm, cpu, 256, 128, true,  false, 4, false); // negative guard: unmarked gate declines cleanly
+    for (int t : { 64, 65, 300, 1024 }) {
+        ok &= test_ple_tail(rocm, cpu, t, true);
+    }
+    ok &= test_ple_tail(rocm, cpu, 128, false);
     for (ggml_type wt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 }) {
         ok &= test_ple_conv(rocm, cpu, wt, 1,  1, false);
         ok &= test_ple_conv(rocm, cpu, wt, 4,  1, false);

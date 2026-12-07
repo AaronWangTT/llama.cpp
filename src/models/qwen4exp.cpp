@@ -2647,5 +2647,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 
-    return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
+    ggml_tensor * tail = ggml_add(ctx0, gated, conv_out);
+#ifdef GGML_HIP_GFX1103_FAST
+    // qwen4.ple_tail: the two adds and the grouped norm of the hc mix after them in one kernel
+    if (ggml_kperf_on(GGML_KPERF_QWEN4_PLE_TAIL) && qwen4exp_rocm_dev(cparams, model, loras, il) != nullptr) {
+        ggml_q35moe_fuse_mark_entry(tail, GGML_KPERF_QWEN4_PLE_TAIL);
+    }
+#endif
+    return ggml_add(ctx0, hidden, tail);
 }

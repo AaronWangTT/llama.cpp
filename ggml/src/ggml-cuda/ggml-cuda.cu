@@ -4832,6 +4832,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
     // qwen35moe.addnorm: the residual add and the norm after it
     if (node->op == GGML_OP_ADD) {
+        // qwen4.ple_tail: the end of the PLE block and the grouped norm of the hc mix after it
+        if (const int skip = qwen4_ple_tail_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
         if (const int skip = q35moe_lf_addnorm_try(*cuda_ctx, cgraph, i)) {
             return skip;
         }

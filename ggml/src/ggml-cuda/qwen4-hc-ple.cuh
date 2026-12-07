@@ -466,6 +466,158 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
 }
 
 //
+// 1b. qwen4.ple_tail: out = hidden + (gated + conv_out) at the end of the PLE block, then the grouped RMS_NORM -> MUL (+ Q8_1) of the
+//     hc mix that reads out, as qwen4_hc_post_norm_q8 does it for the hc_post output.
+//
+
+// The adds of the two k_bin_bcast nodes (gated + conv_out, then hidden + that), then the statements of qwen4_hc_post_norm_q8 from the
+// row sum on. Grid: (hc, n_tokens, 1), Block: 512, n_embd == 2048.
+template <bool pfq8, bool nof32>
+__launch_bounds__(512, 1)
+static __global__ void qwen4_ple_tail_norm_q8(
+        const float * __restrict__ hidden,
+        const float * __restrict__ gated,
+        const float * __restrict__ conv,
+        const float * __restrict__ w_norm,
+        float * __restrict__ dst_out,
+        float * __restrict__ dst_norm,
+        float * __restrict__ inv_rms,
+        block_q8_1_mmq * __restrict__ y_pf,
+        const int64_t n_embd,
+        const int64_t hc,
+        const int64_t n_tokens,
+        const float   eps) {
+    constexpr int block_size = 512;
+    const int     tid        = threadIdx.x;
+    const int64_t ih         = blockIdx.x;
+    const int64_t it         = blockIdx.y;
+    const int64_t n_embd4    = n_embd / 4;
+    const int64_t i4         = (it * hc + ih) * n_embd4 + tid;
+
+    extern __shared__ float s_sum[];
+
+    const float4 hv = ((const float4 *) hidden)[i4];
+    const float4 gv = ((const float4 *) gated)[i4];
+    const float4 cv = ((const float4 *) conv)[i4];
+    float4 res_v;
+    res_v.x = hv.x + (gv.x + cv.x);
+    res_v.y = hv.y + (gv.y + cv.y);
+    res_v.z = hv.z + (gv.z + cv.z);
+    res_v.w = hv.w + (gv.w + cv.w);
+    ((float4 *) dst_out)[i4] = res_v;
+
+    float tmp = res_v.x*res_v.x + res_v.y*res_v.y + res_v.z*res_v.z + res_v.w*res_v.w;
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / (float) n_embd + eps);
+
+    const float4 m = ((const float4 *) w_norm)[ih * n_embd4 + tid];
+    float4 r = make_float4(scale * res_v.x, scale * res_v.y, scale * res_v.z, scale * res_v.w);
+    r.x *= m.x;
+    r.y *= m.y;
+    r.z *= m.z;
+    r.w *= m.w;
+    if constexpr (nof32) {
+        if (tid == 0) {
+            inv_rms[it * hc + ih] = scale;
+        }
+    } else {
+        ((float4 *) dst_norm)[i4] = r;
+    }
+
+    if constexpr (pfq8) {
+        const int64_t col = ih * n_embd + 4 * tid;
+        q35moe_pfq8_store(r, y_pf, (col / QK8_1_MMQ) * n_tokens + it, (int) (col % QK8_1_MMQ));
+    }
+}
+
+// Match ADD(gated, conv_out) (marked) -> ADD(hidden, that) -> RMS_NORM -> MUL(w_norm) of a prompt ubatch. Returns the nodes to skip (3), 0 if
+// not taken.
+static int qwen4_ple_tail_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN4_PLE_TAIL) || !qwen4_hc_device(ctx) || i + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * add1 = cgraph->nodes[i];
+    ggml_tensor *       out  = cgraph->nodes[i + 1];
+    const ggml_tensor * norm = cgraph->nodes[i + 2];
+    ggml_tensor *       mul  = cgraph->nodes[i + 3];
+    if (add1->op != GGML_OP_ADD || ggml_q35moe_fuse_entry(add1) != GGML_KPERF_QWEN4_PLE_TAIL ||
+            out->op != GGML_OP_ADD || (out->src[0] != add1 && out->src[1] != add1) ||
+            norm->op != GGML_OP_RMS_NORM || norm->src[0] != out ||
+            mul->op != GGML_OP_MUL || (mul->src[0] != norm && mul->src[1] != norm)) {
+        return 0;
+    }
+    const ggml_tensor * hidden = out->src[0] == add1 ? out->src[1] : out->src[0];
+    const ggml_tensor * gated  = add1->src[0];
+    const ggml_tensor * conv   = add1->src[1];
+    const ggml_tensor * w      = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const int64_t n_embd = out->ne[0];
+    const int64_t hc     = out->ne[1];
+    const int64_t nt     = out->ne[2];
+    if (n_embd != 2048 || out->ne[3] != 1 || nt < q35moe_pfq8_min_tokens) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { add1, (const ggml_tensor *) out, norm, (const ggml_tensor *) mul, hidden, gated, conv }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, out) || !ggml_is_contiguous(t) || !q35moe_pfq8_aligned(t->data)) {
+            return 0;
+        }
+    }
+    if (w->type != GGML_TYPE_F32 || w->ne[0] != n_embd || w->ne[1] != hc || w->ne[2] != 1 || w->ne[3] != 1 ||
+            !ggml_is_contiguous(w) || !q35moe_pfq8_aligned(w->data)) {
+        return 0;
+    }
+    // out and the norm output may take the memory of a source (in place): a thread reads its 4 values of the sources before it writes them;
+    // add1 is not written
+    if (!q35moe_disjoint(out, hidden, true) || !q35moe_disjoint(out, gated, true) || !q35moe_disjoint(out, conv, true) ||
+            !q35moe_disjoint(mul, hidden, true) || !q35moe_disjoint(mul, gated, true) || !q35moe_disjoint(mul, conv, true) ||
+            !q35moe_disjoint(mul, out, false) || !q35moe_disjoint(mul, w, false) || !q35moe_disjoint(out, w, false)) {
+        return 0;
+    }
+    const int idxs[4]    = { i, i + 1, i + 2, i + 3 };
+    const ggml_op ops[4] = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int outs[2]    = { i + 1, i + 3 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, outs, 2)) {
+        return 0;
+    }
+    float eps = 0.0f;
+    memcpy(&eps, norm->op_params, sizeof(float));
+
+    block_q8_1_mmq * y_pf    = nullptr;
+    float *          inv_rms = nullptr;
+    if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8)) {
+        const ggml_tensor * src1 = qwen4_hc_pfq8_consumer(cgraph, i + 4, mul, false);
+        if (src1 != nullptr && src1->ne[0] == hc * n_embd && src1->ne[1] == nt) {
+            y_pf = q35moe_pfq8_keep(ctx, src1, mul);
+            const ggml_tensor * mm_down  = nullptr;
+            const ggml_tensor * pre_gate = nullptr;
+            if (y_pf != nullptr && qwen4_hc_post_can_nof32(ctx, cgraph, i + 3, out, mul, w, src1, &mm_down, &pre_gate)) {
+                inv_rms = qwen4_hc_rms_keep(ctx, out, mul, w, mm_down, pre_gate, hc, nt);
+            }
+        }
+    }
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_PLE_TAIL)) {
+        GGML_LOG_INFO("QWEN4_PLE_TAIL_HIT %s hc=%lld tokens=%lld pfq8=%d nof32=%d\n",
+                mul->name, (long long) hc, (long long) nt, y_pf != nullptr, inv_rms != nullptr);
+    }
+    const dim3 grid((unsigned) hc, (unsigned) nt, 1);
+    const size_t smem = 32 * sizeof(float);
+    if (inv_rms != nullptr) {
+        qwen4_ple_tail_norm_q8<true, true><<<grid, 512, smem, ctx.stream()>>>(
+            (const float *) hidden->data, (const float *) gated->data, (const float *) conv->data, (const float *) w->data,
+            (float *) out->data, nullptr, inv_rms, y_pf, n_embd, hc, nt, eps);
+    } else if (y_pf != nullptr) {
+        qwen4_ple_tail_norm_q8<true, false><<<grid, 512, smem, ctx.stream()>>>(
+            (const float *) hidden->data, (const float *) gated->data, (const float *) conv->data, (const float *) w->data,
+            (float *) out->data, (float *) mul->data, nullptr, y_pf, n_embd, hc, nt, eps);
+    } else {
+        qwen4_ple_tail_norm_q8<false, false><<<grid, 512, smem, ctx.stream()>>>(
+            (const float *) hidden->data, (const float *) gated->data, (const float *) conv->data, (const float *) w->data,
+            (float *) out->data, (float *) mul->data, nullptr, nullptr, n_embd, hc, nt, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return 3;
+}
+
+//
 // 2. qwen4.hc_fuse: vectorized float4 DSV4_HC_PRE(gated) + pfq8/actq8/decq8 Q8_1 copies
 // Sync note: qwen4_hc_up_pre_q8() mirrors this exact fmaf + 1/(1+expf(-g)) + scale + pfq8/actq8
 // arithmetic for 0-ULP parity; keep both in sync and verify with hip-qwen4-hc-ple.

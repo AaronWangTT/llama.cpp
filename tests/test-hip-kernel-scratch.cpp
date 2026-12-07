@@ -77,6 +77,8 @@ static const char * const DEFAULT_PATTERNS[] = {
     "qwen4_hc_up_pre_q8ILb1ELb1ELb1ELb1ELi63E",
     "qwen4_hc_up_pre_q8ILb1ELb1ELb1ELb0ELi61E",
     "qwen4_hc_down_q8_kernelILb1ELb1E",
+    // qwen4.ple_tail: the end of the PLE block and the grouped norm of the hc mix
+    "qwen4_ple_tail_norm_q8",
     // hip.topk_rows: the row of a block in registers (64 values per thread at 65536 columns)
     "top_k_rows_kernel",
     // gfx1103 multi-warp MMVQ and stack (hip.mmvq_rdna3)
