@@ -345,7 +345,7 @@ static __global__ void qwen4_ple_query_f32(
     const int64_t i4         = (it * hc + ih) * n_embd4 + tid;
 
     __shared__ float s_sum[32];
-    __shared__ float s_prod[ncols];
+    __shared__ __align__(16) float s_prod[ncols]; // written as float4
     __shared__ float s_red[rs_threads / WARP_SIZE];
 
     const float v = inject[ih * sp0 + it * sp1];
@@ -430,6 +430,10 @@ static int qwen4_ple_query_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     }
     const ggml_tensor * wq  = qry->src[0] == norm ? qry->src[1] : qry->src[0];
     const ggml_tensor * key = prod->src[0] == qry ? prod->src[1] : prod->src[0];
+    // query * query would read the query, which the kernel does not write
+    if (key == qry) {
+        return 0;
+    }
     const int64_t n_embd = post->ne[0];
     const int64_t hc     = post->ne[1];
     const int64_t nt     = post->ne[2];
@@ -570,12 +574,13 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
                 w->ne[0] == n_embd && w->ne[1] == hc && w->ne[2] == 1 && w->ne[3] == 1 &&
                 ggml_is_contiguous(mul) && ggml_is_contiguous(w) &&
                 q35moe_pfq8_aligned(mul->data) && q35moe_pfq8_aligned(w->data) &&
-                q35moe_disjoint(post, w, false);
+                q35moe_disjoint(mul, post, false) && q35moe_disjoint(mul, w, false) && q35moe_disjoint(post, w, false);
             // the kernel writes the norm output unless it takes the qwen4.hc_post_nof32 form. gallocr may give the norm output memory of
-            // x or res, which the hc_post frees and the blocks of the kernel still read: then only the nof32 form (qwen4.hc_nof32_alias)
+            // x or res, which the hc_post frees and the blocks of the kernel still read: then only the nof32 form (qwen4.hc_nof32_alias).
+            // The norm output stays disjoint from post and the weight (above): the graph-loop check of the nof32 form reads the input of
+            // the down product (a view of the norm output) against them when qwen4.hc_down_q8 runs the product with the nodes after it.
             const bool mul_free =
-                q35moe_disjoint(mul, post, false) && q35moe_disjoint(mul, res, true) &&
-                q35moe_disjoint(mul, x, false) && q35moe_disjoint(mul, inj, false) && q35moe_disjoint(mul, w, false);
+                q35moe_disjoint(mul, res, true) && q35moe_disjoint(mul, x, false) && q35moe_disjoint(mul, inj, false);
             const bool nof32_only = !mul_free && ggml_kperf_on(GGML_KPERF_QWEN4_HC_NOF32_ALIAS) &&
                 nt >= q35moe_pfq8_min_tokens && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8);
             if (shape_ok && (mul_free || nof32_only)) {
@@ -748,6 +753,10 @@ static int qwen4_ple_tail_try(ggml_backend_cuda_context & ctx, const ggml_cgraph
     const ggml_tensor * hidden = out->src[0] == add1 ? out->src[1] : out->src[0];
     const ggml_tensor * gated  = add1->src[0];
     const ggml_tensor * conv   = add1->src[1];
+    // out = add1 + add1 would read add1, which the kernel does not write
+    if (hidden == add1) {
+        return 0;
+    }
     const ggml_tensor * w      = mul->src[0] == norm ? mul->src[1] : mul->src[0];
     const int64_t n_embd = out->ne[0];
     const int64_t hc     = out->ne[1];

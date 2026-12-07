@@ -766,7 +766,9 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
     return ok;
 }
 
-static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_lo, int n_tok, bool with_post_nof32, bool sc_is_output = false, int64_t hc = 4, bool mark_gate = true) {
+// alias (with_post_nof32 only): the norm output in the memory of x (1: as gallocr places it in Qwen4, the alias form of
+// qwen4.hc_nof32_alias) or of post (2: no 5-node form), with qwen4.hc_down_q8 running the down product
+static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_lo, int n_tok, bool with_post_nof32, bool sc_is_output = false, int64_t hc = 4, bool mark_gate = true, int alias = 0) {
     const int64_t n_embd = 2048;
     const int64_t hc_dim = hc * n_embd;
 
@@ -798,10 +800,19 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
 
     auto run_one = [&](bool mark, std::vector<float> & y_inj, std::vector<float> & y_mix) {
         ggml_context * ictx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
-        ggml_tensor * tx        = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_context * xctx = ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * tx        = ggml_new_tensor_2d(alias == 1 ? xctx : ictx, GGML_TYPE_F32, n_embd, n_tok);
         ggml_tensor * tres      = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
         ggml_tensor * tinj_full = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_lo + hc, n_tok);
         ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, rocm);
+        // alias: a buffer that holds the norm output (hc times the size of x) and x (1) or post (2) at its start
+        ggml_backend_buffer_t abuf = nullptr;
+        if (alias != 0) {
+            abuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(rocm), (size_t) hc_dim * n_tok * sizeof(float));
+        }
+        if (alias == 1) {
+            ggml_backend_tensor_alloc(abuf, tx, ggml_backend_buffer_get_base(abuf));
+        }
         ggml_backend_tensor_set(tx,        h_x.data(),   0, ggml_nbytes(tx));
         ggml_backend_tensor_set(tres,      h_res.data(), 0, ggml_nbytes(tres));
         ggml_backend_tensor_set(tinj_full, h_inj.data(), 0, ggml_nbytes(tinj_full));
@@ -820,7 +831,13 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
             ggml_tensor * sc0  = ggml_scale(gctx, sig, 2.0f);
             post = ggml_dsv4_hc_post(gctx, tx, tres, sc0, nullptr);
             ggml_set_output(post);
+            if (alias == 2) {
+                ggml_backend_tensor_alloc(abuf, post, ggml_backend_buffer_get_base(abuf));
+            }
             ggml_tensor * xn = ggml_mul(gctx, ggml_rms_norm(gctx, post, 1e-6f), twn);
+            if (alias != 0) {
+                ggml_backend_tensor_alloc(abuf, xn, ggml_backend_buffer_get_base(abuf));
+            }
             xnf = ggml_reshape_2d(gctx, xn, hc_dim, n_tok);
         } else {
             // Layer-0 style input: xn is already materialized F32 (no pfq8 copy from hc_post).
@@ -869,6 +886,10 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
         ggml_backend_sched_free(sched);
         ggml_free(gctx);
         ggml_backend_buffer_free(ibuf);
+        if (abuf != nullptr) {
+            ggml_backend_buffer_free(abuf);
+        }
+        ggml_free(xctx);
         ggml_free(ictx);
     };
 
@@ -878,6 +899,7 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
     g_down_q8_hits = 0;
     g_up_pre_inorm_hits = 0;
     g_up_pre_loq8_hits = 0;
+    g_nof32_alias_hits = 0;
     run_one(true, fi, fm);
 
     ggml_backend_buffer_free(wbuf);
@@ -885,30 +907,35 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
 
     char tag[160];
     bool ok = true;
-    snprintf(tag, sizeof(tag), "hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d).inj", (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate));
+    snprintf(tag, sizeof(tag), "hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d,alias=%d).inj", (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate), alias);
     ok &= bit_exact(tag, fi, ri);
-    snprintf(tag, sizeof(tag), "hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d).mix", (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate));
+    snprintf(tag, sizeof(tag), "hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d,alias=%d).mix", (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate), alias);
     ok &= bit_exact(tag, fm, rm);
-    const int want_down = (!sc_is_output && mark_gate) ? 1 : 0;
-    const int want_nf32 = (with_post_nof32 && mark_gate) ? 1 : 0;
-    if (g_down_q8_hits != want_down || g_up_pre_loq8_hits != want_down || g_post_nof32_hits != want_nf32 || g_up_pre_inorm_hits != want_nf32) {
-        fprintf(stderr, "FAIL hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d): down=%d loq8=%d nf32=%d inorm=%d (want %d,%d,%d,%d)\n",
-                (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate),
-                g_down_q8_hits, g_up_pre_loq8_hits, g_post_nof32_hits, g_up_pre_inorm_hits,
-                want_down, want_down, want_nf32, want_nf32);
+    // the norm output over x: the 5-node form only through qwen4.hc_nof32_alias (nof32 form); over post: never
+    const bool alias_on  = ggml_kperf_on(GGML_KPERF_QWEN4_HC_NOF32_ALIAS);
+    const int want_down  = (!sc_is_output && mark_gate) ? 1 : 0;
+    const int want_nf32  = (with_post_nof32 && mark_gate && (alias == 0 || (alias == 1 && alias_on))) ? 1 : 0;
+    const int want_alias = (alias == 1 && want_nf32) ? 1 : 0;
+    if (g_down_q8_hits != want_down || g_up_pre_loq8_hits != want_down || g_post_nof32_hits != want_nf32 || g_up_pre_inorm_hits != want_nf32 ||
+            g_nof32_alias_hits != want_alias) {
+        fprintf(stderr, "FAIL hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d,alias=%d): down=%d loq8=%d nf32=%d inorm=%d alias_hits=%d (want %d,%d,%d,%d,%d)\n",
+                (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate), alias,
+                g_down_q8_hits, g_up_pre_loq8_hits, g_post_nof32_hits, g_up_pre_inorm_hits, g_nof32_alias_hits,
+                want_down, want_down, want_nf32, want_nf32, want_alias);
         ok = false;
     }
     if (ok) {
-        printf("PASS hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d) bit-exact (down=%d loq8=%d nf32=%d inorm=%d)\n",
-               (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate),
-               g_down_q8_hits, g_up_pre_loq8_hits, g_post_nof32_hits, g_up_pre_inorm_hits);
+        printf("PASS hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d,alias=%d) bit-exact (down=%d loq8=%d nf32=%d inorm=%d alias_hits=%d)\n",
+               (long long) n_lo, (long long) hc, n_tok, int(with_post_nof32), int(sc_is_output), int(mark_gate), alias,
+               g_down_q8_hits, g_up_pre_loq8_hits, g_post_nof32_hits, g_up_pre_inorm_hits, g_nof32_alias_hits);
     }
     return ok;
 }
 
 // qwen4.ple_tail: out = hidden + (gated + conv_out) -> grouped RMS_NORM -> MUL(w_norm) -> hc_*_down_inject product (pfq8), with the hc_up_pre
 // hand-off (nof32) when chain is set; fused vs stock, bit for bit
-static bool test_ple_tail(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bool chain) {
+// self_add: out = tail + tail, which qwen4.ple_tail must decline
+static bool test_ple_tail(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bool chain, bool self_add = false) {
     const int64_t n_embd = 2048;
     const int64_t hc     = 4;
     const int64_t n_lo   = 256;
@@ -956,7 +983,7 @@ static bool test_ple_tail(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bo
         if (mark) {
             ggml_q35moe_fuse_mark_entry(tail, GGML_KPERF_QWEN4_PLE_TAIL);
         }
-        ggml_tensor * out = ggml_add(gctx, th, tail);
+        ggml_tensor * out = ggml_add(gctx, self_add ? tail : th, tail);
         ggml_set_output(out); // the residual stream stays live (the next hc_post reads it)
         ggml_tensor * xn  = ggml_mul(gctx, ggml_rms_norm(gctx, out, 1e-6f), twn);
         ggml_tensor * xnf = ggml_reshape_2d(gctx, xn, hc_dim, n_tok);
@@ -1008,30 +1035,31 @@ static bool test_ple_tail(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bo
 
     char tag[96];
     bool ok = true;
-    snprintf(tag, sizeof(tag), "ple_tail(T=%d,chain=%d).out", n_tok, (int) chain);
+    snprintf(tag, sizeof(tag), "ple_tail(T=%d,chain=%d,self=%d).out", n_tok, (int) chain, (int) self_add);
     ok &= bit_exact(tag, fo, ro);
-    snprintf(tag, sizeof(tag), "ple_tail(T=%d,chain=%d).down", n_tok, (int) chain);
+    snprintf(tag, sizeof(tag), "ple_tail(T=%d,chain=%d,self=%d).down", n_tok, (int) chain, (int) self_add);
     ok &= bit_exact(tag, fl, rl);
     if (chain) {
         snprintf(tag, sizeof(tag), "ple_tail(T=%d,chain=1).mixed", n_tok);
         ok &= bit_exact(tag, fm, rm);
     }
-    const bool on = ggml_kperf_on(GGML_KPERF_QWEN4_PLE_TAIL);
+    const bool on = ggml_kperf_on(GGML_KPERF_QWEN4_PLE_TAIL) && !self_add;
     const int hits = g_ple_tail_hits - hits_before, nof32 = g_ple_tail_nof32_hits - nof32_before;
     const bool want_nof32 = on && chain && ggml_kperf_on(GGML_KPERF_QWEN4_HC_POST_NOF32);
     if (hits != (on ? 1 : 0) || (nof32 > 0) != want_nof32) {
-        fprintf(stderr, "FAIL ple_tail(T=%d,chain=%d): hits=%d nof32=%d (entry %s)\n", n_tok, (int) chain, hits, nof32, on ? "on" : "off");
+        fprintf(stderr, "FAIL ple_tail(T=%d,chain=%d,self=%d): hits=%d nof32=%d (want %d)\n", n_tok, (int) chain, (int) self_add, hits, nof32, on ? 1 : 0);
         ok = false;
     }
     if (ok) {
-        printf("PASS ple_tail(T=%d, chain=%d) bit-exact (hits=%d nof32=%d)\n", n_tok, (int) chain, hits, nof32);
+        printf("PASS ple_tail(T=%d, chain=%d, self=%d) bit-exact (hits=%d nof32=%d)\n", n_tok, (int) chain, (int) self_add, hits, nof32);
     }
     return ok;
 }
 
 // qwen4.ple_query: sigmoid -> scale -> hc_post -> RESHAPE -> RMS_NORM -> MUL(w_q) -> MUL(key, query) -> SUM_ROWS; fused vs stock, bit for bit
 // alias: the row sums in the memory of x (gallocr may place them there: the hc_post is the last reader of x)
-static bool test_ple_query(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bool alias = false) {
+// self_key: s = sum_rows(query * query), which qwen4.ple_query must decline
+static bool test_ple_query(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bool alias = false, bool self_key = false) {
     const int64_t n_embd = 2048;
     const int64_t hc     = 4;
     const int64_t hc_dim = hc * n_embd;
@@ -1072,7 +1100,7 @@ static bool test_ple_query(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, b
         ggml_tensor * post = ggml_dsv4_hc_post(gctx, tx, tres, sc, nullptr);
         ggml_set_output(post);
         ggml_tensor * qry  = ggml_mul(gctx, ggml_rms_norm(gctx, ggml_reshape_3d(gctx, post, n_embd, hc, n_tok), 1e-6f), twq);
-        ggml_tensor * s    = ggml_sum_rows(gctx, ggml_mul(gctx, tk, qry));
+        ggml_tensor * s    = ggml_sum_rows(gctx, ggml_mul(gctx, self_key ? qry : tk, qry));
         ggml_set_output(s);
         ggml_build_forward_expand(gf, s);
         ggml_build_forward_expand(gf, post);
@@ -1106,18 +1134,18 @@ static bool test_ple_query(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, b
 
     char tag[96];
     bool ok = true;
-    snprintf(tag, sizeof(tag), "ple_query(T=%d, alias=%d).post", n_tok, (int) alias);
+    snprintf(tag, sizeof(tag), "ple_query(T=%d, alias=%d, self=%d).post", n_tok, (int) alias, (int) self_key);
     ok &= bit_exact(tag, fp, rp);
-    snprintf(tag, sizeof(tag), "ple_query(T=%d, alias=%d).s", n_tok, (int) alias);
+    snprintf(tag, sizeof(tag), "ple_query(T=%d, alias=%d, self=%d).s", n_tok, (int) alias, (int) self_key);
     ok &= bit_exact(tag, fs, rs);
-    const bool on = ggml_kperf_on(GGML_KPERF_QWEN4_PLE_QUERY);
+    const bool on = ggml_kperf_on(GGML_KPERF_QWEN4_PLE_QUERY) && !self_key;
     const int hits = g_ple_query_hits - hits_before, tmp = g_ple_query_tmp_hits - tmp_before;
     if (hits != (on ? 1 : 0) || tmp != (on && alias ? 1 : 0)) {
-        fprintf(stderr, "FAIL ple_query(T=%d, alias=%d): hits=%d tmp=%d (entry %s)\n", n_tok, (int) alias, hits, tmp, on ? "on" : "off");
+        fprintf(stderr, "FAIL ple_query(T=%d, alias=%d, self=%d): hits=%d tmp=%d (want %d)\n", n_tok, (int) alias, (int) self_key, hits, tmp, on ? 1 : 0);
         ok = false;
     }
     if (ok) {
-        printf("PASS ple_query(T=%d, alias=%d) bit-exact (hits=%d tmp=%d)\n", n_tok, (int) alias, hits, tmp);
+        printf("PASS ple_query(T=%d, alias=%d, self=%d) bit-exact (hits=%d tmp=%d)\n", n_tok, (int) alias, (int) self_key, hits, tmp);
     }
     return ok;
 }
@@ -1403,10 +1431,15 @@ int main(int argc, char ** argv) {
     ok &= test_hc_down_q8(rocm, cpu, 256, 128, false, false, 12);    // hc=12 > 8 exercises inj_q p=1
     ok &= test_hc_down_q8(rocm, cpu, 256, 128, true,  true);         // negative guard: sc marked OUTPUT declines cleanly
     ok &= test_hc_down_q8(rocm, cpu, 256, 128, true,  false, 4, false); // negative guard: unmarked gate declines cleanly
+    for (int t : { 128, 1024 }) {
+        ok &= test_hc_down_q8(rocm, cpu, 256, t, true, false, 4, true, 1); // the norm output over x: the alias form, hc_down_q8 fused
+        ok &= test_hc_down_q8(rocm, cpu, 256, t, true, false, 4, true, 2); // the norm output over post: no 5-node form
+    }
     for (int t : { 64, 65, 300, 1024 }) {
         ok &= test_ple_tail(rocm, cpu, t, true);
     }
     ok &= test_ple_tail(rocm, cpu, 128, false);
+    ok &= test_ple_tail(rocm, cpu, 128, true, true); // out = tail + tail: declined
     for (int t : { 64, 65, 300, 1024 }) {
         ok &= test_ple_query(rocm, cpu, t);
     }
@@ -1415,6 +1448,7 @@ int main(int argc, char ** argv) {
     }
     ok &= test_ple_query(rocm, cpu, 1024, true);
     ok &= test_ple_query(rocm, cpu, 65, true);
+    ok &= test_ple_query(rocm, cpu, 128, false, true); // query * query: declined
     for (ggml_type wt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 }) {
         ok &= test_ple_conv(rocm, cpu, wt, 1,  1, false);
         ok &= test_ple_conv(rocm, cpu, wt, 4,  1, false);
