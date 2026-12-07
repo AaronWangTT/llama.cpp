@@ -1412,7 +1412,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_store(
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
     cb(k_raw, "indexer_k_raw", il);
 
-    ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
+    ggml_tensor * pzero  = build_fill(k_raw, GGML_TYPE_F32, idx_dim, n_tokens, 0.0f);
     ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
 
@@ -1581,7 +1581,7 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
 
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    ggml_tensor * weights = build_fill(q, GGML_TYPE_F32, n_idx_h, n_tokens, 1.0f/sqrtf((float) idx_dim));
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = nullptr;
@@ -1616,9 +1616,35 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     return { top_k, score };
 }
 
+// qwen4.fill_noleaf: a new tensor as the source of a fill is a leaf that ggml-alloc places in the compute buffer, and the scheduler
+// does not take host.replan_async with such a leaf on a device. FILL reads only the shape of its source, so ref gives it.
+static bool qwen4exp_fill_noleaf(const llama_model & model) {
+    return ggml_kperf_on(GGML_KPERF_QWEN4_FILL_NOLEAF) && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_fill(ggml_tensor * ref, ggml_type type, int64_t ne0, int64_t ne1, float c) {
+    // the cast gives the same bits as a fill of the type only for a value that both types hold
+    const bool same_value = type == GGML_TYPE_F32 || (type == GGML_TYPE_F16 && ggml_fp16_to_fp32(ggml_fp32_to_fp16(c)) == c);
+    if (!qwen4exp_fill_noleaf(model) || ref == nullptr || (ref->type != GGML_TYPE_F32 && ref->type != GGML_TYPE_F16) ||
+            (ref->type != type && !same_value)) {
+        return ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, type, ne0, ne1), c);
+    }
+    // a view of ref, else one element of ref filled, cast and repeated
+    if (ref->type == type && ggml_is_contiguous(ref) && ggml_nelements(ref) >= ne0*ne1) {
+        const bool same_shape = ref->ne[0] == ne0 && ref->ne[1] == ne1 && ref->ne[2] == 1 && ref->ne[3] == 1;
+        return ggml_fill(ctx0, same_shape ? ref : ggml_view_2d(ctx0, ref, ne0, ne1, ne0*ggml_element_size(ref), 0), c);
+    }
+    ggml_tensor * one = ggml_fill(ctx0, ggml_view_1d(ctx0, ref, 1, 0), c);
+    if (type != ref->type) {
+        one = ggml_cast(ctx0, one, type);
+    }
+    return ggml_repeat_4d(ctx0, one, ne0, ne1, 1, 1);
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         llm_graph_input_kpool * inp_kpool,
         const qsa_sel &         sel_in,
+        ggml_tensor *           ref,
         int                     il) {
     const int64_t kpool      = inp_kpool->kpool;
     const int64_t n_pool     = inp_kpool->pool_cells->ne[0];
@@ -1634,7 +1660,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
-        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+        ggml_tensor * keep = build_fill(ref, type_mask, inp_kpool->n_kv, 1, 0.0f);
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
@@ -1658,13 +1684,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     // seeding from sel_idx ties the scatter storage lifetime to this layer
     const int64_t n_kv = inp_kpool->n_kv;
 
-    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
-    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
+    ggml_tensor * mask_all = build_fill(ref, type_mask, n_kv + n_sel, 1, -INFINITY);
     mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
     mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
 
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, type_mask, n_sel, 1, 1, 1);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
+    ggml_tensor * zeros = build_fill(ref, type_mask, n_sel, 1, 0.0f);
     zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
     zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
 
@@ -1829,7 +1853,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 #endif
 
     if (cur == nullptr) {
-        ggml_tensor * sel = build_qsa_mask(inp_kpool, sel_in, il);
+        ggml_tensor * sel = build_qsa_mask(inp_kpool, sel_in, q, il);
 
         // the selection replaces the kq_mask: split it into the streams of the K view
         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
@@ -2723,7 +2747,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             padded = build_conv_state_at(inp, inp->mctx->get_p_l(il), x3, hist, hc_dim, il);
         }
         ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-        ggml_tensor * kshape  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        // im2col reads only the shape of its kernel tensor, see qwen4exp_fill_noleaf
+        const bool    view_k  = qwen4exp_fill_noleaf(model) && padded2->type == GGML_TYPE_F32 && ggml_nelements(padded2) >= kern;
+        ggml_tensor * kshape  = view_k ? ggml_view_2d(ctx0, padded2, kern, 1, kern*ggml_element_size(padded2), 0) :
+                                         ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
         ggml_tensor * im      = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
         ggml_tensor * x       = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
         ggml_tensor * y       = ggml_mul_mat(ctx0, w, x);

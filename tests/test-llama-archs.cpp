@@ -7,6 +7,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "ggml-kperf.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -23,6 +24,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static bool arch_matches(const std::string & filter, llm_arch arch) {
     if (filter.empty()) {
@@ -177,6 +183,7 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --leaves                 Check that qwen4exp graphs read no leaf from a compute buffer (qwen4.fill_noleaf, CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -1791,6 +1798,174 @@ static std::vector<float> get_logits_kv_shift(
     return ret;
 }
 
+// qwen4.fill_noleaf: a leaf that a node reads and that is no input, no view and has no data of its own is placed by ggml-alloc
+// in the compute buffer; the scheduler does not take host.replan_async with such a leaf in a device buffer
+struct leaf_check {
+    std::vector<std::string> leaves;
+};
+
+static bool leaf_check_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    if (!ask) {
+        return true;
+    }
+    auto * lc = (leaf_check *) user_data;
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        const ggml_tensor * s = t->src[j];
+        if (s != nullptr && s->op == GGML_OP_NONE && s->view_src == nullptr && !(s->flags & GGML_TENSOR_FLAG_INPUT) &&
+                s->buffer != nullptr && ggml_backend_buffer_get_usage(s->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            const std::string desc = std::string(ggml_op_desc(t)) + " <- " + ggml_type_name(s->type) + "[" + std::to_string(ggml_nelements(s)) + "]";
+            if (std::find(lc->leaves.begin(), lc->leaves.end(), desc) == lc->leaves.end()) {
+                lc->leaves.push_back(desc);
+            }
+        }
+    }
+    return false;
+}
+
+#ifndef _WIN32
+// one process per kperf setting (the table reads the environment once): decode a qwen4exp prompt of 2 ubatches, single tokens and
+// a batch of 3 on the CPU, write the leaves and a hash of all logits to fd
+static int test_leaves_child(const size_t seed, const float stdev, const bool fa, const int fd) {
+    // qwen4.fill_noleaf needs host.replan_async, which may be on only with a gfx1103 device: the check of the graph runs on any
+    // backend, so the device rule is taken as met here
+    ggml_kperf_set_device_ok(true);
+    llama_log_set([](ggml_log_level level, const char * text, void *) {
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            fputs(text, stderr);
+        }
+    }, nullptr);
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+
+    leaf_check lc;
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.flash_attn_type = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    ctx_params.cb_eval           = leaf_check_cb;
+    ctx_params.cb_eval_user_data = &lc;
+    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    if (!lctx) {
+        return 1;
+    }
+
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(135, n_vocab, seed);
+    common_batch batch(lctx.get());
+    uint64_t hash = 1469598103934665603ULL;
+    uint32_t pos = 0;
+    for (const uint32_t n : { 128u, 1u, 1u, 1u, 1u, 3u }) {
+        batch.clear();
+        for (uint32_t i = 0; i < n; i++) {
+            batch.add(tokens[pos + i], pos + i, 0, true);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            return 1;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            const float * logits = llama_get_logits_ith(lctx.get(), i);
+            for (uint32_t j = 0; j < n_vocab; j++) {
+                uint32_t bits;
+                memcpy(&bits, &logits[j], sizeof(bits));
+                hash = (hash ^ bits) * 1099511628211ULL;
+            }
+        }
+        pos += n;
+    }
+
+    FILE * out = fdopen(fd, "w");
+    if (out == nullptr) {
+        return 1;
+    }
+    fprintf(out, "noleaf %d\n", (int) ggml_kperf_on_for(GGML_KPERF_QWEN4_FILL_NOLEAF, "qwen4exp"));
+    fprintf(out, "logits %016" PRIx64 "\n", hash);
+    fprintf(out, "leaves %zu\n", lc.leaves.size());
+    for (const std::string & leaf : lc.leaves) {
+        fprintf(out, "  %s\n", leaf.c_str());
+    }
+    fclose(out);
+    return 0;
+}
+
+// the output of a child (self: the path of this binary) with --leaves-child, GGML_KPERF_OFF=qwen4.fill_noleaf if off
+static std::string run_leaves_child(const char * self, const size_t seed, const float stdev, const bool fa, const bool off) {
+    int fds[2];
+    GGML_ASSERT(pipe(fds) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    const pid_t pid = fork();
+    GGML_ASSERT(pid >= 0);
+    if (pid == 0) {
+        close(fds[0]);
+        unsetenv("GGML_KPERF_TRACE");
+        if (off) {
+            setenv("GGML_KPERF_OFF", "qwen4.fill_noleaf", 1);
+        } else {
+            unsetenv("GGML_KPERF_OFF");
+        }
+        const std::string fd_s    = std::to_string(fds[1]);
+        const std::string seed_s  = std::to_string(seed);
+        const std::string stdev_s = std::to_string(stdev);
+        execl(self, self, "--leaves-child", fd_s.c_str(), fa ? "1" : "0",
+                "-s", seed_s.c_str(), "-d", stdev_s.c_str(), (char *) nullptr);
+        _exit(127);
+    }
+    close(fds[1]);
+    std::string res;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+        res.append(buf, (size_t) n);
+    }
+    close(fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return "child failed, status " + std::to_string(status) + "\n";
+    }
+    return res;
+}
+
+static std::string leaves_field(const std::string & out, const std::string & key) {
+    const size_t a = out.find(key + " ");
+    if (a == std::string::npos) {
+        return "";
+    }
+    const size_t b = a + key.size() + 1;
+    return out.substr(b, out.find('\n', b) - b);
+}
+
+static int test_leaves(const char * self, const size_t seed, const float stdev) {
+    bool ok = true;
+    for (const bool fa : { false, true }) {
+        const std::string on  = run_leaves_child(self, seed, stdev, fa, false);
+        const std::string off = run_leaves_child(self, seed, stdev, fa, true);
+        LOG("qwen4exp, flash attention %s, qwen4.fill_noleaf on:\n%s", fa ? "on" : "off", on.c_str());
+        LOG("qwen4exp, flash attention %s, GGML_KPERF_OFF=qwen4.fill_noleaf:\n%s", fa ? "on" : "off", off.c_str());
+        const bool this_ok =
+            leaves_field(on, "noleaf") == "1" && leaves_field(off, "noleaf") == "0" &&
+            // the constants of the reference are leaves in the compute buffer, so the check sees them
+            leaves_field(on, "leaves") == "0" && !leaves_field(off, "leaves").empty() && leaves_field(off, "leaves") != "0" &&
+            !leaves_field(on, "logits").empty() && leaves_field(on, "logits") == leaves_field(off, "logits");
+        LOG("qwen4exp, flash attention %s: %s\n", fa ? "on" : "off", this_ok ? "OK" : "FAIL");
+        ok = ok && this_ok;
+    }
+    return ok ? 0 : 1;
+}
+#else
+static int test_leaves_child(const size_t, const float, const bool, const int) {
+    return 1;
+}
+
+static int test_leaves(const char *, const size_t, const float) {
+    LOG("--leaves needs fork, skipped\n");
+    return 0;
+}
+#endif
+
 // a K-shift is correct if decoding at [d, d+n) and shifting by -d gives the same probe logits as decoding at [0, n)
 static int test_kv_shift(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
     struct user_data_t {
@@ -1996,6 +2171,9 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool leaves = false;
+    int  leaves_child_fd = -1;
+    bool leaves_child_fa = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2065,6 +2243,16 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--leaves") == 0) {
+            leaves = true;
+        } else if (strcmp(argv[i], "--leaves-child") == 0) {
+            if (i + 2 < argc) {
+                leaves_child_fd = std::stoi(argv[++i]);
+                leaves_child_fa = strcmp(argv[++i], "1") == 0;
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2085,6 +2273,12 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (leaves_child_fd >= 0) {
+            return test_leaves_child(seed, stdev, leaves_child_fa, leaves_child_fd);
+        }
+        if (leaves) {
+            return test_leaves(argv[0], seed, stdev);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

@@ -309,6 +309,12 @@ llama_build_and_test(test-recurrent-rollback.cpp LINK llama ARGS
     -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf")
 set_tests_properties(test-recurrent-rollback PROPERTIES FIXTURES_REQUIRED recurrent-rollback-model)
 
+if (NOT WIN32)
+    # qwen4.fill_noleaf: the qwen4exp graphs read no leaf from a compute buffer and give the logits of GGML_KPERF_OFF=qwen4.fill_noleaf
+    # (each setting in a child process of its own)
+    llama_test(test-llama-archs NAME test-qwen4-fill-noleaf LABEL behavior ARGS -s 1 --leaves)
+endif()
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context

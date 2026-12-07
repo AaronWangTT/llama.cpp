@@ -3264,10 +3264,20 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // QSA: materialize the additive [n_kv, n_tokens] mask from top_k/score (fallback path)
+        // ref: an F32 or F16 tensor of the graph that the mask readers come after, see build_fill
         ggml_tensor * build_qsa_mask(
           llm_graph_input_kpool * inp_kpool,
                 const qsa_sel &   sel,
+                    ggml_tensor * ref,
                             int   il);
+
+        // a [ne0, ne1] tensor of type with every element c; with qwen4.fill_noleaf built from ref, not from a new leaf
+        ggml_tensor * build_fill(
+                    ggml_tensor * ref,
+                      ggml_type   type,
+                        int64_t   ne0,
+                        int64_t   ne1,
+                          float   c);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
