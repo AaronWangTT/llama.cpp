@@ -711,6 +711,28 @@ bool llama_model_qwen4exp::graph_store_only(const llama_cparams & cparams) const
     return cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && qwen4exp_mtpstore(cparams, 0);
 }
 
+// The MTP eh_proj product, [2*n_embd, hc, T] -> [n_embd, hc, T]. The reference is the 3D product: T products of hc columns, which
+// read the weight once per token (the catch-up of a prompt ubatch of 1024 tokens reads it 1024 times).
+// qwen4.mtp_eh_pairs (exact): products of g = QWEN4EXP_EH_MAX_COLS / hc tokens (g*hc columns, src1 viewed as [2*n_embd, g*hc, T/g]),
+// the tokens after the last full group in their own product, concatenated; the weight is read once per group. On gfx1103
+// mul_mat_vec_q runs every row of a product of 2 to 8 columns as one warp with the same loop over K for each column, so every column
+// is the same sum as in a product of hc columns (hip-mmvq-cols checks the types of qwen4exp_eh_pairs_type at the Qwen4 shapes).
+#ifdef GGML_HIP_GFX1103_FAST
+static constexpr int64_t QWEN4EXP_EH_MAX_COLS = 8; // MMVQ_MAX_BATCH_SIZE of ggml-cuda/mmvq.cuh
+
+// the weight types of the hip-mmvq-cols checks
+static bool qwen4exp_eh_pairs_type(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
+            return true;
+        default:
+            return false;
+    }
+}
+#endif
+
 static void qwen4exp_log_rows_off(const char * why, const int64_t n_out, const int64_t n_rows) {
     static std::mutex mutex;
     static std::vector<const char *> seen;
@@ -801,7 +823,33 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
     cb(e_norm, "mtp_enorm", il);
 
-    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [n_embd, hc, n_tokens]
+    // eh_proj (qwen4.mtp_eh_pairs: see QWEN4EXP_EH_MAX_COLS); the group size depends on the model and the context only, so a
+    // graph of the same size is reused with the same form
+    ggml_tensor * eh_in = ggml_concat(ctx0, e_norm, h_norm, 0); // [2*n_embd, hc, n_tokens]
+    int64_t eh_group = 1;
+#ifdef GGML_HIP_GFX1103_FAST
+    if (ggml_kperf_on(GGML_KPERF_QWEN4_MTP_EH_PAIRS) && ggml_kperf_device_ok() && hc <= QWEN4EXP_EH_MAX_COLS &&
+            qwen4exp_eh_pairs_type(layer.nextn.eh_proj->type) && qwen4exp_rocm_dev(cparams, model, loras, il) != nullptr) {
+        eh_group = QWEN4EXP_EH_MAX_COLS / hc;
+    }
+#endif
+
+    ggml_tensor * res_hc = nullptr;
+    if (eh_group >= 2 && n_tokens >= eh_group) {
+        // groups of eh_group tokens as [2*n_embd, eh_group*hc, n_tokens/eh_group] (the same memory), the tokens after the last full
+        // group as their own 3D product
+        const int64_t n_grp  = n_tokens / eh_group;
+        const int64_t n_rest = n_tokens % eh_group;
+        ggml_tensor * grp = ggml_view_3d(ctx0, eh_in, 2*n_embd, eh_group*hc, n_grp, eh_in->nb[1], eh_group*eh_in->nb[2], 0);
+        res_hc = ggml_reshape_3d(ctx0, build_lora_mm(layer.nextn.eh_proj, grp), n_embd, hc, n_grp*eh_group);
+        if (n_rest > 0) {
+            ggml_tensor * rest = ggml_view_3d(ctx0, eh_in, 2*n_embd, hc, n_rest, eh_in->nb[1], eh_in->nb[2], n_grp*eh_group*eh_in->nb[2]);
+            res_hc = ggml_concat(ctx0, res_hc, build_lora_mm(layer.nextn.eh_proj, rest), 2);
+        }
+    } else {
+        res_hc = build_lora_mm(layer.nextn.eh_proj, eh_in);
+    }
+    res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
     cb(res_hc, "mtp_eh_proj", il);
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
