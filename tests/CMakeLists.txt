@@ -396,6 +396,9 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 # the trace of the certified top-k with HIP graphs on: no readback under capture, stats from the other launches
                 llama_test(hip-qsa-indexer NAME hip-qsa-indexer-topk-trace LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 set_tests_properties(hip-qsa-indexer-topk-trace PROPERTIES ENVIRONMENT "GGML_KPERF_TRACE=qwen4.qsa_indexer_topk")
+                # graph runs with v3 and the cert_v2 epilogue only (the v3e lines still compare qwen4.qsa_coarse_epi through the debug hook)
+                llama_test(hip-qsa-indexer NAME hip-qsa-indexer-epi-off LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
+                set_tests_properties(hip-qsa-indexer-epi-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_coarse_epi")
                 # raw top-k of every cert case with qwen4.qsa_topk_stream2 off; hip-qsa-indexer compares its output against it
                 llama_test(hip-qsa-indexer NAME hip-qsa-indexer-topk-s2-ref LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 set_tests_properties(hip-qsa-indexer-topk-s2-ref PROPERTIES FIXTURES_SETUP qsa_topk_s2_ref

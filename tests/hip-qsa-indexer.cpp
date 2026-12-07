@@ -385,27 +385,30 @@ static bool raw_topk_check(const cert_cfg & tc, const std::vector<int32_t> & got
 }
 
 // ggml_backend_qwen4_qsa_topk_debug (HIP backend, test only): runs a qwen4.qsa_indexer_topk node with coarse kernel 0 (cert_v2),
-// 1 (qwen4.qsa_coarse_v3) or 2 (v3 without stores, stage 2 only), copies s_coarse, k_norm, the 4 control words and the fallback
+// 1 (qwen4.qsa_coarse_v3), 2 (v3 without stores, stage 2 only), 3 (v3 with qwen4.qsa_coarse_epi) or 4 / 5 (1 / 3 without the group
+// maxima, stage 2 only), copies s_coarse, k_norm, the 4 control words and the fallback
 // flags and, with qwen4.qsa_topk_stream2, the group maxima (null: no copy), and times stage 2 (null: no timing)
 typedef bool (*qsa_topk_debug_fn)(ggml_backend_t backend, ggml_tensor * node, int coarse, void * s_coarse, void * k_norm, void * ctrl, void * fb_tok,
                                   void * gmax, float * stage2_ms);
 static qsa_topk_debug_fn g_topk_debug = nullptr;
 
-// qwen4.qsa_coarse_v3 against cert_v2 on one node, bit for bit: the s_coarse entries that stage 3 reads (the range of the token
+// qwen4.qsa_coarse_v3 and v3 with qwen4.qsa_coarse_epi (v3e) against cert_v2 on one node, bit for bit: the s_coarse entries that
+// stage 3 reads (the range of the token
 // with a range mask, the whole padded row otherwise), with qwen4.qsa_topk_stream2 the group maxima of the groups that intersect that
 // range, k_norm, k_max_norms, the overflow / fallback words and flags; and the top-k rows (as sorted lists) of both runs and of the
 // graph run. Unwritten entries read as NaN (the debug run fills the workspace with 0xFF first).
 static bool cmp_coarse_v3(ggml_backend_t backend, ggml_tensor * node, const char * name, const int64_t n_batch, const int64_t n_rows,
         const int64_t n_pool, const int32_t k_top, const std::vector<int32_t> * m_range, const std::vector<int32_t> & graph_topk) {
     const int64_t s_stride = (n_pool + 7) & ~int64_t(7);
-    const int variants[2] = { 0, 1 };
-    const int n_var = 2;
+    const int variants[3] = { 0, 1, 3 };
+    const char * vname[3] = { "v2", "v3", "v3e" };
+    const int n_var = 3;
     const bool    stream2  = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2);
     const int64_t g_stride = ((s_stride / 8) + 7) & ~int64_t(7); // QSA_GM = 8
-    std::vector<uint16_t> s[2], gm[2];
-    std::vector<uint32_t> kn[2];
-    std::vector<int32_t>  fb[2], topk[2];
-    uint32_t ctrl[2][4] = {};
+    std::vector<uint16_t> s[3], gm[3];
+    std::vector<uint32_t> kn[3];
+    std::vector<int32_t>  fb[3], topk[3];
+    uint32_t ctrl[3][4] = {};
     for (int v = 0; v < n_var; ++v) {
         s[v].resize(size_t(n_rows) * s_stride);
         kn[v].resize(size_t(2) * n_pool);
@@ -413,7 +416,7 @@ static bool cmp_coarse_v3(ggml_backend_t backend, ggml_tensor * node, const char
         topk[v].resize(size_t(n_rows) * k_top);
         gm[v].resize(stream2 ? size_t(n_rows) * g_stride : 0);
         if (!g_topk_debug(backend, node, variants[v], s[v].data(), kn[v].data(), ctrl[v], fb[v].data(), stream2 ? gm[v].data() : nullptr, nullptr)) {
-            printf("FAIL v3 %-28s: debug run of coarse kernel %d refused\n", name, variants[v]);
+            printf("FAIL %s %-28s: debug run of coarse kernel %d refused\n", vname[v], name, variants[v]);
             return false;
         }
         ggml_backend_tensor_get(node, topk[v].data(), 0, topk[v].size() * sizeof(int32_t));
@@ -472,8 +475,8 @@ static bool cmp_coarse_v3(ggml_backend_t backend, ggml_tensor * node, const char
         const bool topk_eq = topk[0] == topk[v] && topk[v] == graph_sorted;
         const bool ok = s_diff == 0 && s_unset == 0 && n_cmp > 0 && kn_diff == 0 && kn_unset == 0 && ctrl_eq && fb_eq && topk_eq &&
                         g_diff == 0 && g_unset == 0 && (!stream2 || g_cmp > 0);
-        printf("%s v3 %-28s: s_coarse %zu entries diff=%zu unset=%zu, gmax %zu diff=%zu unset=%zu, k_norm diff=%zu unset=%zu, ctrl %s (kovf=%u fb_any=%u), fb %s, top-k %s\n",
-               ok ? "PASS" : "FAIL", name, n_cmp, s_diff, s_unset, g_cmp, g_diff, g_unset, kn_diff, kn_unset, ctrl_eq ? "eq" : "DIFF",
+        printf("%s %s %-28s: s_coarse %zu entries diff=%zu unset=%zu, gmax %zu diff=%zu unset=%zu, k_norm diff=%zu unset=%zu, ctrl %s (kovf=%u fb_any=%u), fb %s, top-k %s\n",
+               ok ? "PASS" : "FAIL", vname[v], name, n_cmp, s_diff, s_unset, g_cmp, g_diff, g_unset, kn_diff, kn_unset, ctrl_eq ? "eq" : "DIFF",
                ctrl[v][2], ctrl[v][3], fb_eq ? "eq" : "DIFF", topk_eq ? "eq" : "DIFF");
         all_ok &= ok;
     }
@@ -1441,16 +1444,17 @@ static void run_bench(ggml_backend_t backend, ggml_backend_dev_t dev) {
     }
 }
 
-// time of the coarse kernel (stage 2 of qwen4.qsa_indexer_topk, events) with cert_v2, qwen4.qsa_coarse_v3 and v3w (v3 without its
-// epilogue: no s_coarse stores, outputs not valid; the ceiling of the WMMA part), through the debug hook; Q8_0 keys, a full range
-// mask as at depth; median of the calls of 3 alternating rounds; TF/s = 2 * T * 4 * 128 * n_pool / time
+// time of the coarse kernel (stage 2 of qwen4.qsa_indexer_topk, events) with cert_v2, qwen4.qsa_coarse_v3, v3w (v3 without its
+// epilogue: no s_coarse stores, outputs not valid; the ceiling of the WMMA part), v3e (v3 with qwen4.qsa_coarse_epi) and, timing only,
+// v3 and v3e without the group maxima (v3-g, v3e-g), through the debug hook; Q8_0 keys, a full range mask as at depth; median of the
+// calls of 3 alternating rounds; TF/s = 2 * T * 4 * 128 * n_pool / time
 static void run_coarse_bench(ggml_backend_t backend, ggml_backend_dev_t dev, const int64_t only_pool = 0, const int64_t only_T = 0) {
     if (!g_topk_debug) {
         return;
     }
     printf("\n=== LATENCY: coarse kernel of qwen4.qsa_indexer_topk, cert_v2 vs qwen4.qsa_coarse_v3 (Q8_0, range mask, stage 2 time) ===\n");
-    printf("%8s %6s | %8s %8s %8s | %9s | %5s %5s %5s (TF/s)\n", "n_pool", "T", "v2(ms)", "v3(ms)", "v3w(ms)",
-           "v2-v3(ms)", "v2", "v3", "v3w");
+    printf("%8s %6s | %8s %8s %8s %8s %8s %8s | %9s %9s | %5s %5s %5s %5s (TF/s)\n", "n_pool", "T", "v2(ms)", "v3(ms)", "v3w(ms)",
+           "v3e(ms)", "v3-g(ms)", "v3e-g(ms)", "v2-v3(ms)", "v3-v3e(ms)", "v2", "v3", "v3w", "v3e");
     struct bcfg { int64_t n_pool; int64_t T; };
     std::vector<bcfg> cfgs = {
         {  50176, 1024 }, { 126976, 1024 }, { 127616, 1024 },
@@ -1506,9 +1510,10 @@ static void run_coarse_bench(ggml_backend_t backend, ggml_backend_dev_t dev, con
         ggml_backend_tensor_set(m,       m_h.data(),     0, ggml_nbytes(m));
 
         const int iters = bc.T * bc.n_pool >= (int64_t(1) << 25) ? 5 : 20;
-        std::vector<float> ms[3];
+        constexpr int NV = 6;
+        std::vector<float> ms[NV];
         for (int round = 0; round < 3; ++round) {
-            for (int v = 0; v < 3; ++v) {
+            for (int v = 0; v < NV; ++v) {
                 float t = 0.0f;
                 g_topk_debug(backend, dst, v, nullptr, nullptr, nullptr, nullptr, nullptr, &t);
                 for (int i = 0; i < iters; ++i) {
@@ -1518,14 +1523,15 @@ static void run_coarse_bench(ggml_backend_t backend, ggml_backend_dev_t dev, con
                 ggml_backend_synchronize(backend);
             }
         }
-        double med[3];
-        for (int v = 0; v < 3; ++v) {
+        double med[NV];
+        for (int v = 0; v < NV; ++v) {
             std::sort(ms[v].begin(), ms[v].end());
-            med[v] = ms[v][ms[v].size() / 2];
+            med[v] = ms[v].empty() ? 0.0 : ms[v][ms[v].size() / 2];
         }
         const double gflop = 2.0 * double(bc.T) * 4 * 128 * double(bc.n_pool) * 1e-9;
-        printf("%8ld %6ld | %8.3f %8.3f %8.3f | %9.3f | %5.2f %5.2f %5.2f\n", long(bc.n_pool), long(bc.T), med[0], med[1], med[2],
-               med[0] - med[1], gflop / med[0], gflop / med[1], gflop / med[2]);
+        printf("%8ld %6ld | %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f | %9.3f %9.3f | %5.2f %5.2f %5.2f %5.2f\n", long(bc.n_pool), long(bc.T),
+               med[0], med[1], med[2], med[3], med[4], med[5], med[0] - med[1], med[1] - med[3],
+               gflop / med[0], gflop / med[1], gflop / med[2], gflop / med[3]);
         fflush(stdout);
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
@@ -1659,6 +1665,8 @@ int main(int argc, char ** argv) {
         { "cert_q8_range_q_ovf_131072",  GGML_TYPE_Q8_0, 4,   32, 1, 131072, 524288, 512, false, CERT_Q_OVERFLOW,      436, true },
         { "cert_q8_outlier_131072",      GGML_TYPE_Q8_0, 4,   32, 1, 131072, 524288, 512, false, CERT_OUTLIER_NK_MAX,  437, false, true },
         { "cert_q8_range_mono_131072",   GGML_TYPE_Q8_0, 4,   32, 1, 131072, 524288, 512, false, CERT_MONO_INCREASING, 438, true },
+        // qwen4.qsa_coarse_epi: a last step of 8 tokens (1000 = 62 * 16 + 8) takes the cert_v2 epilogue, the steps before it the short one
+        { "cert_q8_causal_T1000_8k",     GGML_TYPE_Q8_0, 4, 1000, 1,   8192,  32768, 512, false, CERT_CAUSAL_REAL,     439, true },
     };
     if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
         g_topk_debug = (qsa_topk_debug_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_qwen4_qsa_topk_debug");
@@ -1667,8 +1675,8 @@ int main(int argc, char ** argv) {
             ggml_backend_free(backend);
             return 1;
         }
-        printf("qwen4.qsa_coarse_v3 %s (the v3 lines compare it with cert_v2 on each CERT case)\n",
-               ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_V3) ? "on" : "off");
+        printf("qwen4.qsa_coarse_v3 %s, qwen4.qsa_coarse_epi %s (the v3 / v3e lines compare them with cert_v2 on each CERT case)\n",
+               ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_V3) ? "on" : "off", ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_EPI) ? "on" : "off");
         for (const auto & cc : cert_cases) {
             ok &= run_cert_case(backend, dev, cc);
         }
@@ -1713,7 +1721,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL 25 + 38 CERT (+5x DET, each also v3 vs cert_v2) + 13 GUARD + 16 KCMP + 18 KCMP GUARD CASES PASSED\n");
+    printf("ALL 25 + 39 CERT (+5x DET, each also v3 and v3e vs cert_v2) + 13 GUARD + 16 KCMP + 18 KCMP GUARD CASES PASSED\n");
     if (do_bench) {
         run_coarse_bench(backend, dev);
         run_bench(backend, dev);

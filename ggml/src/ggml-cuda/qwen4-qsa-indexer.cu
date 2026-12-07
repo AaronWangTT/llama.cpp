@@ -1773,6 +1773,14 @@ static __device__ __forceinline__ void qsa_load_k_half_h2(
     }
 }
 
+// a global pointer that is the same for all lanes, as a value of scalar registers the compiler cannot take apart (as
+// mmq_dense_pipe_sbase): a lane offset is added in the store (scalar base + 32-bit vector offset), the address space stays global
+static __device__ __forceinline__ char * qsa_sbase_global(char * p) {
+    uint64_t u = (uint64_t) p;
+    asm volatile("" : "+s"(u));
+    return (char *) (__attribute__((address_space(1))) char *) u;
+}
+
 static __device__ __forceinline__ half2 qsa_xor16_h2(const half2 v) {
     float f;
     __builtin_memcpy(&f, &v, sizeof(f));
@@ -1791,7 +1799,10 @@ static __device__ __forceinline__ half2 qsa_xor16_h2(const half2 v) {
 // are outside the range of their token, which stage 3 does not read.
 // RANGE: compact I32 range mask (else dense F16). STORE = false: no epilogue (test hook only: the ceiling of the WMMA part,
 // outputs not valid).
-template <ggml_type TYPE_K, bool RANGE, bool STORE>
+// FAST (qwen4.qsa_coarse_epi, RANGE only, needs n_pool <= 2^26): a step whose 16 tokens are all < n_batch and whose ranges all
+// cover the 256 pools of the block (all < n_pool) stores with a short epilogue, see the comment there; any other step, and a
+// step in which a score is not finite or above 65504, takes the cert_v2 epilogue below.
+template <ggml_type TYPE_K, bool RANGE, bool STORE, bool FAST = false>
 __launch_bounds__(256, 1)
 static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
         const half    * __restrict__ Q_packed,
@@ -1844,6 +1855,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
     __shared__ __align__(16) float w_ring[2][4 * TS];  // [stage][h][8 * (t & 1) + t / 2]: the 8 tokens of a lane are contiguous
     __shared__ int2  pr_ring[2][TS];     // [stage][8 * (t & 1) + t / 2]
     __shared__ int   act_ring[2];
+    __shared__ int   full_ring[2];       // FAST: 1 when the 16 tokens of the step are < n_batch and their ranges cover the block
 
     // Phase 1: the keys of the 32 pools of the warp into B fragments + k_norm + k_max_norms (cert_v2 arithmetic).
     tile_ab Bk[TN][N_ET];
@@ -1928,6 +1940,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
     float w_pf   = 0.0f;
     int2  pr_pf  = make_int2(0, 0);
     bool  act_pf = false;
+    bool  full_pf = false;
 
     auto fetch = [&](const int s) {
         const int t0 = s * TS;
@@ -1944,12 +1957,18 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
             w_pf = i_batch < n_batch ? W_packed[(row0 + i_batch) * 4 + (tid & 3)] : 0.0f;
         } else if (RANGE && i_warp == 2) {
             const int i_batch = t0 + i_lane;
-            act_pf = false;
+            act_pf  = false;
+            full_pf = i_lane >= TS; // lanes past the 16 tokens of the step do not count
             if (i_lane < TS && i_batch < n_batch) {
                 pr_pf = *reinterpret_cast<const int2 *>(m_stream + i_batch * nbm1);
                 const int64_t p0 = pr_pf.x;
                 const int64_t p1 = int64_t(pr_pf.x) + (pr_pf.y > 0 ? int64_t(pr_pf.y) : 0);
                 act_pf = p1 > start_kv && p0 < start_kv + BN;
+                if constexpr (FAST) {
+                    // the int sum pr.x + pr.y of the cert_v2 mask does not overflow, and every pool of the block is inside it
+                    const int64_t p1s = int64_t(pr_pf.x) + int64_t(pr_pf.y);
+                    full_pf = p0 <= start_kv && p1s >= int64_t(start_kv) + BN && p1s <= INT32_MAX;
+                }
             } else {
                 pr_pf = make_int2(0, 0);
             }
@@ -1972,8 +1991,12 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                 pr_ring[st][8 * (i_lane & 1) + i_lane / 2] = pr_pf;
             }
             const bool any_act = __ballot(act_pf) != 0;
+            const bool all_full = FAST && __ballot(!full_pf) == 0;
             if (i_lane == 0) {
                 act_ring[st] = any_act ? 1 : 0;
+                if constexpr (FAST) {
+                    full_ring[st] = all_full ? 1 : 0;
+                }
             }
         }
     };
@@ -2037,55 +2060,110 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                     s_coarse[tid] = __float2half(sum);
                 }
             }
-            // the values and flags of the cert_v2 epilogue, with selects instead of branches
             const int t0 = s * TS;
-            uint32_t fb_bits = 0; // bit l: token get_i(l) needs the exact fallback
+            bool done = false;
+            if constexpr (STORE && FAST) {
+                // qwen4.qsa_coarse_epi: the 16 tokens of the step are < n_batch and the ranges of all of them cover the 256 pools of the
+                // block (all < n_pool <= s_stride). The cert_v2 epilogue then has mask value 0, so sf = score + 0 (kept as an add: with
+                // contracted FMAs and F32 denormals a head sum can round to -0, and -0 + 0 = +0), and in_pool, tok_ok and i_kv < s_stride
+                // are true. If no score of the warp is non-finite or above 65504 (else the cert_v2 epilogue below runs), there is no
+                // overflow substitution and no fallback flag: every entry is __float2half(score + 0); the group maxima take the cert_v2
+                // statements on these halves.
+                // Byte offsets inside the 16 rows of the step are 32-bit (the launcher takes FAST for n_pool <= 2^26 only).
+                if (full_ring[st] != 0 && start_kv + BN <= n_pool) {
+                    bool bad = false;
 #pragma unroll
-            for (int l = 0; l < (STORE ? tile_qk::ne : 0); ++l) {
-                const int    t_loc   = tile_qk::get_i(l);
-                const int    i_batch = t0 + t_loc;
-                const bool   tok_ok  = i_batch < n_batch;
-                const half * m_row   = reinterpret_cast<const half *>(m_stream + i_batch * nbm1);
-                const int2   pr      = RANGE ? pr_ring[st][8 * hk + l] : make_int2(0, 0);
-                bool fb = false;
+                    for (int tn = 0; tn < TN; ++tn) {
 #pragma unroll
-                for (int tn = 0; tn < TN; ++tn) {
-                    const int  k_loc   = i_warp * (TN * MMA_DIM) + tn * MMA_DIM + tile_qk::get_j(l);
-                    const int  i_kv    = start_kv + k_loc;
-                    const bool in_pool = i_kv < n_pool;
-                    float mv;
-                    if constexpr (RANGE) {
-                        mv = (i_kv >= pr.x && i_kv < pr.x + pr.y) ? 0.0f : -INFINITY;
-                    } else {
-                        mv = (tok_ok && in_pool) ? __half2float(m_row[i_kv]) : 0.0f;
-                        fb = fb || (in_pool && !(mv == -INFINITY) && !isfinite(mv));
+                        for (int l = 0; l < tile_qk::ne; ++l) {
+                            bad = bad || !(fabsf(score[tn].x[l]) <= 65504.0f);
+                        }
                     }
-                    const float sf  = score[tn].x[l] + mv;
-                    const bool  ovf = sf != -INFINITY && !(fabsf(sf) <= 65504.0f);
-                    fb = fb || (in_pool && ovf);
-                    const half sh = !in_pool ? __float2half(-INFINITY) : (ovf ? __float2half(0.0f) : __float2half(sf));
-                    if (tok_ok && i_kv < s_stride) {
-                        s_coarse[size_t(i_stream * n_batch + i_batch) * s_stride + i_kv] = sh;
-                    }
-                    if (gmax != nullptr) {
-                        // qwen4.qsa_topk_stream2: the max of the QSA_GM stored scores of 8 adjacent lanes, as cert_v2 writes it
-                        // (the stored values are never NaN or -0, so the order of fmaxf does not matter)
-                        float m = __half2float(sh);
-                        m = fmaxf(m, kcmp_xor_lane<1>(m));
-                        m = fmaxf(m, kcmp_xor_lane<2>(m));
-                        m = fmaxf(m, kcmp_xor_lane<4>(m));
-                        if (lrow % QSA_GM == 0 && tok_ok && i_kv < s_stride) {
-                            gmax[size_t(i_stream * n_batch + i_batch) * g_stride + i_kv / QSA_GM] = __float2half(m);
+                    if (__ballot(bad) == 0) {
+                        done = true;
+                        const int      k_w    = start_kv + __builtin_amdgcn_readfirstlane(i_warp) * (TN * MMA_DIM);
+                        const int64_t  row_t0 = int64_t(i_stream) * n_batch + t0;
+                        char * const   s_base = reinterpret_cast<char *>(s_coarse + row_t0 * s_stride + k_w);
+                        const uint32_t row_b  = uint32_t(s_stride) * uint32_t(sizeof(half));
+                        const uint32_t lane_b = uint32_t(hk) * row_b + uint32_t(lrow) * uint32_t(sizeof(half));
+                        const bool     has_g   = gmax != nullptr; // without group maxima g_row stays at s_base and is never written
+                        char * const   g_base  = has_g ? reinterpret_cast<char *>(gmax + row_t0 * g_stride + k_w / QSA_GM) : s_base;
+                        const uint32_t grow_b  = has_g ? uint32_t(g_stride) * uint32_t(sizeof(half)) : 0u;
+                        const uint32_t glane_b = uint32_t(hk) * grow_b + uint32_t(lrow / QSA_GM) * uint32_t(sizeof(half));
+                        // the row of entry l goes into a scalar base (opaque, so the compiler does not keep 8 or 16 loop-invariant
+                        // lane offsets alive across the token loop); the lane offset is one VGPR
+#pragma unroll
+                        for (int l = 0; l < tile_qk::ne; ++l) {
+                            char * const s_row = qsa_sbase_global(s_base + size_t(2 * l) * row_b);
+                            char * const g_row = qsa_sbase_global(g_base + size_t(2 * l) * grow_b);
+#pragma unroll
+                            for (int tn = 0; tn < TN; ++tn) {
+                                const half sh = __float2half(score[tn].x[l] + 0.0f);
+                                *reinterpret_cast<half *>(s_row + lane_b + tn * MMA_DIM * sizeof(half)) = sh;
+                                if (has_g) {
+                                    float m = __half2float(sh);
+                                    m = fmaxf(m, kcmp_xor_lane<1>(m));
+                                    m = fmaxf(m, kcmp_xor_lane<2>(m));
+                                    m = fmaxf(m, kcmp_xor_lane<4>(m));
+                                    if (lrow % QSA_GM == 0) {
+                                        *reinterpret_cast<half *>(g_row + glane_b + tn * (MMA_DIM / QSA_GM) * sizeof(half)) = __float2half(m);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                fb_bits |= (tok_ok && fb) ? 1u << l : 0u;
             }
-            if (fb_bits != 0) {
+            // the values and flags of the cert_v2 epilogue, with selects instead of branches
+            if (!done) {
+                uint32_t fb_bits = 0; // bit l: token get_i(l) needs the exact fallback
 #pragma unroll
-                for (int l = 0; l < tile_qk::ne; ++l) {
-                    if (fb_bits & (1u << l)) {
-                        fallback_tok[i_stream * n_batch + t0 + tile_qk::get_i(l)] = 1;
+                for (int l = 0; l < (STORE ? tile_qk::ne : 0); ++l) {
+                    const int    t_loc   = tile_qk::get_i(l);
+                    const int    i_batch = t0 + t_loc;
+                    const bool   tok_ok  = i_batch < n_batch;
+                    const half * m_row   = reinterpret_cast<const half *>(m_stream + i_batch * nbm1);
+                    const int2   pr      = RANGE ? pr_ring[st][8 * hk + l] : make_int2(0, 0);
+                    bool fb = false;
+#pragma unroll
+                    for (int tn = 0; tn < TN; ++tn) {
+                        const int  k_loc   = i_warp * (TN * MMA_DIM) + tn * MMA_DIM + tile_qk::get_j(l);
+                        const int  i_kv    = start_kv + k_loc;
+                        const bool in_pool = i_kv < n_pool;
+                        float mv;
+                        if constexpr (RANGE) {
+                            mv = (i_kv >= pr.x && i_kv < pr.x + pr.y) ? 0.0f : -INFINITY;
+                        } else {
+                            mv = (tok_ok && in_pool) ? __half2float(m_row[i_kv]) : 0.0f;
+                            fb = fb || (in_pool && !(mv == -INFINITY) && !isfinite(mv));
+                        }
+                        const float sf  = score[tn].x[l] + mv;
+                        const bool  ovf = sf != -INFINITY && !(fabsf(sf) <= 65504.0f);
+                        fb = fb || (in_pool && ovf);
+                        const half sh = !in_pool ? __float2half(-INFINITY) : (ovf ? __float2half(0.0f) : __float2half(sf));
+                        if (tok_ok && i_kv < s_stride) {
+                            s_coarse[size_t(i_stream * n_batch + i_batch) * s_stride + i_kv] = sh;
+                        }
+                        if (gmax != nullptr) {
+                            // qwen4.qsa_topk_stream2: the max of the QSA_GM stored scores of 8 adjacent lanes, as cert_v2 writes it
+                            // (the stored values are never NaN or -0, so the order of fmaxf does not matter)
+                            float m = __half2float(sh);
+                            m = fmaxf(m, kcmp_xor_lane<1>(m));
+                            m = fmaxf(m, kcmp_xor_lane<2>(m));
+                            m = fmaxf(m, kcmp_xor_lane<4>(m));
+                            if (lrow % QSA_GM == 0 && tok_ok && i_kv < s_stride) {
+                                gmax[size_t(i_stream * n_batch + i_batch) * g_stride + i_kv / QSA_GM] = __float2half(m);
+                            }
+                        }
+                    }
+                    fb_bits |= (tok_ok && fb) ? 1u << l : 0u;
+                }
+                if (fb_bits != 0) {
+#pragma unroll
+                    for (int l = 0; l < tile_qk::ne; ++l) {
+                        if (fb_bits & (1u << l)) {
+                            fallback_tok[i_stream * n_batch + t0 + tile_qk::get_i(l)] = 1;
+                        }
                     }
                 }
             }
@@ -3591,6 +3669,12 @@ static bool qsa_coarse_v3_on(const int n_batch, const int n_pool) {
     return n_batch >= 48 && n_pool >= 4096 && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_V3);
 }
 
+// qwen4.qsa_coarse_epi: the short epilogue of qwen4.qsa_coarse_v3 for steps inside the range of all their tokens (range mask only;
+// 32-bit byte offsets within the 16 rows of a step need s_stride <= 2^26)
+static bool qsa_coarse_epi_ok(const bool range_mask, const int n_pool) {
+    return range_mask && n_pool <= (1 << 26);
+}
+
 // test only: qwen4_qsa_indexer_topk_debug sets it for one launch and clears it, nullptr otherwise
 static const qwen4_qsa_topk_debug * qsa_topk_debug_req = nullptr;
 
@@ -3682,33 +3766,45 @@ void launch_cert_v2_typed(
             CUDA_CHECK(cudaEventDestroy(dbg_ev[1]));
         }
     };
-    auto launch_v3 = [&](auto store) {
+    auto launch_v3 = [&](auto store, const bool fast, half * gmax_v3) {
         constexpr bool STORE = decltype(store)::value;
         const dim3 block(32, 8);
         const dim3 grid((n_pool + 255) / 256, 1, n_stream);
-        if (range_mask) {
+        if (STORE && range_mask && fast && qsa_coarse_epi_ok(range_mask, n_pool)) {
+            ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, true, STORE, STORE>,
+                ggml_cuda_kernel_launch_params(grid, block, 0, stream),
+                q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,
+                n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax_v3, g_stride);
+        } else if (range_mask) {
             ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, true, STORE>,
                 ggml_cuda_kernel_launch_params(grid, block, 0, stream),
                 q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,
-                n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax, g_stride);
+                n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax_v3, g_stride);
         } else {
             ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, false, STORE>,
                 ggml_cuda_kernel_launch_params(grid, block, 0, stream),
                 q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,
-                n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax, g_stride);
+                n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax_v3, g_stride);
         }
     };
     if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
         // test hook: v3 without epilogue, stage 2 only (timing)
         if (dbg != nullptr && dbg->coarse == 2) {
-            launch_v3(std::false_type());
+            launch_v3(std::false_type(), false, gmax);
+            CUDA_CHECK(cudaGetLastError());
+            dbg_stage2_done();
+            return;
+        }
+        // test hook, timing only (outputs not valid): v3 (4) or v3 with qwen4.qsa_coarse_epi (5) without the group maxima
+        if (dbg != nullptr && (dbg->coarse == 4 || dbg->coarse == 5)) {
+            launch_v3(std::true_type(), dbg->coarse == 5, nullptr);
             CUDA_CHECK(cudaGetLastError());
             dbg_stage2_done();
             return;
         }
     }
-    if (dbg != nullptr ? dbg->coarse == 1 : qsa_coarse_v3_on(n_batch, n_pool)) {
-        launch_v3(std::true_type());
+    if (dbg != nullptr ? (dbg->coarse == 1 || dbg->coarse == 3) : qsa_coarse_v3_on(n_batch, n_pool)) {
+        launch_v3(std::true_type(), dbg != nullptr ? dbg->coarse == 3 : ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_EPI), gmax);
     } else if (n_batch < 48 || n_pool < 4096) {
         constexpr int BM = 32, BN = 64, WM = 2, WN = 2;
         const dim3 block(32, WM * WN);
@@ -3955,8 +4051,8 @@ void qwen4_qsa_indexer_topk_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
 }
 
 bool qwen4_qsa_indexer_topk_debug(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const qwen4_qsa_topk_debug & dbg) {
-    if (!qwen4_qsa_indexer_topk_supported(ctx.device, dst) || dbg.coarse < 0 || dbg.coarse > 2 ||
-            (dbg.coarse == 2 && dst->src[1]->type != GGML_TYPE_Q8_0)) {
+    if (!qwen4_qsa_indexer_topk_supported(ctx.device, dst) || dbg.coarse < 0 || dbg.coarse > 5 ||
+            ((dbg.coarse == 2 || dbg.coarse >= 4) && dst->src[1]->type != GGML_TYPE_Q8_0)) {
         return false;
     }
     qsa_topk_debug_req = &dbg;
