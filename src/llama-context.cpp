@@ -538,9 +538,10 @@ llama_context::llama_context(
             backends.emplace_back(backend);
         }
 
-        // tensors of ctx_other (e.g. a shared KV cache) can be on devices that this model does not use
-        if (cparams.ctx_other) {
-            for (const auto & dev_other : llama_get_model(cparams.ctx_other)->devices) {
+        // tensors of ctx_other (e.g. a shared KV cache) or of model_io (the output head of the target) can be on devices that this model does not use
+        const llama_model * other_model = cparams.ctx_other ? &cparams.ctx_other->get_model() : cparams.model_io;
+        if (other_model) {
+            for (const auto & dev_other : other_model->devices) {
                 const bool found = std::any_of(model.devices.begin(), model.devices.end(),
                         [&](const llama_device & dev) { return dev.dev == dev_other.dev; });
                 if (found) {
@@ -1921,27 +1922,29 @@ bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * row
 
     // the MTP graphs of qwen35moe and qwen4exp take the row list, verified for Q8_0 and Q6_K heads on a ROCm device
     // (both have rows_per_block == 1 in mmvq.cu for ncols_dst == 1; low-bit types read two rows per block)
-    ggml_backend_dev_t dev = model.dev_output();
-
     const bool arch_ok = model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
     const ggml_tensor * head = nullptr;
+    // the model that holds the head: a qwen4exp MTP draft model loaded with no_tok_embd_output computes the output head of the target
+    const llama_model * hm = &model;
     if (arch_ok && model.layers.size() > (size_t) model.hparams.n_layer()) {
         const auto & nextn = model.layers[model.hparams.n_layer()].nextn;
         head = nextn.shared_head_head ? nextn.shared_head_head : model.output;
-        // a qwen4exp MTP draft model loaded with no_tok_embd_output computes the output head of the target
         if (head == nullptr && cparams.model_io != nullptr) {
             head = cparams.model_io->output;
+            hm   = cparams.model_io;
         }
     }
+
+    ggml_backend_dev_t dev = hm->dev_output();
 
     const bool head_type_ok = head != nullptr && (head->type == GGML_TYPE_Q8_0 || head->type == GGML_TYPE_Q6_K);
 
     const char * why =
         cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP                           ? "the context is not an MTP context" :
         !arch_ok                                                             ? "only the MTP head of qwen35moe and qwen4exp takes a row list" :
-        model.devices.size() != 1 || model.devices.front().is_meta           ? "the model is not on one plain device" :
-        model.has_tensor_overrides()                                         ? "tensor overrides are set (-ot, --cpu-moe)" :
-        dev == nullptr || dev != model.devices.front().dev                   ? "the output head is not on the device" :
+        hm->devices.size() != 1 || hm->devices.front().is_meta               ? "the model of the output head is not on one plain device" :
+        hm->has_tensor_overrides()                                           ? "tensor overrides are set (-ot, --cpu-moe)" :
+        dev == nullptr || dev != hm->devices.front().dev                     ? "the output head is not on the device" :
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0 ? "the device is not a ROCm device" :
         backend_from_dev(dev) == nullptr                                     ? "the context has no backend for the device" :
         !head_type_ok                                                        ? "the output head is not a Q8_0 or Q6_K tensor" :
