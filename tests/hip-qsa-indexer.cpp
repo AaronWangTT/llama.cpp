@@ -305,6 +305,8 @@ enum cert_stress_mode {
     CERT_CAUSAL_REAL,       // mirrors real Qwen4 causal ubatch (T=1024, nv = n_pool - 256 + t/4, large-norm real scale)
     CERT_FMA_TIE_1ULP,      // boundary pools 511 vs 512 differ by 1 ULP between FMA and non-FMA head weighting
     CERT_SIGNED_ZERO,       // head weights +-1e-30 / +-1e-7 / 0 per token: stored scores -0, +0 and F16 subnormals of both signs in one group
+    CERT_NONFINITE_Q,       // +Inf, NaN, -Inf and 7e4 in Q of 4 tokens (F16 0 in Q_packed, per-token fallback), the other tokens as usual
+    CERT_SUBNORMAL_W,       // F32 subnormal head weights (and 0): F32 subnormal scores, stored as +-0
 };
 
 struct cert_cfg {
@@ -581,6 +583,22 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
         q_host[3 * tc.n_head * D] = 1.0e5f;
         if (n_rows > 5) {
             q_host[5 * tc.n_head * D] = NAN;
+        }
+    } else if (tc.stress == CERT_NONFINITE_Q) {
+        const float bad[4] = { INFINITY, NAN, -INFINITY, 7.0e4f };
+        const int64_t tok[4] = { 3, 5, 6, 9 };
+        for (int i = 0; i < 4; ++i) {
+            if (tok[i] < n_rows) {
+                q_host[(tok[i] * tc.n_head + (i % tc.n_head)) * D + 7 * i] = bad[i];
+            }
+        }
+    } else if (tc.stress == CERT_SUBNORMAL_W) {
+        const float w_pat[4][4] = { { 1e-40f, -1e-40f, 3e-39f, -1e-45f }, { 1.1754942e-38f, -1e-39f, 0.0f, 1e-45f },
+                                    { -3e-39f, 0.0f, 1e-41f, 0.0f }, { 1e-45f, 1e-45f, 1e-45f, 1e-45f } };
+        for (int64_t r = 0; r < n_rows; ++r) {
+            for (int64_t h = 0; h < tc.n_head; ++h) {
+                w_host[r * tc.n_head + h] = w_pat[(r % tc.n_batch) % 4][h % 4];
+            }
         }
     } else if (tc.stress == CERT_K_OVERFLOW) {
         pooled_row(17)[0] = 1.0e5f;
@@ -1681,6 +1699,11 @@ int main(int argc, char ** argv) {
         // -0, +0 and F16 subnormals of both signs among the stored scores and the group maxima (qwen4.qsa_coarse_epi, qwen4.qsa_coarse_gmax2)
         { "cert_q8_signed_zero_8k",      GGML_TYPE_Q8_0, 4,   64, 1,   8192,  32768, 512, false, CERT_SIGNED_ZERO,     440, true },
         { "cert_q8_signed_zero_dense",   GGML_TYPE_Q8_0, 4,   64, 1,   8192,  32768, 512, false, CERT_SIGNED_ZERO,     441 },
+        // qwen4.qsa_coarse_hloop (the v3e lines, range mask): Q with +-Inf / NaN / > 65504 (flushed to 0), keys > 65504 (flushed, global
+        // fallback), F32 subnormal head weights
+        { "cert_q8_range_nonfinite_q",   GGML_TYPE_Q8_0, 4,   64, 1,   8192,  32768, 512, false, CERT_NONFINITE_Q,     447, true },
+        { "cert_f32_range_k_overflow",   GGML_TYPE_F32,  4,   48, 1,   4096,  16384, 512, false, CERT_K_OVERFLOW,      448, true },
+        { "cert_q8_range_subnormal_w",   GGML_TYPE_Q8_0, 4,   64, 1,   8192,  32768, 512, false, CERT_SUBNORMAL_W,     449, true },
     };
     if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
         g_topk_debug = (qsa_topk_debug_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_qwen4_qsa_topk_debug");
@@ -1689,8 +1712,10 @@ int main(int argc, char ** argv) {
             ggml_backend_free(backend);
             return 1;
         }
-        printf("qwen4.qsa_coarse_v3 %s, qwen4.qsa_coarse_epi %s (the v3 / v3e lines compare them with cert_v2 on each CERT case)\n",
-               ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_V3) ? "on" : "off", ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_EPI) ? "on" : "off");
+        printf("qwen4.qsa_coarse_v3 %s, qwen4.qsa_coarse_epi %s, qwen4.qsa_coarse_gmax2 %s, qwen4.qsa_coarse_hloop %s (the v3 / v3e lines compare them "
+               "with cert_v2 on each CERT case)\n",
+               ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_V3) ? "on" : "off", ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_EPI) ? "on" : "off",
+               ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_GMAX2) ? "on" : "off", ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_HLOOP) ? "on" : "off");
         for (const auto & cc : cert_cases) {
             ok &= run_cert_case(backend, dev, cc);
         }
@@ -1735,7 +1760,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL 25 + 41 CERT (+5x DET, each also v3 and v3e vs cert_v2) + 13 GUARD + 16 KCMP + 18 KCMP GUARD CASES PASSED\n");
+    printf("ALL 25 + 44 CERT (+5x DET, each also v3 and v3e vs cert_v2) + 13 GUARD + 16 KCMP + 18 KCMP GUARD CASES PASSED\n");
     if (do_bench) {
         run_coarse_bench(backend, dev);
         run_bench(backend, dev);

@@ -413,6 +413,9 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 # qwen4.qsa_coarse_epi without qwen4.qsa_coarse_gmax2 (its reference)
                 llama_test(hip-qsa-indexer NAME hip-qsa-indexer-gmax2-off LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 set_tests_properties(hip-qsa-indexer-gmax2-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_coarse_gmax2")
+                # qwen4.qsa_coarse_gmax2 without qwen4.qsa_coarse_hloop (its reference)
+                llama_test(hip-qsa-indexer NAME hip-qsa-indexer-hloop-off LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
+                set_tests_properties(hip-qsa-indexer-hloop-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_coarse_hloop")
                 # raw top-k of every cert case with qwen4.qsa_topk_stream2 off; hip-qsa-indexer compares its output against it
                 llama_test(hip-qsa-indexer NAME hip-qsa-indexer-topk-s2-ref LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 set_tests_properties(hip-qsa-indexer-topk-s2-ref PROPERTIES FIXTURES_SETUP qsa_topk_s2_ref

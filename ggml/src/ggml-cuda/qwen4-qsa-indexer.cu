@@ -1816,7 +1816,11 @@ static __device__ __forceinline__ half2 qsa_xor16_h2(const half2 v) {
 // step in which a score is not finite or above 65504, takes the cert_v2 epilogue below.
 // GMAX2 (qwen4.qsa_coarse_gmax2, with FAST): in the short epilogue the group maxima of the two 16-pool tiles of a lane are one
 // half2 max tree (v_pk_max_f16 over lanes xor 1, 2, 4, the same operand order) instead of two F32 trees on the converted halves.
-template <ggml_type TYPE_K, bool RANGE, bool STORE, bool FAST = false, bool GMAX2 = false>
+// HLOOP (qwen4.qsa_coarse_hloop, with GMAX2): fewer VALU in the head loop, the same scores. The relu is one v_max_i32 on the bits of
+// the WMMA score: every WMMA input is a finite F16 (qsa_f32_to_f16_ftz gives 0 for NaN, Inf and |x| > 65504, padding is 0), so a
+// score is finite (|score| <= 128 * 65504^2), and for a non-NaN x, max(bits(x), 0) as int32 is bits(x > 0 ? x : 0), also for -0 and
+// subnormals. The Q rows of the ring have 17 chunks instead of 16 with an XOR swizzle: one address per head, immediate offsets.
+template <ggml_type TYPE_K, bool RANGE, bool STORE, bool FAST = false, bool GMAX2 = false, bool HLOOP = false>
 __launch_bounds__(256, 1)
 static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
         const half    * __restrict__ Q_packed,
@@ -1854,6 +1858,8 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
     static_assert(tile_ab::ne == 8 && tile_qk::ne == 8, "RDNA3 WMMA layout: 16 halves of one row per lane, 8 floats of one column");
     static_assert(TS * 4 * N_C16 == 4 * NWARPS * WARP_SIZE, "4 int4 of Q per thread and step");
     static_assert(QSA_GM == 8 && MMA_DIM % QSA_GM == 0, "a group maximum is the max over 8 adjacent lanes (xor 1, 2, 4)");
+    static_assert(!HLOOP || GMAX2, "qwen4.qsa_coarse_hloop is an instance of qwen4.qsa_coarse_gmax2");
+    constexpr int QROW = HLOOP ? N_C16 + 1 : N_C16; // 16 B chunks per Q row of the ring
     GGML_UNUSED(range_mask); // RANGE
 
     const int i_lane   = threadIdx.x;
@@ -1864,8 +1870,8 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
     const int start_kv = blockIdx.x * BN;
     const int i_stream = blockIdx.z;
 
-    // [stage][h][token][chunk]; chunk c of token t at c ^ t (the 16 lanes of an A load read 16 different banks groups)
-    __shared__ int4  q_ring[2][4 * TS * N_C16];
+    // [stage][h][token][chunk]; chunk c of token t at c ^ t (HLOOP: rows of 17 chunks); the 16 lanes of an A load read 16 different bank groups
+    __shared__ int4  q_ring[2][4 * TS * QROW];
     __shared__ __align__(16) float w_ring[2][4 * TS];  // [stage][h][8 * (t & 1) + t / 2]: the 8 tokens of a lane are contiguous
     __shared__ int2  pr_ring[2][TS];     // [stage][8 * (t & 1) + t / 2]
     __shared__ int   act_ring[2];
@@ -1995,7 +2001,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
             const int t = i >> 6;
             const int h = (i >> 4) & 3;
             const int c = i & 15;
-            q_ring[st][(h * TS + t) * N_C16 + (c ^ t)] = q_pf[k];
+            q_ring[st][(h * TS + t) * QROW + (HLOOP ? c : (c ^ t))] = q_pf[k];
         }
         if (tid < 4 * TS) {
             const int t = tid >> 2;
@@ -2031,13 +2037,13 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
             // one head at a time: with the heads interleaved the B fragments do not fit in the registers
 #pragma unroll 1
             for (int h = 0; h < 4; ++h) {
-                const int4 * qa = q_ring[st] + (h * TS + lrow) * N_C16;
+                const int4 * qa = q_ring[st] + (h * TS + lrow) * QROW;
                 tile_qk qk[TN]; // zero-initialized
 #pragma unroll
                 for (int et = 0; et < N_ET; ++et) {
                     tile_ab Aq;
-                    const int4 a_lo = qa[(2 * et + 0) ^ lrow];
-                    const int4 a_hi = qa[(2 * et + 1) ^ lrow];
+                    const int4 a_lo = qa[HLOOP ? 2 * et + 0 : (2 * et + 0) ^ lrow];
+                    const int4 a_hi = qa[HLOOP ? 2 * et + 1 : (2 * et + 1) ^ lrow];
                     __builtin_memcpy(Aq.x + 0, &a_lo, sizeof(int4));
                     __builtin_memcpy(Aq.x + 4, &a_hi, sizeof(int4));
 #pragma unroll
@@ -2055,7 +2061,8 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
 #pragma unroll
                     for (int tn = 0; tn < TN; ++tn) {
                         const float v = qk[tn].x[l];
-                        score[tn].x[l] += (v > 0.0f ? v : 0.0f) * w_val;
+                        const float r = HLOOP ? __int_as_float(max(__float_as_int(v), 0)) : (v > 0.0f ? v : 0.0f);
+                        score[tn].x[l] += r * w_val;
                     }
                 }
             }
@@ -3837,13 +3844,19 @@ void launch_cert_v2_typed(
             CUDA_CHECK(cudaEventDestroy(dbg_ev[1]));
         }
     };
-    // qwen4.qsa_coarse_gmax2: in the FAST instance, the group maxima as one half2 max tree per lane
+    // qwen4.qsa_coarse_gmax2: in the FAST instance, the group maxima as one half2 max tree per lane; qwen4.qsa_coarse_hloop: its head loop
     const bool gmax2 = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_GMAX2);
+    const bool hloop = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_HLOOP);
     auto launch_v3 = [&](auto store, const bool fast, half * gmax_v3) {
         constexpr bool STORE = decltype(store)::value;
         const dim3 block(32, 8);
         const dim3 grid((n_pool + 255) / 256, 1, n_stream);
-        if (STORE && range_mask && fast && gmax2 && qsa_coarse_epi_ok(range_mask, n_pool)) {
+        if (STORE && range_mask && fast && gmax2 && hloop && qsa_coarse_epi_ok(range_mask, n_pool)) {
+            ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, true, STORE, STORE, STORE, STORE>,
+                ggml_cuda_kernel_launch_params(grid, block, 0, stream),
+                q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,
+                n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax_v3, g_stride);
+        } else if (STORE && range_mask && fast && gmax2 && qsa_coarse_epi_ok(range_mask, n_pool)) {
             ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, true, STORE, STORE, STORE>,
                 ggml_cuda_kernel_launch_params(grid, block, 0, stream),
                 q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,
