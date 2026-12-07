@@ -1713,6 +1713,10 @@ bool llama_context::rs_replay_run(llama_memory_recurrent * mr) {
     return true;
 #else
     GGML_UNUSED(mr);
+    // the replay inputs exist in gfx1103 builds only (clang -Wunused-private-field)
+    GGML_UNUSED(rs_replay_backend);
+    GGML_UNUSED(rs_replay_ids);
+    GGML_UNUSED(rs_replay_rep);
     return true;
 #endif
 }
