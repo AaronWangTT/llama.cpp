@@ -617,7 +617,8 @@ static bool qwen4_hc_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
 //   QWEN4_HCUP_PF_W     the stage-0 w_up loads of the next ih are issued before the stage-1 products (into the then dead xq/xd)
 //   QWEN4_HCUP_PF_X     the x loads of the next ih are issued before the sigmoid loop (into the then dead xr)
 //   QWEN4_HCUP_RFL      the warp index through readfirstlane: wave-uniform address terms in scalar registers
-enum : int { QWEN4_HCUP_LB6 = 1, QWEN4_HCUP_NORM_LDS = 2, QWEN4_HCUP_PF_W = 4, QWEN4_HCUP_PF_X = 8, QWEN4_HCUP_RFL = 16 };
+//   QWEN4_HCUP_FMA      qwen4.hc_up_fma: float(C)*dA as fma(as_float(C), dA, -1.5*2^23*dA) (see qwen4_hc_down_q8_kernel)
+enum : int { QWEN4_HCUP_LB6 = 1, QWEN4_HCUP_NORM_LDS = 2, QWEN4_HCUP_PF_W = 4, QWEN4_HCUP_PF_X = 8, QWEN4_HCUP_RFL = 16, QWEN4_HCUP_FMA = 32 };
 constexpr int qwen4_hc_up_occ_all = QWEN4_HCUP_LB6 | QWEN4_HCUP_NORM_LDS | QWEN4_HCUP_PF_W | QWEN4_HCUP_PF_X | QWEN4_HCUP_RFL;
 
 template <bool pin_y, bool pfq8, bool actq8, bool inline_norm = false, int occ = 0>
@@ -646,6 +647,7 @@ static __global__ void qwen4_hc_up_pre_q8(
     constexpr bool  norm_lds  = inline_norm && (occ & QWEN4_HCUP_NORM_LDS);
     constexpr bool  pf_w      = (occ & QWEN4_HCUP_PF_W) != 0;
     constexpr bool  pf_x      = (occ & QWEN4_HCUP_PF_X) != 0;
+    constexpr bool  fma_c     = (occ & QWEN4_HCUP_FMA) != 0;
 
     constexpr int   I         = 128;
     constexpr int   J         = 32;
@@ -726,6 +728,16 @@ static __global__ void qwen4_hc_up_pre_q8(
         }
     };
 
+    // fma_c: the C start value in 8 registers for the whole kernel (opaque, so it is not copied in again for each block of 32)
+    [[maybe_unused]] int c0[tile_C::ne];
+    if constexpr (fma_c) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            c0[l] = magic_i;
+            asm volatile("" : "+v"(c0[l]));
+        }
+    }
+
     auto compute_stage = [&](const int * __restrict__ xs_cur, const int * __restrict__ ys_cur, float gate_acc[NJ * tile_C::ne]) {
         const float * xf = (const float *) xs_cur;
         const float * yf = (const float *) ys_cur;
@@ -734,9 +746,13 @@ static __global__ void qwen4_hc_up_pre_q8(
             tile_A A;
             load_ldmatrix(A, xs_cur + (w * tile_A::I) * xs_stride + k01, xs_stride);
             float dA[tile_C::ne];
+            [[maybe_unused]] float mdA[tile_C::ne];
 #pragma unroll
             for (int l = 0; l < tile_C::ne; ++l) {
                 dA[l] = xf[(w * tile_A::I + tile_C::get_i(l)) * xs_stride + 32 + k01 / QI8_0];
+                if constexpr (fma_c) {
+                    mdA[l] = -magic_f * dA[l];
+                }
             }
 #pragma unroll
             for (int jj = 0; jj < NJ; ++jj) {
@@ -748,13 +764,18 @@ static __global__ void qwen4_hc_up_pre_q8(
                 tile_C C;
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    C.x[l] = magic_i;
+                    C.x[l] = fma_c ? c0[l] : magic_i;
                 }
                 mma(C, A, B);
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const float c = __int_as_float(C.x[l]) - magic_f;
-                    gate_acc[jj * tile_C::ne + l] += c * dA[l] * dB;
+                    if constexpr (fma_c) {
+                        const float cA = fmaf(__int_as_float(C.x[l]), dA[l], mdA[l]);
+                        gate_acc[jj * tile_C::ne + l] = fmaf(cA, dB, gate_acc[jj * tile_C::ne + l]);
+                    } else {
+                        const float c = __int_as_float(C.x[l]) - magic_f;
+                        gate_acc[jj * tile_C::ne + l] += c * dA[l] * dB;
+                    }
                 }
             }
         }
@@ -1132,6 +1153,11 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     const bool   occ_on    = pin_y && ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_OCC) &&
                              smem + smem_norm <= ggml_cuda_info().devices[ctx.device].smpb;
     const int occ = occ_on ? (use_inline_norm ? qwen4_hc_up_occ_all : (qwen4_hc_up_occ_all & ~QWEN4_HCUP_NORM_LDS)) : 0;
+    // qwen4.hc_up_fma: the occ instances with float(C)*dA as one FMA
+    const bool fma_c = occ != 0 && ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_FMA);
+    if (fma_c && ggml_kperf_trace(GGML_KPERF_QWEN4_HC_UP_FMA)) {
+        GGML_LOG_INFO("QWEN4_HC_UP_FMA_HIT %s\n", dst->name);
+    }
     const size_t smem_occ = smem + ((occ & QWEN4_HCUP_NORM_LDS) ? smem_norm : 0);
     if (occ != 0 && ggml_kperf_trace(GGML_KPERF_QWEN4_HC_UP_OCC)) {
         GGML_LOG_INFO("QWEN4_HC_UP_OCC_HIT %s occ=%d inorm=%d smem=%zu\n", dst->name, occ, (int) use_inline_norm, smem_occ);
@@ -1165,11 +1191,13 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     using O0 = std::integral_constant<int, 0>;
     using OA = std::integral_constant<int, qwen4_hc_up_occ_all>;
     using OB = std::integral_constant<int, qwen4_hc_up_occ_all & ~QWEN4_HCUP_NORM_LDS>;
+    using OAF = std::integral_constant<int, qwen4_hc_up_occ_all | QWEN4_HCUP_FMA>;
+    using OBF = std::integral_constant<int, (qwen4_hc_up_occ_all & ~QWEN4_HCUP_NORM_LDS) | QWEN4_HCUP_FMA>;
     using T1 = std::true_type;
     using F0 = std::false_type;
     if (pin_y) {
-        if (use_inline_norm) { if (occ) { launch(T1{}, T1{}, OA{}); } else { launch(T1{}, T1{}, O0{}); } }
-        else                 { if (occ) { launch(T1{}, F0{}, OB{}); } else { launch(T1{}, F0{}, O0{}); } }
+        if (use_inline_norm) { if (fma_c) { launch(T1{}, T1{}, OAF{}); } else if (occ) { launch(T1{}, T1{}, OA{}); } else { launch(T1{}, T1{}, O0{}); } }
+        else                 { if (fma_c) { launch(T1{}, F0{}, OBF{}); } else if (occ) { launch(T1{}, F0{}, OB{}); } else { launch(T1{}, F0{}, O0{}); } }
     } else {
         if (use_inline_norm) { launch(F0{}, T1{}, O0{});  }
         else                 { launch(F0{}, F0{}, O0{}); }
@@ -1197,7 +1225,10 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
 // no inject work (the last row tile was 25% longer than the others) and the kernel fits in 160 VGPRs (211 with the inject MMA in the
 // loop of the row tiles), so __launch_bounds__(256, 6) gives 3 blocks of 8 warps per WGP instead of 2. Each output keeps its accumulator, K order and
 // statements: the same bits. G_lin and n_ib_lin are only read with split.
-template <bool split = false>
+// qwen4.hc_down_fma (fma_c = true): float(C)*dA is fma(as_float(C), dA, -1.5*2^23*dA) as in hip.mmq_dense_fma: one rounding of the same exact
+// value, 2 VALU per value and block of 32 instead of 3 (1.5*2^23*dA is exact in F32 for the half scales of Q8_0). The same bits for finite
+// scales: a zero product can change its sign, which the sums (from +0) do not keep.
+template <bool split = false, bool fma_c = false>
 __launch_bounds__(256, split ? 6 : 4)
 static __global__ void qwen4_hc_down_q8_kernel(
         const char * __restrict__ w_di,
@@ -1405,9 +1436,13 @@ static __global__ void qwen4_hc_down_q8_kernel(
             tile_A A;
             load_ldmatrix(A, xs + (wr * tile_A::I) * xs_stride + k01, xs_stride);
             float dA[tile_C::ne];
+            [[maybe_unused]] float mdA[tile_C::ne];
 #pragma unroll
             for (int l = 0; l < tile_C::ne; ++l) {
                 dA[l] = xf[(wr * tile_A::I + tile_C::get_i(l)) * xs_stride + 32 + k01 / QI8_0];
+                if constexpr (fma_c) {
+                    mdA[l] = -magic_f * dA[l];
+                }
             }
 #pragma unroll
             for (int jj = 0; jj < NJ; ++jj) {
@@ -1424,8 +1459,13 @@ static __global__ void qwen4_hc_down_q8_kernel(
                 mma(C, A, B);
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const float c = __int_as_float(C.x[l]) - magic_f;
-                    sum[jj * tile_C::ne + l] += c * dA[l] * dB;
+                    if constexpr (fma_c) {
+                        const float cA = fmaf(__int_as_float(C.x[l]), dA[l], mdA[l]);
+                        sum[jj * tile_C::ne + l] = fmaf(cA, dB, sum[jj * tile_C::ne + l]);
+                    } else {
+                        const float c = __int_as_float(C.x[l]) - magic_f;
+                        sum[jj * tile_C::ne + l] += c * dA[l] * dB;
+                    }
                 }
             }
           }
@@ -1451,8 +1491,13 @@ static __global__ void qwen4_hc_down_q8_kernel(
                 mma(Ci, Ai, Bi);
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const float c = __int_as_float(Ci.x[l]) - magic_f;
-                    sum_inj[l] += c * dAi[l] * dBi;
+                    if constexpr (fma_c) {
+                        const float cA = fmaf(__int_as_float(Ci.x[l]), dAi[l], -magic_f * dAi[l]);
+                        sum_inj[l] = fmaf(cA, dBi, sum_inj[l]);
+                    } else {
+                        const float c = __int_as_float(Ci.x[l]) - magic_f;
+                        sum_inj[l] += c * dAi[l] * dBi;
+                    }
                 }
             }
         }
@@ -1728,12 +1773,23 @@ static int qwen4_hc_down_q8_try(ggml_backend_cuda_context & ctx, const ggml_cgra
     const dim3  block(32, 8, 1);
     constexpr size_t smem = (size_t) (80 * 36 + J * MMQ_TILE_Y_K) * sizeof(int);
 
+    // qwen4.hc_down_fma: the split kernel with float(C)*dA as one FMA
+    const bool fma_c = split && ggml_kperf_on(GGML_KPERF_QWEN4_HC_DOWN_FMA);
+    if (fma_c && ggml_kperf_trace(GGML_KPERF_QWEN4_HC_DOWN_FMA)) {
+        GGML_LOG_INFO("QWEN4_HC_DOWN_FMA_HIT %s\n", mm_down->name);
+    }
     if (split) {
         // 1D grid: the G x n_ib x n_jg row-tile blocks in the order of the 3D grid below, then the n_jt inject blocks
         const dim3 grid((unsigned) (G * n_ib * n_jg + n_jt), 1, 1);
-        qwen4_hc_down_q8_kernel<true><<<grid, block, smem, ctx.stream()>>>(
-            (const char *) w_di->data, y_xn_ptr, (float *) sc->data, y_lo_q8,
-            n_lo, hc, nt, stride_row_x, ns, (int) n_jt, scale_hc, (int) G, (int) n_ib);
+        if (fma_c) {
+            qwen4_hc_down_q8_kernel<true, true><<<grid, block, smem, ctx.stream()>>>(
+                (const char *) w_di->data, y_xn_ptr, (float *) sc->data, y_lo_q8,
+                n_lo, hc, nt, stride_row_x, ns, (int) n_jt, scale_hc, (int) G, (int) n_ib);
+        } else {
+            qwen4_hc_down_q8_kernel<true><<<grid, block, smem, ctx.stream()>>>(
+                (const char *) w_di->data, y_xn_ptr, (float *) sc->data, y_lo_q8,
+                n_lo, hc, nt, stride_row_x, ns, (int) n_jt, scale_hc, (int) G, (int) n_ib);
+        }
     } else {
         const dim3 grid((unsigned) G, (unsigned) n_ib, (unsigned) n_jg);
         qwen4_hc_down_q8_kernel<false><<<grid, block, smem, ctx.stream()>>>(
