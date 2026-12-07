@@ -128,6 +128,12 @@ static void test(void) {
         assert(!common_model_params_to_llama(base).load_mtp);
         assert(mparams_draft(base).load_mtp);
 
+        // --spec-draft-target-io: only the draft model skips its token embedding and output head
+        assert(!mparams_draft(base).no_tok_embd_output);
+        base.speculative.draft.target_io = true;
+        assert(!common_model_params_to_llama(base).no_tok_embd_output);
+        assert(mparams_draft(base).no_tok_embd_output);
+
         base.load_mtp = true;
         assert(common_model_params_to_llama(base).load_mtp);
     }

@@ -75,4 +75,7 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    // model whose token embedding and output head the graphs use when this model has none (qwen4exp MTP draft with no_tok_embd_output)
+    const llama_model * model_io = nullptr;
 };

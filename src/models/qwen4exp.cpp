@@ -664,6 +664,21 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
+// an MTP draft model loaded with no_tok_embd_output has no token embedding and no output head, it takes those of the target
+// (cparams.model_io, the model of the ctx_other given at context creation)
+static const llama_model & llama_model_qwen4exp_io_model(const llama_model & model, const llama_cparams & cparams) {
+    if (model.tok_embd != nullptr && model.output != nullptr) {
+        return model;
+    }
+    GGML_ASSERT(cparams.model_io != nullptr && "qwen4exp MTP: the model has no token embedding or output head, and no target model");
+    const llama_model & other = *cparams.model_io;
+    GGML_ASSERT(other.tok_embd != nullptr && other.output != nullptr && "qwen4exp MTP: the target model has no token embedding or output head");
+    GGML_ASSERT(other.tok_embd->ne[0] == model.hparams.n_embd && other.tok_embd->ne[1] == (int64_t) model.vocab.n_tokens() &&
+            other.output->ne[0] == model.hparams.n_embd && other.output->ne[1] == (int64_t) model.vocab.n_tokens() &&
+            "qwen4exp MTP: the token embedding or output head of the target model has another shape");
+    return other;
+}
+
 static bool qwen4exp_mtpstore(const llama_cparams & cparams, const int64_t n_outputs) {
     if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_MTPSTORE) || n_outputs != 0) {
         return false;
@@ -726,9 +741,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
 
+    const llama_model & model_io = llama_model_qwen4exp_io_model(model, cparams);
+
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+        tok_embd = ggml_get_rows(ctx0, model_io.tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
@@ -840,8 +857,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
+    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model_io.output;
+    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model_io.output_s;
     GGML_ASSERT(head_w && "QWEN4EXP MTP: missing LM head");
 
     const int64_t n_out = cur->ne[1];

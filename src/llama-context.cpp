@@ -295,6 +295,15 @@ llama_context::llama_context(
         }
     }
 
+    // a qwen4exp MTP draft model loaded with no_tok_embd_output takes the token embedding and the output head of ctx_other
+    if (model.arch == LLM_ARCH_QWEN4EXP && (model.tok_embd == nullptr || model.output == nullptr)) {
+        if (params.ctx_type != LLAMA_CONTEXT_TYPE_MTP || params.ctx_other == nullptr) {
+            throw std::runtime_error("a qwen4exp model without token embedding or output head needs an MTP context with ctx_other (this warning is normal during memory fitting)");
+        }
+        // cparams.ctx_other stays unset: the MTP drafter reads a set ctx_other as memory shared with the target
+        cparams.model_io = &params.ctx_other->get_model();
+    }
+
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
         cparams.rope_scaling_type = hparams.rope_scaling_type_train;
     }
@@ -1915,6 +1924,10 @@ bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * row
     if (arch_ok && model.layers.size() > (size_t) model.hparams.n_layer()) {
         const auto & nextn = model.layers[model.hparams.n_layer()].nextn;
         head = nextn.shared_head_head ? nextn.shared_head_head : model.output;
+        // a qwen4exp MTP draft model loaded with no_tok_embd_output computes the output head of the target
+        if (head == nullptr && cparams.model_io != nullptr) {
+            head = cparams.model_io->output;
+        }
     }
 
     const bool head_type_ok = head != nullptr && (head->type == GGML_TYPE_Q8_0 || head->type == GGML_TYPE_Q6_K);

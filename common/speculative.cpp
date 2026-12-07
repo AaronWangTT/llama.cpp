@@ -3323,8 +3323,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
 
         // the target model skips its own MTP layers when there is a draft model file, the draft model loads them
-        result.load_mtp = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
                 COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        result.load_mtp = params.load_mtp || spec_mtp;
+
+        // the MTP draft then reads the token embedding and the output head of the target context (ctx_other)
+        result.no_tok_embd_output = spec_mtp && params_spec.target_io;
 
         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it
         // (the device list is null-terminated, so a single device means size 2)

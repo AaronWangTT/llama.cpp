@@ -3773,6 +3773,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.no_tok_embd_output          =*/ false,
     };
 
     return result;
@@ -4280,6 +4281,14 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
 
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     GGML_ASSERT(ml != nullptr);
+    // the MTP graph of qwen4exp takes the token embedding and the output head of ctx_other when the model has none
+    if (params.no_tok_embd_output && arch == LLM_ARCH_QWEN4EXP && tn.bid == -1 &&
+            (tn.tensor == LLM_TENSOR_TOKEN_EMBD || tn.tensor == LLM_TENSOR_OUTPUT)) {
+        if (flags & TENSOR_DUPLICATED) {
+            return nullptr;
+        }
+        flags |= TENSOR_NOT_REQUIRED | TENSOR_SKIP;
+    }
     return create_tensor(*ml, tn, ne, flags);
 }
 

@@ -363,6 +363,9 @@ struct common_params_speculative_draft {
     // draft-mtp: how the MTP head norms its h input (only models with hyper-connection streams, e.g. qwen4exp, read it)
     llama_mtp_hnorm_type mtp_hnorm = LLAMA_MTP_HNORM_TYPE_GLOBAL;
 
+    // draft-mtp with a draft model file: take the token embedding and the output head of the target model (qwen4exp)
+    bool target_io = false;
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
@@ -621,6 +624,7 @@ struct common_params {
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
     bool load_mtp          = false; // load MTP/NextN layers
+    bool no_tok_embd_output = false; // do not load the token embedding and the output head (set for a draft model by common_base_params_to_speculative)
 
     bool single_turn       = false; // single turn chat conversation
 

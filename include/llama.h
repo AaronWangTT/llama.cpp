@@ -371,6 +371,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool no_tok_embd_output; // qwen4exp MTP draft model: do not load the token embedding and the output head, the MTP graph takes those of ctx_other (the target) [EXPERIMENTAL]
     };
 
     struct llama_sampler_seq_config {
