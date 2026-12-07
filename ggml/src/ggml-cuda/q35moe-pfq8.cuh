@@ -500,6 +500,17 @@ static block_q8_1_mmq * q35moe_pfq8_keep(ggml_backend_cuda_context & ctx, const 
     return (block_q8_1_mmq *) qs.q8.ptr;
 }
 
+// Drops the copy that q35moe_pfq8_keep just made for a producer that does not run after all (nothing was written into it).
+static void q35moe_pfq8_unkeep(ggml_backend_cuda_context & ctx) {
+    ggml_cuda_qshare & qs = ctx.qshare;
+    GGML_ASSERT(qs.valid && qs.n_made_graph > 0 && qs.n_made > 0);
+    qs.valid    = false;
+    qs.producer = nullptr;
+    qs.src1     = nullptr;
+    qs.n_made_graph--;
+    qs.n_made--;
+}
+
 static bool q35moe_pfq8_gfx1103(ggml_backend_cuda_context & ctx) {
     return ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 &&
         ggml_cuda_info().devices[ctx.device].warp_size == WARP_SIZE && ctx.stream_context().concurrent_events.empty();

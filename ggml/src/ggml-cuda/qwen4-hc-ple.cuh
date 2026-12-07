@@ -486,6 +486,28 @@ static int qwen4_ple_query_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     return 7;
 }
 
+// The 3-node form SIGMOID, SCALE, DSV4_HC_POST at node i. Returns the nodes to skip (2), 0 if not taken.
+static int qwen4_hc_post_only_run(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i,
+        const ggml_tensor * x, const ggml_tensor * res, const ggml_tensor * inj, ggml_tensor * post,
+        const int64_t n_embd, const int64_t hc, const int64_t nt, const int64_t sp0, const int64_t sp1, const float scale_out) {
+    const int idxs3[3]    = { i, i + 1, i + 2 };
+    const ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    const int out3        = i + 2;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs3, 3, ops3, &out3, 1)) {
+        return 0;
+    }
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_FUSE)) {
+        GGML_LOG_INFO("QWEN4_HC_POST_ONLY_HIT %s hc=%lld tokens=%lld\n", post->name, (long long) hc, (long long) nt);
+    }
+    const int64_t n_embd4 = n_embd / 4;
+    const dim3 grid((unsigned) ((n_embd4 + 255) / 256), (unsigned) hc, (unsigned) nt);
+    qwen4_hc_post_only_f32<<<grid, 256, 0, ctx.stream()>>>(
+        (const float *) x->data, (const float *) res->data, (const float *) inj->data, (float *) post->data,
+        n_embd4, hc, sp0, sp1, scale_out);
+    CUDA_CHECK(cudaGetLastError());
+    return 2;
+}
+
 // Match UNARY(SIGMOID, marked) -> SCALE(bias==0) -> DSV4_HC_POST(no comb) [+ optional RMS_NORM -> MUL].
 // Returns nodes to skip (2 or 4), 0 if not taken.
 static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
@@ -548,10 +570,15 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
                 w->ne[0] == n_embd && w->ne[1] == hc && w->ne[2] == 1 && w->ne[3] == 1 &&
                 ggml_is_contiguous(mul) && ggml_is_contiguous(w) &&
                 q35moe_pfq8_aligned(mul->data) && q35moe_pfq8_aligned(w->data) &&
+                q35moe_disjoint(post, w, false);
+            // the kernel writes the norm output unless it takes the qwen4.hc_post_nof32 form. gallocr may give the norm output memory of
+            // x or res, which the hc_post frees and the blocks of the kernel still read: then only the nof32 form (qwen4.hc_nof32_alias)
+            const bool mul_free =
                 q35moe_disjoint(mul, post, false) && q35moe_disjoint(mul, res, true) &&
-                q35moe_disjoint(mul, x, false) && q35moe_disjoint(mul, inj, false) &&
-                q35moe_disjoint(mul, w, false) && q35moe_disjoint(post, w, false);
-            if (shape_ok) {
+                q35moe_disjoint(mul, x, false) && q35moe_disjoint(mul, inj, false) && q35moe_disjoint(mul, w, false);
+            const bool nof32_only = !mul_free && ggml_kperf_on(GGML_KPERF_QWEN4_HC_NOF32_ALIAS) &&
+                nt >= q35moe_pfq8_min_tokens && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8);
+            if (shape_ok && (mul_free || nof32_only)) {
                 const int idxs[5]    = { i, i + 1, i + 2, i + 3, i + 4 };
                 const ggml_op ops[5] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
                 const int outs[2]    = { i + 2, i + 4 };
@@ -572,6 +599,13 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
                                 inv_rms = qwen4_hc_rms_keep(ctx, post, mul, w, mm_down, pre_gate, hc, nt);
                             }
                         }
+                        if (nof32_only && inv_rms == nullptr) {
+                            // the nof32 form is not possible here: drop the copy, the hc_post alone
+                            if (y_pf != nullptr) {
+                                q35moe_pfq8_unkeep(ctx);
+                            }
+                            return qwen4_hc_post_only_run(ctx, cgraph, i, x, res, inj, post, n_embd, hc, nt, sp0, sp1, scale_out);
+                        }
                     } else if (nt >= 1 && nt <= q35moe_lf_max_rows && ggml_kperf_on(GGML_KPERF_QWEN35MOE_DECQ8)) {
                         const ggml_tensor * src1 = q35moe_decq8_consumer(cgraph, i + 5, mul);
                         if (src1 != nullptr && src1->ne[0] == hc * n_embd && ggml_nrows(src1) == nt) {
@@ -582,6 +616,9 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
                     if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_FUSE)) {
                         GGML_LOG_INFO("QWEN4_HC_POST_NORM_HIT %s hc=%lld tokens=%lld pfq8=%d decq8=%d nof32=%d\n",
                                 mul->name, (long long) hc, (long long) nt, y_pf != nullptr, y_dec != nullptr, inv_rms != nullptr);
+                    }
+                    if (nof32_only && ggml_kperf_trace(GGML_KPERF_QWEN4_HC_NOF32_ALIAS)) {
+                        GGML_LOG_INFO("QWEN4_HC_NOF32_ALIAS_HIT %s hc=%lld tokens=%lld\n", mul->name, (long long) hc, (long long) nt);
                     }
                     if (inv_rms != nullptr && ggml_kperf_trace(GGML_KPERF_QWEN4_HC_POST_NOF32)) {
                         GGML_LOG_INFO("QWEN4_HC_POST_NOF32_HIT %s hc=%lld tokens=%lld\n",
@@ -624,22 +661,7 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
         }
     }
     // Fallback 3-node vectorized fusion: SIGMOID, SCALE, DSV4_HC_POST
-    const int idxs3[3]    = { i, i + 1, i + 2 };
-    const ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
-    const int out3        = i + 2;
-    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs3, 3, ops3, &out3, 1)) {
-        return 0;
-    }
-    if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_FUSE)) {
-        GGML_LOG_INFO("QWEN4_HC_POST_ONLY_HIT %s hc=%lld tokens=%lld\n", post->name, (long long) hc, (long long) nt);
-    }
-    const int64_t n_embd4 = n_embd / 4;
-    const dim3 grid((unsigned) ((n_embd4 + 255) / 256), (unsigned) hc, (unsigned) nt);
-    qwen4_hc_post_only_f32<<<grid, 256, 0, ctx.stream()>>>(
-        (const float *) x->data, (const float *) res->data, (const float *) inj->data, (float *) post->data,
-        n_embd4, hc, sp0, sp1, scale_out);
-    CUDA_CHECK(cudaGetLastError());
-    return 2;
+    return qwen4_hc_post_only_run(ctx, cgraph, i, x, res, inj, post, n_embd, hc, nt, sp0, sp1, scale_out);
 }
 
 //

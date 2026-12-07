@@ -29,6 +29,7 @@ static int g_up_pre_hits       = 0;
 static int g_up_pre_inorm_hits = 0;
 static int g_up_pre_loq8_hits  = 0;
 static int g_post_nof32_hits   = 0;
+static int g_nof32_alias_hits  = 0; // qwen4.hc_nof32_alias: nof32 form with the norm output over an input
 static int g_down_q8_hits      = 0;
 static int g_up_occ_hits       = 0; // qwen4.hc_up_occ kernel launches
 static int g_down_split_hits   = 0; // qwen4.hc_down_split kernel launches
@@ -58,6 +59,9 @@ static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_dat
     }
     if (strstr(text, "QWEN4_HC_POST_NOF32_HIT ")) {
         g_post_nof32_hits++;
+    }
+    if (strstr(text, "QWEN4_HC_NOF32_ALIAS_HIT ")) {
+        g_nof32_alias_hits++;
     }
     if (strstr(text, "QWEN4_HC_DOWN_Q8_HIT ")) {
         g_down_q8_hits++;
@@ -616,7 +620,8 @@ static bool test_hc_up_pre(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_lo
     return ok;
 }
 
-static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bool inject_conflict = false) {
+// alias: the norm output in the memory of x (gallocr may place it there: the hc_post is the last reader of x)
+static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bool inject_conflict = false, bool alias = false) {
     const int64_t n_embd = 2048;
     const int64_t hc     = 4;
     const int64_t n_lo   = 256;
@@ -650,10 +655,17 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
 
     auto run_one = [&](bool mark, std::vector<float> & y_post, std::vector<float> & y_inj, std::vector<float> & y_mix) {
         ggml_context * ictx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
-        ggml_tensor * tx   = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_context * xctx = ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * tx   = ggml_new_tensor_2d(alias ? xctx : ictx, GGML_TYPE_F32, n_embd, n_tok);
         ggml_tensor * tres = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
         ggml_tensor * tinj_full = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_lo + hc, n_tok);
         ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, rocm);
+        // alias: x at the start of a buffer of its own that the norm output (hc times larger) covers as well
+        ggml_backend_buffer_t xbuf = nullptr;
+        if (alias) {
+            xbuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(rocm), (size_t) hc_dim * n_tok * sizeof(float));
+            ggml_backend_tensor_alloc(xbuf, tx, ggml_backend_buffer_get_base(xbuf));
+        }
         ggml_backend_tensor_set(tx,        h_x.data(),   0, ggml_nbytes(tx));
         ggml_backend_tensor_set(tres,      h_res.data(), 0, ggml_nbytes(tres));
         ggml_backend_tensor_set(tinj_full, h_inj.data(), 0, ggml_nbytes(tinj_full));
@@ -670,6 +682,9 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
         ggml_tensor * post = ggml_dsv4_hc_post(gctx, tx, tres, sc, nullptr);
         ggml_set_output(post); // mirrors real qwen4exp where res_hc (post) stays live until the next build_hc_combine
         ggml_tensor * xn   = ggml_mul(gctx, ggml_rms_norm(gctx, post, 1e-6f), twn);
+        if (alias) {
+            ggml_backend_tensor_alloc(xbuf, xn, ggml_backend_buffer_get_base(xbuf));
+        }
         ggml_tensor * xnf  = ggml_reshape_2d(gctx, xn, hc_dim, n_tok);
         ggml_tensor * ldi  = ggml_scale(gctx, ggml_mul_mat(gctx, twdi, xnf), 1.0f / (float) hc);
         ggml_tensor * lo   = ggml_silu(gctx, ggml_view_2d(gctx, ldi, n_lo, n_tok, ldi->nb[1], 0));
@@ -710,6 +725,10 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
         ggml_backend_sched_free(sched);
         ggml_free(gctx);
         ggml_backend_buffer_free(ibuf);
+        if (xbuf != nullptr) {
+            ggml_backend_buffer_free(xbuf);
+        }
+        ggml_free(xctx);
         ggml_free(ictx);
     };
 
@@ -717,6 +736,7 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
     run_one(false, rp, ri, rm);
     g_post_nof32_hits = 0;
     g_up_pre_inorm_hits = 0;
+    g_nof32_alias_hits = 0;
     run_one(true,  fp, fi, fm);
 
     ggml_backend_buffer_free(wbuf);
@@ -724,21 +744,24 @@ static bool test_hc_post_nof32(ggml_backend_t rocm, ggml_backend_t cpu, int n_to
 
     char tag[96];
     bool ok = true;
-    snprintf(tag, sizeof(tag), "hc_post_nof32(T=%d).post", n_tok);
+    snprintf(tag, sizeof(tag), "hc_post_nof32(T=%d, alias=%d).post", n_tok, (int) alias);
     ok &= bit_exact(tag, fp, rp);
-    snprintf(tag, sizeof(tag), "hc_post_nof32(T=%d).lo_inj", n_tok);
+    snprintf(tag, sizeof(tag), "hc_post_nof32(T=%d, alias=%d).lo_inj", n_tok, (int) alias);
     ok &= bit_exact(tag, fi, ri);
-    snprintf(tag, sizeof(tag), "hc_post_nof32(T=%d).mixed", n_tok);
+    snprintf(tag, sizeof(tag), "hc_post_nof32(T=%d, alias=%d).mixed", n_tok, (int) alias);
     ok &= bit_exact(tag, fm, rm);
-    const int want_hits = inject_conflict ? 0 : 1;
-    if (g_post_nof32_hits != want_hits || g_up_pre_inorm_hits != want_hits) {
-        fprintf(stderr, "FAIL hc_post_nof32(T=%d conflict=%d): nof32_hits=%d inorm_hits=%d (want %d, %d)\n",
-                n_tok, int(inject_conflict), g_post_nof32_hits, g_up_pre_inorm_hits, want_hits, want_hits);
+    // with the norm output over x the 5-node form is taken only by qwen4.hc_nof32_alias, in the nof32 form
+    const bool alias_on = ggml_kperf_on(GGML_KPERF_QWEN4_HC_NOF32_ALIAS);
+    const int want_hits  = inject_conflict || (alias && !alias_on) ? 0 : 1;
+    const int want_alias = alias && alias_on && !inject_conflict ? 1 : 0;
+    if (g_post_nof32_hits != want_hits || g_up_pre_inorm_hits != want_hits || g_nof32_alias_hits != want_alias) {
+        fprintf(stderr, "FAIL hc_post_nof32(T=%d conflict=%d alias=%d): nof32_hits=%d inorm_hits=%d alias_hits=%d (want %d, %d, %d)\n",
+                n_tok, int(inject_conflict), int(alias), g_post_nof32_hits, g_up_pre_inorm_hits, g_nof32_alias_hits, want_hits, want_hits, want_alias);
         ok = false;
     }
     if (ok) {
-        printf("PASS hc_post_nof32(T=%d conflict=%d) bit-exact (nof32_hits=%d inorm_hits=%d)\n",
-               n_tok, int(inject_conflict), g_post_nof32_hits, g_up_pre_inorm_hits);
+        printf("PASS hc_post_nof32(T=%d conflict=%d alias=%d) bit-exact (nof32_hits=%d inorm_hits=%d alias_hits=%d)\n",
+               n_tok, int(inject_conflict), int(alias), g_post_nof32_hits, g_up_pre_inorm_hits, g_nof32_alias_hits);
     }
     return ok;
 }
@@ -1330,7 +1353,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
         return 2;
     }
-    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32,qwen4.hc_down_q8,qwen4.hc_up_occ,qwen4.hc_down_split,qwen4.hc_up_fma,qwen4.hc_down_fma,qwen4.ple_tail,qwen4.ple_query,qwen4.hc_init_norm", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.pfq8,qwen4.hc_up_pre,qwen4.hc_post_nof32,qwen4.hc_down_q8,qwen4.hc_up_occ,qwen4.hc_down_split,qwen4.hc_up_fma,qwen4.hc_down_fma,qwen4.ple_tail,qwen4.ple_query,qwen4.hc_init_norm,qwen4.hc_nof32_alias", 1);
     ggml_log_set(pfq8_log_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_load_all_from_path(argv[1]);
@@ -1368,6 +1391,10 @@ int main(int argc, char ** argv) {
         ok &= test_hc_post_nof32(rocm, cpu, t, false);
     }
     ok &= test_hc_post_nof32(rocm, cpu, 128, true);
+    for (int t : { 64, 300, 1024 }) {
+        ok &= test_hc_post_nof32(rocm, cpu, t, false, true);
+    }
+    ok &= test_hc_post_nof32(rocm, cpu, 128, true, true); // alias and a conflict: no nof32 form, the hc_post alone
     for (int t : { 64, 65, 96, 128, 200, 300, 1020, 1024 }) { // T=200 partial jt>0, T=300 odd n_jt=3 (G=2 early return), T=1020 partial last tiles
         ok &= test_hc_down_q8(rocm, cpu, 256, t, true, false);
     }
