@@ -220,6 +220,7 @@ bool ggml_cuda_set_tensor_n(int device,
     return ggml_cuda_copy_tensor_n(device, cudaMemcpyHostToDevice, tensors, data, offsets, sizes, n_tensors);
 }
 
+#if defined(GGML_USE_HIP)
 // hip.inputs_n: the descriptors go in the kernel arguments
 struct ggml_cuda_inputs_n_args {
     static constexpr int max_n = 16;
@@ -248,6 +249,7 @@ static __global__ void ggml_cuda_inputs_n_kernel(const ggml_cuda_inputs_n_args a
         dst[i] = src[i];
     }
 }
+#endif // defined(GGML_USE_HIP)
 
 bool ggml_cuda_set_inputs_n(int device, cudaStream_t stream, const ggml_tensor * const * src, ggml_tensor * const * dst, int n) {
 #if defined(GGML_USE_HIP)
