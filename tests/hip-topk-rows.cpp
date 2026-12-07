@@ -401,10 +401,25 @@ int main(int argc, char ** argv) {
         return ok && g_hits == 0 ? 0 : 1;
     }
 
-    const std::string tmp = std::string("/tmp/hip-topk-rows.") + std::to_string(getpid());
-    if (!run_stock_child("/proc/self/exe", dir, do_bench ? "--stock-bench" : "--stock-cases", tmp, rows_path)) {
+    // the stock child writes its results to a new file of mkstemp in TMPDIR (default /tmp)
+    const char * tmpdir = getenv("TMPDIR");
+    const std::string tmp_dir = tmpdir && tmpdir[0] ? tmpdir : "/tmp";
+    std::string tmp = tmp_dir + "/hip-topk-rows-XXXXXX";
+    const int fd = mkstemp(tmp.data());
+    if (fd < 0) {
+        fprintf(stderr, "FAIL: cannot create a temporary file in %s\n", tmp_dir.c_str());
+        return 1;
+    }
+    close(fd);
+    const bool child_ok = run_stock_child("/proc/self/exe", dir, do_bench ? "--stock-bench" : "--stock-cases", tmp, rows_path);
+    FILE * f = child_ok ? fopen(tmp.c_str(), "rb") : nullptr;
+    unlink(tmp.c_str()); // the open file keeps the data, nothing stays behind on any return below
+    if (!child_ok) {
         fprintf(stderr, "FAIL: the stock child process failed\n");
-        unlink(tmp.c_str());
+        return 1;
+    }
+    if (!f) {
+        fprintf(stderr, "FAIL: no stock results\n");
         return 1;
     }
 
@@ -413,20 +428,14 @@ int main(int argc, char ** argv) {
     ggml_backend_t backend = open_hip(dir);
     if (!backend) {
         fprintf(stderr, "no ROCm/HIP GPU device found\n");
+        fclose(f);
         return 2;
-    }
-
-    FILE * f = fopen(tmp.c_str(), "rb");
-    if (!f) {
-        fprintf(stderr, "FAIL: no stock results\n");
-        return 1;
     }
 
     if (do_bench) {
         std::vector<int32_t> stock;
         const bool ok = read_all(f, stock);
         fclose(f);
-        unlink(tmp.c_str());
         if (!ok) return 1;
         const std::vector<int32_t> mine = bench_times(backend, rows_path ? cases : std::vector<input_case>());
         if (mine.size() != stock.size()) return 1;
@@ -496,7 +505,6 @@ int main(int argc, char ** argv) {
         all_ok &= ok;
     }
     fclose(f);
-    unlink(tmp.c_str());
     ggml_backend_free(backend);
 
     printf("%s\n", all_ok ? "ALL PASS" : "SOME FAILED");
