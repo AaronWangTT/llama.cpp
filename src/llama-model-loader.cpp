@@ -1,6 +1,7 @@
 #include "llama-model-loader.h"
 
 #include "ggml-alloc.h"
+#include "ggml-kperf.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
@@ -14,6 +15,11 @@
 #include <future>
 #include <regex>
 #include <unordered_set>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1617,6 +1623,24 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
     return sub_ranges(merge_ranges(std::move(own_ranges)), merge_ranges(std::move(other)));
 }
 
+// see host.upload_evict: drop the whole pages inside [first, last) of a model file from the page cache (pages that a process maps stay)
+static size_t llama_file_drop_cache(int fd, size_t first, size_t last) {
+#if defined(__linux__)
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    first = (first + page - 1) & ~(page - 1);
+    last  = last & ~(page - 1);
+    if (last <= first || posix_fadvise(fd, (off_t) first, (off_t) (last - first), POSIX_FADV_DONTNEED) != 0) {
+        return 0;
+    }
+    return last - first;
+#else
+    GGML_UNUSED(fd);
+    GGML_UNUSED(first);
+    GGML_UNUSED(last);
+    return 0;
+#endif
+}
+
 void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
     if (!use_mmap) { return; }
     mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
@@ -1657,6 +1681,9 @@ bool llama_model_loader::load_all_data(
         return true;
     }
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
+
+    // see host.upload_evict
+    const bool evict = ggml_kperf_on(GGML_KPERF_HOST_UPLOAD_EVICT);
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
@@ -1830,6 +1857,10 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                // see host.upload_evict: the copy is complete, the pages of the file are not needed any more
+                if (use_mmap && evict) {
+                    size_released += mapping->release_copied(files.at(weight->idx)->file_id(), weight->offs, weight->offs + n_size);
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -1837,6 +1868,9 @@ bool llama_model_loader::load_all_data(
             if (ggml_backend_buffer_is_host(cur->buffer)) {
                 file->seek(weight->offs, SEEK_SET);
                 file->read_raw(cur->data, n_size);
+                if (evict) {
+                    size_released += llama_file_drop_cache(file->file_id(), weight->offs, weight->offs + n_size);
+                }
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
@@ -1896,6 +1930,10 @@ bool llama_model_loader::load_all_data(
                         ++buffer_idx;
                         buffer_idx %= n_buffers;
                     }
+                    // the data of the tensor is in the pinned buffers now
+                    if (evict) {
+                        size_released += llama_file_drop_cache(file->file_id(), weight->offs, weight->offs + n_size);
+                    }
                 } else {
                     // with direct IO read the aligned range around the tensor and use the data inside it, so no bounce buffer is needed
                     const size_t align          = file->read_alignment();
@@ -1920,6 +1958,9 @@ bool llama_model_loader::load_all_data(
 
                     const uint8_t * data = read_dst + pad;
                     ggml_backend_tensor_set(cur, data, 0, n_size);
+                    if (evict) {
+                        size_released += llama_file_drop_cache(file->file_id(), weight->offs, weight->offs + n_size);
+                    }
                     if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
@@ -1955,6 +1996,9 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
+        if (size_released > 0) {
+            LLAMA_LOG_INFO("%s: dropped %.2f MiB of the page cache of the model files that were copied to other buffers\n", __func__, size_released/1024.0/1024.0);
+        }
         // unmap offloaded tensors and metadata
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {

@@ -772,6 +772,26 @@ struct llama_mmap::impl {
         }
     }
 
+    size_t release_copied(int fd, size_t first, size_t last) {
+#ifdef __linux__
+        align_range(&first, &last, sysconf(_SC_PAGESIZE));
+        if (last <= first) {
+            return 0;
+        }
+        // the pages stay valid for a later access (MAP_SHARED read-only mapping of the file); the page cache drops the pages nobody maps
+        if (madvise((uint8_t *) addr + first, last - first, MADV_DONTNEED) != 0 ||
+            posix_fadvise(fd, (off_t) first, (off_t) (last - first), POSIX_FADV_DONTNEED) != 0) {
+            return 0;
+        }
+        return last - first;
+#else
+        GGML_UNUSED(fd);
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return 0;
+#endif
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         int page_size = sysconf(_SC_PAGESIZE);
         align_range(&first, &last, page_size);
@@ -872,6 +892,13 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
+    size_t release_copied(int fd, size_t first, size_t last) {
+        GGML_UNUSED(fd);
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return 0;
+    }
+
     ~impl() {
         if (hMapping) {
             if (addr) {
@@ -902,6 +929,13 @@ struct llama_mmap::impl {
 
         throw std::runtime_error("mmap not supported");
     }
+
+    size_t release_copied(int fd, size_t first, size_t last) {
+        GGML_UNUSED(fd);
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return 0;
+    }
 #endif
 
     void * addr;
@@ -916,6 +950,7 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+size_t llama_mmap::release_copied(int fd, size_t first, size_t last) { return pimpl->release_copied(fd, first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

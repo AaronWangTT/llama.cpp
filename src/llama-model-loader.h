@@ -136,6 +136,7 @@ struct llama_model_loader {
 
     size_t size_done = 0;
     size_t size_data = 0;
+    size_t size_released = 0; // see host.upload_evict
     std::vector<std::pair<size_t, size_t>> mmaps_used;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:

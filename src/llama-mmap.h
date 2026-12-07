@@ -58,6 +58,10 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
+    // the data of [first, last) was copied out: drop it from this mapping and from the page cache of the file (fd), Linux only
+    // returns the bytes advised (the whole pages inside the range)
+    size_t release_copied(int fd, size_t first, size_t last);
+
     static const bool SUPPORTED;
 
 private:
