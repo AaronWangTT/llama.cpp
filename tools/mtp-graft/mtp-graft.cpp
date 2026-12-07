@@ -15,15 +15,19 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <regex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#ifndef _WIN32
 #include <sys/stat.h>
+#endif
 
 struct graft_params {
     std::string base;
@@ -103,6 +107,24 @@ struct gguf_file {
         }
     }
 };
+
+// --link auto: a hard link needs the file and the directory of the link on one filesystem
+static bool same_filesystem(const std::filesystem::path & file, const std::filesystem::path & dir) {
+#ifdef _WIN32
+    // std::filesystem has no device id: compare the drive or UNC share of the full paths (a volume mounted in a folder is not seen)
+    const auto root = [](const std::filesystem::path & p) {
+        std::wstring r = std::filesystem::absolute(p).root_name().wstring();
+        std::transform(r.begin(), r.end(), r.begin(), [](wchar_t c) { return (wchar_t) std::towlower(c); });
+        return r;
+    };
+    const std::wstring root_file = root(file);
+    return !root_file.empty() && root_file == root(dir);
+#else
+    struct stat st_file {};
+    struct stat st_dir {};
+    return stat(file.c_str(), &st_file) == 0 && stat(dir.c_str(), &st_dir) == 0 && st_file.st_dev == st_dir.st_dev;
+#endif
+}
 
 static bool same_shape(const ggml_tensor * a, const ggml_tensor * b) {
     for (int i = 0; i < GGML_MAX_DIMS; i++) {
@@ -387,11 +409,7 @@ static int run(const graft_params & params) {
     }
     std::string link_mode = params.link;
     if (link_mode == "auto" && !links.empty() && !links[0].link.empty()) {
-        struct stat st_target {};
-        struct stat st_dir {};
-        const std::filesystem::path dir = std::filesystem::absolute(links[0].link).parent_path();
-        const bool same_fs = stat(links[0].target.c_str(), &st_target) == 0 && stat(dir.c_str(), &st_dir) == 0 && st_target.st_dev == st_dir.st_dev;
-        link_mode = same_fs ? "hard" : "sym";
+        link_mode = same_filesystem(links[0].target, std::filesystem::absolute(links[0].link).parent_path()) ? "hard" : "sym";
     }
     if (params.dry_run) {
         for (const auto & sl : links) {
@@ -406,10 +424,16 @@ static int run(const graft_params & params) {
             printf("kept %s (the shard %s)\n", sl.link.string().c_str(), sl.target.string().c_str());
             continue;
         }
+        std::error_code ec;
         if (link_mode == "hard") {
-            std::filesystem::create_hard_link(sl.target, sl.link);
+            std::filesystem::create_hard_link(sl.target, sl.link, ec);
         } else {
-            std::filesystem::create_symlink(sl.target, sl.link);
+            std::filesystem::create_symlink(sl.target, sl.link, ec);
+        }
+        if (ec) {
+            throw std::runtime_error("cannot make the " + link_mode + " link " + sl.link.string() + " -> " + sl.target.string() + ": " + ec.message() +
+                (link_mode == "hard" ? " (a hard link needs --out on the filesystem of the base; --link sym makes symbolic links)"
+                                     : " (on Windows a symbolic link needs Developer Mode or administrator rights; --link hard works with --out on the volume of the base)"));
         }
         printf("linked %s -> %s (%s link)\n", sl.link.string().c_str(), sl.target.string().c_str(), link_mode.c_str());
     }
@@ -457,8 +481,11 @@ static int run(const graft_params & params) {
             }
         }
     }
-    if (std::rename(tmp.c_str(), params.out.c_str()) != 0) {
-        throw std::runtime_error("cannot rename " + tmp);
+    // std::filesystem::rename replaces a file of that name on Windows too (std::rename fails there)
+    std::error_code ec;
+    std::filesystem::rename(tmp, params.out, ec);
+    if (ec) {
+        throw std::runtime_error("cannot rename " + tmp + " to " + params.out + ": " + ec.message());
     }
     gguf_free(ctx_out);
     printf("wrote %s (%zu bytes)\n", params.out.c_str(), size_expected);
