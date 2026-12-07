@@ -1,0 +1,435 @@
+// Put the MTP layer of a donor GGUF file (for example a fine-tuned MTP head) into a model file, so that the model loads the donor
+// head as its built-in MTP layer: no second MTP layer in memory, no draft model file.
+//
+// The MTP tensors are blk.<il>.* for the last <arch>.nextn_predict_layers blocks of <arch>.block_count, and nextn.*.
+// Every other tensor, every metadata key (also split.*) and the tensor order stay as in the base file.
+// With --keep-base REGEX, matching MTP tensors stay those of the base; the tool keeps one only when it can show that the donor did not change
+// it: the donor tensor and the tensor of --stock (the file the donor was tuned from) must dequantize to the same floats, bit for bit.
+// Without --stock the donor tensor must dequantize to the same floats as the base tensor.
+
+#include "ggml.h"
+#include "gguf.h"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <regex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+struct graft_params {
+    std::string base;
+    std::string donor;
+    std::string stock;
+    std::string out;
+    std::string keep_base; // regex, empty: none
+    int         hnorm_per_stream = -1; // -1: the value of the donor file if it has the key, else not written
+    bool        dry_run = false;
+};
+
+static void print_usage(const char * exe) {
+    printf("\nusage: %s --base FILE --donor FILE --out FILE [options]\n\n", exe);
+    printf("Put the MTP layer of DONOR into BASE and write OUT. Only the MTP tensors change.\n\n");
+    printf("options:\n");
+    printf("  --base FILE              model file with the MTP layer: a single file, or the first shard of a split model\n");
+    printf("  --donor FILE             GGUF file with the MTP layer to put in (other tensors of it are not used)\n");
+    printf("  --out FILE               the new file; for a split model name it like the base shard (PREFIX-00001-of-0000N.gguf)\n");
+    printf("  --stock FILE             the MTP file the donor was tuned from, the proof for --keep-base\n");
+    printf("  --keep-base REGEX        MTP tensors with a matching name stay those of the base, if the donor did not change them\n");
+    printf("  --nextn-hnorm-per-stream {true,false}\n");
+    printf("                           write the key <arch>.nextn_hnorm_per_stream (default: the value of the donor, else no key)\n");
+    printf("  --dry-run                check and print the table, write nothing\n\n");
+}
+
+struct gguf_file {
+    std::string     path;
+    gguf_context  * gguf = nullptr;
+    ggml_context  * meta = nullptr;
+    std::ifstream   f;
+
+    explicit gguf_file(const std::string & p) : path(p) {
+        gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ &meta };
+        gguf = gguf_init_from_file(p.c_str(), ip);
+        if (gguf == nullptr) {
+            throw std::runtime_error("cannot read GGUF file " + p);
+        }
+        f.open(p, std::ios::binary);
+        if (!f.is_open()) {
+            throw std::runtime_error("cannot open " + p);
+        }
+    }
+    ~gguf_file() {
+        gguf_free(gguf);
+        ggml_free(meta);
+    }
+
+    std::string str(const std::string & key) const {
+        const int64_t id = gguf_find_key(gguf, key.c_str());
+        return id < 0 || gguf_get_kv_type(gguf, id) != GGUF_TYPE_STRING ? "" : gguf_get_val_str(gguf, id);
+    }
+    // an unsigned integer key, -1 if absent
+    int64_t uint(const std::string & key) const {
+        const int64_t id = gguf_find_key(gguf, key.c_str());
+        switch (id < 0 ? GGUF_TYPE_COUNT : gguf_get_kv_type(gguf, id)) {
+            case GGUF_TYPE_UINT8:  return gguf_get_val_u8 (gguf, id);
+            case GGUF_TYPE_UINT16: return gguf_get_val_u16(gguf, id);
+            case GGUF_TYPE_UINT32: return gguf_get_val_u32(gguf, id);
+            default:               return -1;
+        }
+    }
+    ggml_tensor * tensor(const std::string & name) const {
+        return ggml_get_tensor(meta, name.c_str());
+    }
+    size_t offset(const std::string & name) const {
+        const int64_t id = gguf_find_tensor(gguf, name.c_str());
+        return gguf_get_data_offset(gguf) + gguf_get_tensor_offset(gguf, id);
+    }
+    void read(size_t offs, void * dst, size_t n) {
+        f.seekg((std::streamoff) offs);
+        f.read((char *) dst, (std::streamsize) n);
+        if (!f) {
+            throw std::runtime_error("read error in " + path);
+        }
+    }
+};
+
+static bool same_shape(const ggml_tensor * a, const ggml_tensor * b) {
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (a->ne[i] != b->ne[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// a block of rows of a tensor as floats
+static void rows_to_float(gguf_file & file, const ggml_tensor * t, int64_t r0, int64_t nr, std::vector<uint8_t> & raw, std::vector<float> & out) {
+    const size_t row_size = ggml_row_size(t->type, t->ne[0]);
+    raw.resize(row_size * nr);
+    out.resize((size_t) t->ne[0] * nr);
+    file.read(file.offset(t->name) + row_size * r0, raw.data(), raw.size());
+    if (t->type == GGML_TYPE_F32) {
+        memcpy(out.data(), raw.data(), raw.size());
+        return;
+    }
+    const auto * tt = ggml_get_type_traits(t->type);
+    if (tt->to_float == nullptr) {
+        throw std::runtime_error(std::string("no dequantization for type ") + ggml_type_name(t->type));
+    }
+    tt->to_float(raw.data(), out.data(), (int64_t) out.size());
+}
+
+struct cmp_result {
+    bool   equal   = true; // the floats are the same, bit for bit
+    double rel_rms = 0.0;  // ||a - b|| / ||b||
+};
+
+// dequantize two tensors of the same shape and compare the floats
+static cmp_result compare(gguf_file & fa, const ggml_tensor * a, gguf_file & fb, const ggml_tensor * b) {
+    cmp_result res;
+    const int64_t nrows = ggml_nrows(a);
+    const int64_t chunk = std::max<int64_t>(1, (64ll << 20) / (int64_t) (sizeof(float) * a->ne[0]));
+    std::vector<uint8_t> raw_a, raw_b;
+    std::vector<float>   fa_buf, fb_buf;
+    double sum_d = 0.0, sum_b = 0.0;
+    for (int64_t r0 = 0; r0 < nrows; r0 += chunk) {
+        const int64_t nr = std::min(chunk, nrows - r0);
+        rows_to_float(fa, a, r0, nr, raw_a, fa_buf);
+        rows_to_float(fb, b, r0, nr, raw_b, fb_buf);
+        if (memcmp(fa_buf.data(), fb_buf.data(), fa_buf.size() * sizeof(float)) != 0) {
+            res.equal = false;
+        }
+        for (size_t i = 0; i < fa_buf.size(); i++) {
+            const double d = (double) fa_buf[i] - (double) fb_buf[i];
+            sum_d += d*d;
+            sum_b += (double) fb_buf[i] * fb_buf[i];
+        }
+    }
+    res.rel_rms = sum_b > 0.0 ? std::sqrt(sum_d / sum_b) : (sum_d > 0.0 ? INFINITY : 0.0);
+    return res;
+}
+
+struct graft_row {
+    std::string   name;
+    bool          mtp;
+    bool          from_donor;
+    ggml_tensor * t;
+    std::string   reason;
+};
+
+static int run(const graft_params & params) {
+    gguf_file base(params.base);
+    gguf_file donor(params.donor);
+    std::unique_ptr<gguf_file> stock;
+    if (!params.stock.empty()) {
+        stock = std::make_unique<gguf_file>(params.stock);
+    }
+
+    const std::string arch = base.str("general.architecture");
+    if (arch.empty() || donor.str("general.architecture") != arch || (stock && stock->str("general.architecture") != arch)) {
+        throw std::runtime_error("the files must have the same general.architecture");
+    }
+    const int64_t n_layer = base.uint(arch + ".block_count");
+    const int64_t n_nextn = base.uint(arch + ".nextn_predict_layers");
+    if (n_layer <= 0 || n_nextn <= 0 || n_nextn > n_layer) {
+        throw std::runtime_error("the base has no MTP layer (" + arch + ".nextn_predict_layers)");
+    }
+    if (donor.uint(arch + ".block_count") != n_layer || donor.uint(arch + ".nextn_predict_layers") != n_nextn) {
+        throw std::runtime_error("the donor has another block_count or nextn_predict_layers than the base");
+    }
+    const int64_t split_no = base.uint("split.no");
+    if (split_no > 0) {
+        throw std::runtime_error("the base is shard " + std::to_string(split_no + 1) + " of a split model, give the first shard");
+    }
+    if (!params.dry_run) {
+        if (std::filesystem::exists(params.out) || std::filesystem::exists(params.out + ".partial")) {
+            throw std::runtime_error(params.out + " or " + params.out + ".partial exists");
+        }
+    }
+
+    // a split model: the loader finds the other shards by the name of the first one, PREFIX-00001-of-0000N.gguf
+    const int64_t n_split = split_no == 0 ? base.uint("split.count") : 1;
+    const auto split_name = [&](const std::string & prefix, int64_t idx) {
+        char suffix[64];
+        snprintf(suffix, sizeof(suffix), "-%05d-of-%05d.gguf", (int) idx + 1, (int) n_split);
+        return prefix + suffix;
+    };
+    const auto split_prefix = [&](const std::string & path) {
+        const std::string suffix = split_name("", 0);
+        const bool ok = path.size() > suffix.size() && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0;
+        return ok ? path.substr(0, path.size() - suffix.size()) : std::string();
+    };
+    if (n_split > 1 && (split_prefix(params.base).empty() || (!params.dry_run && split_prefix(params.out).empty()))) {
+        throw std::runtime_error("for a split model the base and --out must be named PREFIX" + split_name("", 0));
+    }
+
+    const auto is_mtp = [&](const std::string & name) {
+        if (name.rfind("nextn.", 0) == 0) {
+            return true;
+        }
+        for (int64_t il = n_layer - n_nextn; il < n_layer; il++) {
+            if (name.rfind("blk." + std::to_string(il) + ".", 0) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const bool       has_keep = !params.keep_base.empty();
+    const std::regex keep_re(params.keep_base);
+
+    std::vector<graft_row> rows;
+    int n_mtp = 0;
+    for (int64_t i = 0; i < gguf_get_n_tensors(base.gguf); i++) {
+        const std::string name = gguf_get_tensor_name(base.gguf, i);
+        ggml_tensor * tb = base.tensor(name);
+        if (!is_mtp(name)) {
+            rows.push_back({ name, false, false, tb, "" });
+            continue;
+        }
+        n_mtp++;
+        ggml_tensor * td = donor.tensor(name);
+        if (td == nullptr || !same_shape(td, tb)) {
+            throw std::runtime_error("the donor has no tensor " + name + " of the shape of the base");
+        }
+        ggml_tensor * ts = stock ? stock->tensor(name) : nullptr;
+        if (stock && (ts == nullptr || !same_shape(ts, tb))) {
+            throw std::runtime_error("the stock file has no tensor " + name + " of the shape of the base");
+        }
+        char buf[256];
+        if (has_keep && std::regex_search(name, keep_re)) {
+            // keep the base tensor only if the donor tensor has the weights the base tensor was quantized from
+            if (ts) {
+                const cmp_result ds = compare(donor, td, *stock, ts);
+                if (!ds.equal) {
+                    throw std::runtime_error("cannot keep " + name + " of the base: the donor changed it (dequantized donor != stock)");
+                }
+                const cmp_result bs = compare(base, tb, *stock, ts);
+                snprintf(buf, sizeof(buf), "kept: donor == stock (dequantized, bit for bit); base vs stock rel. rms %.4f", bs.rel_rms);
+            } else {
+                const cmp_result db = compare(donor, td, base, tb);
+                if (!db.equal) {
+                    throw std::runtime_error("cannot keep " + name + " of the base: no --stock, and the donor tensor differs from the base tensor");
+                }
+                snprintf(buf, sizeof(buf), "kept: donor == base (dequantized, bit for bit)");
+            }
+            rows.push_back({ name, true, false, tb, buf });
+        } else {
+            if (ts) {
+                const cmp_result ds = compare(donor, td, *stock, ts);
+                snprintf(buf, sizeof(buf), "taken: donor %s stock (rel. rms %.4f)", ds.equal ? "==" : "!=", ds.rel_rms);
+            } else {
+                snprintf(buf, sizeof(buf), "taken");
+            }
+            rows.push_back({ name, true, true, td, buf });
+        }
+    }
+    if (n_mtp == 0) {
+        throw std::runtime_error("the base file has no MTP tensors (for a split model they must be in the first shard)");
+    }
+    for (int64_t i = 0; i < gguf_get_n_tensors(donor.gguf); i++) {
+        const std::string name = gguf_get_tensor_name(donor.gguf, i);
+        if (is_mtp(name) && base.tensor(name) == nullptr) {
+            throw std::runtime_error("the donor has the MTP tensor " + name + ", the base has not");
+        }
+    }
+
+    // the output: the metadata of the base, the tensors of the table in the order of the base
+    gguf_context * ctx_out = gguf_init_empty();
+    gguf_set_kv(ctx_out, base.gguf);
+    if (gguf_get_alignment(ctx_out) != gguf_get_alignment(base.gguf)) {
+        throw std::runtime_error("the base has a general.alignment other than the default, not supported");
+    }
+    const std::string key_hnorm = arch + ".nextn_hnorm_per_stream";
+    int hnorm = params.hnorm_per_stream;
+    if (hnorm < 0) {
+        const int64_t id = gguf_find_key(donor.gguf, key_hnorm.c_str());
+        if (id >= 0 && gguf_get_kv_type(donor.gguf, id) == GGUF_TYPE_BOOL) {
+            hnorm = gguf_get_val_bool(donor.gguf, id) ? 1 : 0;
+        }
+    }
+    if (hnorm >= 0) {
+        gguf_set_val_bool(ctx_out, key_hnorm.c_str(), hnorm != 0);
+    }
+    for (const auto & r : rows) {
+        gguf_add_tensor(ctx_out, r.t);
+    }
+
+    size_t mtp_base = 0, mtp_out = 0;
+    printf("%-40s %-6s %-6s %12s  %s\n", "tensor", "source", "type", "bytes", "reason");
+    for (const auto & r : rows) {
+        if (!r.mtp) {
+            continue;
+        }
+        mtp_base += ggml_nbytes(base.tensor(r.name));
+        mtp_out  += ggml_nbytes(r.t);
+        printf("%-40s %-6s %-6s %12zu  %s\n", r.name.c_str(), r.from_donor ? "donor" : "base", ggml_type_name(r.t->type), ggml_nbytes(r.t), r.reason.c_str());
+    }
+    printf("\nMTP tensors: %d, %.2f MiB in the base, %.2f MiB in the output\n", n_mtp, mtp_base / 1048576.0, mtp_out / 1048576.0);
+    if (hnorm >= 0) {
+        printf("%s = %s\n", key_hnorm.c_str(), hnorm ? "true" : "false");
+    } else {
+        printf("%s: not written, the output has the key of the base (%s)\n", key_hnorm.c_str(),
+                gguf_find_key(base.gguf, key_hnorm.c_str()) < 0 ? "none" : "present");
+    }
+    if (n_split > 1) {
+        printf("split model: %" PRId64 " shards, only the first one changes, the others are linked next to --out\n", n_split);
+    }
+
+    if (params.dry_run) {
+        gguf_free(ctx_out);
+        return 0;
+    }
+
+    const std::string tmp = params.out + ".partial";
+    std::ofstream fout(tmp, std::ios::binary);
+    fout.exceptions(std::ofstream::failbit);
+    std::vector<uint8_t> meta(gguf_get_meta_size(ctx_out));
+    gguf_get_meta_data(ctx_out, meta.data());
+    fout.write((const char *) meta.data(), meta.size());
+
+    const size_t align = gguf_get_alignment(ctx_out);
+    std::vector<uint8_t> buf(64u << 20);
+    const std::vector<char> zeros(align, 0);
+    for (const auto & r : rows) {
+        gguf_file & src = r.from_donor ? donor : base;
+        const size_t n    = ggml_nbytes(r.t);
+        const size_t offs = src.offset(r.name);
+        for (size_t done = 0; done < n; ) {
+            const size_t m = std::min(buf.size(), n - done);
+            src.read(offs + done, buf.data(), m);
+            fout.write((const char *) buf.data(), m);
+            done += m;
+        }
+        fout.write(zeros.data(), GGML_PAD(n, align) - n);
+    }
+    fout.close();
+
+    // read the new file back: same tensors, at the offsets the metadata gives
+    {
+        gguf_file chk(tmp);
+        if (gguf_get_n_tensors(chk.gguf) != (int64_t) rows.size() || gguf_get_n_kv(chk.gguf) != gguf_get_n_kv(ctx_out)) {
+            throw std::runtime_error("the new file does not read back");
+        }
+    }
+    if (std::rename(tmp.c_str(), params.out.c_str()) != 0) {
+        throw std::runtime_error("cannot rename " + tmp);
+    }
+    gguf_free(ctx_out);
+    printf("wrote %s\n", params.out.c_str());
+
+    // the other shards do not change: a symbolic link to each one of the base
+    for (int64_t idx = 1; idx < n_split; idx++) {
+        const std::filesystem::path target = std::filesystem::absolute(split_name(split_prefix(params.base), idx));
+        const std::filesystem::path link   = split_name(split_prefix(params.out), idx);
+        if (!std::filesystem::exists(target)) {
+            throw std::runtime_error("shard " + target.string() + " not found");
+        }
+        if (std::filesystem::is_symlink(link) && std::filesystem::read_symlink(link) == target) {
+            continue;
+        }
+        std::filesystem::create_symlink(target, link);
+        printf("linked %s -> %s\n", link.string().c_str(), target.string().c_str());
+    }
+    return 0;
+}
+
+int main(int argc, char ** argv) {
+    graft_params params;
+    for (int i = 1; i < argc; i++) {
+        const std::string arg = argv[i];
+        const auto next = [&]() -> std::string {
+            if (++i >= argc) {
+                throw std::invalid_argument("missing value for " + arg);
+            }
+            return argv[i];
+        };
+        try {
+            if (arg == "--base") {
+                params.base = next();
+            } else if (arg == "--donor") {
+                params.donor = next();
+            } else if (arg == "--stock") {
+                params.stock = next();
+            } else if (arg == "--out") {
+                params.out = next();
+            } else if (arg == "--keep-base") {
+                params.keep_base = next();
+            } else if (arg == "--nextn-hnorm-per-stream") {
+                const std::string v = next();
+                if (v != "true" && v != "false") {
+                    throw std::invalid_argument("--nextn-hnorm-per-stream must be true or false");
+                }
+                params.hnorm_per_stream = v == "true";
+            } else if (arg == "--dry-run") {
+                params.dry_run = true;
+            } else if (arg == "-h" || arg == "--help") {
+                print_usage(argv[0]);
+                return 0;
+            } else {
+                throw std::invalid_argument("unknown argument " + arg);
+            }
+        } catch (const std::exception & e) {
+            fprintf(stderr, "error: %s\n", e.what());
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+    if (params.base.empty() || params.donor.empty() || (params.out.empty() && !params.dry_run)) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    try {
+        return run(params);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
+}
