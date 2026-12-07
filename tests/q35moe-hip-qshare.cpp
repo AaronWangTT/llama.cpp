@@ -8,7 +8,8 @@
 // With GGML_KPERF_TRACE=qwen35moe.qshare (the fixture sets it) the backend logs per graph how many products took a kept copy.
 // The fixture checks these counts: the expected number with the entry on, none in the reference graphs and with the entry off.
 // A second run of a graph is a captured graph, which takes no part; with GGML_CUDA_DISABLE_GRAPHS=1 it runs node by node and
-// must not see the copy that the first run kept.
+// must not see the copy that the first run kept. On gfx1103 a graph with a quantized product of 64 tokens or more is not captured
+// while qshare is on (keep_qshare_prefill in ggml_cuda_graph_check_compability): its second run also runs node by node.
 // qwen35moe.idshare: the down product of the routed experts takes the column lists of gate and up (counted per graph);
 // qwen35moe.gluq8: the SwiGLU of the routed experts and the down product run as one step (Q35MOE_GLUQ8_HIT lines are counted).
 // The case "SwiGLU and down of the routed experts" has a reference in which the SwiGLU output has a second reader and down
@@ -338,7 +339,7 @@ static const test_case cases[] = {
             g.out(mm(g, m, W_V, var(g, scaled(d.base, 2.0f, 0, N*d.n), N, d.n)));
         }
     } },
-    // a second run with unchanged shapes is a captured graph unless GGML_CUDA_DISABLE_GRAPHS is set: nothing is kept there
+    // a second run with unchanged shapes is a captured graph unless GGML_CUDA_DISABLE_GRAPHS is set or it has 64 tokens or more: nothing is kept there
     { "the same graph a second time with other data", 1, 1, [](graph & g, const model & m, const data & d, bool shared) {
         ggml_tensor * x = g.in(d.x, N, d.n);
         g.out(mm(g, m, W_Q, x));
@@ -525,7 +526,9 @@ int main(int argc, char ** argv) {
             for (size_t i = 0; i < got.size()*sizeof(float); ++i) {
                 hash = (hash ^ ((const unsigned char *) got.data())[i])*0x100000001b3ull;
             }
-            const int  expect   = on ? tc.taken + (tc.taken_again >= 0 && !graphs ? tc.taken_again : 0) : 0;
+            // a graph with a quantized product of 64 tokens or more (q35moe_pfq8_min_tokens) is not captured while qshare is on
+            const bool captured = graphs && n < 64;
+            const int  expect   = on ? tc.taken + (tc.taken_again >= 0 && !captured ? tc.taken_again : 0) : 0;
             // a ubatch of up to 8 tokens takes the vector kernels: no lists, no MMQ down product
             const bool mmq      = n > 8;
             const int  e_lists  = tc.lists < 0 ? lists     : (on_ids && mmq ? tc.lists     : 0);
@@ -548,7 +551,7 @@ int main(int argc, char ** argv) {
     check(n_diff == 0, "a shared graph differs from its reference");
     check(n_count == 0, "unexpected number of products that took a kept copy");
     std::printf("PASS switch %s, idshare %s, gluq8 %s, a second run of a graph %s\n", on ? "on" : "off", on_ids ? "on" : "off", on_glu ? "on" : "off",
-        graphs ? "is captured" : "runs node by node");
+        graphs ? "is captured below 64 tokens" : "runs node by node");
     ggml_backend_buffer_free(wbuf);
     ggml_free(wctx);
     if (m.be != m.cpu) {
