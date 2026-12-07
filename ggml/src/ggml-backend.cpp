@@ -1454,8 +1454,8 @@ struct ggml_backend_sched {
     // see ggml_backend_sched_set_defer_input_wait: the host inputs of the last split that its backend may still read (backend id, -1 if none)
     bool                 defer_input_wait;
     int                  input_wait_backend;
-    // see host.replan_async: no device backend reads a host buffer type of the scheduler in place
-    bool                 no_host_zero_copy;
+    // see host.replan_async: at most one device (non-host) buffer type, and no device backend reads a host buffer type of the scheduler in place
+    bool                 replan_async_ok;
     ggml_backend_event_t input_wait_events[GGML_SCHED_MAX_BACKENDS]; // created on first use
     bool                 input_wait_tried [GGML_SCHED_MAX_BACKENDS];
 };
@@ -2298,7 +2298,7 @@ static bool ggml_backend_sched_placed_on_host(ggml_backend_sched_t sched, const 
 // the device accesses its buffers in stream order, the host inputs that it may still read were waited for (ggml_backend_sched_wait_inputs),
 // and the user writes only into host buffers that no device reads in place; a buffer that has to grow is freed after a synchronization
 static bool ggml_backend_sched_replan_async(ggml_backend_sched_t sched) {
-    if (sched->n_copies != 1 || !sched->no_host_zero_copy || sched->input_wait_backend >= 0 || !ggml_kperf_on(GGML_KPERF_HOST_REPLAN_ASYNC)) {
+    if (sched->n_copies != 1 || !sched->replan_async_ok || sched->input_wait_backend >= 0 || !ggml_kperf_on(GGML_KPERF_HOST_REPLAN_ASYNC)) {
         return false;
     }
     for (int i = 0; i < sched->graph.n_leafs; i++) {
@@ -2754,16 +2754,23 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->op_offload = op_offload;
     sched->input_wait_backend = -1;
 
-    sched->no_host_zero_copy = true;
+    // see host.replan_async: one device at most (the work in flight of several devices is not ordered with each other's streams),
+    // and no device reads a host compute buffer in place
+    int n_device_bufts = 0;
+    sched->replan_async_ok = true;
     for (int b = 0; b < n_backends; b++) {
         if (ggml_backend_buft_is_host(sched->bufts[b])) {
             continue;
         }
+        n_device_bufts++;
         for (int h = 0; h < n_backends; h++) {
             if (ggml_backend_buft_is_host(sched->bufts[h]) && ggml_backend_supports_buft(sched->backends[b], sched->bufts[h])) {
-                sched->no_host_zero_copy = false;
+                sched->replan_async_ok = false;
             }
         }
+    }
+    if (n_device_bufts > 1) {
+        sched->replan_async_ok = false;
     }
 
     ggml_backend_sched_reset(sched);
