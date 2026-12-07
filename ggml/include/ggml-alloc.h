@@ -67,6 +67,16 @@ GGML_API bool ggml_gallocr_reserve_n(
     const int * node_buffer_ids,
     const int * leaf_buffer_ids);
 
+// the same as ggml_gallocr_reserve_n, calls before_free(user_data) once before it frees a buffer that it has to grow
+// (e.g. to synchronize the backends that may still use the buffer)
+GGML_API bool ggml_gallocr_reserve_n_before_free(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids,
+    void (*before_free)(void * user_data),
+    void * user_data);
+
 // automatic reallocation if the topology changes when using a single buffer
 // returns false if using multiple buffers and a re-allocation is needed (call ggml_gallocr_reserve_n first to set the node buffers)
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);

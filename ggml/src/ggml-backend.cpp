@@ -1454,6 +1454,8 @@ struct ggml_backend_sched {
     // see ggml_backend_sched_set_defer_input_wait: the host inputs of the last split that its backend may still read (backend id, -1 if none)
     bool                 defer_input_wait;
     int                  input_wait_backend;
+    // see host.replan_async: no device backend reads a host buffer type of the scheduler in place
+    bool                 no_host_zero_copy;
     ggml_backend_event_t input_wait_events[GGML_SCHED_MAX_BACKENDS]; // created on first use
     bool                 input_wait_tried [GGML_SCHED_MAX_BACKENDS];
 };
@@ -2275,6 +2277,30 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
+static void ggml_backend_sched_sync_backends(void * user_data) {
+    ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_synchronize(sched->backends[i]);
+    }
+}
+
+// see host.replan_async: a new plan of the compute buffers does not change what the work in flight reads and writes if
+// the devices access their buffers in stream order, the host inputs that they may still read were waited for (ggml_backend_sched_wait_inputs),
+// and the user writes the inputs only into host buffers that no device reads in place; a buffer that has to grow is freed after a synchronization
+static bool ggml_backend_sched_replan_async(ggml_backend_sched_t sched) {
+    if (sched->n_copies != 1 || !sched->no_host_zero_copy || sched->input_wait_backend >= 0 || !ggml_kperf_on(GGML_KPERF_HOST_REPLAN_ASYNC)) {
+        return false;
+    }
+    for (int i = 0; i < sched->graph.n_leafs; i++) {
+        const struct ggml_tensor * leaf = sched->graph.leafs[i];
+        if ((leaf->flags & GGML_TENSOR_FLAG_INPUT) && leaf->data == NULL && leaf->view_src == NULL &&
+                !ggml_backend_buft_is_host(sched->bufts[sched->leaf_backend_ids[i]])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
@@ -2318,13 +2344,20 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             }
         }
 
-        // the re-allocation may cause the split inputs to be moved to a different address
-        // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
+        bool ok;
+        if (ggml_backend_sched_replan_async(sched)) {
+            if (ggml_kperf_trace(GGML_KPERF_HOST_REPLAN_ASYNC)) {
+                GGML_LOG_INFO("HOST_REPLAN_ASYNC_HIT nodes %d\n", sched->graph.n_nodes);
+            }
+            ok = ggml_gallocr_reserve_n_before_free(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids,
+                    ggml_backend_sched_sync_backends, sched);
+        } else {
+            // the re-allocation may cause the split inputs to be moved to a different address
+            // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+            ggml_backend_sched_sync_backends(sched);
+            ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
         }
-
-        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        if (!ok) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
@@ -2700,6 +2733,18 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
     sched->input_wait_backend = -1;
+
+    sched->no_host_zero_copy = true;
+    for (int b = 0; b < n_backends; b++) {
+        if (ggml_backend_buft_is_host(sched->bufts[b])) {
+            continue;
+        }
+        for (int h = 0; h < n_backends; h++) {
+            if (ggml_backend_buft_is_host(sched->bufts[h]) && ggml_backend_supports_buft(sched->backends[b], sched->bufts[h])) {
+                sched->no_host_zero_copy = false;
+            }
+        }
+    }
 
     ggml_backend_sched_reset(sched);
 
