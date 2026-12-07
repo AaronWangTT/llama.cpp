@@ -795,6 +795,140 @@ static int qwen4_ple_tail_try(ggml_backend_cuda_context & ctx, const ggml_cgraph
 }
 
 //
+// 1c. qwen4.hc_init_norm: res = REPEAT(emb) (the hc copies of the embedding that start the residual streams), then the grouped
+//     RMS_NORM -> MUL (+ Q8_1) of the first hc mix, as qwen4_hc_post_norm_q8 does it for the hc_post output.
+//
+
+// Grid: (hc, n_tokens, 1), Block: 512, n_embd == 2048.
+template <bool pfq8, bool nof32>
+__launch_bounds__(512, 1)
+static __global__ void qwen4_hc_init_norm_q8(
+        const float * __restrict__ emb,
+        const float * __restrict__ w_norm,
+        float * __restrict__ dst_res,
+        float * __restrict__ dst_norm,
+        float * __restrict__ inv_rms,
+        block_q8_1_mmq * __restrict__ y_pf,
+        const int64_t n_embd,
+        const int64_t hc,
+        const int64_t n_tokens,
+        const float   eps) {
+    constexpr int block_size = 512;
+    const int     tid        = threadIdx.x;
+    const int64_t ih         = blockIdx.x;
+    const int64_t it         = blockIdx.y;
+    const int64_t n_embd4    = n_embd / 4;
+    const int64_t i4         = (it * hc + ih) * n_embd4 + tid;
+
+    extern __shared__ float s_sum[];
+
+    const float4 res_v = ((const float4 *) emb)[it * n_embd4 + tid];
+    ((float4 *) dst_res)[i4] = res_v;
+
+    float tmp = res_v.x*res_v.x + res_v.y*res_v.y + res_v.z*res_v.z + res_v.w*res_v.w;
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / (float) n_embd + eps);
+
+    const float4 m = ((const float4 *) w_norm)[ih * n_embd4 + tid];
+    float4 r = make_float4(scale * res_v.x, scale * res_v.y, scale * res_v.z, scale * res_v.w);
+    r.x *= m.x;
+    r.y *= m.y;
+    r.z *= m.z;
+    r.w *= m.w;
+    if constexpr (nof32) {
+        if (tid == 0) {
+            inv_rms[it * hc + ih] = scale;
+        }
+    } else {
+        ((float4 *) dst_norm)[i4] = r;
+    }
+
+    if constexpr (pfq8) {
+        const int64_t col = ih * n_embd + 4 * tid;
+        q35moe_pfq8_store(r, y_pf, (col / QK8_1_MMQ) * n_tokens + it, (int) (col % QK8_1_MMQ));
+    }
+}
+
+// Match REPEAT(emb [n_embd, 1, T]) (marked) -> RMS_NORM -> MUL(w_norm) of a prompt ubatch. Returns the nodes to skip (2), 0 if not taken.
+static int qwen4_hc_init_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN4_HC_INIT_NORM) || !qwen4_hc_device(ctx) || i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor *       rep  = cgraph->nodes[i];
+    const ggml_tensor * norm = cgraph->nodes[i + 1];
+    ggml_tensor *       mul  = cgraph->nodes[i + 2];
+    if (rep->op != GGML_OP_REPEAT || ggml_q35moe_fuse_entry(rep) != GGML_KPERF_QWEN4_HC_INIT_NORM ||
+            norm->op != GGML_OP_RMS_NORM || norm->src[0] != rep ||
+            mul->op != GGML_OP_MUL || (mul->src[0] != norm && mul->src[1] != norm)) {
+        return 0;
+    }
+    const ggml_tensor * emb = rep->src[0];
+    const ggml_tensor * w   = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const int64_t n_embd = rep->ne[0];
+    const int64_t hc     = rep->ne[1];
+    const int64_t nt     = rep->ne[2];
+    if (n_embd != 2048 || rep->ne[3] != 1 || nt < q35moe_pfq8_min_tokens ||
+            emb->type != GGML_TYPE_F32 || emb->ne[0] != n_embd || emb->ne[1] != 1 || emb->ne[2] != nt || emb->ne[3] != 1 ||
+            !ggml_is_contiguous(emb) || !q35moe_pfq8_aligned(emb->data)) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { (const ggml_tensor *) rep, norm, (const ggml_tensor *) mul }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, rep) || !ggml_is_contiguous(t) || !q35moe_pfq8_aligned(t->data)) {
+            return 0;
+        }
+    }
+    if (w->type != GGML_TYPE_F32 || w->ne[0] != n_embd || w->ne[1] != hc || w->ne[2] != 1 || w->ne[3] != 1 ||
+            !ggml_is_contiguous(w) || !q35moe_pfq8_aligned(w->data)) {
+        return 0;
+    }
+    // the embedding row of a token is read by the hc blocks of the token: no output may overlap it
+    if (!q35moe_disjoint(rep, emb, false) || !q35moe_disjoint(mul, emb, false) || !q35moe_disjoint(mul, rep, false) ||
+            !q35moe_disjoint(mul, w, false) || !q35moe_disjoint(rep, w, false)) {
+        return 0;
+    }
+    const int idxs[3]    = { i, i + 1, i + 2 };
+    const ggml_op ops[3] = { GGML_OP_REPEAT, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int outs[2]    = { i, i + 2 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 2)) {
+        return 0;
+    }
+    float eps = 0.0f;
+    memcpy(&eps, norm->op_params, sizeof(float));
+
+    block_q8_1_mmq * y_pf    = nullptr;
+    float *          inv_rms = nullptr;
+    if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8)) {
+        const ggml_tensor * src1 = qwen4_hc_pfq8_consumer(cgraph, i + 3, mul, false);
+        if (src1 != nullptr && src1->ne[0] == hc * n_embd && src1->ne[1] == nt) {
+            y_pf = q35moe_pfq8_keep(ctx, src1, mul);
+            const ggml_tensor * mm_down  = nullptr;
+            const ggml_tensor * pre_gate = nullptr;
+            if (y_pf != nullptr && qwen4_hc_post_can_nof32(ctx, cgraph, i + 2, rep, mul, w, src1, &mm_down, &pre_gate)) {
+                inv_rms = qwen4_hc_rms_keep(ctx, rep, mul, w, mm_down, pre_gate, hc, nt);
+            }
+        }
+    }
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_INIT_NORM)) {
+        GGML_LOG_INFO("QWEN4_HC_INIT_NORM_HIT %s hc=%lld tokens=%lld pfq8=%d nof32=%d\n",
+                mul->name, (long long) hc, (long long) nt, y_pf != nullptr, inv_rms != nullptr);
+    }
+    const dim3 grid((unsigned) hc, (unsigned) nt, 1);
+    const size_t smem = 32 * sizeof(float);
+    if (inv_rms != nullptr) {
+        qwen4_hc_init_norm_q8<true, true><<<grid, 512, smem, ctx.stream()>>>(
+            (const float *) emb->data, (const float *) w->data, (float *) rep->data, nullptr, inv_rms, y_pf, n_embd, hc, nt, eps);
+    } else if (y_pf != nullptr) {
+        qwen4_hc_init_norm_q8<true, false><<<grid, 512, smem, ctx.stream()>>>(
+            (const float *) emb->data, (const float *) w->data, (float *) rep->data, (float *) mul->data, nullptr, y_pf, n_embd, hc, nt, eps);
+    } else {
+        qwen4_hc_init_norm_q8<false, false><<<grid, 512, smem, ctx.stream()>>>(
+            (const float *) emb->data, (const float *) w->data, (float *) rep->data, (float *) mul->data, nullptr, nullptr, n_embd, hc, nt, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return 2;
+}
+
+//
 // 2. qwen4.hc_fuse: vectorized float4 DSV4_HC_PRE(gated) + pfq8/actq8/decq8 Q8_1 copies
 // Sync note: qwen4_hc_up_pre_q8() mirrors this exact fmaf + 1/(1+expf(-g)) + scale + pfq8/actq8
 // arithmetic for 0-ULP parity; keep both in sync and verify with hip-qwen4-hc-ple.

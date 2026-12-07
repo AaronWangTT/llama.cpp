@@ -571,6 +571,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
             ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
             n_embd, hc, n_tokens, 1);
+#ifdef GGML_HIP_GFX1103_FAST
+    // qwen4.hc_init_norm: the copies and the grouped norm of the first hc mix in one kernel
+    if (ggml_kperf_on(GGML_KPERF_QWEN4_HC_INIT_NORM) && qwen4exp_rocm_dev(cparams, model, loras, 0) != nullptr) {
+        ggml_q35moe_fuse_mark_entry(res_hc, GGML_KPERF_QWEN4_HC_INIT_NORM);
+    }
+#endif
     cb(res_hc, "hc_init", -1);
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);

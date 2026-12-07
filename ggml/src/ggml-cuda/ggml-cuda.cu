@@ -4844,6 +4844,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return skip;
         }
     }
+    // qwen4.hc_init_norm: the hc copies of the embedding and the grouped norm of the first hc mix
+    if (node->op == GGML_OP_REPEAT) {
+        if (const int skip = qwen4_hc_init_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
     // qwen4.hc_fuse: sigmoid(inject) -> scale -> dsv4_hc_post (+ optional grouped rms_norm -> mul + Q8_1)
     if (node->op == GGML_OP_UNARY) {
         if (const int skip = qwen4_hc_post_try(*cuda_ctx, cgraph, i)) {
