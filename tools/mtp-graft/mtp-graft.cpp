@@ -156,6 +156,27 @@ static cmp_result compare(gguf_file & fa, const ggml_tensor * a, gguf_file & fb,
     return res;
 }
 
+// the largest relative RMS difference between a quantized base tensor and the stock tensor of the same weights: about twice the
+// quantization error of the type (F32 must be equal)
+static double quant_rel_rms_bound(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:    return 0.0;
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:   return 0.01;
+        case GGML_TYPE_Q8_0:   return 0.02;
+        case GGML_TYPE_Q6_K:   return 0.04;
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q5_K:   return 0.08;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS: return 0.15;
+        default:               return 0.3;
+    }
+}
+
 struct graft_row {
     std::string   name;
     bool          mtp;
@@ -169,6 +190,10 @@ static int run(const graft_params & params) {
     gguf_file donor(params.donor);
     std::unique_ptr<gguf_file> stock;
     if (!params.stock.empty()) {
+        std::error_code ec;
+        if (std::filesystem::equivalent(params.stock, params.donor, ec)) {
+            throw std::runtime_error("--stock is the donor file: it cannot show which tensors the donor did not change");
+        }
         stock = std::make_unique<gguf_file>(params.stock);
     }
 
@@ -228,6 +253,7 @@ static int run(const graft_params & params) {
     std::vector<graft_row> rows;
     int n_mtp  = 0;
     int n_kept = 0;
+    int n_taken_changed = 0; // taken tensors in which the donor differs from the stock
     for (int64_t i = 0; i < gguf_get_n_tensors(base.gguf); i++) {
         const std::string name = gguf_get_tensor_name(base.gguf, i);
         ggml_tensor * tb = base.tensor(name);
@@ -252,8 +278,16 @@ static int run(const graft_params & params) {
                 if (!ds.equal) {
                     throw std::runtime_error("cannot keep " + name + " of the base: the donor changed it (dequantized donor != stock)");
                 }
-                const cmp_result bs = compare(base, tb, *stock, ts);
-                snprintf(buf, sizeof(buf), "kept: donor == stock (dequantized, bit for bit); base vs stock rel. rms %.4f", bs.rel_rms);
+                // the base tensor must be a quantization of the same weights as the stock tensor
+                const cmp_result bs    = compare(base, tb, *stock, ts);
+                const double     bound = quant_rel_rms_bound(tb->type);
+                if (tb->type == GGML_TYPE_F32 ? !bs.equal : !(bs.rel_rms <= bound)) {
+                    snprintf(buf, sizeof(buf), "base vs stock rel. rms %.4f, bound %.2f for %s%s", bs.rel_rms, bound, ggml_type_name(tb->type),
+                            tb->type == GGML_TYPE_F32 ? " (F32 must be equal)" : "");
+                    throw std::runtime_error("cannot keep " + name + " of the base: it is not the stock weights (" + buf + ")");
+                }
+                snprintf(buf, sizeof(buf), "kept: donor == stock (dequantized, bit for bit); base vs stock rel. rms %.4f <= %.2f (%s)",
+                        bs.rel_rms, bound, ggml_type_name(tb->type));
             } else {
                 const cmp_result db = compare(donor, td, base, tb);
                 if (!db.equal) {
@@ -267,6 +301,7 @@ static int run(const graft_params & params) {
             if (ts) {
                 const cmp_result ds = compare(donor, td, *stock, ts);
                 snprintf(buf, sizeof(buf), "taken: donor %s stock (rel. rms %.4f)", ds.equal ? "==" : "!=", ds.rel_rms);
+                n_taken_changed += ds.equal ? 0 : 1;
             } else {
                 snprintf(buf, sizeof(buf), "taken");
             }
@@ -275,6 +310,9 @@ static int run(const graft_params & params) {
     }
     if (n_mtp == 0) {
         throw std::runtime_error("the base file has no MTP tensors (for a split model they must be in the first shard)");
+    }
+    if (stock && n_taken_changed == 0) {
+        throw std::runtime_error("the donor equals --stock in every MTP tensor it gives: --stock is a copy of the donor, or the donor is not tuned");
     }
     if (has_keep && n_kept == 0) {
         throw std::runtime_error("--keep-base '" + params.keep_base + "' matches no MTP tensor");
