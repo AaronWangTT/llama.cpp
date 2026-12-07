@@ -645,6 +645,55 @@ static void test_reallocation() {
     }
 }
 
+// ggml_gallocr_reserve_n_before_free (host.replan_async): the callback runs once, before a buffer in use is freed, and only
+// when the plan needs a larger buffer
+struct before_free_state {
+    dummy_backend_context * backend;
+    int                     calls;
+    size_t                  allocated_at_call;
+};
+
+static void before_free_cb(void * user_data) {
+    before_free_state * st = (before_free_state *) user_data;
+    st->calls++;
+    st->allocated_at_call = st->backend->allocated_total();
+}
+
+static void reserve_before_free(ggml_gallocr_t galloc, size_t input_bytes, before_free_state * st) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+    ggml_tensor * a = make_input_with_size(ctx, input_bytes);
+    ggml_tensor * b = make_input_with_size(ctx, input_bytes);
+    ggml_tensor * c = ggml_add(ctx, a, b);
+    ggml_set_output(c);
+    ggml_build_forward_expand(graph, c);
+    GGML_ASSERT(ggml_gallocr_reserve_n_before_free(galloc, graph, nullptr, nullptr, before_free_cb, st));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, graph));
+    check_all_allocated(graph);
+}
+
+static void test_reserve_before_free() {
+    dummy_backend    backend = dummy_backend_init(1024, /*align*/ 4);
+    ggml_gallocr_ptr galloc  = ggml_gallocr_ptr(ggml_gallocr_new(&backend.buffer_type));
+    before_free_state st { backend.context.get(), 0, 0 };
+
+    // the first plan allocates a buffer, nothing is freed
+    reserve_before_free(galloc.get(), 32, &st);
+    GGML_ASSERT(st.calls == 0);
+    const size_t first = backend.context->allocated_total();
+    GGML_ASSERT(first > 0);
+
+    // a plan that fits keeps the buffer
+    reserve_before_free(galloc.get(), 16, &st);
+    GGML_ASSERT(st.calls == 0);
+    GGML_ASSERT(backend.context->allocated_total() == first);
+
+    // a plan that needs more memory frees the buffer: the callback runs once, while the old buffer is still allocated
+    reserve_before_free(galloc.get(), 128, &st);
+    GGML_ASSERT(st.calls == 1);
+    GGML_ASSERT(st.allocated_at_call == first);
+    GGML_ASSERT(backend.context->allocated_total() > first);
+}
+
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -1188,6 +1237,7 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_reserve_before_free", test_reserve_before_free);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
