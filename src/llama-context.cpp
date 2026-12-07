@@ -257,6 +257,9 @@ llama_context::llama_context(
 
     cparams.ctx_type          = params.ctx_type;
     cparams.mtp_hnorm_type    = params.mtp_hnorm_type;
+    if (cparams.mtp_hnorm_type == LLAMA_MTP_HNORM_TYPE_AUTO) {
+        cparams.mtp_hnorm_type = hparams.nextn_hnorm_per_stream ? LLAMA_MTP_HNORM_TYPE_STREAM : LLAMA_MTP_HNORM_TYPE_GLOBAL;
+    }
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
 
@@ -502,7 +505,8 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: n_outputs_max         = %u\n",   __func__, cparams.n_outputs_max);
     LLAMA_LOG_INFO("%s: n_outputs_max_per_seq = %u\n",   __func__, cparams.n_outputs_max_per_seq);
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-        LLAMA_LOG_INFO("%s: mtp_hnorm             = %s\n",   __func__, cparams.mtp_hnorm_type == LLAMA_MTP_HNORM_TYPE_STREAM ? "stream" : "global");
+        LLAMA_LOG_INFO("%s: mtp_hnorm             = %s (%s)\n", __func__, cparams.mtp_hnorm_type == LLAMA_MTP_HNORM_TYPE_STREAM ? "stream" : "global",
+                params.mtp_hnorm_type != LLAMA_MTP_HNORM_TYPE_AUTO ? "context params" : hparams.nextn_hnorm_per_stream ? "model file" : "default");
     }
 
     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
@@ -5047,7 +5051,7 @@ llama_context_params llama_context_default_params() {
         /*.pooling_type                =*/ LLAMA_POOLING_TYPE_UNSPECIFIED,
         /*.attention_type              =*/ LLAMA_ATTENTION_TYPE_UNSPECIFIED,
         /*.flash_attn_type             =*/ LLAMA_FLASH_ATTN_TYPE_AUTO,
-        /*.mtp_hnorm_type              =*/ LLAMA_MTP_HNORM_TYPE_GLOBAL,
+        /*.mtp_hnorm_type              =*/ LLAMA_MTP_HNORM_TYPE_AUTO,
         /*.rope_freq_base              =*/ 0.0f,
         /*.rope_freq_scale             =*/ 0.0f,
         /*.yarn_ext_factor             =*/ -1.0f,

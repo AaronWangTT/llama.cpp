@@ -72,6 +72,7 @@ struct llama_hparams {
     uint32_t n_embd;
     uint32_t n_layer_all;
     uint32_t n_layer_nextn = 0;
+    bool     nextn_hnorm_per_stream = false; // the MTP head was trained with nextn.hnorm per hyper-connection stream (qwen4exp)
     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
 
     // granite-switch: index of the single-head "router" KV layer that encodes

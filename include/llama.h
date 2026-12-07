@@ -230,6 +230,7 @@ extern "C" {
 
     // how the MTP head of a model with hyper-connection streams (qwen4exp) norms its h input (nextn.hnorm)
     enum llama_mtp_hnorm_type {
+        LLAMA_MTP_HNORM_TYPE_AUTO   = -1, // from the model file (<arch>.nextn_hnorm_per_stream), else global
         LLAMA_MTP_HNORM_TYPE_GLOBAL = 0, // one RMS norm over the whole h row (the reference model)
         LLAMA_MTP_HNORM_TYPE_STREAM = 1, // one RMS norm per stream (MTP heads trained on the older llama.cpp graph)
     };

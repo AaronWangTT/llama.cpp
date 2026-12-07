@@ -360,8 +360,8 @@ struct common_params_speculative_draft {
     std::string shortlist;
     int32_t     shortlist_n = 0;
 
-    // draft-mtp: how the MTP head norms its h input (only models with hyper-connection streams, e.g. qwen4exp, read it)
-    llama_mtp_hnorm_type mtp_hnorm = LLAMA_MTP_HNORM_TYPE_GLOBAL;
+    // draft-mtp: how the MTP head norms its h input (only models with hyper-connection streams, e.g. qwen4exp, read it); auto: from the model file
+    llama_mtp_hnorm_type mtp_hnorm = LLAMA_MTP_HNORM_TYPE_AUTO;
 
     // draft-mtp with a draft model file: take the token embedding and the output head of the target model (qwen4exp)
     bool target_io = false;

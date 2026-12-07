@@ -323,6 +323,24 @@ static void test(void) {
     assert(params.speculative.draft.n_max == 123);
 
     {
+        // --spec-mtp-hnorm: auto (the model file decides) unless set
+        common_params hnorm_params;
+        assert(hnorm_params.speculative.draft.mtp_hnorm == LLAMA_MTP_HNORM_TYPE_AUTO);
+        assert(llama_context_default_params().mtp_hnorm_type == LLAMA_MTP_HNORM_TYPE_AUTO);
+        argv = {"binary_name", "--spec-mtp-hnorm", "stream"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), hnorm_params, LLAMA_EXAMPLE_SERVER));
+        assert(hnorm_params.speculative.draft.mtp_hnorm == LLAMA_MTP_HNORM_TYPE_STREAM);
+        argv = {"binary_name", "--spec-mtp-hnorm", "global"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), hnorm_params, LLAMA_EXAMPLE_SERVER));
+        assert(hnorm_params.speculative.draft.mtp_hnorm == LLAMA_MTP_HNORM_TYPE_GLOBAL);
+        argv = {"binary_name", "--spec-mtp-hnorm", "auto"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), hnorm_params, LLAMA_EXAMPLE_SERVER));
+        assert(hnorm_params.speculative.draft.mtp_hnorm == LLAMA_MTP_HNORM_TYPE_AUTO);
+        argv = {"binary_name", "--spec-mtp-hnorm", "rows"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), hnorm_params, LLAMA_EXAMPLE_SERVER));
+    }
+
+    {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
