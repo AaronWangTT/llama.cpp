@@ -1858,7 +1858,8 @@ bool llama_model_loader::load_all_data(
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
                 // see host.upload_evict: the copy is complete, the pages of the file are not needed any more
-                if (use_mmap && evict) {
+                // (not with check_tensors: its validation thread still reads the mapping, eviction would read the pages twice)
+                if (use_mmap && evict && !check_tensors) {
                     size_released += mapping->release_copied(files.at(weight->idx)->file_id(), weight->offs, weight->offs + n_size);
                 }
             }
