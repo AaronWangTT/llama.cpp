@@ -3388,6 +3388,25 @@ struct common_speculative_init_result::impl {
     llama_context_ptr context;
 };
 
+// the hnorm mode of an MTP draft context (read by qwen4exp) and where it came from, at the default log level
+static void common_speculative_log_mtp_hnorm(const common_params & params, const llama_context * ctx_dft) {
+    const llama_model * model = llama_get_model(ctx_dft);
+
+    char arch[64] = "";
+    llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+    const std::string key = std::string(arch) + ".nextn_hnorm_per_stream";
+
+    char val[16] = "";
+    const bool in_file = llama_model_meta_val_str(model, key.c_str(), val, sizeof(val)) >= 0;
+    const bool stream  = llama_get_mtp_hnorm_type(ctx_dft) == LLAMA_MTP_HNORM_TYPE_STREAM;
+
+    const std::string from =
+        params.speculative.draft.mtp_hnorm != LLAMA_MTP_HNORM_TYPE_AUTO ? std::string("--spec-mtp-hnorm") :
+        stream || in_file                                              ? "model key " + key + (in_file ? std::string(" = ") + val : "") :
+                                                                         std::string("default, no model key");
+    LOG_INF("%s: MTP draft context: hnorm %s (%s)\n", __func__, stream ? "stream" : "global", from.c_str());
+}
+
 common_speculative_init_result::common_speculative_init_result(
     common_params & params,
       llama_model * model_tgt,
@@ -3434,6 +3453,10 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->context.reset(ctx_dft);
+
+        if (spec_mtp) {
+            common_speculative_log_mtp_hnorm(params, ctx_dft);
+        }
     } else if (spec_mtp) {
         model_path = params.model.path;
 
@@ -3446,6 +3469,8 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->context.reset(ctx_dft);
+
+        common_speculative_log_mtp_hnorm(params, ctx_dft);
     }
 }
 

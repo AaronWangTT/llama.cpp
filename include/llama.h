@@ -598,6 +598,9 @@ extern "C" {
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 
+    // the hnorm mode of the MTP graph of the context, auto resolved (GLOBAL or STREAM)
+    LLAMA_API enum llama_mtp_hnorm_type llama_get_mtp_hnorm_type(const struct llama_context * ctx);
+
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type

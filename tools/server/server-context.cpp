@@ -5875,6 +5875,12 @@ server_context_meta server_context::get_meta() const {
         }
     }
 
+    const auto & spec_types = impl->params_base.speculative.types;
+    std::string mtp_hnorm;
+    if (impl->ctx_dft != nullptr && std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != spec_types.end()) {
+        mtp_hnorm = llama_get_mtp_hnorm_type(impl->ctx_dft) == LLAMA_MTP_HNORM_TYPE_STREAM ? "stream" : "global";
+    }
+
     return server_context_meta {
         /* build_info              */ std::string(llama_build_info()),
         /* model_name              */ impl->model_name,
@@ -5915,6 +5921,8 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+
+        /* mtp_hnorm               */ mtp_hnorm,
     };
 }
 
@@ -6360,6 +6368,9 @@ static json get_res_props(const server_context_meta & meta, const common_params 
 
     if (!params.server_connect_code.empty()) {
         props["connect_code"] = params.server_connect_code;
+    }
+    if (!meta.mtp_hnorm.empty()) {
+        props["mtp_hnorm"] = meta.mtp_hnorm;
     }
     if (!meta.tts_voices.empty()) {
         props["voices"] = meta.tts_voices;

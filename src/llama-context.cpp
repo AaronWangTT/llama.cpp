@@ -5268,6 +5268,10 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
 }
 
+llama_mtp_hnorm_type llama_get_mtp_hnorm_type(const llama_context * ctx) {
+    return ctx->get_cparams().mtp_hnorm_type;
+}
+
 const llama_model * llama_get_model(const llama_context * ctx) {
     return &ctx->get_model();
 }
