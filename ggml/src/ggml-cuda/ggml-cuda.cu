@@ -513,7 +513,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
     }
 
 #ifdef GGML_USE_HIP
-    // for the kperf log line only, the fast paths check the device themselves
+    // for the kperf log line and the defaults of the device-validated kperf entries; the fast paths check the device themselves
     for (int id = 0; id < info.device_count; ++id) {
         if (info.devices[id].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && info.devices[id].warp_size == 32) {
             ggml_kperf_set_device_ok(true);

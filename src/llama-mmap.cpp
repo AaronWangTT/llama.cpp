@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 
 #include "ggml.h"
+#include "ggml-kperf.h"
 
 #include <cstring>
 #include <cstdlib>
@@ -1167,10 +1168,10 @@ void llama_prefetch(llama_memory_ranges mr) {
 #else
     size_t idx = 0;
 #if defined(__linux__) && !defined(__ANDROID__) && defined(SYS_process_madvise) && defined(SYS_pidfd_open)
-    // Batch up to IOV_MAX page-aligned ranges per process_madvise syscall on Linux
+    // see host.prefetch_batch: batch up to IOV_MAX page-aligned ranges per process_madvise syscall on Linux
     // (cuts ~16,300 madvise syscalls/ubatch on PLE tables down to ~16 syscalls); falls back cleanly
     // to per-range madvise() on kernels or sandboxes where pidfd_open/process_madvise is unavailable.
-    if (mr.size() > 1) {
+    if (mr.size() > 1 && ggml_kperf_on(GGML_KPERF_HOST_PREFETCH_BATCH)) {
         static std::atomic<bool> use_pmadvise{ true };
         if (use_pmadvise.load(std::memory_order_relaxed)) {
             struct tl_pidfd_guard {
@@ -1202,6 +1203,7 @@ void llama_prefetch(llama_memory_ranges mr) {
                 constexpr size_t MAX_IOV = 1024;
 #endif
                 struct iovec iov[MAX_IOV];
+                size_t n_calls = 0;
                 while (idx < mr.size()) {
                     const size_t n_batch = std::min(MAX_IOV, mr.size() - idx);
                     for (size_t j = 0; j < n_batch; ++j) {
@@ -1209,6 +1211,7 @@ void llama_prefetch(llama_memory_ranges mr) {
                         iov[j].iov_len  = mr[idx + j].size;
                     }
                     const ssize_t ret = syscall(SYS_process_madvise, pidfd, iov, n_batch, MADV_WILLNEED, 0u);
+                    n_calls++;
                     if (ret < 0) {
                         if (errno == ENOSYS || errno == EPERM || errno == EACCES || errno == EINVAL) {
                             use_pmadvise.store(false, std::memory_order_relaxed);
@@ -1229,6 +1232,14 @@ void llama_prefetch(llama_memory_ranges mr) {
                         break;
                     }
                     idx += advanced;
+                }
+                if (ggml_kperf_trace(GGML_KPERF_HOST_PREFETCH_BATCH)) {
+                    // a HIT only when process_madvise covered ranges: a first call that fails or covers no full range falls back to madvise
+                    if (idx > 0) {
+                        LLAMA_LOG_INFO("HOST_PREFETCH_BATCH_HIT ranges %zu of %zu, calls %zu\n", idx, mr.size(), n_calls);
+                    } else {
+                        LLAMA_LOG_INFO("HOST_PREFETCH_BATCH_MISS process_madvise covered no range, %zu ranges by madvise\n", mr.size());
+                    }
                 }
             }
         }

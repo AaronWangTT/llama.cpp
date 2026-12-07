@@ -13,6 +13,8 @@
 //   "*"        : by-construction general entry (hip.* / host.*); runs on any architecture whose runtime guards match.
 //   "<arch>..." : space-separated architecture names verified for this entry; gated by ggml_kperf_set_model() / ggml_kperf_set_thread_model().
 // The host family is CPU code of libllama and the server: it acts with any backend and for every architecture, as the hip family does for the HIP build.
+// Device-validated entries (host.replan_async, host.upload_evict, host.prefetch_batch; the list is in ggml-kperf.cpp) depend on the backend or the OS and were
+// validated only with a gfx1103 HIP device: they are on by default only after the HIP backend found such a device (ggml_kperf_device_ok), elsewhere GGML_KPERF_ON turns them on.
 // Upstream variables that also keep paths off: GGML_CUDA_DISABLE_FUSION, GGML_CUDA_DISABLE_GRAPHS, GGML_CUDA_GRAPH_OPT (here any value but 0, upstream only 1), GGML_CUDA_ENABLE_UNIFIED_MEMORY, GGML_CUDA_CUBLAS_COMPUTE_TYPE, ROCBLAS_USE_HIPBLASLT, ROCBLAS_TENSILE_LIBPATH, ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH, LLAMA_KV_ROWS_DISABLE.
 // Defined gfx1103 reference paths for qwen4exp (exact = true, default on):
 //   Sparse FA : hip.sparse_wmma is the sparse FlashAttention MMA reference on gfx1103 (active for n_kv >= max(4096, 2*n_kv_max),
@@ -34,6 +36,7 @@
 //   mmq-vec-dot.cuh: the rolled k01 loop of Q8_0 at J 32 on RDNA3 and RDNA3.5
 //   fattn.cu: the kernel choice for K/V row lists on WMMA, WMMA from 7 columns for D <= 128 (gpt-oss)
 //   GGML_KPERF_OFF=all | none | <list>     turn entries off for A/B runs
+//   GGML_KPERF_ON=all | none | <list>      turn on the device-validated entries without a gfx1103 HIP device; GGML_KPERF_OFF wins, a lossy entry named here aborts (its variable turns it on)
 //   GGML_KPERF_TRACE=all | <list>          log lines when a path runs (for fixtures)
 // <list>: names or families, separated by ',' or spaces, case is ignored. An unknown name aborts.
 // Turning off an entry also turns off the entries that need it.
@@ -183,7 +186,8 @@ extern "C" {
     X(HOST_UPLOAD_EVICT,     "host.upload_evict",     true,  "",                    "",                         "*",                   "libllama (Linux): after the loader copied a tensor of the model file into another buffer (a device or another host buffer; read() and mmap loads), it drops these pages from the page cache (posix_fadvise DONTNEED; with mmap first madvise DONTNEED on its mapping; pages that other processes map stay); the KV cache and compute buffers allocated after the load then find free memory in large blocks instead of the free-memory floor that the page cache of the whole file leaves (on an APU the GPU gets them in larger fragments); the reference keeps the page cache of the whole file") \
     X(QWEN4_MTP_EH_PAIRS,    "qwen4.mtp_eh_pairs",    true,  "",                    "",                         "qwen4exp",            "libllama, gfx1103: the MTP eh_proj of a graph of 2 or more tokens (the catch-up of a verify batch and of the prompt) as products of 8 / hc tokens (8 columns, the most that mul_mat_vec_q takes) instead of one product of hc columns per token, a last group of fewer tokens in its own product; the weight is read once per group instead of once per token (a prompt ubatch of 1024 tokens: 512 instead of 1024 times), and mul_mat_vec_q sums every column of 2 to 8 columns in the same order (one warp per row; hip-mmvq-cols), so the same bits (a gfx1103 device, hc <= 8, a weight type of hip-mmvq-cols; no LoRA, no eval callback)") \
     X(HOST_GRAPH_CACHE,      "host.graph_cache",      true,  "",                    "",                         "*",                   "libllama: a context that verifies or catches up speculative drafts (n_rs_seq of it or of its target > 0) keeps up to n_rs_seq + 5 more graphs built, each in its own arena; a batch whose graph is built but not the last one gets it allocated again instead of built again (the compute tensors recorded at its first allocation cleared, the sources and node backends of its first split restored, built again if it splits otherwise; a graph whose backend samplers write graph inputs only while the samplers still point into it), and the backend keeps its device graph (keyed by the first node), so batches of alternating shapes (draft steps, catch-up and verify batches, a varying draft length) do not build and capture a graph each time; the same graphs, splits and inputs (LLAMA_GRAPH_CACHE=<n>: the number of graphs)") \
-    X(QWEN4_FILL_NOLEAF,     "qwen4.fill_noleaf",     true,  "host.replan_async",   "",                         "qwen4exp",            "libllama: qwen4exp builds the constant tensors of its graph (the zero half of an indexer cache row, the indexer head weights, the keep row of top_k_mask, the -inf and 0 rows of the unfused selection mask) and the kernel shape of the stock PLE im2col from a tensor of the graph that the reader comes after anyway (a view of it, or one element of it filled, cast and repeated) instead of a new tensor: a new tensor is a leaf that ggml-alloc places in the compute buffer of the device, and with one the scheduler does not take host.replan_async; not with split mode tensor; the same values (0-ULP)")
+    X(QWEN4_FILL_NOLEAF,     "qwen4.fill_noleaf",     true,  "host.replan_async",   "",                         "qwen4exp",            "libllama: qwen4exp builds the constant tensors of its graph (the zero half of an indexer cache row, the indexer head weights, the keep row of top_k_mask, the -inf and 0 rows of the unfused selection mask) and the kernel shape of the stock PLE im2col from a tensor of the graph that the reader comes after anyway (a view of it, or one element of it filled, cast and repeated) instead of a new tensor: a new tensor is a leaf that ggml-alloc places in the compute buffer of the device, and with one the scheduler does not take host.replan_async; not with split mode tensor; the same values (0-ULP)") \
+    X(HOST_PREFETCH_BATCH,   "host.prefetch_batch",   true,  "",                    "",                         "*",                   "libllama (Linux): llama_prefetch (the rows of a lazily mapped PLE table that a ubatch reads) gives the merged page ranges to the kernel in calls of up to IOV_MAX ranges with process_madvise(MADV_WILLNEED) on a pidfd of the process, not one madvise call per range; kernels or sandboxes that refuse process_madvise get the madvise calls; the reference makes one madvise call per range")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,
@@ -200,7 +204,7 @@ GGML_API bool ggml_kperf_on_for(enum ggml_kperf k, const char * arch);
 GGML_API bool ggml_kperf_trace(enum ggml_kperf k);
 GGML_API const char * ggml_kperf_name(enum ggml_kperf k);
 
-// the HIP backend calls this when it has a gfx1103 device with warp size 32
+// the HIP backend calls this when it has a gfx1103 device with warp size 32; the device-validated entries are on by default only after it
 GGML_API void ggml_kperf_set_device_ok(bool ok);
 GGML_API bool ggml_kperf_device_ok(void);
 // libllama calls this when a model context is created; narrows the process-wide fallback scope by intersection
@@ -212,7 +216,8 @@ GGML_API void ggml_kperf_set_model(const char * arch);
 // Returns the previous thread-local architecture pointer (for RAII restore).
 GGML_API const char * ggml_kperf_set_thread_model(const char * arch);
 
-// one line for a model architecture: the entries of its family that are on, the ones turned off, and the lossy entries of any family that are on
+// one line for a model architecture: the entries of its family that are on, the ones turned off, and the lossy entries of any family that are on;
+// at the end the device-validated entries that are off because the process has no gfx1103 HIP device, if any
 // returns the length as snprintf does
 GGML_API size_t ggml_kperf_describe(const char * arch, char * buf, size_t size);
 

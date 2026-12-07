@@ -30,12 +30,19 @@ const entry entries[GGML_KPERF_COUNT] = {
 
 const char * const families[] = { "hip", "host", "qwen35", "qwen35moe", "qwen4" };
 
+// device-validated entries: they depend on the backend or the OS and were validated only with a gfx1103 HIP device,
+// on by default only after ggml_kperf_set_device_ok(true), elsewhere with GGML_KPERF_ON
+const ggml_kperf device_entries[] = { GGML_KPERF_HOST_REPLAN_ASYNC, GGML_KPERF_HOST_UPLOAD_EVICT, GGML_KPERF_HOST_PREFETCH_BATCH };
+
 struct state {
     bool        on[GGML_KPERF_COUNT]    = {};
     bool        off[GGML_KPERF_COUNT]   = {}; // turned off by GGML_KPERF_OFF, also through the entry it needs
     bool        trace[GGML_KPERF_COUNT] = {};
+    bool        force[GGML_KPERF_COUNT] = {}; // named by GGML_KPERF_ON
+    bool        need_device[GGML_KPERF_COUNT] = {}; // a device-validated entry (or one that needs it) not named by GGML_KPERF_ON
     int         needs[GGML_KPERF_COUNT] = {};
     std::string off_list; // the names in GGML_KPERF_OFF, "none" when it names none
+    std::string on_list;  // the names in GGML_KPERF_ON
 };
 
 state             g_state;
@@ -173,17 +180,34 @@ void init() {
     }
 
     const char * off   = std::getenv("GGML_KPERF_OFF");
+    const char * on    = std::getenv("GGML_KPERF_ON");
     const char * trace = std::getenv("GGML_KPERF_TRACE");
     s.off_list = parse_list("GGML_KPERF_OFF", off, s.off);
+    s.on_list  = parse_list("GGML_KPERF_ON", on, s.force);
     parse_list("GGML_KPERF_TRACE", trace, s.trace);
     if (s.off_list.empty()) {
         s.off_list = "none";
+    }
+    // GGML_KPERF_ON acts on the device-validated entries only: a lossy entry named in it would silently stay off
+    std::istringstream on_names(s.on_list);
+    std::string on_name;
+    while (on_names >> on_name) {
+        const int k = find_entry(on_name.c_str());
+        if (k >= 0 && !entries[k].exact) {
+            GGML_ABORT("GGML_KPERF_ON: '%s' is a lossy entry, %s=1 turns it on", on_name.c_str(), entries[k].var);
+        }
+    }
+    for (ggml_kperf k : device_entries) {
+        s.need_device[k] = !s.force[k];
     }
 
     for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
         const entry & e = entries[k];
         if (s.needs[k] >= 0 && s.off[s.needs[k]]) {
             s.off[k] = true;
+        }
+        if (s.needs[k] >= 0 && s.need_device[s.needs[k]]) {
+            s.need_device[k] = true;
         }
         const bool wanted = e.exact || var_set_to_1(e.var);
         s.on[k] = wanted && !s.off[k] && (s.needs[k] < 0 || s.on[s.needs[k]]);
@@ -197,8 +221,14 @@ void init() {
             lossy += std::string(lossy.empty() ? "" : " ") + entries[k].name;
         }
     }
-    GGML_LOG_INFO("ggml_kperf: %d of %d entries on, off: %s, lossy on: %s\n",
-        n_on, (int) GGML_KPERF_COUNT, s.off_list.c_str(), lossy.empty() ? "none" : lossy.c_str());
+    GGML_LOG_INFO("ggml_kperf: %d of %d entries on, off: %s, lossy on: %s%s%s\n",
+        n_on, (int) GGML_KPERF_COUNT, s.off_list.c_str(), lossy.empty() ? "none" : lossy.c_str(),
+        s.on_list.empty() ? "" : ", GGML_KPERF_ON: ", s.on_list.c_str());
+}
+
+// a device-validated entry waits for the gfx1103 HIP device (the backend may register it after the first query)
+bool on_device(const state & s, int k) {
+    return !s.need_device[k] || g_device_ok.load(std::memory_order_relaxed);
 }
 
 const state & get() {
@@ -218,7 +248,8 @@ void append(std::string & out, const char * fmt, ...) {
 } // namespace
 
 bool ggml_kperf_on(enum ggml_kperf k) {
-    if (!get().on[k]) {
+    const state & s = get();
+    if (!s.on[k] || !on_device(s, k)) {
         return false;
     }
     if (tl_model_active) {
@@ -231,7 +262,8 @@ bool ggml_kperf_on(enum ggml_kperf k) {
 }
 
 bool ggml_kperf_on_for(enum ggml_kperf k, const char * arch) {
-    if (!get().on[k]) {
+    const state & s = get();
+    if (!s.on[k] || !on_device(s, k)) {
         return false;
     }
     return !entries[k].exact || arch_in_models(entries[k].models, arch);
@@ -310,7 +342,7 @@ const char * ggml_kperf_set_thread_model(const char * arch) {
 size_t ggml_kperf_describe(const char * arch, char * buf, size_t size) {
     const state & s = get();
 
-    std::string on, off, lossy;
+    std::string on, off, lossy, no_device;
     int n_on = 0;
     for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
         const char * name = entries[k].name;
@@ -321,7 +353,9 @@ size_t ggml_kperf_describe(const char * arch, char * buf, size_t size) {
         if (!arch_in_models(entries[k].models, arch)) {
             continue;
         }
-        if (s.on[k]) {
+        if (s.on[k] && !on_device(s, k)) {
+            no_device += std::string(" ") + name;
+        } else if (s.on[k]) {
             n_on++;
             on += std::string(" ") + name;
         } else if (s.off[k]) {
@@ -335,5 +369,8 @@ size_t ggml_kperf_describe(const char * arch, char * buf, size_t size) {
     // the lists can be longer than the buffer of append()
     line += "; off: " + (off.empty() ? std::string("none") : off);
     line += "; lossy on: " + (lossy.empty() ? std::string("none") : lossy);
+    if (!no_device.empty()) {
+        line += "; off without a gfx1103 device:" + no_device;
+    }
     return (size_t) std::snprintf(buf, size, "%s", line.c_str());
 }
