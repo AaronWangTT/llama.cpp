@@ -136,5 +136,12 @@ constexpr int ggml_qwen4_qsa_pfattn_slot_n_sel   = 8;
 constexpr int ggml_qwen4_qsa_pfattn_slot_scale   = 9;
 constexpr int ggml_qwen4_ple_conv_slot_dil       = 8;
 constexpr int ggml_qwen4_qsa_indexer_topk_slot_k = 8;
+// qwen4.qsa_ws_alloc, the workspace of the op: 0 from the pool; 1 the op was made with the entry on, the allocation size of the
+// HIP buffer type includes the workspace behind the output; 2 the HIP buffer allocated the op with that size (set by its init_tensor,
+// the launch takes the workspace behind the output only then, else the pool)
+constexpr int ggml_qwen4_qsa_pfattn_slot_ws       = 10;
+constexpr int ggml_qwen4_qsa_indexer_topk_slot_ws = 9;
+constexpr int32_t ggml_qwen4_qsa_ws_flag    = 1;
+constexpr int32_t ggml_qwen4_qsa_ws_granted = 2;
 // token count from which the qwen4.qsa_indexer vec kernel (and qwen4.qsa_kcompact) is not used
 constexpr int ggml_qwen4_qsa_vec_max_t = 8;

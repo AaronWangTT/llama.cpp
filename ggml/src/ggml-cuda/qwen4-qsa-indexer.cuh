@@ -9,6 +9,8 @@ bool qwen4_qsa_indexer_kcmp_supported(int device, const ggml_tensor * dst);
 void qwen4_qsa_indexer_kcmp_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool qwen4_qsa_indexer_topk_supported(int device, const ggml_tensor * dst);
 void qwen4_qsa_indexer_topk_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// qwen4.qsa_ws_alloc: bytes of the workspace behind the output of a qwen4.qsa_indexer_topk op with the flag on a gfx1103 device, else 0
+size_t qwen4_qsa_indexer_topk_ws_size(int device, const ggml_tensor * dst);
 
 // test only: one launch of qwen4.qsa_indexer_topk with a chosen coarse kernel, then host copies of its stage 2 outputs
 struct qwen4_qsa_topk_debug {

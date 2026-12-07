@@ -90,6 +90,7 @@
 #include "ggml-cuda/qwen4-qsa-pfattn.cuh"
 #include "ggml-cuda/qwen4-qsa-dec.cuh"
 #include "ggml-cuda/qwen4-qsa-indexer.cuh"
+#include "ggml-cuda/qwen4-qsa-ws.cuh"
 #include "ggml-cuda/qwen4-hc-ple.cuh"
 #endif
 #include "ggml.h"
@@ -1113,6 +1114,14 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         return GGML_STATUS_SUCCESS;
     }
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // qwen4.qsa_ws_alloc: the allocator took ggml_backend_cuda_buffer_type_get_alloc_size for this tensor now (ggml_backend_tensor_alloc
+    // checked it against the buffer), with the workspace of the op if it has the flag: the launch uses that tail only after this mark
+    if (tensor->op == GGML_OP_CUSTOM) {
+        qwen4_qsa_ws_grant(tensor);
+    }
+#endif
+
     if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         // initialize padding to 0 to avoid possible NaN values
         const size_t original_size = ggml_nbytes(tensor);
@@ -1366,6 +1375,15 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
     size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT
         ? ggml_cuda_flash_attn_ext_get_alloc_size(buft_ctx->device, tensor)
         : ggml_nbytes(tensor);
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // qwen4.qsa_ws_alloc: the workspace of the op behind its output, from the shapes and op params only (see qwen4_qsa_ws_tail)
+    if (tensor->op == GGML_OP_CUSTOM) {
+        const size_t ws = qwen4_qsa_indexer_topk_ws_size(buft_ctx->device, tensor) + qwen4_qsa_pfattn_ws_size(buft_ctx->device, tensor);
+        if (ws > 0) {
+            size += QWEN4_QSA_WS_ALIGN + ws;
+        }
+    }
+#endif
     int64_t ne0 = tensor->ne[0];
 
     // [TAG_ALLOC_SIZE_EXPAND]

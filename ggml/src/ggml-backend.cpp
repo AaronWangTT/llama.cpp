@@ -3002,6 +3002,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_TOP_K:
         case GGML_OP_ARGMAX:
         case GGML_OP_CONV_2D:
+        case GGML_OP_CUSTOM: // a backend may put the workspace of a custom op behind its output (qwen4.qsa_ws_alloc)
             return true;
         default:
             return false;

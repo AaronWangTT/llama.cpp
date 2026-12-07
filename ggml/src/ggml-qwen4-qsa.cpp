@@ -253,11 +253,12 @@ ggml_tensor * ggml_qwen4_try_qsa_pfattn(
 
     static_assert(sizeof(ggml_custom_op_params) <= ggml_qwen4_qsa_pfattn_slot_n_sel * sizeof(int32_t),
                   "op_params collides with ggml_custom_op_params");
-    static_assert((ggml_qwen4_qsa_pfattn_slot_scale + 1) * sizeof(int32_t) <= GGML_MAX_OP_PARAMS,
+    static_assert((ggml_qwen4_qsa_pfattn_slot_ws + 1) * sizeof(int32_t) <= GGML_MAX_OP_PARAMS,
                   "op_params overflows GGML_MAX_OP_PARAMS");
 
     ggml_set_op_params_i32(dst, ggml_qwen4_qsa_pfattn_slot_n_sel, n_sel);
     ggml_set_op_params_f32(dst, ggml_qwen4_qsa_pfattn_slot_scale, scale);
+    ggml_set_op_params_i32(dst, ggml_qwen4_qsa_pfattn_slot_ws, ggml_kperf_on(GGML_KPERF_QWEN4_QSA_WS_ALLOC) ? ggml_qwen4_qsa_ws_flag : 0);
     return dst;
 }
 
@@ -724,9 +725,10 @@ ggml_tensor * ggml_qwen4_try_qsa_indexer_topk(
 
     static_assert(sizeof(ggml_custom_op_params) <= ggml_qwen4_qsa_indexer_topk_slot_k * sizeof(int32_t),
                   "op_params collides with ggml_custom_op_params");
-    static_assert((ggml_qwen4_qsa_indexer_topk_slot_k + 1) * sizeof(int32_t) <= GGML_MAX_OP_PARAMS,
+    static_assert((ggml_qwen4_qsa_indexer_topk_slot_ws + 1) * sizeof(int32_t) <= GGML_MAX_OP_PARAMS,
                   "op_params overflows GGML_MAX_OP_PARAMS");
     ggml_set_op_params_i32(dst, ggml_qwen4_qsa_indexer_topk_slot_k, n_top_pool);
+    ggml_set_op_params_i32(dst, ggml_qwen4_qsa_indexer_topk_slot_ws, ggml_kperf_on(GGML_KPERF_QWEN4_QSA_WS_ALLOC) ? ggml_qwen4_qsa_ws_flag : 0);
     return dst;
 }
 

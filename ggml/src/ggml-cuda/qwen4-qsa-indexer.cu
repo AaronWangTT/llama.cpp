@@ -5,8 +5,11 @@
 #include "ggml-kperf.h"
 #include "ggml-qwen4-qsa.h"
 #include "mma.cuh"
+#include "qwen4-qsa-ws.cuh"
 
 #include <algorithm>
+#include <atomic>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdlib>
 #include <type_traits>
@@ -3679,10 +3682,46 @@ static bool qsa_coarse_epi_ok(const bool range_mask, const int n_pool) {
 // test only: qwen4_qsa_indexer_topk_debug sets it for one launch and clears it, nullptr otherwise
 static const qwen4_qsa_topk_debug * qsa_topk_debug_req = nullptr;
 
+// workspace of launch_cert_v2_typed: one block of these parts in this order, each 256-byte aligned
+struct qsa_topk_ws {
+    int    s_stride;
+    int    g_stride;
+    size_t sz_s_coarse;
+    size_t sz_gmax;
+    size_t sz_q_packed;
+    size_t sz_w_packed;
+    size_t sz_k_norm;
+    size_t sz_tok_bound;
+    size_t sz_fb_tok;
+    size_t sz_todo;
+    size_t sz_ctrl;
+
+    size_t size() const {
+        return sz_s_coarse + sz_gmax + sz_q_packed + sz_w_packed + sz_k_norm + sz_tok_bound + sz_fb_tok + sz_todo + sz_ctrl;
+    }
+};
+
+static qsa_topk_ws qsa_topk_ws_layout(const int64_t n_rows, const int n_pool, const bool stream2) {
+    qsa_topk_ws w;
+    // qwen4.qsa_topk_stream2: s_coarse rows hold whole groups, rows of group maxima are padded to 16 B
+    w.s_stride     = int(GGML_PAD(n_pool, stream2 ? QSA_GM : 8));
+    w.g_stride     = stream2 ? int(GGML_PAD(w.s_stride / QSA_GM, 8)) : 0;
+    w.sz_s_coarse  = GGML_PAD(size_t(n_rows) * w.s_stride * sizeof(half),          256);
+    w.sz_gmax      = GGML_PAD(size_t(n_rows) * w.g_stride * sizeof(half),          256);
+    w.sz_q_packed  = GGML_PAD(size_t(n_rows) * 4 * QSA_IDX_EMBD * sizeof(half),    256);
+    w.sz_w_packed  = GGML_PAD(size_t(n_rows) * 4 * sizeof(float),                  256);
+    w.sz_k_norm    = GGML_PAD(size_t(n_pool) * sizeof(float2),                     256);
+    w.sz_tok_bound = GGML_PAD(size_t(n_rows) * sizeof(float2),                     256);
+    w.sz_fb_tok    = GGML_PAD(size_t(n_rows) * sizeof(int32_t),                    256);
+    w.sz_todo      = stream2 ? w.sz_fb_tok : 0; // rows that qwen4.qsa_topk_stream2 leaves to stage 3
+    w.sz_ctrl      = 256; // k_max_norms[2], global_k_overflow, any_fallback, trace_stats[QSA_TK_ST_COUNT]
+    return w;
+}
+
 template <ggml_type TYPE_K>
 void launch_cert_v2_typed(
         ggml_backend_cuda_context & ctx,
-        const char * op_name,
+        const ggml_tensor * dst,
         const float * q_d, const char * k_d, const int32_t * cells_d, const float * w_d, const char * m_d,
         int32_t * top_k_d,
         const int n_batch, const int n_pool, const int n_cells, const int n_stream, const int nem3, const int k_top,
@@ -3692,36 +3731,37 @@ void launch_cert_v2_typed(
         const size_t nbw1, const size_t nbw3,
         const size_t nbm1, const size_t nbm3) {
     cudaStream_t stream = ctx.stream();
+    const char  * op_name  = dst->name;
     const int64_t n_rows   = int64_t(n_batch) * n_stream;
     const bool    do_trace = ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK);
     const bool    stream2  = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2);
-    // qwen4.qsa_topk_stream2: s_coarse rows hold whole groups, rows of group maxima are padded to 16 B
-    const int     s_stride = int(GGML_PAD(n_pool, stream2 ? QSA_GM : 8));
-    const int     g_stride = stream2 ? int(GGML_PAD(s_stride / QSA_GM, 8)) : 0;
+    const qsa_topk_ws ws_lay = qsa_topk_ws_layout(n_rows, n_pool, stream2);
+    const int     s_stride = ws_lay.s_stride;
+    const int     g_stride = ws_lay.g_stride;
 
-    // Single contiguous 256-byte-aligned pool workspace (LIFO VMM-safe, HIP-graph capturable).
-    const size_t sz_s_coarse  = GGML_PAD(size_t(n_rows) * s_stride * sizeof(half),            256);
-    const size_t sz_gmax      = GGML_PAD(size_t(n_rows) * g_stride * sizeof(half),            256);
-    const size_t sz_q_packed  = GGML_PAD(size_t(n_rows) * 4 * QSA_IDX_EMBD * sizeof(half),    256);
-    const size_t sz_w_packed  = GGML_PAD(size_t(n_rows) * 4 * sizeof(float),                  256);
-    const size_t sz_k_norm    = GGML_PAD(size_t(n_pool) * sizeof(float2),                     256);
-    const size_t sz_tok_bound = GGML_PAD(size_t(n_rows) * sizeof(float2),                     256);
-    const size_t sz_fb_tok    = GGML_PAD(size_t(n_rows) * sizeof(int32_t),                    256);
-    const size_t sz_todo      = stream2 ? sz_fb_tok : 0; // rows that qwen4.qsa_topk_stream2 leaves to stage 3
-    const size_t sz_ctrl      = 256; // k_max_norms[2], global_k_overflow, any_fallback, trace_stats[QSA_TK_ST_COUNT]
+    const size_t sz_s_coarse  = ws_lay.sz_s_coarse;
+    const size_t sz_gmax      = ws_lay.sz_gmax;
+    const size_t sz_k_norm    = ws_lay.sz_k_norm;
+    const size_t sz_fb_tok    = ws_lay.sz_fb_tok;
+    const size_t sz_todo      = ws_lay.sz_todo;
+    const size_t sz_ctrl      = ws_lay.sz_ctrl;
 
-    ggml_cuda_pool_alloc<uint8_t> ws(ctx.pool(),
-        sz_s_coarse + sz_gmax + sz_q_packed + sz_w_packed + sz_k_norm + sz_tok_bound + sz_fb_tok + sz_todo + sz_ctrl);
+    // Single contiguous 256-byte-aligned workspace: behind the output (qwen4.qsa_ws_alloc), else one pool buffer (LIFO VMM-safe, HIP-graph capturable).
+    ggml_cuda_pool_alloc<uint8_t> ws_pool(ctx.pool());
+    uint8_t * ws = qwen4_qsa_ws_tail(dst, ggml_qwen4_qsa_indexer_topk_slot_ws, ws_lay.size());
+    if (ws == nullptr) {
+        ws = ws_pool.alloc(ws_lay.size());
+    }
     size_t off = 0;
-    half     * s_coarse  = reinterpret_cast<half     *>(ws.ptr + off); off += sz_s_coarse;
-    half     * gmax      = stream2 ? reinterpret_cast<half *>(ws.ptr + off) : nullptr; off += sz_gmax;
-    half     * q_packed  = reinterpret_cast<half     *>(ws.ptr + off); off += sz_q_packed;
-    float    * w_packed  = reinterpret_cast<float    *>(ws.ptr + off); off += sz_w_packed;
-    float2   * k_norm    = reinterpret_cast<float2   *>(ws.ptr + off); off += sz_k_norm;
-    float2   * tok_bound = reinterpret_cast<float2   *>(ws.ptr + off); off += sz_tok_bound;
-    int32_t  * fb_tok    = reinterpret_cast<int32_t  *>(ws.ptr + off); off += sz_fb_tok;
-    int32_t  * row_todo  = stream2 ? reinterpret_cast<int32_t *>(ws.ptr + off) : nullptr; off += sz_todo;
-    uint32_t * ctrl      = reinterpret_cast<uint32_t *>(ws.ptr + off);
+    half     * s_coarse  = reinterpret_cast<half     *>(ws + off); off += sz_s_coarse;
+    half     * gmax      = stream2 ? reinterpret_cast<half *>(ws + off) : nullptr; off += sz_gmax;
+    half     * q_packed  = reinterpret_cast<half     *>(ws + off); off += ws_lay.sz_q_packed;
+    float    * w_packed  = reinterpret_cast<float    *>(ws + off); off += ws_lay.sz_w_packed;
+    float2   * k_norm    = reinterpret_cast<float2   *>(ws + off); off += sz_k_norm;
+    float2   * tok_bound = reinterpret_cast<float2   *>(ws + off); off += ws_lay.sz_tok_bound;
+    int32_t  * fb_tok    = reinterpret_cast<int32_t  *>(ws + off); off += sz_fb_tok;
+    int32_t  * row_todo  = stream2 ? reinterpret_cast<int32_t *>(ws + off) : nullptr; off += sz_todo;
+    uint32_t * ctrl      = reinterpret_cast<uint32_t *>(ws + off);
 
     uint32_t * k_max_norms       = ctrl;
     int32_t  * global_k_overflow = reinterpret_cast<int32_t *>(ctrl + 2);
@@ -3920,6 +3960,73 @@ void launch_cert_v2_typed(
 
 } // namespace
 
+uint8_t * qwen4_qsa_ws_tail(const ggml_tensor * dst, const int slot_ws, const size_t ws) {
+    const int32_t flag = ggml_get_op_params_i32(dst, slot_ws);
+    if (flag == 0) {
+        return nullptr;
+    }
+    const char * why   = nullptr;
+    size_t       alloc = 0;
+    uintptr_t    ptr   = 0;
+    if (flag != ggml_qwen4_qsa_ws_granted) {
+        why = "the allocation of the output did not include the workspace (flag set after the allocation)";
+    } else if (dst->view_src != nullptr || dst->buffer == nullptr || dst->data == nullptr) {
+        why = "the output is a view or has no buffer";
+    } else {
+        // the buffer granted the size of the buffer type at the allocation (the same shapes and op params); this launch must fit in it
+        // (the layout of the launch and that of the allocation size are computed apart)
+        alloc = ggml_backend_buffer_get_alloc_size(dst->buffer, dst);
+        const uintptr_t data    = reinterpret_cast<uintptr_t>(dst->data);
+        const uintptr_t buf_end = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(dst->buffer)) + ggml_backend_buffer_get_size(dst->buffer);
+        ptr = GGML_PAD(data + ggml_nbytes(dst), QWEN4_QSA_WS_ALIGN);
+        if (ptr + ws > data + alloc) {
+            why = "the workspace of the launch is larger than the one in the allocation";
+        } else if (data + alloc > buf_end) {
+            why = "the allocation of the output ends after its buffer";
+        }
+    }
+    if (why != nullptr) {
+        static std::atomic<int> n_miss { 0 };
+        const int n = ++n_miss;
+        if (n == 1 || ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_WS_ALLOC)) {
+            GGML_LOG_WARN("QWEN4_QSA_WS_MISS %s ws=%zu alloc=%zu nbytes=%zu miss=%d ne=%" PRId64 "x%" PRId64 "x%" PRId64 "x%" PRId64 ": %s, the workspace comes from the pool\n",
+                dst->name, ws, alloc, ggml_nbytes(dst), n, dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3], why);
+        }
+        return nullptr;
+    }
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_WS_ALLOC)) {
+        GGML_LOG_INFO("QWEN4_QSA_WS_HIT %s ws=%zu alloc=%zu nbytes=%zu ne=%" PRId64 "x%" PRId64 "x%" PRId64 "x%" PRId64 "\n",
+            dst->name, ws, alloc, ggml_nbytes(dst), dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3]);
+    }
+    return reinterpret_cast<uint8_t *>(ptr);
+}
+
+void qwen4_qsa_ws_grant(ggml_tensor * tensor) {
+    const int slot = ggml_qwen4_is_qsa_indexer_topk(tensor) ? ggml_qwen4_qsa_indexer_topk_slot_ws :
+                     ggml_qwen4_is_qsa_pfattn(tensor)       ? ggml_qwen4_qsa_pfattn_slot_ws : -1;
+    if (slot >= 0 && ggml_get_op_params_i32(tensor, slot) != 0) {
+        ggml_set_op_params_i32(tensor, slot, ggml_qwen4_qsa_ws_granted);
+    }
+}
+
+size_t qwen4_qsa_indexer_topk_ws_size(const int device, const ggml_tensor * dst) {
+    if (!ggml_qwen4_is_qsa_indexer_topk(dst) || ggml_get_op_params_i32(dst, ggml_qwen4_qsa_indexer_topk_slot_ws) == 0) {
+        return 0;
+    }
+    // the launch runs on gfx1103 only (qwen4_qsa_indexer_topk_supported): no workspace on other devices
+    const auto & info = ggml_cuda_info().devices[device];
+    if (info.warp_size != 32 || info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
+        return 0;
+    }
+    const ggml_tensor * q          = dst->src[0];
+    const ggml_tensor * pool_cells = dst->src[2];
+    if (q == nullptr || pool_cells == nullptr || q->ne[2] <= 0 || q->ne[3] <= 0 || pool_cells->ne[0] <= 0) {
+        return 0;
+    }
+    // with the parts of qwen4.qsa_topk_stream2, the larger layout: the size does not depend on the entries that are on
+    return qsa_topk_ws_layout(q->ne[2] * q->ne[3], int(pool_cells->ne[0]), true).size();
+}
+
 bool qwen4_qsa_indexer_topk_supported(int device, const ggml_tensor * dst) {
     if (!ggml_qwen4_is_qsa_indexer_topk(dst) || !ggml_qwen4_qsa_indexer_topk_enabled()) {
         return false;
@@ -4031,22 +4138,22 @@ void qwen4_qsa_indexer_topk_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     switch (k_table->type) {
         case GGML_TYPE_Q8_0:
-            launch_cert_v2_typed<GGML_TYPE_Q8_0>(ctx, dst->name, q_d, k_d, cells_d, w_d, m_d, top_k_d,
+            launch_cert_v2_typed<GGML_TYPE_Q8_0>(ctx, dst, q_d, k_d, cells_d, w_d, m_d, top_k_d,
                 n_batch, n_pool, n_cells, n_stream, nem3, k_top, range_mask,
                 q->nb[1], q->nb[2], q->nb[3], k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
         case GGML_TYPE_F16:
-            launch_cert_v2_typed<GGML_TYPE_F16>(ctx, dst->name, q_d, k_d, cells_d, w_d, m_d, top_k_d,
+            launch_cert_v2_typed<GGML_TYPE_F16>(ctx, dst, q_d, k_d, cells_d, w_d, m_d, top_k_d,
                 n_batch, n_pool, n_cells, n_stream, nem3, k_top, range_mask,
                 q->nb[1], q->nb[2], q->nb[3], k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
         case GGML_TYPE_BF16:
-            launch_cert_v2_typed<GGML_TYPE_BF16>(ctx, dst->name, q_d, k_d, cells_d, w_d, m_d, top_k_d,
+            launch_cert_v2_typed<GGML_TYPE_BF16>(ctx, dst, q_d, k_d, cells_d, w_d, m_d, top_k_d,
                 n_batch, n_pool, n_cells, n_stream, nem3, k_top, range_mask,
                 q->nb[1], q->nb[2], q->nb[3], k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;
         case GGML_TYPE_F32:
-            launch_cert_v2_typed<GGML_TYPE_F32>(ctx, dst->name, q_d, k_d, cells_d, w_d, m_d, top_k_d,
+            launch_cert_v2_typed<GGML_TYPE_F32>(ctx, dst, q_d, k_d, cells_d, w_d, m_d, top_k_d,
                 n_batch, n_pool, n_cells, n_stream, nem3, k_top, range_mask,
                 q->nb[1], q->nb[2], q->nb[3], k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
             break;

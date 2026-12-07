@@ -6,6 +6,7 @@
 #include "ggml-kperf.h"
 #include "mma.cuh"
 #include "fattn-common.cuh"
+#include "qwen4-qsa-ws.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -1881,6 +1882,90 @@ __global__ void qwen4_qsa_pfattn_f16(
 #endif
 }
 
+namespace {
+
+// workspace of qwen4_qsa_pfattn_launch (one block of these parts in this order, each 256-byte aligned) and its schedule
+struct qsa_pf_ws {
+    int    n_tiles_stream;
+    int    n_tiles;
+    int    stride_rows;
+    int    stride_k_tiles;
+    bool   need_sort_tmp;
+    int    sort_stride;
+    int    ntiles_dst;
+    bool   use_stream_k;
+    int    nblocks_sk;
+    bool   need_fixup;
+    size_t sz_rows;
+    size_t sz_mask;
+    size_t sz_counts;
+    size_t sz_sort;
+    size_t sz_meta;
+
+    size_t size() const {
+        return sz_rows + sz_mask + sz_counts + sz_sort + sz_meta;
+    }
+};
+
+qsa_pf_ws qsa_pf_ws_layout(const int device, const int n_seq_tokens, const int n_stream, const int n_kv, const int n_head_kv, const int32_t n_sel) {
+    qsa_pf_ws w;
+    w.n_tiles_stream = (n_seq_tokens + 7) / 8;
+    w.n_tiles        = n_stream * w.n_tiles_stream;
+
+    const int64_t max_raw_cand = int64_t(8) * n_sel;
+    w.stride_rows    = int(GGML_PAD(std::min<int64_t>(n_kv, max_raw_cand), 64));
+    w.stride_k_tiles = w.stride_rows / 64;
+    w.need_sort_tmp  = max_raw_cand > QSA_LDS_CAP;
+    w.sort_stride    = w.need_sort_tmp ? int(GGML_PAD(max_raw_cand, 64)) : 0;
+
+    // Match Layer 1 (fattn-common.cuh) Stream-K trigger & block count exactly for 0-ULP parity.
+    const int max_blocks               = ggml_cuda_fattn_mma_sparse_256_8x8_max_blocks(device);
+    w.ntiles_dst                       = w.n_tiles_stream * n_head_kv * n_stream;
+    const int tiles_nwaves             = (w.ntiles_dst + max_blocks - 1) / max_blocks;
+    const int tiles_efficiency_percent = 100 * w.ntiles_dst / (max_blocks * tiles_nwaves);
+    w.use_stream_k                     = tiles_efficiency_percent < 75;
+
+    w.nblocks_sk = w.ntiles_dst;
+    w.need_fixup = false;
+    if (w.use_stream_k) {
+        const int nblocks_raw     = std::min(max_blocks, w.stride_k_tiles * w.ntiles_dst);
+        const int nblocks_rounded = (nblocks_raw / w.ntiles_dst) * w.ntiles_dst;
+        const int eff_loss_pct    = nblocks_rounded > 0
+            ? 100 * (nblocks_raw - nblocks_rounded) / nblocks_raw
+            : 100;
+        w.nblocks_sk = (eff_loss_pct <= 5) ? nblocks_rounded : nblocks_raw;
+        w.need_fixup = (w.ntiles_dst % w.nblocks_sk != 0);
+    }
+
+    w.sz_rows   = GGML_PAD(size_t(w.n_tiles) * w.stride_rows * sizeof(int32_t),            256);
+    w.sz_mask   = GGML_PAD(size_t(w.n_tiles) * w.stride_k_tiles * 16 * sizeof(uint32_t),   256);
+    w.sz_counts = GGML_PAD(size_t(w.n_tiles) * sizeof(int32_t),                            256);
+    w.sz_sort   = w.need_sort_tmp ? GGML_PAD(size_t(w.n_tiles) * 2 * w.sort_stride * sizeof(uint32_t), 256) : 0;
+    w.sz_meta   = w.need_fixup    ? GGML_PAD(size_t(w.nblocks_sk) * 64 * (2 + 128) * sizeof(float2), 256) : 0;
+    return w;
+}
+
+} // namespace
+
+size_t qwen4_qsa_pfattn_ws_size(const int device, const ggml_tensor * dst) {
+    if (!ggml_qwen4_is_qsa_pfattn(dst) || ggml_get_op_params_i32(dst, ggml_qwen4_qsa_pfattn_slot_ws) == 0) {
+        return 0;
+    }
+    // the launch runs on gfx1103 only (qwen4_qsa_pfattn_supported): no workspace and no kernel query on other devices
+    const auto & info = ggml_cuda_info().devices[device];
+    if (info.warp_size != 32 || info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103) {
+        return 0;
+    }
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const int32_t n_sel   = ggml_get_op_params_i32(dst, ggml_qwen4_qsa_pfattn_slot_n_sel);
+    // T <= 4 is not launched here (hip.fasparse_dec and qwen4.qsa_dec_direct); the layout divides by the tile and block counts
+    if (q == nullptr || k == nullptr || n_sel <= 0 || q->ne[1] <= 4 || q->ne[3] <= 0 || k->ne[1] <= 0 || k->ne[2] <= 0) {
+        return 0;
+    }
+    return qsa_pf_ws_layout(device, int(q->ne[1]), int(q->ne[3]), int(k->ne[1]), int(k->ne[2]), n_sel).size();
+}
+
 bool qwen4_qsa_pfattn_supported(const int device, const ggml_tensor * dst) {
     if (!ggml_qwen4_is_qsa_pfattn(dst) || !ggml_qwen4_qsa_pfattn_enabled() || !ggml_kperf_on(GGML_KPERF_HIP_SPARSE_WMMA)) {
         return false;
@@ -1965,48 +2050,31 @@ void qwen4_qsa_pfattn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const int n_pool         = int(pool_idxs->ne[1]);
     const int n_tail         = int(tail_idxs->ne[0]);
     const int n_top_pool     = int(top_k->ne[0]);
-    const int n_tiles_stream = (n_seq_tokens + 7) / 8;
-    const int n_tiles        = n_stream * n_tiles_stream;
 
-    const int64_t max_raw_cand   = int64_t(8) * n_sel;
-    const int     stride_rows    = int(GGML_PAD(std::min<int64_t>(n_kv, max_raw_cand), 64));
-    const int     stride_k_tiles = stride_rows / 64;
-    const bool    need_sort_tmp  = max_raw_cand > QSA_LDS_CAP;
-    const int     sort_stride    = need_sort_tmp ? int(GGML_PAD(max_raw_cand, 64)) : 0;
+    const qsa_pf_ws ws_lay = qsa_pf_ws_layout(ctx.device, n_seq_tokens, n_stream, n_kv, n_head_kv, n_sel);
 
-    // Match Layer 1 (fattn-common.cuh) Stream-K trigger & block count exactly for 0-ULP parity.
-    const int max_blocks               = ggml_cuda_fattn_mma_sparse_256_8x8_max_blocks(ctx.device);
-    const int ntiles_dst               = n_tiles_stream * n_head_kv * n_stream;
-    const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
-    const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks * tiles_nwaves);
-    const bool use_stream_k            = tiles_efficiency_percent < 75;
+    const int  n_tiles_stream = ws_lay.n_tiles_stream;
+    const int  stride_rows    = ws_lay.stride_rows;
+    const int  stride_k_tiles = ws_lay.stride_k_tiles;
+    const bool need_sort_tmp  = ws_lay.need_sort_tmp;
+    const int  sort_stride    = ws_lay.sort_stride;
+    const int  ntiles_dst     = ws_lay.ntiles_dst;
+    const bool use_stream_k   = ws_lay.use_stream_k;
+    const int  nblocks_sk     = ws_lay.nblocks_sk;
+    const bool need_fixup     = ws_lay.need_fixup;
 
-    int  nblocks_sk = ntiles_dst;
-    bool need_fixup = false;
-    if (use_stream_k) {
-        const int nblocks_raw     = std::min(max_blocks, stride_k_tiles * ntiles_dst);
-        const int nblocks_rounded = (nblocks_raw / ntiles_dst) * ntiles_dst;
-        const int eff_loss_pct    = nblocks_rounded > 0
-            ? 100 * (nblocks_raw - nblocks_rounded) / nblocks_raw
-            : 100;
-        nblocks_sk = (eff_loss_pct <= 5) ? nblocks_rounded : nblocks_raw;
-        need_fixup = (ntiles_dst % nblocks_sk != 0);
+    // Single contiguous 256-byte-aligned workspace: behind the output (qwen4.qsa_ws_alloc), else one pool buffer (zero fragmentation, strict LIFO VMM-safe, HIP-graph capturable).
+    ggml_cuda_pool_alloc<uint8_t> ws_pool(ctx.pool());
+    uint8_t * ws = qwen4_qsa_ws_tail(dst, ggml_qwen4_qsa_pfattn_slot_ws, ws_lay.size());
+    if (ws == nullptr) {
+        ws = ws_pool.alloc(ws_lay.size());
     }
-
-    // Single contiguous 256-byte-aligned pool workspace (zero fragmentation, strict LIFO VMM-safe, HIP-graph capturable).
-    const size_t sz_rows   = GGML_PAD(size_t(n_tiles) * stride_rows * sizeof(int32_t),            256);
-    const size_t sz_mask   = GGML_PAD(size_t(n_tiles) * stride_k_tiles * 16 * sizeof(uint32_t),   256);
-    const size_t sz_counts = GGML_PAD(size_t(n_tiles) * sizeof(int32_t),                          256);
-    const size_t sz_sort   = need_sort_tmp ? GGML_PAD(size_t(n_tiles) * 2 * sort_stride * sizeof(uint32_t), 256) : 0;
-    const size_t sz_meta   = need_fixup    ? GGML_PAD(size_t(nblocks_sk) * 64 * (2 + 128) * sizeof(float2), 256) : 0;
-
-    ggml_cuda_pool_alloc<uint8_t> ws(ctx.pool(), sz_rows + sz_mask + sz_counts + sz_sort + sz_meta);
     size_t off = 0;
-    int32_t  * tile_rows    = reinterpret_cast<int32_t  *>(ws.ptr + off); off += sz_rows;
-    uint32_t * tile_mask_eo = reinterpret_cast<uint32_t *>(ws.ptr + off); off += sz_mask;
-    int32_t  * tile_counts  = reinterpret_cast<int32_t  *>(ws.ptr + off); off += sz_counts;
-    uint32_t * sort_tmp     = need_sort_tmp ? reinterpret_cast<uint32_t *>(ws.ptr + off) : nullptr; off += sz_sort;
-    float2   * dst_meta     = need_fixup    ? reinterpret_cast<float2   *>(ws.ptr + off) : nullptr;
+    int32_t  * tile_rows    = reinterpret_cast<int32_t  *>(ws + off); off += ws_lay.sz_rows;
+    uint32_t * tile_mask_eo = reinterpret_cast<uint32_t *>(ws + off); off += ws_lay.sz_mask;
+    int32_t  * tile_counts  = reinterpret_cast<int32_t  *>(ws + off); off += ws_lay.sz_counts;
+    uint32_t * sort_tmp     = need_sort_tmp ? reinterpret_cast<uint32_t *>(ws + off) : nullptr; off += ws_lay.sz_sort;
+    float2   * dst_meta     = need_fixup    ? reinterpret_cast<float2   *>(ws + off) : nullptr;
 
     cudaStream_t stream = ctx.stream();
 
