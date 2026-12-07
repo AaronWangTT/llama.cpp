@@ -2284,17 +2284,37 @@ static void ggml_backend_sched_sync_backends(void * user_data) {
     }
 }
 
+// see host.replan_async: a tensor that ggml-alloc places and that the user may write after ggml_backend_sched_alloc_graph
+// (any leaf, a node flagged as input) must be in a host buffer: a write into a device buffer (e.g. on another stream) is not ordered
+// with the work in flight
+static bool ggml_backend_sched_placed_on_host(ggml_backend_sched_t sched, const struct ggml_tensor * t, int backend_id) {
+    if (t->data != NULL || t->view_src != NULL) {
+        return true;
+    }
+    return backend_id >= 0 && backend_id < sched->n_backends && ggml_backend_buft_is_host(sched->bufts[backend_id]);
+}
+
 // see host.replan_async: a new plan of the compute buffers does not change what the work in flight reads and writes if
-// the devices access their buffers in stream order, the host inputs that they may still read were waited for (ggml_backend_sched_wait_inputs),
-// and the user writes the inputs only into host buffers that no device reads in place; a buffer that has to grow is freed after a synchronization
+// the device accesses its buffers in stream order, the host inputs that it may still read were waited for (ggml_backend_sched_wait_inputs),
+// and the user writes only into host buffers that no device reads in place; a buffer that has to grow is freed after a synchronization
 static bool ggml_backend_sched_replan_async(ggml_backend_sched_t sched) {
     if (sched->n_copies != 1 || !sched->no_host_zero_copy || sched->input_wait_backend >= 0 || !ggml_kperf_on(GGML_KPERF_HOST_REPLAN_ASYNC)) {
         return false;
     }
     for (int i = 0; i < sched->graph.n_leafs; i++) {
-        const struct ggml_tensor * leaf = sched->graph.leafs[i];
-        if ((leaf->flags & GGML_TENSOR_FLAG_INPUT) && leaf->data == NULL && leaf->view_src == NULL &&
-                !ggml_backend_buft_is_host(sched->bufts[sched->leaf_backend_ids[i]])) {
+        if (!ggml_backend_sched_placed_on_host(sched, sched->graph.leafs[i], sched->leaf_backend_ids[i])) {
+            if (ggml_kperf_trace(GGML_KPERF_HOST_REPLAN_ASYNC)) {
+                GGML_LOG_INFO("HOST_REPLAN_ASYNC_MISS leaf %s in a device buffer\n", sched->graph.leafs[i]->name);
+            }
+            return false;
+        }
+    }
+    for (int i = 0; i < sched->graph.n_nodes; i++) {
+        const struct ggml_tensor * node = sched->graph.nodes[i];
+        if ((node->flags & GGML_TENSOR_FLAG_INPUT) && !ggml_backend_sched_placed_on_host(sched, node, sched->node_backend_ids[i])) {
+            if (ggml_kperf_trace(GGML_KPERF_HOST_REPLAN_ASYNC)) {
+                GGML_LOG_INFO("HOST_REPLAN_ASYNC_MISS input node %s in a device buffer\n", node->name);
+            }
             return false;
         }
     }
