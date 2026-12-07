@@ -29,7 +29,7 @@ struct graft_params {
     std::string stock;
     std::string out;
     std::string keep_base; // regex, empty: none
-    int         hnorm_per_stream = -1; // -1: the value of the donor file if it has the key, else not written
+    int         hnorm_per_stream = -1; // -1: not given (an error), else the value of <arch>.nextn_hnorm_per_stream in the output
     bool        dry_run = false;
 };
 
@@ -43,7 +43,8 @@ static void print_usage(const char * exe) {
     printf("  --stock FILE             the MTP file the donor was tuned from, the proof for --keep-base\n");
     printf("  --keep-base REGEX        MTP tensors with a matching name stay those of the base, if the donor did not change them\n");
     printf("  --nextn-hnorm-per-stream {true,false}\n");
-    printf("                           write the key <arch>.nextn_hnorm_per_stream (default: the value of the donor, else no key)\n");
+    printf("                           required: the value of the key <arch>.nextn_hnorm_per_stream in the output (the hnorm mode the\n");
+    printf("                           donor head was trained with), whatever the base or the donor say\n");
     printf("  --dry-run                check and print the table, write nothing\n\n");
 }
 
@@ -286,17 +287,10 @@ static int run(const graft_params & params) {
     if (gguf_get_alignment(ctx_out) != gguf_get_alignment(base.gguf)) {
         throw std::runtime_error("the base has a general.alignment other than the default, not supported");
     }
+    // the key is always written from the command line: one inherited from the base or the donor could give the wrong mode
     const std::string key_hnorm = arch + ".nextn_hnorm_per_stream";
-    int hnorm = params.hnorm_per_stream;
-    if (hnorm < 0) {
-        const int64_t id = gguf_find_key(donor.gguf, key_hnorm.c_str());
-        if (id >= 0 && gguf_get_kv_type(donor.gguf, id) == GGUF_TYPE_BOOL) {
-            hnorm = gguf_get_val_bool(donor.gguf, id) ? 1 : 0;
-        }
-    }
-    if (hnorm >= 0) {
-        gguf_set_val_bool(ctx_out, key_hnorm.c_str(), hnorm != 0);
-    }
+    const int hnorm = params.hnorm_per_stream;
+    gguf_set_val_bool(ctx_out, key_hnorm.c_str(), hnorm != 0);
     for (const auto & r : rows) {
         gguf_add_tensor(ctx_out, r.t);
     }
@@ -312,12 +306,11 @@ static int run(const graft_params & params) {
         printf("%-40s %-6s %-6s %12zu  %s\n", r.name.c_str(), r.from_donor ? "donor" : "base", ggml_type_name(r.t->type), ggml_nbytes(r.t), r.reason.c_str());
     }
     printf("\nMTP tensors: %d, %.2f MiB in the base, %.2f MiB in the output\n", n_mtp, mtp_base / 1048576.0, mtp_out / 1048576.0);
-    if (hnorm >= 0) {
-        printf("%s = %s\n", key_hnorm.c_str(), hnorm ? "true" : "false");
-    } else {
-        printf("%s: not written, the output has the key of the base (%s)\n", key_hnorm.c_str(),
-                gguf_find_key(base.gguf, key_hnorm.c_str()) < 0 ? "none" : "present");
-    }
+    const auto key_of = [&](const gguf_file & file) -> std::string {
+        const int64_t id = gguf_find_key(file.gguf, key_hnorm.c_str());
+        return id < 0 ? "none" : gguf_get_kv_type(file.gguf, id) != GGUF_TYPE_BOOL ? "not a bool" : gguf_get_val_bool(file.gguf, id) ? "true" : "false";
+    };
+    printf("%s = %s (base: %s, donor: %s)\n", key_hnorm.c_str(), hnorm ? "true" : "false", key_of(base).c_str(), key_of(donor).c_str());
     if (n_split > 1) {
         printf("split model: %" PRId64 " shards, only the first one changes, the others are linked next to --out\n", n_split);
     }
@@ -423,6 +416,10 @@ int main(int argc, char ** argv) {
     }
     if (params.base.empty() || params.donor.empty() || (params.out.empty() && !params.dry_run)) {
         print_usage(argv[0]);
+        return 1;
+    }
+    if (params.hnorm_per_stream < 0) {
+        fprintf(stderr, "error: --nextn-hnorm-per-stream true|false is required (the hnorm mode the donor head was trained with)\n");
         return 1;
     }
 
