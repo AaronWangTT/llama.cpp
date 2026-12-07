@@ -26,6 +26,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -470,6 +471,23 @@ llama_context::llama_context(
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
+
+        // host.graph_cache: speculative decoding verifies (and catches up) batches of 1 to n_rs_seq + 1 tokens per sequence,
+        // n_rs_seq of this context or of the target it drafts for, between the draft steps and the prompt ubatches; keep that
+        // many more graphs built, plus 4 for the prompt shapes. LLAMA_GRAPH_CACHE=<n> (diagnostics) sets the number while the
+        // entry is on (0: off). The graphs past the first two are made when first needed.
+        uint32_t n_rs = cparams.n_rs_seq;
+        if (params.ctx_other != nullptr) {
+            n_rs = std::max(n_rs, params.ctx_other->get_cparams().n_rs_seq);
+        }
+        n_gf_cache = ggml_kperf_on(GGML_KPERF_HOST_GRAPH_CACHE) && n_rs > 0 ? n_rs + 1 + 4 : 0;
+        const char * LLAMA_GRAPH_CACHE = getenv("LLAMA_GRAPH_CACHE");
+        if (n_gf_cache > 0 && LLAMA_GRAPH_CACHE) {
+            n_gf_cache = (uint32_t) std::max(0, atoi(LLAMA_GRAPH_CACHE));
+        }
+        if (n_gf_cache > 0) {
+            LLAMA_LOG_INFO("%s: host.graph_cache: up to %u more graphs (n_rs_seq %u)\n", __func__, n_gf_cache, n_rs);
+        }
     }
 
     {
@@ -533,9 +551,11 @@ llama_context::llama_context(
         const int64_t max_nodes = graph_max_nodes();
 
         gf_res_reserve = std::make_unique<llm_graph_result>(max_nodes);
-        for (auto & res : gf_res_prev) {
-            res = std::make_unique<llm_graph_result>(max_nodes);
+        gf_res_prev.resize(2 + n_gf_cache);
+        for (size_t i = 0; i < 2; ++i) {
+            gf_res_prev[i] = std::make_unique<llm_graph_result>(max_nodes);
         }
+        gf_cache.assign(gf_res_prev.size(), {});
     }
 
     if (!hparams.vocab_only) {
@@ -887,10 +907,12 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    gf_cache_forget();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
     for (auto & res : gf_res_prev) {
+        if (!res) { continue; }
         res->set_max_nodes(max_nodes);
         res->reset();
     }
@@ -1181,9 +1203,10 @@ bool llama_context::memory_update(bool optimize) {
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         for (auto & res : gf_res_prev) {
-            res->reset();
+            if (res) { res->reset(); }
         }
         gf_res_prev_active = nullptr;
+        gf_cache_forget();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2238,14 +2261,81 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    bool reuse = !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams);
+
+    // host.graph_cache: the active graph, then the other built graphs from the most recently used one; a built graph that is
+    // not the active one is allocated again as its first split placed it (gf_cache_realloc), not built again, and the backend
+    // keeps its own device graph of it (keyed by the first node)
+    if (!reuse && !graph_reuse_disable && n_gf_cache > 0) {
+        std::vector<size_t> order;
+        for (size_t i = 0; i < gf_res_prev.size(); ++i) {
+            if (gf_cache[i].used > 0) {
+                order.push_back(i);
+            }
+        }
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            const bool aa = gf_res_prev[a].get() == gf_res_prev_active, ab = gf_res_prev[b].get() == gf_res_prev_active;
+            return aa != ab ? aa : gf_cache[a].used > gf_cache[b].used;
+        });
+        for (const size_t i : order) {
+            llm_graph_result * cand = gf_res_prev[i].get();
+            // backend samplers that write graph inputs keep pointers into the graph they were applied to last (gf_res_sampling):
+            // another graph with such samplers is built again, which applies them to it
+            if (cand->sampling_has_inputs && cand != gf_res_sampling) {
+                continue;
+            }
+            auto gp = graph_params(cand, ubatch, mctx, gtype);
+            if (!cand->can_reuse(gp)) {
+                continue;
+            }
+            if (cand == gf_res_prev_active || gf_cache_realloc(i)) {
+                res     = cand;
+                gparams = gp;
+                reuse   = true;
+            }
+            // else: the graph could not be allocated as before, it is built again below
+            break;
+        }
+        if (!reuse) {
+            // build into a slot that is not built, else into the least recently used one
+            size_t victim = 0;
+            for (size_t i = 0; i < gf_res_prev.size(); ++i) {
+                if (gf_cache[i].used < gf_cache[victim].used) {
+                    victim = i;
+                }
+            }
+            if (!gf_res_prev[victim]) {
+                gf_res_prev[victim] = std::make_unique<llm_graph_result>(graph_max_nodes());
+            }
+            res     = gf_res_prev[victim].get();
+            gparams = graph_params(res, ubatch, mctx, gtype);
+        }
+    }
+
+    // the slot of res in gf_res_prev (host.graph_cache)
+    size_t i_res = 0;
+    if (n_gf_cache > 0) {
+        while (gf_res_prev[i_res].get() != res) {
+            ++i_res;
+        }
+    }
+
+    if (reuse) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
     } else {
         gf_res_prev_active = nullptr;
+        if (n_gf_cache > 0) {
+            // the graph of the slot is gone: the slot counts as built again only after the allocation of the new one; a graph
+            // with outputs applies the backend samplers to itself (build_sampling), so they no longer point into another graph
+            gf_cache[i_res].used = 0;
+            if (gf_res_sampling == res || (!sampling.samplers.empty() && n_outputs > 0)) {
+                gf_res_sampling = nullptr;
+            }
+        }
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -2263,13 +2353,38 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        // host.graph_cache: the sources as built, before the split points some at copies of the scheduler
+        if (n_gf_cache > 0) {
+            if (res->sampling_has_inputs) {
+                gf_res_sampling = nullptr; // the samplers point into this graph, which is allocated only below
+            }
+            auto & e = gf_cache[i_res];
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            e.src.resize((size_t) n_nodes*GGML_MAX_SRC);
+            for (int k = 0; k < n_nodes; ++k) {
+                const ggml_tensor * t = ggml_graph_node(gf, k);
+                std::copy(t->src, t->src + GGML_MAX_SRC, e.src.begin() + (size_t) k*GGML_MAX_SRC);
+            }
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
 
+        if (n_gf_cache > 0) {
+            gf_cache_record(i_res);
+            if (res->sampling_has_inputs) {
+                gf_res_sampling = res;
+            }
+        }
+
         gf_res_prev_active = res;
+    }
+
+    if (n_gf_cache > 0) {
+        gf_cache[i_res].used = ++gf_res_clock;
     }
 
     // set the input data for the input tensors
@@ -3355,6 +3470,93 @@ llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
 
+void llama_context::gf_cache_forget() {
+    for (auto & e : gf_cache) {
+        e.used = 0;
+    }
+    gf_res_sampling = nullptr;
+}
+
+void llama_context::gf_cache_record(size_t i) {
+    auto & e = gf_cache[i];
+    ggml_cgraph * gf = gf_res_prev[i]->get_gf();
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    GGML_ASSERT(e.src.size() == (size_t) n_nodes*GGML_MAX_SRC);
+
+    // the backend of every node after the split
+    e.backend.resize(n_nodes);
+    for (int k = 0; k < n_nodes; ++k) {
+        e.backend[k] = ggml_backend_sched_get_tensor_backend(sched.get(), ggml_graph_node(gf, k));
+    }
+    e.n_splits = ggml_backend_sched_get_n_splits(sched.get());
+
+    // the tensors of this graph that the scheduler placed in its compute buffers: every tensor of the arena of the graph (the
+    // nodes, the leafs - also the ones that no node reads, e.g. inputs expanded on their own - and the views), so not the tensors
+    // of the model or of another context (e.g. the target of a draft context); read now, while these buffers exist (the scheduler
+    // frees a buffer when it grows it)
+    const ggml_context * ctx = gf_res_prev[i]->get_ctx();
+    e.compute.clear();
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->buffer != nullptr && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            e.compute.push_back(t);
+        }
+    }
+}
+
+bool llama_context::gf_cache_realloc(size_t i) {
+    llm_graph_result * res = gf_res_prev[i].get();
+    auto & e = gf_cache[i];
+    ggml_cgraph * gf = res->get_gf();
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    GGML_ASSERT(e.src.size() == (size_t) n_nodes*GGML_MAX_SRC && e.backend.size() == (size_t) n_nodes);
+
+    gf_res_prev_active = nullptr;
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+    // the compute tensors of the first allocation lose their addresses, the scheduler places them again: another graph may
+    // have moved or freed these buffers since (a larger reserve, a buffer that grew), so their buffer is not read here
+    for (ggml_tensor * t : e.compute) {
+        t->data   = nullptr;
+        t->buffer = nullptr;
+    }
+    // the sources as built, and the backends of the first split (also the ones set while the graph was built)
+    for (int k = 0; k < n_nodes; ++k) {
+        ggml_tensor * t = ggml_graph_node(gf, k);
+        std::copy(e.src.begin() + (size_t) k*GGML_MAX_SRC, e.src.begin() + (size_t) (k + 1)*GGML_MAX_SRC, t->src);
+    }
+    for (int k = 0; k < n_nodes; ++k) {
+        if (e.backend[k] != nullptr) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), ggml_graph_node(gf, k), e.backend[k]);
+        }
+    }
+
+    bool same = ggml_backend_sched_alloc_graph(sched.get(), gf);
+    if (same) {
+        same = ggml_backend_sched_get_n_splits(sched.get()) == e.n_splits;
+        for (int k = 0; same && k < n_nodes; ++k) {
+            same = ggml_backend_sched_get_tensor_backend(sched.get(), ggml_graph_node(gf, k)) == e.backend[k];
+        }
+        if (!same) {
+            static std::atomic<bool> logged { false };
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_WARN("%s: host.graph_cache: a built graph splits otherwise when allocated again, it is built again\n", __func__);
+            }
+        }
+    }
+    if (!same) {
+        e.used = 0;
+        if (gf_res_sampling == res) {
+            gf_res_sampling = nullptr;
+        }
+        ggml_backend_sched_reset(sched.get());
+        return false;
+    }
+
+    gf_res_prev_active = res;
+    return true;
+}
+
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
 static void ubatch_prepare_reserve(
               llama_ubatch                            & ubatch,
@@ -3427,9 +3629,10 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : gf_res_prev) {
-        res->reset();
+        if (res) { res->reset(); }
     }
     gf_res_prev_active = nullptr;
+    gf_cache_forget();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -5009,6 +5212,7 @@ void llama_context::opt_epoch_iter(
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
+            gf_cache_forget();
             res->reset();
 
             auto * gf = model.build_graph(gparams);

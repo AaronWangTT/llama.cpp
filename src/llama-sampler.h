@@ -36,6 +36,9 @@ struct llama_sampler_chain {
 };
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+// true if the sampler (or a backend sampler of the chain) writes input tensors of the graph it was last applied to
+// (backend_set_input): it keeps pointers into that graph until backend_reset, so only that graph may set its inputs
+bool llama_sampler_backend_has_inputs(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 
 struct llama_sampler * llama_sampler_init_dry_testing(

@@ -314,6 +314,14 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // host.graph_cache: no graph counts as built (the scheduler or the memory were reset)
+    void gf_cache_forget();
+    // host.graph_cache: after the first allocation of the graph i, its node backends, number of splits and compute tensors
+    void gf_cache_record(size_t i);
+    // host.graph_cache: allocate the built graph i again as its first split placed it; false (the scheduler is reset and no
+    // graph is active) if the allocation fails or the split differs, then the graph has to be built again
+    bool gf_cache_realloc(size_t i);
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -489,7 +497,29 @@ private:
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // [0], [1]: the graphs without / with outputs; [2..]: host.graph_cache (n_gf_cache more graphs, made when first needed), so
+    // the graphs of alternating batch shapes (speculative decoding: verify and catch-up batches, draft steps) stay built
+    std::vector<llm_graph_result_ptr> gf_res_prev;
+
+    // host.graph_cache: the state of each graph of gf_res_prev
+    struct gf_cache_entry {
+        uint64_t used = 0; // last use (gf_res_clock), 0 - not built
+        // the sources of the nodes as built: the split of the scheduler points sources at its copies of inputs from other
+        // backends, which its next reset frees, so a graph that is allocated again gets its own sources back first
+        std::vector<ggml_tensor *> src;
+        // the backend of each node after the first split (with the ones set while the graph was built, which a reset of the
+        // scheduler forgets) and the number of splits: a graph allocated again gets the backends back and must split the same
+        std::vector<ggml_backend_t> backend;
+        int n_splits = 0;
+        // the tensors of the arena of the graph that the first allocation placed in compute buffers (nodes, leafs, views): a
+        // graph allocated again clears exactly these, without reading their buffers, which may be freed since
+        std::vector<ggml_tensor *> compute;
+    };
+    std::vector<gf_cache_entry> gf_cache;
+    // the built graph that the backend samplers with graph inputs were applied to last (llm_graph_result::sampling_has_inputs)
+    llm_graph_result * gf_res_sampling = nullptr;
+    uint64_t gf_res_clock = 0;
+    uint32_t n_gf_cache   = 0;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;

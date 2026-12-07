@@ -207,6 +207,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_link_libraries(test-server-component PRIVATE server-context)
     # needs a model with an MTP head, run it by hand: test-speculative-mtp -m MODEL
     llama_build(test-speculative-mtp.cpp)
+    # host.graph_cache; needs a model that keeps recurrent-state snapshots (qwen35, qwen35moe, qwen4exp), run it by hand:
+    # test-graph-cache -m MODEL [-ngl N]
+    llama_build(test-graph-cache.cpp)
     target_include_directories(test-speculative-mtp PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-speculative-mtp PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)

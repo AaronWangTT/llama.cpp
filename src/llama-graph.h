@@ -1063,6 +1063,10 @@ public:
 
     std::vector<ggml_tensor *> t_sampling_all;
 
+    // a backend sampler of the graph writes input tensors of it (llama_sampler_backend_has_inputs): the samplers keep pointers
+    // into this graph until they are applied to another one
+    bool sampling_has_inputs = false;
+
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
 

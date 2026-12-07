@@ -1567,6 +1567,7 @@ void llm_graph_result::reset() {
     t_sampled_logits.clear();
     t_candidates.clear();
     t_sampling_all.clear();
+    sampling_has_inputs = false;
     t_moe_ids.clear();
 
     params = {};
@@ -4726,6 +4727,7 @@ void llm_graph_context::build_sampling() const {
         if (entry.second->iface->backend_reset) {
             entry.second->iface->backend_reset(entry.second);
         }
+        res->sampling_has_inputs = res->sampling_has_inputs || llama_sampler_backend_has_inputs(entry.second);
     }
 
     static const std::vector<uint32_t> no_rows;
