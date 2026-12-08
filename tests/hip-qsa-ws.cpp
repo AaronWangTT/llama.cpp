@@ -13,7 +13,12 @@
 //   - the workspace behind the output starts with old contents (the buffer filled with 0xFF, then with 0x00): the same results;
 //   - HIP graphs (T 8 and 16, the shapes of multi-slot MTP verify batches): the same graph computed four times, the buffer refilled
 //     before each; the second compute captures the graph, the third and fourth replay it (no QWEN4_QSA_WS line, the host code does not
-//     run), every result equals the pool path.
+//     run), every result equals the pool path;
+//   - the other cases in which the launch takes the pool although the flag was granted (QWEN4_QSA_WS_MISS with the reason): the output
+//     made a view after the allocation, and an allocation that ends at the end of its buffer and was sized for fewer pools than the
+//     launch has (the op allocated with a smaller pool_cells view as its source); the top-k equals the pool path.
+//     Not reachable: a launch workspace larger than the one of the allocation size of the same shapes (the allocation always counts the
+//     parts of qwen4.qsa_topk_stream2).
 //
 //   hip-qsa-ws ABS_LIBDIR
 
@@ -60,6 +65,7 @@ struct ws_line {
     size_t ws;
     size_t alloc;
     size_t nbytes;
+    std::string text; // the whole line
 };
 
 std::vector<ws_line> g_lines;
@@ -77,6 +83,7 @@ void log_cb(ggml_log_level level, const char * text, void * user_data) {
         if (std::sscanf(p + std::strlen(tag), "%127s ws=%zu alloc=%zu nbytes=%zu", name, &l.ws, &l.alloc, &l.nbytes) == 4) {
             l.name = name;
             l.hit  = tag[13] == 'H';
+            l.text = p;
             g_lines.push_back(l);
         }
     }
@@ -549,6 +556,46 @@ void run_replay(ggml_backend_t backend, const inputs & in, int what, bool galloc
     if (buf) ggml_backend_buffer_free(buf);
 }
 
+// the top-k with the flag granted at the allocation, and the launch that still takes the pool: how 1 the output is made a view after
+// the allocation; how 3 the op is the last tensor of its buffer and was allocated with a pool_cells view of n_pool_alloc pools as
+// its source (the allocation size of the launch, with all pools, ends after the buffer)
+void run_forced_miss(ggml_backend_t backend, const inputs & in, int how, int64_t n_pool_alloc, const run_out & ref, const std::string & tag) {
+    graph_io g;
+    build(g, in, 1);
+    ggml_cgraph * gf = ggml_new_graph(g.ctx);
+    ggml_build_forward_expand(gf, g.topk);
+    if (!prepare_ops(g, 0, tag)) {
+        return;
+    }
+    ggml_tensor * cells = g.topk->src[2];
+    if (how == 3) {
+        g.topk->src[2] = ggml_view_1d(g.ctx, g.cells, n_pool_alloc, 0);
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(g.ctx, backend);
+    g.topk->src[2] = cells;
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+    check(g.topk->op_params[ggml_qwen4_qsa_indexer_topk_slot_ws] == ggml_qwen4_qsa_ws_granted, tag + ": the allocation granted the workspace");
+    const char * why = "the output is a view or has no buffer";
+    if (how == 3) {
+        why = "the allocation of the output ends after its buffer";
+        const uintptr_t end = reinterpret_cast<uintptr_t>(g.topk->data) + ggml_backend_buft_get_alloc_size(buft, g.topk);
+        check(end > reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf)) + ggml_backend_buffer_get_size(buf),
+              tag + ": the allocation size of the launch ends after the buffer");
+    } else {
+        g.topk->view_src = g.cells;
+    }
+    set_inputs(g, in);
+    g_lines.clear();
+    ggml_backend_graph_compute(backend, gf);
+    ggml_backend_synchronize(backend);
+    g.topk->view_src = nullptr;
+
+    const ws_line * l = find_line(g.topk->name);
+    check(l != nullptr && !l->hit && l->text.find(why) != std::string::npos, tag + ": QWEN4_QSA_WS_MISS (" + why + "), the workspace from the pool");
+    cmp_topk(get<int32_t>(g.topk), ref.topk, tag + " vs pool");
+    ggml_backend_buffer_free(buf);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -622,6 +669,16 @@ int main(int argc, char ** argv) {
             cmp_topk(ws.topk, pool.topk, tag + " ws vs pool");
             cmp_topk(ws0.topk, pool.topk, tag + " ws (zero fill) vs pool");
             cmp_topk(miss.topk, pool.topk, tag + " late flag vs pool");
+        }
+    }
+
+    // the flag granted, the launch still takes the pool: the output a view, an allocation sized for 2048 of 4160 pools at the end of its buffer
+    {
+        const inputs in(48, 4160, 48*31 + 4160 + 7, 1);
+        run_out pool;
+        if (run(backend, in, 1, 1, false, pool, "forced miss pool")) {
+            run_forced_miss(backend, in, 1, 0, pool, "forced miss: the output a view");
+            run_forced_miss(backend, in, 3, 2048, pool, "forced miss: the allocation ends after the buffer");
         }
     }
 
