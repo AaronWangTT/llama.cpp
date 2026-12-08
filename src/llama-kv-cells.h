@@ -490,6 +490,33 @@ public:
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
 
+    // the first cell that contains seq_id and one past the last one, { 0, 0 } if none
+    std::pair<uint32_t, uint32_t> seq_cell_range(llama_seq_id seq_id) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        const auto & bits = seq_bits[seq_id];
+
+        size_t w0 = 0;
+        while (w0 < bits.size() && bits[w0] == 0) {
+            ++w0;
+        }
+        if (w0 == bits.size()) {
+            return { 0, 0 };
+        }
+        size_t w1 = bits.size() - 1;
+        while (bits[w1] == 0) {
+            --w1;
+        }
+
+        int hi = 0;
+        for (uint64_t b = bits[w1]; b != 0; b &= b - 1) {
+            hi = ctz64(b);
+        }
+
+        return { (uint32_t) (64*w0 + ctz64(bits[w0])), (uint32_t) (64*w1 + hi + 1) };
+    }
+
     // get the lists of the cells that contain any of the sequences of each slice, in cell order
     // one list of max `n_per_seq` for each slice, padded with -1
     // the cells of slice s at a position below slices[s].p_min are skipped

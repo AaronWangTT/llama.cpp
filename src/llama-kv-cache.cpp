@@ -1283,6 +1283,25 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+uint32_t llama_kv_cache::get_cell_align(size_t n_align) const {
+    // the doubling below ends only for a power of two
+    GGML_ASSERT(n_align > 0 && (n_align & (n_align - 1)) == 0);
+    uint32_t res = 1;
+    for (const auto & layer : layers) {
+        for (const ggml_tensor * t : { layer.k, layer.v }) {
+            if (t == nullptr) {
+                continue;
+            }
+            // a transposed V holds the cells of a row next to each other
+            const size_t n_cell = t == layer.v && v_trans ? ggml_type_size(t->type) : t->nb[1];
+            while ((n_cell*res) % n_align != 0) {
+                res *= 2;
+            }
+        }
+    }
+    return res;
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
@@ -1408,7 +1427,7 @@ uint32_t llama_kv_cache::get_n_kv_pad(uint32_t n_cells) const {
     return std::min(std::max(n_pad_cur, GGML_PAD(n_cells, n_pad_cur)), get_size());
 }
 
-ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t c0) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * k = layers[ikv].k;
@@ -1417,6 +1436,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t n_embd_k_gqa = k->ne[0];
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
+    GGML_ASSERT((uint64_t) c0 + n_kv <= kv_size);
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
@@ -1425,10 +1445,10 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
             ggml_row_size(k->type, n_embd_k_gqa),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0 + ggml_row_size(k->type, n_embd_k_gqa)*c0);
 }
 
-ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t c0) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
@@ -1438,6 +1458,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     // [TAG_V_CACHE_VARIABLE]
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
+    GGML_ASSERT((uint64_t) c0 + n_kv <= kv_size);
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
@@ -1448,7 +1469,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
                 ggml_row_size(v->type, hparams.n_embd_head_v(il)),          // v->nb[1]
                 ggml_row_size(v->type, n_embd_v_gqa),                   // v->nb[2]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size),           // v->nb[3]
-                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
+                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0 + ggml_row_size(v->type, n_embd_v_gqa)*c0);
     }
 
     // note: v->nb[1] > v->nb[2]
@@ -1457,7 +1478,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size*hparams.n_embd_head_v(il)),  // v->nb[1]
             ggml_row_size(v->type, kv_size),                        // v->nb[2]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa),           // v->nb[3]
-            ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
+            ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0 + ggml_row_size(v->type, c0));
 }
 
 static bool is_type_scaled(ggml_type type) {
@@ -3381,6 +3402,14 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_window(ggml_context * ctx, int32_t il, uint32_t n_kv, uint32_t c0) const {
+    return kv->get_k(ctx, il, n_kv, sinfos[i_cur], c0);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_window(ggml_context * ctx, int32_t il, uint32_t n_kv, uint32_t c0) const {
+    return kv->get_v(ctx, il, n_kv, sinfos[i_cur], c0);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {

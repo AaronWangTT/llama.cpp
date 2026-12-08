@@ -169,6 +169,10 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
+    // the smallest number of cells (a power of two) whose rows take a multiple of n_align bytes in K and V of every layer, so that
+    // a view from a multiple of it keeps the alignment of the start of the cache
+    uint32_t get_cell_align(size_t n_align) const;
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.
@@ -206,9 +210,9 @@ public:
     // n_cells padded as get_n_kv_rows() pads a cell list, at most the cache size
     uint32_t get_n_kv_pad(uint32_t n_cells) const;
 
-    // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    // get views of the current state of the cache, n_kv cells from cell c0 of each stream
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t c0 = 0) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t c0 = 0) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -448,6 +452,10 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+
+    // views of n_kv cells from cell c0 (a window of the cells of a unified cache, c0 + n_kv <= the cache size)
+    ggml_tensor * get_k_window(ggml_context * ctx, int32_t il, uint32_t n_kv, uint32_t c0) const;
+    ggml_tensor * get_v_window(ggml_context * ctx, int32_t il, uint32_t n_kv, uint32_t c0) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

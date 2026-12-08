@@ -379,6 +379,11 @@ endif()
 llama_test(test-llama-archs NAME test-mtp-reserve LABEL behavior ARGS -s 1 --mtp-reserve)
 set_property(TEST test-mtp-reserve APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1" "GGML_KPERF_TRACE=qwen4.qsa_dense_shallow")
 
+# qwen4.qsa_kv_window: a qwen4exp request gives the same logits alone and next to another sequence of a unified cache, and takes the
+# window of the cells of its sequence only next to the other one (seen in the trace)
+llama_test(test-llama-archs NAME test-qwen4-qsa-window LABEL behavior ARGS -s 1 --qsa-window)
+set_property(TEST test-qwen4-qsa-window APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1" "GGML_KPERF_TRACE=qwen4.qsa_kv_window")
+
 if (NOT WIN32)
     # host.ckpt_staged: context checkpoints in pageable memory are copied with LLAMA_STATE_SEQ_FLAGS_STAGED, pinned ones without it; the
     # same bytes and restored states as with GGML_KPERF_OFF=host.ckpt_staged (each setting in a child process of its own)

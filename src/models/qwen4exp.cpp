@@ -1057,7 +1057,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos, pool_slot, k_idxs, n_chunk);
+                              ubatch, new_pool_pos, pool_slot, k_idxs, n_chunk, kv_c0, kv_window ? n_kv : 0);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -1075,8 +1075,16 @@ public:
         }
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= n_new             == mctx->get_n_kpool_new();
-        // both the scatter mask and the pooled-key cache views depend on n_kv
-        res &= n_kv              == idx->get_n_kv();
+        // both the scatter mask and the pooled-key cache views depend on n_kv, the K/V views also on the window
+        {
+            uint32_t c0 = 0;
+            uint32_t n  = idx->get_n_kv();
+            if (kv_window) {
+                mctx->get_kv_window(c0, n);
+            }
+            res &= n_kv  == n;
+            res &= kv_c0 == c0;
+        }
         if (pool_cells != nullptr) {
             res &= pool_cells->ne[0] == mctx->get_n_kpool();
             res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
@@ -1115,7 +1123,9 @@ public:
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_chunk = 0; // new blocks per re-pool chunk, also the chunk of the new_pool_pos layout (set_input_kpool)
     uint32_t n_sel = 0;
-    uint32_t n_kv  = 0;
+    uint32_t n_kv  = 0; // cells of the attention views (the window of qwen4.qsa_kv_window, else the n_kv of the cache)
+    uint32_t kv_c0 = 0; // first cell of the attention views
+    bool kv_window = false; // qwen4.qsa_kv_window: n_kv and kv_c0 are the window of the ubatch's sequences
 };
 
 #ifdef GGML_HIP_GFX1103_FAST
@@ -1367,7 +1377,17 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         ggml_build_forward_expand(gf, inp->pool_slot);
     }
 
+    // qwen4.qsa_kv_window: the sparse attention attends over the window of the cells of the ubatch's sequences, so its kernels
+    // and their launch read the width of these sequences, not that of the whole unified cache (the same cells are selected)
     inp->n_kv  = mctx_idx->get_n_kv();
+    inp->kv_c0 = 0;
+    inp->kv_window = !store_only && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KV_WINDOW);
+    if (inp->kv_window) {
+        mctx_hyb->get_kv_window(inp->kv_c0, inp->n_kv);
+        if (inp->n_kv < mctx_idx->get_n_kv() && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_KV_WINDOW)) {
+            LLAMA_LOG_INFO("QWEN4_QSA_KV_WINDOW_HIT T=%ld c0=%u kv=%u of %u\n", long(n_tokens), inp->kv_c0, inp->n_kv, mctx_idx->get_n_kv());
+        }
+    }
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
@@ -1796,10 +1816,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         int                       il) {
     store_attn_kv(inp, q_cur, k_cur, v_cur, /*apply_fp8_scale=*/ false, il);
 
+    // the cells of the selection (qwen4.qsa_kv_window: from the window of the ubatch's sequences on), see build_inp_kpool
     const auto * mctx_cur = inp->mctx;
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    ggml_tensor * k = mctx_cur->get_k_window(ctx0, il, inp_kpool->n_kv, inp_kpool->kv_c0);
+    ggml_tensor * v = mctx_cur->get_v_window(ctx0, il, inp_kpool->n_kv, inp_kpool->kv_c0);
 
     const int64_t n_stream = k->ne[3];
     ggml_tensor * cur = nullptr;

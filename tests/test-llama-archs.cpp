@@ -201,6 +201,7 @@ static void usage(char ** argv) {
     LOG("  --target-io              Check the contexts of a qwen4exp MTP draft model without token embedding and output head (CPU only)\n");
     LOG("  --ple-mlock              Check the lock of the qwen4exp PLE table in RAM (qwen4.ple_mlock, CPU only, Linux)\n");
     LOG("  --mtp-reserve            Check that the compute buffers of an MTP draft and its target do not grow (CPU only)\n");
+    LOG("  --qsa-window             Check that a qwen4exp request gives the same logits alone and next to another sequence (CPU only)\n");
     LOG("  --ckpt-staged            Check the copies of context checkpoints with host.ckpt_staged (CPU only)\n");
     LOG("  --prewarm                Check the full-ubatch warm-up of host.prewarm against the default one (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
@@ -2433,6 +2434,159 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
     return ok ? 0 : 1;
 }
 
+// qwen4.qsa_kv_window: a request (sequence 1) in a unified cache gives the same logits, bit for bit, alone and next to another
+// sequence (sequence 0, filled first): the sparse QSA attention spans the window of the cells of the ubatch's sequences, not all
+// the cells of the cache, so neither the kernel nor its launch (the split of the flash attention of one token over the threads of
+// the CPU, by the width of K) sees the other sequence. A qwen4exp model with a top-k of 16 pools of 4 cells; prompts within and above
+// the budget in ubatches of 64 tokens, a batch of 4 tokens and single tokens; with and without flash attention.
+// With GGML_KPERF_TRACE=qwen4.qsa_kv_window (ctest) the window is taken next to the other sequence and never alone; a window that
+// starts before the request (its first cell rounded down to keep the alignment of the K/V views, here the transposed V without
+// flash attention) is not compared bit for bit.
+struct qsa_window_log {
+    std::vector<std::string> hit; // QWEN4_QSA_KV_WINDOW_HIT lines
+    long c0_min = -1;             // the first cell of the windows in them
+};
+
+static void qsa_window_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * wl = (qsa_window_log *) user_data;
+    if (const char * p = strstr(text, "QWEN4_QSA_KV_WINDOW_HIT ")) {
+        wl->hit.emplace_back(text, strcspn(text, "\n"));
+        if (const char * c = strstr(p, " c0=")) {
+            const long c0 = strtol(c + 4, nullptr, 10);
+            wl->c0_min = wl->c0_min < 0 ? c0 : std::min(wl->c0_min, c0);
+        }
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+static int test_qsa_window(const size_t seed, const float stdev) {
+    qsa_window_log wl;
+    llama_log_set(qsa_window_log_cb, &wl);
+
+    const bool on    = ggml_kperf_on_for(GGML_KPERF_QWEN4_QSA_KV_WINDOW, "qwen4exp");
+    const bool trace = ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_KV_WINDOW);
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(4096, n_vocab, seed);
+
+    const uint32_t n_ctx  = 2048;
+    const uint32_t n_ub   = 64;
+    const uint32_t n_tail = 4; // one batch of 4 tokens, as the checkpoint tail of a server prompt
+    const uint32_t n_one  = 6; // then single tokens
+
+    // the logits of sequence 1: the last prompt token, the batch of n_tail tokens, the single tokens; the window lines of the run
+    auto run = [&](bool fa, uint32_t n_other, uint32_t n_req, size_t & n_hit) {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = n_ctx;
+        cparams.n_batch         = n_ub;
+        cparams.n_ubatch        = n_ub;
+        cparams.n_seq_max       = 2;
+        cparams.kv_unified      = true;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.flash_attn_type = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create the llama context");
+        }
+        common_batch batch(ctx.get());
+        std::vector<float> res;
+        auto decode = [&](llama_seq_id s, size_t i_tok, uint32_t n, llama_pos pos0, bool all_out) {
+            batch.clear();
+            for (uint32_t i = 0; i < n; i++) {
+                batch.add(tokens[i_tok + i], pos0 + (llama_pos) i, s, all_out || i + 1 == n);
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("failed to decode");
+            }
+        };
+        // the logits of the last n_out tokens of the batch
+        auto keep = [&](int32_t n_out) {
+            for (int32_t i = -n_out; i < 0; i++) {
+                const float * logits = llama_get_logits_ith(ctx.get(), i);
+                if (logits == nullptr) {
+                    throw std::runtime_error("no logits");
+                }
+                res.insert(res.end(), logits, logits + n_vocab);
+            }
+        };
+        // sequence 0: other text
+        for (uint32_t i = 0; i < n_other; i += n_ub) {
+            decode(0, i, std::min(n_ub, n_other - i), (llama_pos) i, false);
+        }
+        wl.hit.clear();
+        wl.c0_min = -1;
+        // sequence 1: the request, the same tokens and positions in every run
+        const size_t t0 = 2048;
+        for (uint32_t i = 0; i < n_req; i += n_ub) {
+            decode(1, t0 + i, std::min(n_ub, n_req - i), (llama_pos) i, false);
+        }
+        keep(1);
+        decode(1, t0 + n_req, n_tail, (llama_pos) n_req, true);
+        keep((int32_t) n_tail);
+        for (uint32_t i = 0; i < n_one; i++) {
+            decode(1, t0 + n_req + n_tail + i, 1, (llama_pos) (n_req + n_tail + i), false);
+            keep(1);
+        }
+        n_hit = wl.hit.size();
+        return res;
+    };
+
+    bool ok = true;
+    for (const bool fa : { true, false }) {
+        // a request within the top-k budget (dense prompt, sparse single tokens) and one above it (sparse prompt ubatches)
+        for (const uint32_t n_req : { 40u, 200u }) {
+            size_t n_hit_alone = 0;
+            const std::vector<float> alone = run(fa, 0, n_req, n_hit_alone);
+            // FNV-1a of the logits alone: the entry does not change them (compare with GGML_KPERF_OFF=qwen4.qsa_kv_window)
+            uint64_t h = 1469598103934665603ull;
+            for (const uint8_t b : std::vector<uint8_t>((const uint8_t *) alone.data(), (const uint8_t *) (alone.data() + alone.size()))) {
+                h = (h ^ b)*1099511628211ull;
+            }
+            LOG("qwen4exp: qsa window, flash attention %s, request of %u tokens alone: logits hash %016llx\n", fa ? "on" : "off", n_req,
+                (unsigned long long) h);
+            // the other sequence ends before a thread boundary of the split of one token over K (4 threads), across one, far before;
+            // at a cell that is not a multiple of 8; and so near the end of the cache that the window (padded to 256 cells) does not
+            // fit after the first cell of the request and moves down (it then starts in the other sequence: not compared; the request
+            // ends 8 cells before the end of the cache)
+            const uint32_t n_win = (n_req + n_tail + n_one + 255)/256*256;
+            for (const uint32_t n_other : { 304u, 368u, 1008u, 300u, n_ctx - (n_req + n_tail + n_one) - 8 }) {
+                size_t n_hit = 0;
+                const bool near_end = n_other + n_win > n_ctx;
+                const std::vector<float> next = run(fa, n_other, n_req, n_hit);
+                // the windows start at the first cell of the request (n_other), else they are not compared; without the trace a
+                // start at a multiple of 16 cells is taken to be one (the windows keep 16-byte views), unless the window moved down
+                const bool cmp = on && trace ? wl.c0_min == (long) n_other : n_other % 16 == 0 && !near_end;
+                size_t n_diff = 0;
+                float max_diff = 0.0f;
+                for (size_t i = 0; i < alone.size() && i < next.size(); i++) {
+                    if (memcmp(&alone[i], &next[i], sizeof(float)) != 0) {
+                        n_diff++;
+                        max_diff = std::max(max_diff, std::fabs(alone[i] - next[i]));
+                    }
+                }
+                const bool ok_same = next.size() == alone.size() && (n_diff == 0 || !cmp);
+                // the window is taken next to the other sequence only (with the trace, and the entry on)
+                const bool ok_path = !trace || !on || (n_hit > 0 && n_hit_alone == 0 && (!near_end || (wl.c0_min >= 0 && wl.c0_min < (long) n_other)));
+                LOG("qwen4exp: qsa window, flash attention %s, request of %u tokens next to %u cells of sequence 0: %zu of %zu logits differ "
+                    "from the request alone (max %g): %s; window lines %zu (alone %zu)%s, from cell %ld\n", fa ? "on" : "off", n_req, n_other,
+                    n_diff, alone.size(), (double) max_diff, !cmp ? "not compared" : ok_same ? "OK" : "FAIL", n_hit, n_hit_alone,
+                    !trace || !on ? "" : ok_path ? ": OK" : ": FAIL", wl.c0_min);
+                ok = ok && ok_same && ok_path;
+            }
+        }
+    }
+    LOG("qwen4exp: qsa window (qwen4.qsa_kv_window %s): %s\n", on ? "on" : "off", ok ? "OK" : "FAIL");
+
+    llama_log_set(nullptr, nullptr);
+    return ok ? 0 : 1;
+}
+
 // --spec-draft-target-io: a qwen4exp MTP draft model loaded with no_tok_embd_output has no token embedding and no output head and
 // takes those of the model of ctx_other; the context constructor refuses what it cannot take (no MTP context, no ctx_other, a model
 // of another n_embd or vocabulary, a model without them) with an error, before the graphs are reserved (CPU only)
@@ -3662,6 +3816,7 @@ int main(int argc, char ** argv) {
     bool leaves_child_fa = false;
     bool ple_mlock = false;
     bool mtp_reserve = false;
+    bool qsa_window = false;
     bool ckpt_staged = false;
     int  ckpt_staged_child_fd = -1;
     bool prewarm = false;
@@ -3756,6 +3911,8 @@ int main(int argc, char ** argv) {
             ple_mlock = true;
         } else if (strcmp(argv[i], "--mtp-reserve") == 0) {
             mtp_reserve = true;
+        } else if (strcmp(argv[i], "--qsa-window") == 0) {
+            qsa_window = true;
         } else if (strcmp(argv[i], "--ckpt-staged") == 0) {
             ckpt_staged = true;
         } else if (strcmp(argv[i], "--ckpt-staged-child") == 0) {
@@ -3821,6 +3978,9 @@ int main(int argc, char ** argv) {
         }
         if (mtp_reserve) {
             return test_mtp_reserve(seed, stdev);
+        }
+        if (qsa_window) {
+            return test_qsa_window(seed, stdev);
         }
         if (ckpt_staged_child_fd >= 0) {
             return test_ckpt_staged_child(seed, stdev, ckpt_staged_child_fd);

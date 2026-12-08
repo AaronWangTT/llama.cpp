@@ -234,6 +234,9 @@ public:
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
+    // qwen4.qsa_kv_window: the windows start at a multiple of this many cells, see llama_kv_cache::get_cell_align
+    uint32_t get_kv_win_align() const { return kv_win_align; }
+
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
@@ -322,6 +325,9 @@ private:
     llama_memory_bufs                      kcmp_bufs;
     std::vector<kcmp_layer>                kcmp;    // by il, empty when off
     std::unique_ptr<llama_kpool_cmp_state> kcmp_st; // null when off
+
+    // qwen4.qsa_kv_window: 16 bytes, the alignment that the attention kernels check on K and V
+    uint32_t kv_win_align = 1;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -390,6 +396,9 @@ public:
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     bool     kpool_ub_strict_pos() const; // True when every sequence in the current ubatch has strictly increasing 1D positions.
     uint32_t get_kpool_dense_n_kv() const; // see llama_memory_hybrid_idx::get_kpool_dense_n_kv
+    // qwen4.qsa_kv_window: the cells from c0 to c0 + n_kv hold every cell of the sequences of the current ubatch (a unified
+    // cache, padded as n_kv); n_kv is that of the cache and c0 is 0 when the window would not be narrower
+    void get_kv_window(uint32_t & c0, uint32_t & n_kv) const;
     const ggml_tensor * get_idx_k_storage(int32_t il) const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
@@ -397,11 +406,13 @@ public:
     //   the 4 sections are laid out chunk by chunk, new_pool_chunk pools per chunk (0: one chunk): the chunk of the pools
     //   [i0, i0 + nc) is section 0..3 of nc positions each from 4*i0, so a graph that pools in chunks reads each as one view
     // pool_slot (I32 [n_pool], can be null): qwen4.qsa_kcompact code of each pool; k_idxs: the idx cache rows this ubatch writes
+    // kv_c0, kv_n (qwen4.qsa_kv_window): pool_idxs and tail_idxs give the cells relative to cell kv_c0 of the attention views of
+    //   kv_n cells, kv_n for the absent ones; kv_n 0: all the n_kv cells of the cache
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
                          ggml_tensor * pool_slot = nullptr, const ggml_tensor * k_idxs = nullptr,
-                         uint32_t new_pool_chunk = 0) const;
+                         uint32_t new_pool_chunk = 0, uint32_t kv_c0 = 0, uint32_t kv_n = 0) const;
 
     // qwen4.qsa_kcompact tables, see llama_memory_hybrid_idx::kcmp_layer
     bool kcmp_on() const;
