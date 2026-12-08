@@ -177,12 +177,15 @@ static std::string demangled(const std::string & name) {
     if (status == 0 && d != nullptr) {
         std::string res(d);
         std::free(d);
-        // without the argument list: it starts at the first parenthesis that is not inside the template arguments
-        int depth = 0;
-        for (size_t i = 0; i < res.size(); ++i) {
-            depth += (res[i] == '<') - (res[i] == '>');
-            if (res[i] == '(' && depth == 0) {
-                return res.substr(0, i);
+        // without the argument list: the last parenthesis group, found from the end (the name before it can have parentheses
+        // of its own, e.g. "(anonymous namespace)::")
+        if (!res.empty() && res.back() == ')') {
+            int depth = 0;
+            for (size_t i = res.size(); i-- > 0;) {
+                depth += (res[i] == ')') - (res[i] == '(');
+                if (depth == 0) {
+                    return res.substr(0, i);
+                }
             }
         }
         return res;
