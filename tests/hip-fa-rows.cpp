@@ -14,7 +14,10 @@
 // next to a deep one), the qwen4exp prefill kernels (pfkeep with pfplanar, pfslice for 1024 tokens), fa8q8 for 8 tokens (reads Q8_0, no copies),
 // the generic MMA kernel of another arch (non-planar copies), heads of 128 values (the generic row conversion dequantize_q8_0_f16_rows), 4 query
 // heads per KV head (qwen35), and the guards (lists with as many rows as K/V, F16 K/V, K/V with the heads apart: a non-transposed
-// [D, rows, heads] tensor, whose row copies would get heads times the row stride of the input that the 32-bit offset guards of the kernels check).
+// [D, rows, heads] tensor, whose row copies would get heads times the row stride of the input that the 32-bit offset guards of the kernels check,
+// Q8_0 K with F16 V, V a view of K). K/V views that start one block (34 bytes) into their tensor: the row conversion reads data that is not
+// 4-byte aligned. HIP graphs: one graph computed three times, the list changed before the third compute (a replay when the second one
+// captured the graph): the copies must hold the rows of the new list (the third output against the reference with the same lists).
 //
 //   hip-fa-rows ABS_LIBDIR
 #include "ggml.h"
@@ -82,7 +85,15 @@ struct fa_case {
     int64_t      nhk = 2;             // KV heads
     int64_t      nhq = 16;            // query heads (8 per KV head by default)
     bool         heads_apart = false; // K/V as [D, cells, heads] with head h of all cells together (not the layout of the KV cache)
+    ggml_type    v_type      = GGML_TYPE_COUNT; // V, GGML_TYPE_COUNT: kv_type
+    bool         v_is_k      = false; // V a second view of the tensor of K
+    bool         block_off   = false; // K and V views one block into tensors with one more cell (data not 4-byte aligned)
+    bool         replay      = false; // 3 computes of one graph, another list (cells of the same count) before the third
 };
+
+static ggml_type v_type_of(const fa_case & c) {
+    return c.v_type == GGML_TYPE_COUNT ? c.kv_type : c.v_type;
+}
 
 static ggml_fp16_t nan_h() {
     const uint16_t bits = 0x7e00;
@@ -95,6 +106,7 @@ struct case_data {
     std::vector<float>       q;
     std::vector<uint8_t>     k, v;
     std::vector<int32_t>     rows;
+    std::vector<int32_t>     rows2; // replay: the lists of the third compute
     std::vector<ggml_fp16_t> mask;
 };
 
@@ -121,32 +133,39 @@ static case_data make_case(const fa_case & c, uint32_t seed) {
         std::reverse(perm.begin(), perm.end());
     }
     int64_t next = 0;
-    for (int64_t s = 0; s < c.n_slices; ++s) {
-        std::vector<int32_t> cells;
-        for (int64_t j = 0; j < c.n_list; ++j) {
-            const int64_t cell = perm[next++];
-            cells.push_back(int32_t(cell));
-            listed[cell] = true;
+    for (std::vector<int32_t> * rows : { &d.rows, &d.rows2 }) {
+        if (rows == &d.rows2 && !c.replay) {
+            break;
         }
-        std::sort(cells.begin(), cells.end());
-        std::copy(cells.begin(), cells.end(), d.rows.begin() + s*c.n_pad);
+        rows->assign(size_t(c.n_pad) * c.n_slices, -1);
+        for (int64_t s = 0; s < c.n_slices; ++s) {
+            std::vector<int32_t> cells;
+            for (int64_t j = 0; j < c.n_list; ++j) {
+                const int64_t cell = perm[next++];
+                cells.push_back(int32_t(cell));
+                listed[cell] = true;
+            }
+            std::sort(cells.begin(), cells.end());
+            std::copy(cells.begin(), cells.end(), rows->begin() + s*c.n_pad);
+        }
     }
 
     // K/V: random Q8_0 rows for the listed cells and cell 0, scale NaN for the other cells
     const int64_t row_el = c.dkq * c.nhk;
-    const size_t  row_b  = ggml_row_size(c.kv_type, row_el);
     std::uniform_real_distribution<float> vdis(-0.5f, 0.5f);
     std::vector<float> f(row_el);
     for (std::vector<uint8_t> * t : { &d.k, &d.v }) {
+        const ggml_type type  = t == &d.k ? c.kv_type : v_type_of(c);
+        const size_t    row_b = ggml_row_size(type, row_el);
         t->resize(row_b * c.n_cells);
         for (int64_t cell = 0; cell < c.n_cells; ++cell) {
             uint8_t * dst = t->data() + row_b * cell;
             for (float & x : f) {
                 x = vdis(gen);
             }
-            ggml_quantize_chunk(c.kv_type, f.data(), dst, 0, 1, row_el, nullptr);
+            ggml_quantize_chunk(type, f.data(), dst, 0, 1, row_el, nullptr);
             if (!listed[cell] && cell != 0) {
-                if (c.kv_type == GGML_TYPE_Q8_0) {
+                if (type == GGML_TYPE_Q8_0) {
                     for (int64_t ib = 0; ib < row_el/32; ++ib) {
                         const ggml_fp16_t h = nan_h();
                         std::memcpy(dst + ib*34, &h, sizeof(h));
@@ -161,7 +180,7 @@ static case_data make_case(const fa_case & c, uint32_t seed) {
         }
         if (c.heads_apart) {
             // head h of cell r from (r*nhk + h)*hb to (h*n_cells + r)*hb
-            const size_t hb = ggml_row_size(c.kv_type, c.dkq);
+            const size_t hb = ggml_row_size(type, c.dkq);
             std::vector<uint8_t> tmp(t->size());
             for (int64_t cell = 0; cell < c.n_cells; ++cell) {
                 for (int64_t h = 0; h < c.nhk; ++h) {
@@ -199,12 +218,16 @@ static case_result run_case(ggml_backend_t be, const fa_case & c, const case_dat
 
     ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true });
     ggml_tensor * k_raw, * v_raw, * k, * v;
+    // block_off: the views start one block into tensors with one more cell
+    const size_t off_k = c.block_off ? ggml_type_size(c.kv_type) : 0;
+    const size_t off_v = c.block_off ? ggml_type_size(v_type_of(c)) : 0;
     if (!c.heads_apart) {
         // the layout of the KV cache: the heads of a cell side by side, the view [D, cells, heads]
-        k_raw = ggml_new_tensor_3d(ctx, c.kv_type, c.dkq, c.nhk, c.n_cells);
-        v_raw = ggml_new_tensor_3d(ctx, c.kv_type, c.dkq, c.nhk, c.n_cells);
-        k = ggml_view_4d(ctx, k_raw, c.dkq, c.n_cells, c.nhk, 1, k_raw->nb[2], k_raw->nb[1], k_raw->nb[2]*c.n_cells, 0);
-        v = ggml_view_4d(ctx, v_raw, c.dkq, c.n_cells, c.nhk, 1, v_raw->nb[2], v_raw->nb[1], v_raw->nb[2]*c.n_cells, 0);
+        const int64_t n_raw = c.n_cells + (c.block_off ? 1 : 0);
+        k_raw = ggml_new_tensor_3d(ctx, c.kv_type, c.dkq, c.nhk, n_raw);
+        v_raw = c.v_is_k ? k_raw : ggml_new_tensor_3d(ctx, v_type_of(c), c.dkq, c.nhk, n_raw);
+        k = ggml_view_4d(ctx, k_raw, c.dkq, c.n_cells, c.nhk, 1, k_raw->nb[2], k_raw->nb[1], k_raw->nb[2]*c.n_cells, off_k);
+        v = ggml_view_4d(ctx, v_raw, c.dkq, c.n_cells, c.nhk, 1, v_raw->nb[2], v_raw->nb[1], v_raw->nb[2]*c.n_cells, c.v_is_k ? off_k : off_v);
     } else {
         // a non-transposed [D, cells, heads] tensor
         k_raw = k = ggml_new_tensor_3d(ctx, c.kv_type, c.dkq, c.n_cells, c.nhk);
@@ -228,14 +251,21 @@ static case_result run_case(ggml_backend_t be, const fa_case & c, const case_dat
     check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
 
     ggml_backend_tensor_set(q, d.q.data(), 0, ggml_nbytes(q));
-    ggml_backend_tensor_set(k_raw, d.k.data(), 0, ggml_nbytes(k_raw));
-    ggml_backend_tensor_set(v_raw, d.v.data(), 0, ggml_nbytes(v_raw));
+    ggml_backend_tensor_set(k_raw, d.k.data(), off_k, d.k.size());
+    if (!c.v_is_k) {
+        ggml_backend_tensor_set(v_raw, d.v.data(), off_v, d.v.size());
+    }
     ggml_backend_tensor_set(m, d.mask.data(), 0, ggml_nbytes(m));
     ggml_backend_tensor_set(r, d.rows.data(), 0, ggml_nbytes(r));
 
     const int h0 = g_rows_hits, k0 = g_pfkeep_hits, p0 = g_planar_hits, s0 = g_slice_hits, f0 = g_fa8q8_hits;
-    check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
-    ggml_backend_synchronize(be);
+    for (int i = 0; i < (c.replay ? 3 : 1); ++i) {
+        if (i == 2) {
+            ggml_backend_tensor_set(r, d.rows2.data(), 0, ggml_nbytes(r));
+        }
+        check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
+        ggml_backend_synchronize(be);
+    }
     res.rows_hits   = g_rows_hits   - h0;
     res.pfkeep_hits = g_pfkeep_hits - k0;
     res.planar_hits = g_planar_hits - p0;
@@ -328,6 +358,15 @@ int main(int argc, char ** argv) {
         { "guard_f16_kv",          "qwen4exp", 16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_F16,  false, false, -1, -1, -1 },
         { "guard_heads_apart",     "qwen4exp", 16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_Q8_0, false, false, -1, -1, -1, 256, 2, 16, true },
         { "guard_heads_apart_d128","llama",    16384,  2000,  2048, 2,   48, LIST_TAIL,    GGML_TYPE_Q8_0, false, false, -1, -1, -1, 128, 4, 16, true },
+        // guards: Q8_0 K with F16 V, V a view of K (copies of all rows)
+        { "guard_q8_k_f16_v",      "qwen4exp", 16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_Q8_0, false, false, -1, -1, -1, 256, 2, 16, false, GGML_TYPE_F16 },
+        { "guard_v_is_k",          "qwen4exp", 16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_Q8_0, false, false, -1, -1, -1, 256, 2, 16, false, GGML_TYPE_COUNT, true },
+        // K/V data not 4-byte aligned (views one block into the tensors), the compact copies of the generic kernel
+        { "generic_block_off_t64", "llama",    16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_Q8_0, true,  true,   0,  0,  0, 256, 2, 16, false, GGML_TYPE_COUNT, false, true },
+        { "generic_block_off_d128","llama",    16384,  1000,  1024, 2,   48, LIST_TAIL,    GGML_TYPE_Q8_0, true,  true,   0,  0,  0, 128, 4, 16, false, GGML_TYPE_COUNT, false, true },
+        // HIP graphs: 3 computes, another list before the third
+        { "replay_generic_t64",    "llama",    16384,  2000,  2048, 1,   64, LIST_SCATTER, GGML_TYPE_Q8_0, true,  true,   0,  0,  0, 256, 2, 16, false, GGML_TYPE_COUNT, false, false, true },
+        { "replay_q35_slices2",    "qwen35",   32768,  1500,  1536, 2,   64, LIST_SCATTER, GGML_TYPE_Q8_0, true,  true,  -1, -1,  0, 256, 4, 16, false, GGML_TYPE_COUNT, false, false, true },
     };
 
     const std::string p_fast = std::string(libdir) + "/.hip_fa_rows_fast.bin";
@@ -362,7 +401,10 @@ int main(int argc, char ** argv) {
             non_finite += !std::isfinite(a.out[j]);
         }
         bool ok = a.out.size() == b.out.size() && !a.out.empty() && bit_diffs == 0 && non_finite == 0;
-        ok = ok && b.rows_hits == 0 && a.rows_hits == (c.want_rows ? 1 : 0);
+        // a replay case runs the host code of the op 3 times, or 2 if the third compute replays a captured HIP graph
+        const int n_host_min = c.replay ? 2 : 1;
+        const int n_host_max = c.replay ? 3 : 1;
+        ok = ok && b.rows_hits == 0 && (c.want_rows ? a.rows_hits >= n_host_min && a.rows_hits <= n_host_max : a.rows_hits == 0);
         ok = ok && (c.want_less ? a.alloc < b.alloc : a.alloc == b.alloc);
         if (c.want_pfkeep >= 0) {
             ok = ok && a.pfkeep_hits == c.want_pfkeep && (c.want_pfkeep == 0 || a.planar_hits == 1);
