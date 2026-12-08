@@ -24,8 +24,8 @@
 // One condition alone refuses in the cases V a view of K, 16 query heads per KV head and data of only K or only V not 4-byte aligned: without that condition in the library these cases fail.
 // The type condition and the three conditions on the strides (heads 272 bytes apart, rows as long as their heads, no gaps) cannot be false alone, so their cases show only that the group refuses.
 // A type other than Q8_0 has no rows of 272 bytes for 256 values, and with one slice any two of the stride conditions give the third (ggml_nbytes).
-// Not reachable, so no case. More than one slice: ggml_flash_attn_ext_rows needs one slice; without a row list pfvalu can take K/V of more slices (identity rows), then the shape conditions refuse the planar copies (no case for it).
-// A copy of 2 GiB or more: the kernels from pfvalu on need qwen35_pf_offsets_fit for K and V, which is the smaller limit for Q8_0 rows without gaps.
+// More than one slice: ggml_flash_attn_ext_rows needs one slice; without a row list pfvalu takes K/V of a slice per sequence (identity rows), and the shape conditions refuse the planar copies (guard cases).
+// Not reachable, so no case. A copy of 2 GiB or more: the kernels from pfvalu on need qwen35_pf_offsets_fit for K and V, which is the smaller limit for Q8_0 rows without gaps.
 // The shape: head size 256 of K and V is what selects the kernel instance, and an op whose V has other rows or heads than K is not valid for any kernel, there is nothing to compare it with.
 // One more run has GGML_KPERF_OFF=qwen35moe.pfoffset: qwen35moe.pfplanar does not need that entry. The copies start 128-byte aligned behind the output, with no padding.
 // That run must log no Q35MOE_PFOFFSET_HIT line, take the planar copies for the same ops, and have the same bytes in the copies and in the output.
@@ -85,6 +85,7 @@ enum kv_form {
     KV_BLOCK_OFF,   // views that start one block (34 bytes) into tensors with one more cell: the data is not 4-byte aligned
     KV_K_BLOCK_OFF, // only K is such a view
     KV_V_BLOCK_OFF, // only V is such a view
+    KV_SLICES,      // a slice of n_kv cells per sequence (a KV cache with a stream per sequence), no row list
 };
 
 struct fa_case {
@@ -292,8 +293,12 @@ static ggml_tensor * kv_of(ggml_context * ctx, ggml_tensor * t, const kv_form fo
     return ggml_permute(ctx, t, 0, 2, 1, 3);
 }
 
-// the tensor of K or of V in a form: more heads or one more cell than K and V where these are views of a part
-static ggml_tensor * kv_tensor(ggml_context * ctx, const ggml_type type, const kv_form form, const int64_t nh, const int64_t n_cells) {
+// the tensor of K or of V in a form: more heads or one more cell than K and V where these are views of a part, or a slice of the cells
+// of each of the n_seq sequences
+static ggml_tensor * kv_tensor(ggml_context * ctx, const ggml_type type, const kv_form form, const int64_t nh, const int64_t n_cells, const int64_t n_seq) {
+    if (form == KV_SLICES) {
+        return ggml_new_tensor_4d(ctx, type, HS, nh, n_cells/n_seq, n_seq);
+    }
     const int64_t nh_t = form == KV_HEAD_STEP ? 2*nh : form == KV_HEAD_GAP ? nh + 1 : nh;
     const int64_t nc_t = form == KV_BLOCK_OFF ? n_cells + 1 : n_cells;
     return ggml_new_tensor_3d(ctx, type, HS, nh_t, nc_t);
@@ -303,11 +308,11 @@ static ggml_tensor * kv_tensor(ggml_context * ctx, const ggml_type type, const k
 static fa_result run_case(ggml_backend_t be, const fa_case & fc, const uint32_t seed, const bool copies) {
     const int64_t n_cells = n_cells_of(fc);
     ggml_context * ctx = ggml_init({ ggml_tensor_overhead()*16 + ggml_graph_overhead(), nullptr, true });
-    ggml_tensor * k0 = kv_tensor(ctx, fc.type, form_of(fc, false), fc.nh, n_cells);
-    ggml_tensor * v0 = fc.form == KV_V_IS_K ? k0 : kv_tensor(ctx, type_v_of(fc), form_of(fc, true), fc.nh, n_cells);
+    ggml_tensor * k0 = kv_tensor(ctx, fc.type, form_of(fc, false), fc.nh, n_cells, fc.n_seq);
+    ggml_tensor * v0 = fc.form == KV_V_IS_K ? k0 : kv_tensor(ctx, type_v_of(fc), form_of(fc, true), fc.nh, n_cells, fc.n_seq);
     ggml_tensor * q0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, HS, fc.nh*fc.gqa, fc.n_tok, fc.n_seq);
-    // without a list the mask has one column per cell
-    const int64_t n_cols = fc.list ? fc.n_kv : n_cells;
+    // without a list the mask has one column per cell (of the slice of the sequence)
+    const int64_t n_cols = fc.list || fc.form == KV_SLICES ? fc.n_kv : n_cells;
     ggml_tensor * m  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_cols, fc.n_tok, 1, fc.n_seq);
     ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, fc.n_kv, fc.n_seq);
     ggml_tensor * k  = kv_of(ctx, k0, form_of(fc, false), fc.nh, n_cells);
@@ -411,7 +416,7 @@ static fa_result run_case(ggml_backend_t be, const fa_case & fc, const uint32_t 
                 const int32_t last = int32_t(fc.n_used - fc.n_tok + t);
                 for (int64_t i = 0; i < fc.n_used; ++i) {
                     if (perm[i] <= last) {
-                        mt[(fc.list ? 0 : s*fc.n_kv) + i] = zero;
+                        mt[(fc.list || fc.form == KV_SLICES ? 0 : s*fc.n_kv) + i] = zero;
                     }
                 }
             }
@@ -515,6 +520,10 @@ static std::vector<fa_case> make_cases() {
         cases.push_back({  8, 4096, 4000, n_tok, 2, 1, Q8,  0, true, false, ANY, KV_K_BLOCK_OFF, "K is not 4-byte aligned" });
         cases.push_back({  8, 4096, 4000, n_tok, 2, 1, Q8,  0, true, false, ANY, KV_V_BLOCK_OFF, "V is not 4-byte aligned" });
     }
+    // no row list and a slice per sequence: pfvalu takes the op (identity rows), the planar copies need one slice
+    for (int64_t n_tok : { 64, 512 }) {
+        cases.push_back({  8, 4096, 4000, n_tok, 2, 2, Q8,  0, false, false, ANY, KV_SLICES, "K shape + V shape" });
+    }
     return cases;
 }
 
@@ -526,6 +535,7 @@ static const char * form_name(const kv_form form) {
         case KV_BLOCK_OFF:   return ", views at 34 bytes";
         case KV_K_BLOCK_OFF: return ", K a view at 34 bytes";
         case KV_V_BLOCK_OFF: return ", V a view at 34 bytes";
+        case KV_SLICES:      return ", a slice per sequence";
         default:             return "";
     }
 }
