@@ -16,7 +16,8 @@
 //   of the input; with GGML_KPERF_TRACE on for an entry the fixture counts the launches with the norms.
 //   qwen35moe.gdn_replay: chains of verification batches in replay form (gdnr, gdnm) against the stock graph with snapshots and against gdnn,
 //   every token count with every number of accepted tokens, cell moves, a stock batch in between and the state write at the end; and the rows
-//   that seq_cp, seq_rm / seq_keep and state writes after a rollback leave to the next graph (run_replay_memops).
+//   that seq_cp, seq_rm / seq_keep and state writes after a rollback leave to the next graph (run_replay_memops). gdnm without kept tokens
+//   changes no row, and the one-value result of gdnm is 0 on every backend.
 //   qwen35moe.prepn_load: another kernel for prepn with the same values; the checks above run it when the entry is on (default) and the kernel
 //   of before with GGML_KPERF_OFF=qwen35moe.prepn_load.
 //   qwen35moe.gdn8: the checks of prepn, gdnn, postn, ban and gdn_replay go up to 8 tokens (5 with the entry off); the replay chains also run every
@@ -1304,7 +1305,12 @@ static void run_gdnm(ggml_backend_t be, ggml_tensor * s, ggml_tensor * p, const 
     check(ggml_gallocr_alloc_graph(ga, gf), "alloc");
     ggml_backend_tensor_set(ids, ids_v.data(), 0, ggml_nbytes(ids));
     ggml_backend_tensor_set(rp,  rep_v.data(), 0, ggml_nbytes(rp));
+    // the op's own result is 0 on every backend, also when no sequence has kept tokens
+    float res = NAN;
+    ggml_backend_tensor_set(op, &res, 0, sizeof(res));
     check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
+    ggml_backend_tensor_get(op, &res, 0, sizeof(res));
+    check(res == 0.0f, "gdnm must write 0 to its own result, as the CPU op does");
     ggml_gallocr_free(ga);
     ggml_free(c);
 }
@@ -1454,6 +1460,15 @@ static long run_replay(ggml_backend_t be, bool exact, double & worst) {
         const long d2 = count_diff(get_row(ref2.s, 3*N_CELLS + 2), get_row(rpl2.s, 3*N_CELLS + 2));
         std::printf("replay gdnm of two sequences: %ld + %ld differ\n", d0, d2);
         n_diff += d0 + d2;
+        // no kept tokens, with the half of the last sequence of the cell (the pair of a cell that a new sequence takes): no row changes
+        std::vector<float> s_before((size_t) ggml_nelements(rpl2.s));
+        std::vector<float> s_after(s_before.size());
+        ggml_backend_tensor_get(rpl2.s, s_before.data(), 0, s_before.size()*sizeof(float));
+        run_gdnm(be, rpl2.s, rpl2.p, { 0, 3*N_CELLS + 2 }, { 0, 1, 0, 0 });
+        ggml_backend_tensor_get(rpl2.s, s_after.data(), 0, s_after.size()*sizeof(float));
+        const long d_none = count_diff(s_before, s_after);
+        std::printf("replay gdnm without kept tokens: %ld differ\n", d_none);
+        n_diff += d_none;
         free_states_replay(ref2);
         free_states_replay(rpl2);
     }

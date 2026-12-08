@@ -1235,11 +1235,16 @@ static __global__ void q35moe_gdnr8(
 template <int S_v, int cols_per_warp>
 __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 static __global__ void q35moe_gdnm(
-        float * states, const float * pend, const int32_t * ids, const int32_t * rep,
+        float * states, const float * pend, const int32_t * ids, const int32_t * rep, float * dst,
         const int64_t state_stride, const int64_t slot_rows, const int64_t pend_stride, const int64_t n_half,
         const int64_t H, const int64_t nqk, const uint3 neqk1_magic) {
     const uint32_t h_idx = blockIdx.x;
     const int      seq   = blockIdx.y;
+
+    // the op's own result is one value that no node reads: write 0 as gdnm_cpu does, so that it is not left undefined
+    if (h_idx == 0 && seq == 0 && blockIdx.z == 0 && threadIdx.x == 0 && threadIdx.y == 0) {
+        dst[0] = 0.0f;
+    }
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
     constexpr int lanes_per_col = warp_size / cols_per_warp;
@@ -1376,7 +1381,7 @@ static void q35moe_gdnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     }
     q35moe_gdnm<S_v, cols_per_warp><<<grid_dims, block_dims, 0, ctx.stream()>>>(
         static_cast<float *>(states->data), static_cast<const float *>(pend->data), static_cast<const int32_t *>(op->src[2]->data),
-        static_cast<const int32_t *>(op->src[3]->data), states->ne[0], slot_rows, pend->ne[0], ggml_q35moe_gdnr_pend_half(H, neqk1),
+        static_cast<const int32_t *>(op->src[3]->data), static_cast<float *>(op->data), states->ne[0], slot_rows, pend->ne[0], ggml_q35moe_gdnr_pend_half(H, neqk1),
         H, neqk1, init_fastdiv_values(neqk1));
     CUDA_CHECK(cudaGetLastError());
 }
