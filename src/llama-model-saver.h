@@ -24,8 +24,10 @@ struct llama_model_saver {
     [[noreturn]]
     void add_kv(enum llm_kv key, char value); // needed to make the template below compile
 
+    // n_per_layer > 0: one value per layer for the first n_per_layer layers (a scalar if they are all the same), as the loader reads
+    // the key: n_layer_all, or n_layer() for the keys it reads for the layers without the MTP (nextn) layers
     template <typename Container>
-    void add_kv(enum llm_kv key, const Container & value, bool per_layer = false);
+    void add_kv(enum llm_kv key, const Container & value, uint32_t n_per_layer = 0);
 
     void add_kv(enum llm_kv key, const std::vector<std::string> & value);
 

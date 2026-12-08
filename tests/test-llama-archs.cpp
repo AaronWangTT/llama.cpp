@@ -1382,24 +1382,58 @@ static gguf_context_ptr mtp_gguf_ctx(const llm_arch arch, uint32_t & n_layer_tru
     return gguf_ctx;
 }
 
-// llama_model_saver writes these arrays for the trunk layers only, the loader wants one value per block: the saved file gets the
-// value of the MTP layer appended
-static void mtp_fix_saved_layer_arrays(const llm_arch arch, const std::string & path, const uint32_t n_layer_trunk) {
-    ggml_context * data_ctx = nullptr;
-    gguf_context_ptr saved(gguf_init_from_file(path.c_str(), { /*no_alloc =*/ false, &data_ctx }));
-    GGML_ASSERT(saved && data_ctx != nullptr);
-    // a new context with the keys and the tensors of the file (a context read from a file cannot be written again)
-    gguf_context_ptr out(gguf_init_empty());
-    gguf_set_kv(out.get(), saved.get());
-    if (mtp_extend_layer_arrays(out.get(), arch, n_layer_trunk)) {
-        for (int64_t i = 0; i < gguf_get_n_tensors(saved.get()); ++i) {
-            gguf_add_tensor(out.get(), ggml_get_tensor(data_ctx, gguf_get_tensor_name(saved.get(), i)));
-        }
-        const std::string tmp = path + ".tmp";
-        GGML_ASSERT(gguf_write_to_file(out.get(), tmp.c_str(), false));
-        std::filesystem::rename(tmp, path);
+// --mtp: the logits of the target context and of the MTP draft context (h rows of zeros) for tokens (CPU)
+static std::vector<float> mtp_logits(llama_model * model, const std::vector<llama_token> & tokens) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 256;
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ubatch        = 64;
+    llama_context_ptr ctx_tgt(llama_init_from_model(model, cp));
+    if (!ctx_tgt) {
+        throw std::runtime_error("failed to create the target context");
     }
-    ggml_free(data_ctx);
+    cp.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
+    cp.ctx_other = ctx_tgt.get();
+    llama_context_ptr ctx_dft(llama_init_from_model(model, cp));
+    if (!ctx_dft) {
+        throw std::runtime_error("failed to create the MTP context");
+    }
+
+    std::vector<float> res = get_logits(model, ctx_tgt.get(), tokens);
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const std::vector<float> h(llama_model_n_embd_out(model), 0.0f);
+    common_batch batch(ctx_dft.get());
+    for (size_t i = 0; i < tokens.size(); i++) {
+        const int32_t idx = batch.add(tokens[i], (llama_pos) i, 0, true);
+        batch.set_embd_state(idx, { h.data(), 1, h.size() });
+    }
+    if (llama_process(ctx_dft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        throw std::runtime_error("failed to decode the draft batch");
+    }
+    for (size_t i = 0; i < tokens.size(); i++) {
+        const float * logits = llama_get_logits_ith(ctx_dft.get(), (int32_t) i);
+        res.insert(res.end(), logits, logits + n_vocab);
+    }
+    return res;
+}
+
+// --mtp: the file saved from model loads with its MTP layer and gives the logits of model, target and draft (CPU)
+static bool mtp_roundtrip_ok(llama_model * model, const std::string & path, const size_t seed, const float stdev) {
+    FILE * file = fopen(path.c_str(), "rb");
+    GGML_ASSERT(file != nullptr);
+    llama_model_ptr loaded;
+    try {
+        loaded = get_model(nullptr, file, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, true);
+    } catch (const std::exception & err) {
+        LOG_ERR("%s: %s: %s\n", __func__, path.c_str(), err.what());
+    }
+    fclose(file);
+    if (!loaded) {
+        return false;
+    }
+    const std::vector<llama_token> tokens = get_tokens(32, llama_vocab_n_tokens(llama_model_get_vocab(model)), seed);
+    return mtp_logits(model, tokens) == mtp_logits(loaded.get(), tokens);
 }
 
 static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir,
@@ -1426,6 +1460,7 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
         }
     }, &ud);
 
+    size_t n_failed = 0;
     for (const llm_arch & arch : llama_arch_all()) {
         if (arch == LLM_ARCH_UNKNOWN) {
             continue;
@@ -1459,15 +1494,17 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
             const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? (mtp ? "-moe-mtp.gguf" : "-moe.gguf") : "-dense.gguf");
             LOG_INF("%s: '%s %s' -> %s ...", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", path.c_str());
             llama_model_save_to_file(model.get(), path.c_str());
-            if (mtp) {
-                mtp_fix_saved_layer_arrays(arch, path, n_layer_trunk);
-            }
             const std::uintmax_t size = std::filesystem::file_size(path);
             LOG_CNT(" (%.2f MB)\n", (double) size / (1024.0 * 1024.0));
+            if (mtp) {
+                const bool ok = mtp_roundtrip_ok(model.get(), path, seed, stdev);
+                LOG_INF("%s: %s: the saved file loads with its MTP layer, the same target and draft logits: %s\n", __func__, path.c_str(), ok ? "OK" : "FAIL");
+                n_failed += !ok;
+            }
         }
     }
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
-    return 0;
+    return n_failed == 0 ? 0 : 1;
 }
 
 // the CPU and the GPU of an Apple SoC carry the same description, the name tells them apart (CPU, MTL0)
@@ -2320,7 +2357,6 @@ static int test_target_io(const size_t seed, const float stdev) {
         llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, true);
         llama_model_save_to_file(model.get(), path.c_str());
     }
-    mtp_fix_saved_layer_arrays(LLM_ARCH_QWEN4EXP, path, n_layer_trunk);
 
     ggml_backend_dev_t no_devs[] = { nullptr };
     auto load = [&](bool no_io) {
