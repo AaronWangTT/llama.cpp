@@ -36,13 +36,18 @@ struct test_cfg {
 // GGML_KPERF_TRACE=qwen4.qsa_indexer_topk (ctest hip-qsa-indexer-topk-trace): the stats readback of the certified top-k
 // syncs the stream, so it must be skipped while the stream is captured into a HIP graph. A synchronization during capture
 // can abort the process; launches outside capture must still log their stats
-static int g_topk_stats = 0;
+// GGML_KPERF_TRACE=qwen4.qsa_topk_stream2 (ctest hip-qsa-indexer-s2-trace) gives the same lines, the HIT lines end with stream2=1
+static int g_topk_stats  = 0;
+static int g_topk_hit_s2 = 0;
 
 static void topk_trace_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
     (void) user_data;
     if (std::strstr(text, "QWEN4_QSA_INDEXER_TOPK_STATS") != nullptr) {
         g_topk_stats++;
+    }
+    if (std::strstr(text, "QWEN4_QSA_INDEXER_TOPK_HIT") != nullptr && std::strstr(text, " stream2=1") != nullptr) {
+        g_topk_hit_s2++;
     }
     fputs(text, stderr);
     fflush(stderr);
@@ -330,6 +335,7 @@ struct cert_cfg {
 // HIP_QSA_TOPK_RAW_REF=<file> compares against such a file. A row must be byte-identical, or only permute the
 // boundary slots that phase E fills in the order of an LDS atomic (same multiset of pool ids).
 static bool   g_raw_init = false;
+static bool   g_raw_fail = false; // a file that does not open fails every cert case, not only the first one
 static FILE * g_raw_out  = nullptr;
 static FILE * g_raw_ref  = nullptr;
 
@@ -342,8 +348,12 @@ static bool raw_topk_check(const cert_cfg & tc, const std::vector<int32_t> & got
         g_raw_ref = (ref && !out) ? std::fopen(ref, "rb") : nullptr;
         if ((out && !g_raw_out) || (ref && !out && !g_raw_ref)) {
             fprintf(stderr, "FAIL raw top-k: cannot open %s\n", out ? out : ref);
-            return false;
+            g_raw_fail = true;
         }
+    }
+    if (g_raw_fail) {
+        printf("FAIL %-28s: no raw top-k file\n", tc.name);
+        return false;
     }
     if (!g_raw_out && !g_raw_ref) {
         return true;
@@ -385,6 +395,27 @@ static bool raw_topk_check(const cert_cfg & tc, const std::vector<int32_t> & got
     printf("%s %-28s: raw vs reference: identical rows %zu, boundary-slot permutations %zu, different %zu\n",
            diff == 0 ? "PASS" : "FAIL", tc.name, same, perm, diff);
     return diff == 0;
+}
+
+// after the last cert case: closes the files; the reference must have no record left (a run with fewer cases than the one that wrote it)
+static bool raw_topk_close() {
+    bool ok = true;
+    if (g_raw_out) {
+        ok = std::fclose(g_raw_out) == 0;
+        if (!ok) {
+            printf("FAIL raw top-k: the output file did not close\n");
+        }
+    }
+    if (g_raw_ref) {
+        ok = std::fgetc(g_raw_ref) == EOF;
+        if (!ok) {
+            printf("FAIL raw top-k: the reference file has more records than this run has cert cases\n");
+        }
+        std::fclose(g_raw_ref);
+    }
+    g_raw_out = nullptr;
+    g_raw_ref = nullptr;
+    return ok;
 }
 
 // ggml_backend_qwen4_qsa_topk_debug (HIP backend, test only): runs a qwen4.qsa_indexer_topk node with coarse kernel 0 (cert_v2),
@@ -1624,7 +1655,9 @@ int main(int argc, char ** argv) {
         return g_topk_debug ? 0 : 1;
     }
     const bool wmma_on = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA);
-    const bool topk_trace = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK) && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK);
+    const bool s2_trace   = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2) && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2);
+    const bool topk_trace = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK) &&
+        (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK) || s2_trace);
     if (topk_trace) {
         ggml_log_set(topk_trace_cb, nullptr);
     }
@@ -1729,10 +1762,12 @@ int main(int argc, char ** argv) {
         for (int rep = 0; rep < 5; ++rep) {
             ok &= run_cert_case(backend, dev, det_cfg);
         }
+        ok &= raw_topk_close();
     }
     if (topk_trace) {
-        const bool trace_ok = g_topk_stats > 0;
-        printf("%s topk trace: %d QWEN4_QSA_INDEXER_TOPK_STATS lines\n", trace_ok ? "PASS" : "FAIL", g_topk_stats);
+        const bool trace_ok = g_topk_stats > 0 && (!s2_trace || g_topk_hit_s2 > 0);
+        printf("%s topk trace: %d QWEN4_QSA_INDEXER_TOPK_STATS lines, %d HIT lines with stream2=1\n", trace_ok ? "PASS" : "FAIL",
+               g_topk_stats, g_topk_hit_s2);
         ok &= trace_ok;
     }
 

@@ -3397,6 +3397,7 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
     }
 
     // Phase B0: Compute exact m_in = min_{p in S_in} L_p; L_p and p stay in registers for B2.
+    static_assert(QSA_CERT_K_CAP <= 2 * 256, "Phase B0 and B2 hold the k_top slots of a row as 2 per thread");
     float   lp_slot[2];
     int32_t p_slot[2];
     float   th_min_in = INFINITY;
@@ -3772,8 +3773,8 @@ void launch_cert_v2_typed(
     cudaStream_t stream = ctx.stream();
     const char  * op_name  = dst->name;
     const int64_t n_rows   = int64_t(n_batch) * n_stream;
-    const bool    do_trace = ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK);
     const bool    stream2  = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2);
+    const bool    do_trace = ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK) || (stream2 && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2));
     const qsa_topk_ws ws_lay = qsa_topk_ws_layout(n_rows, n_pool, stream2);
     const int     s_stride = ws_lay.s_stride;
     const int     g_stride = ws_lay.g_stride;
@@ -3972,7 +3973,8 @@ void launch_cert_v2_typed(
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
-    // Trace-only stats readback: never runs when GGML_KPERF_TRACE does not enable qwen4.qsa_indexer_topk,
+    // Trace-only stats readback: never runs when GGML_KPERF_TRACE does not enable qwen4.qsa_indexer_topk (or
+    // qwen4.qsa_topk_stream2 while that entry is on),
     // nor while the stream is captured into a HIP graph (a synchronize there aborts the capture).
     bool stats_readback = do_trace;
 #ifdef USE_CUDA_GRAPH
@@ -4178,14 +4180,23 @@ void qwen4_qsa_indexer_topk_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     GGML_ASSERT((reinterpret_cast<uintptr_t>(k_d) % k_align) == 0);
     GGML_ASSERT(!range_mask || (reinterpret_cast<uintptr_t>(m_d) % 8) == 0);
 
-    if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
-        // the coarse kernel of launch_cert_v2_typed, also the one that the test hook chooses
+    const bool stream2 = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2);
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK) || (stream2 && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2))) {
+        // the coarse kernel of launch_cert_v2_typed, also the one that the test hook chooses (v3e: with qwen4.qsa_coarse_epi;
+        // stage2 / stage2_nogmax: the timing hooks without the later stages, nogmax without the group maxima)
         const qwen4_qsa_topk_debug * dbg = qsa_topk_debug_req;
-        const char * mode = dbg != nullptr && dbg->coarse == 2 && k_table->type == GGML_TYPE_Q8_0 ? "v3_stage2" :
-            (dbg != nullptr ? dbg->coarse == 1 : qsa_coarse_v3_on(n_batch, n_pool)) ? "v3_kreg16x256" :
+        const int  hook   = dbg != nullptr && k_table->type == GGML_TYPE_Q8_0 ? dbg->coarse : 0;
+        const bool epi_ok = range_mask && qsa_coarse_epi_ok(range_mask, n_pool);
+        const bool v3     = dbg != nullptr ? dbg->coarse == 1 || dbg->coarse == 3 : qsa_coarse_v3_on(n_batch, n_pool);
+        const bool epi    = epi_ok && (dbg != nullptr ? dbg->coarse == 3 : ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_EPI));
+        const char * mode =
+            hook == 2 ? "v3_stage2" :
+            hook == 4 ? "v3_stage2_nogmax" :
+            hook == 5 ? (epi_ok ? "v3e_stage2_nogmax" : "v3_stage2_nogmax") :
+            v3 ? (epi ? "v3e_kreg16x256" : "v3_kreg16x256") :
             (n_batch < 48 || n_pool < 4096) ? "v2_persk32x64" : "v2_persk64x128";
-        GGML_LOG_INFO("QWEN4_QSA_INDEXER_TOPK_HIT %s T=%d H=%d pool=%d k=%d s=%d K %s mode=%s range=%d\n",
-            dst->name, n_batch, n_head, n_pool, k_top, n_stream, ggml_type_name(k_table->type), mode, int(range_mask));
+        GGML_LOG_INFO("QWEN4_QSA_INDEXER_TOPK_HIT %s T=%d H=%d pool=%d k=%d s=%d K %s mode=%s range=%d stream2=%d\n",
+            dst->name, n_batch, n_head, n_pool, k_top, n_stream, ggml_type_name(k_table->type), mode, int(range_mask), int(stream2));
     }
 
     switch (k_table->type) {

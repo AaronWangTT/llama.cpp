@@ -70,7 +70,8 @@ struct sim {
             if (v < 0) {
                 continue;
             }
-            if ((size_t) v >= slot_use.size() || (slot_use[v] >= 0 && slot_use[v] != pools[i].cell)) {
+            // also for two pools of the same cell: one would copy into the slot while the other reads it
+            if ((size_t) v >= slot_use.size() || slot_use[v] >= 0) {
                 ++n_fail;
                 continue;
             }
@@ -235,7 +236,8 @@ void test_regions() {
     for (uint32_t pi = 0; pi < 16; ++pi) {
         ok = ok && st.slot_of(0, pi) >= 0;
     }
-    for (uint32_t pi = 0; pi < 24; ++pi) {
+    // sequence 1 takes the last 3 pages (pools 0..23), its pool 24 finds no free page
+    for (uint32_t pi = 0; pi < 25; ++pi) {
         ok = ok && (st.slot_of(1, pi) >= 0) == (pi < 24);
     }
     ok = ok && st.slot_of(2, 0) == -1 && st.slot_of(0, 16) == -1;

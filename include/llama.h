@@ -372,7 +372,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
-        bool no_tok_embd_output; // qwen4exp MTP draft model: do not load the token embedding and the output head, the MTP graph takes those of ctx_other (the target) [EXPERIMENTAL]
+        bool no_tok_embd_output; // qwen4exp MTP draft model: do not load the token embedding and the output head, the MTP graph takes those of ctx_other (the target), whose model must outlive the draft context [EXPERIMENTAL]
     };
 
     struct llama_sampler_seq_config {
@@ -444,6 +444,7 @@ extern "C" {
 
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
+        // it and its model must outlive this context (a qwen4exp MTP draft model without its own token embedding and output head reads those of the model)
         struct llama_context * ctx_other;
     };
 
