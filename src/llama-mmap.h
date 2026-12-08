@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 #include <cstdio>
@@ -82,6 +83,34 @@ private:
     struct impl;
     std::unique_ptr<impl> pimpl;
 };
+
+// locks [addr, addr + size) in RAM, rounded out to whole pages; all or nothing; unlocked by unlock() or the destructor
+// Linux only (elsewhere lock() fails with ENOSYS). The range must not hold pages that another lock owns: munlock does not count locks
+struct llama_mlock_range {
+    llama_mlock_range() = default;
+    ~llama_mlock_range();
+
+    // the destructor unlocks: one owner per locked range
+    llama_mlock_range(const llama_mlock_range &) = delete;
+    llama_mlock_range & operator=(const llama_mlock_range &) = delete;
+    llama_mlock_range(llama_mlock_range &&) = delete;
+    llama_mlock_range & operator=(llama_mlock_range &&) = delete;
+
+    // unlocks a range locked before, then locks the new one
+    // false: nothing of the range stays locked, err = the errno of the failure (EINVAL for a null, empty or wrapping range)
+    bool lock(const void * addr, size_t size, int & err);
+    void unlock();
+
+    const void * addr() const { return locked_addr; }
+    size_t       size() const { return locked_size; } // locked bytes (whole pages), 0 if none
+
+private:
+    void * locked_addr = nullptr;
+    size_t locked_size = 0;
+};
+
+// the soft RLIMIT_MEMLOCK of the process for messages: "8 MiB", "64 KiB", "unlimited", "unknown" where there is none
+std::string llama_mlock_limit_str();
 
 struct llama_memory_range {
     const void * addr;

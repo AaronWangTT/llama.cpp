@@ -1102,6 +1102,91 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
+// llama_mlock_range
+
+#if defined(__linux__) && defined(_POSIX_MEMLOCK_RANGE)
+#define LLAMA_MLOCK_RANGE
+#endif
+
+llama_mlock_range::~llama_mlock_range() {
+    unlock();
+}
+
+bool llama_mlock_range::lock(const void * addr, size_t size, int & err) {
+    unlock();
+    err = 0;
+#ifdef LLAMA_MLOCK_RANGE
+    const long page = sysconf(_SC_PAGESIZE);
+    if (addr == nullptr || size == 0 || page <= 0) {
+        err = EINVAL;
+        return false;
+    }
+    const uintptr_t p     = (uintptr_t) page;
+    const uintptr_t begin = (uintptr_t) addr;
+    // neither the end nor its page ceiling may wrap around
+    if (size > UINTPTR_MAX - begin || begin + size > UINTPTR_MAX - (p - 1)) {
+        err = EINVAL;
+        return false;
+    }
+    const uintptr_t end   = begin + size;
+    const uintptr_t first = begin - begin % p;
+    const uintptr_t last  = (end + p - 1) - (end + p - 1) % p;
+    if (mlock((const void *) first, last - first) != 0) {
+        err = errno; // before munlock, which may change it
+        // Linux can leave a part locked: the VMAs before a hole in the range, or the whole range when populating its pages fails
+        // after the limit check; undo it, so that a failure leaves nothing locked
+        munlock((const void *) first, last - first);
+        return false;
+    }
+    locked_addr = (void *) first;
+    locked_size = (size_t) (last - first);
+    return true;
+#else
+    GGML_UNUSED(addr);
+    GGML_UNUSED(size);
+    err = ENOSYS;
+    return false;
+#endif
+}
+
+void llama_mlock_range::unlock() {
+    if (locked_size == 0) {
+        return;
+    }
+#ifdef LLAMA_MLOCK_RANGE
+    if (munlock(locked_addr, locked_size) != 0) {
+        LLAMA_LOG_WARN("%s: failed to munlock %zu bytes: %s\n", __func__, locked_size, std::strerror(errno));
+    }
+#endif
+    locked_addr = nullptr;
+    locked_size = 0;
+}
+
+std::string llama_mlock_limit_str() {
+#ifdef LLAMA_MLOCK_RANGE
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_MEMLOCK, &lim) != 0) {
+        return "unknown";
+    }
+    if (lim.rlim_cur == RLIM_INFINITY) {
+        return "unlimited";
+    }
+    // below 1 MiB in KiB, so that a limit of 64 KiB does not read "0 MiB"
+    const uint64_t v   = (uint64_t) lim.rlim_cur;
+    const uint64_t KiB = 1024;
+    const uint64_t MiB = 1024*KiB;
+    if (v >= MiB) {
+        return v % MiB == 0 ? std::to_string(v / MiB) + " MiB" : format("%.2f MiB", (double) v / MiB);
+    }
+    if (v >= KiB) {
+        return v % KiB == 0 ? std::to_string(v / KiB) + " KiB" : format("%.2f KiB", (double) v / KiB);
+    }
+    return std::to_string(v) + " bytes";
+#else
+    return "unknown";
+#endif
+}
+
 void llama_prefetch(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {
