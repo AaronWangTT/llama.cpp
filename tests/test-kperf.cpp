@@ -30,13 +30,17 @@ struct test_case {
     bool                                            device_ok  = true;    // the HIP backend found a gfx1103 device (the default case)
     const char *                                    warn_part  = nullptr; // must appear in the warnings of the table
     const char *                                    warn_none  = nullptr; // must not appear in the warnings of the table
+    const char *                                    info_part  = nullptr; // must appear in the info lines of the table (the start-up line)
 };
 
 static std::string log_warn;
+static std::string log_info;
 
 static void log_warn_cb(ggml_log_level level, const char * text, void *) {
     if (level == GGML_LOG_LEVEL_WARN) {
         log_warn += text;
+    } else if (level == GGML_LOG_LEVEL_INFO) {
+        log_info += text;
     }
 }
 
@@ -113,6 +117,10 @@ static int run_case(const test_case & tc) {
     }
     if (tc.warn_none && log_warn.find(tc.warn_none) != std::string::npos) {
         fprintf(stderr, "%s: the warnings '%s' have '%s'\n", tc.name, log_warn.c_str(), tc.warn_none);
+        bad++;
+    }
+    if (tc.info_part && log_info.find(tc.info_part) == std::string::npos) {
+        fprintf(stderr, "%s: the info lines '%s' have no '%s'\n", tc.name, log_info.c_str(), tc.info_part);
         bad++;
     }
     return bad == 0 ? 0 : 1;
@@ -442,6 +450,13 @@ int main() {
             { GGML_KPERF_HOST_REPLAN_ASYNC, GGML_KPERF_QWEN4_FILL_NOLEAF }, { GGML_KPERF_HOST_UPLOAD_EVICT, GGML_KPERF_HOST_PREFETCH_BATCH }, {},
             "qwen4exp", "host.graph_cache qwen4.fill_noleaf qwen4.qsa_coarse_gmax2 qwen4.qsa_coarse_hloop host.ckpt_staged; off: none; lossy on: none; off without a gfx1103 device: host.upload_evict host.prefetch_batch qwen4.ple_mlock",
             "qwen4exp", false },
+        { "start-up line with a gfx1103 device", {}, false, {}, {}, {}, nullptr, nullptr, nullptr, true, nullptr, nullptr,
+            "ggml_kperf: 145 of 147 entries on, off: none, lossy on: none\n" },
+        { "start-up line without a device: the device-validated entries are not counted", {}, false, {}, {}, {}, nullptr, nullptr, nullptr, false, nullptr, nullptr,
+            "ggml_kperf: 139 of 147 entries on, off: none, lossy on: none, off without a gfx1103 device: host.replan_async host.upload_evict qwen4.fill_noleaf host.prefetch_batch qwen4.ple_mlock host.prewarm\n" },
+        { "start-up line without a device, GGML_KPERF_ON=host.replan_async", { { "GGML_KPERF_ON", "host.replan_async" } }, false, {}, {}, {},
+            nullptr, nullptr, nullptr, false, nullptr, nullptr,
+            "ggml_kperf: 141 of 147 entries on, off: none, lossy on: none, off without a gfx1103 device: host.upload_evict host.prefetch_batch qwen4.ple_mlock host.prewarm, GGML_KPERF_ON: host.replan_async\n" },
         { "qwen4.ple_mlock can be turned off alone", { { "GGML_KPERF_OFF", "qwen4.ple_mlock" } }, false,
             { GGML_KPERF_HOST_UPLOAD_EVICT, GGML_KPERF_HOST_PREFETCH_BATCH, GGML_KPERF_QWEN4_QSA_COARSE_HLOOP, GGML_KPERF_QWEN4_FILL_NOLEAF }, { GGML_KPERF_QWEN4_PLE_MLOCK }, {},
             "qwen4exp", "host.prefetch_batch qwen4.qsa_coarse_gmax2 qwen4.qsa_coarse_hloop host.ckpt_staged host.prewarm; off: qwen4.ple_mlock; lossy on: none", "qwen4exp" },

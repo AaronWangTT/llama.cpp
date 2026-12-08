@@ -164,6 +164,11 @@ std::string parse_list(const char * var, const char * value, bool * mark) {
     return names_read;
 }
 
+// a device-validated entry waits for the gfx1103 HIP device (the backend may register it after the first query)
+bool on_device(const state & s, int k) {
+    return !s.need_device[k] || g_device_ok.load(std::memory_order_relaxed);
+}
+
 void init() {
     state & s = g_state;
     for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
@@ -234,22 +239,23 @@ void init() {
         s.on[k] = wanted && !s.off[k] && (s.needs[k] < 0 || s.on[s.needs[k]]);
     }
 
-    std::string lossy;
+    // counted as in ggml_kperf_describe: an entry that waits for the device is not on yet
+    std::string lossy, no_device;
     int n_on = 0;
     for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
-        n_on += s.on[k];
         if (s.on[k] && !entries[k].exact) {
             lossy += std::string(lossy.empty() ? "" : " ") + entries[k].name;
         }
+        if (s.on[k] && !on_device(s, k)) {
+            no_device += std::string(" ") + entries[k].name;
+        } else {
+            n_on += s.on[k];
+        }
     }
-    GGML_LOG_INFO("ggml_kperf: %d of %d entries on, off: %s, lossy on: %s%s%s\n",
+    GGML_LOG_INFO("ggml_kperf: %d of %d entries on, off: %s, lossy on: %s%s%s%s%s\n",
         n_on, (int) GGML_KPERF_COUNT, s.off_list.c_str(), lossy.empty() ? "none" : lossy.c_str(),
+        no_device.empty() ? "" : ", off without a gfx1103 device:", no_device.c_str(),
         s.on_list.empty() ? "" : ", GGML_KPERF_ON: ", s.on_list.c_str());
-}
-
-// a device-validated entry waits for the gfx1103 HIP device (the backend may register it after the first query)
-bool on_device(const state & s, int k) {
-    return !s.need_device[k] || g_device_ok.load(std::memory_order_relaxed);
 }
 
 const state & get() {
