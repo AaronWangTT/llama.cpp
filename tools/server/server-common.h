@@ -598,6 +598,9 @@ std::string safe_json_to_str(const json & data);
 std::string tokens_to_str(llama_context * ctx, const llama_tokens & tokens);
 std::string tokens_to_str(const llama_vocab * vocab, const llama_tokens & tokens);
 
+// whether the text of the tokens a (the pieces of piece()) is the start of the text of the tokens b and ends at a token of b
+bool tokens_same_text(const llama_tokens & a, const llama_tokens & b, const std::function<std::string(llama_token)> & piece);
+
 // format incomplete utf-8 multibyte character for output
 std::string tokens_to_output_formatted_string(const llama_context * ctx, const llama_token token);
 

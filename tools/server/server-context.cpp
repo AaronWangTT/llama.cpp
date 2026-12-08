@@ -691,6 +691,20 @@ struct server_slot {
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
+            // the EOG and the tokens after it are not output, a state that keeps tokens after it does not match the next prompt
+            if (task->type == SERVER_TASK_TYPE_COMPLETION && stop == STOP_TYPE_EOS && prompt.n_tokens_task > 0) {
+                const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx_tgt));
+                for (int32_t i = prompt.n_tokens_task; i < prompt.n_tokens(); ++i) {
+                    if (prompt.tokens[i] != LLAMA_TOKEN_NULL && llama_vocab_is_eog(vocab, prompt.tokens[i])) {
+                        if (i + 1 < prompt.n_tokens()) {
+                            SLT_WRN(*this, "the state keeps %d tokens after the end of generation (EOG at %d of %d generated tokens)\n",
+                                    prompt.n_tokens() - i - 1, i - prompt.n_tokens_task, prompt.n_tokens() - prompt.n_tokens_task);
+                        }
+                        break;
+                    }
+                }
+            }
+
             t_last_used = ggml_time_us();
 
             state = SLOT_STATE_IDLE;
@@ -4722,6 +4736,30 @@ private:
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
+
+                            // the prompt leaves the state inside the reply of the request before: counts only, no text
+                            if (slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.task->is_child() &&
+                                    slot.prompt.n_tokens_task > 0 && slot.prompt.n_tokens_task <= n_prefix && n_prefix < slot.prompt.n_tokens() &&
+                                    !slot.prompt.tokens.has_mtmd && !input_tokens.has_mtmd) {
+                                const auto & toks_old = slot.prompt.tokens.get_tokens();
+                                const auto & toks_new = input_tokens.get_tokens();
+
+                                int32_t i_eog = -1;
+                                for (int32_t i = slot.prompt.n_tokens_task; i < slot.prompt.n_tokens(); ++i) {
+                                    if (llama_vocab_is_eog(vocab, toks_old[i])) {
+                                        i_eog = i - slot.prompt.n_tokens_task;
+                                        break;
+                                    }
+                                }
+
+                                const bool same_text = tokens_same_text(
+                                        llama_tokens(toks_old.begin() + n_prefix, toks_old.end()),
+                                        llama_tokens(toks_new.begin() + n_prefix, toks_new.end()),
+                                        [&](llama_token t) { return common_token_to_piece(ctx_tgt, t, true); });
+
+                                SLT_INF(slot, "the prompt leaves the previous reply %d tokens after its start and %d tokens before the end of the state (EOG at %d of the reply, -1: none), same text after it: %s\n",
+                                        n_prefix - slot.prompt.n_tokens_task, slot.prompt.n_tokens() - n_prefix, i_eog, same_text ? "yes" : "no");
+                            }
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());

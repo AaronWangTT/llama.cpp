@@ -1913,6 +1913,20 @@ std::string tokens_to_str(const llama_vocab * vocab, const llama_tokens & tokens
     return tokens_to_str(vocab, tokens.begin(), tokens.end());
 }
 
+bool tokens_same_text(const llama_tokens & a, const llama_tokens & b, const std::function<std::string(llama_token)> & piece) {
+    std::string text_a;
+    for (const llama_token t : a) {
+        text_a += piece(t);
+    }
+
+    std::string text_b;
+    for (size_t i = 0; i < b.size() && text_b.size() < text_a.size(); ++i) {
+        text_b += piece(b[i]);
+    }
+
+    return text_b == text_a;
+}
+
 // format incomplete utf-8 multibyte character for output
 std::string tokens_to_output_formatted_string(const llama_context * ctx, const llama_token token) {
     std::string out = token == LLAMA_TOKEN_NULL ? "" : common_token_to_piece(ctx, token);

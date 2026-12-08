@@ -519,6 +519,24 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+// the restore diagnostics: the text after the divergence is compared by pieces, no text is logged
+static void test_tokens_same_text(testing & t) {
+    const std::vector<std::string> pieces = {"Hel", "lo", "Hello", " ", "Hello ", "<|im_end|>", "x"};
+    auto piece = [&](llama_token tok) {
+        return pieces.at(tok);
+    };
+
+    t.assert_true("[Hel lo] and [Hello]", tokens_same_text({0, 1}, {2}, piece));
+    t.assert_true("[Hello] and [Hel lo]", tokens_same_text({2}, {0, 1}, piece));
+    t.assert_true("[Hello] and [Hello <|im_end|>]", tokens_same_text({2}, {2, 5}, piece));
+    t.assert_true("[Hello _] and [Hello_ x]", tokens_same_text({2, 3}, {4, 6}, piece));
+    t.assert_true("[Hello _] and [Hello _ x]", tokens_same_text({2, 3}, {2, 3, 6}, piece));
+    t.assert_true("[Hello _] and [Hello] differ", !tokens_same_text({2, 3}, {2}, piece));
+    t.assert_true("[Hello] and [Hello_] differ, no token ends there", !tokens_same_text({2}, {4}, piece));
+    t.assert_true("[Hello] and [x] differ", !tokens_same_text({2}, {6}, piece));
+    t.assert_true("[] and [x]", tokens_same_text({}, {6}, piece));
+}
+
 // host.ckpt_reuse: the checkpoint buffers of a context come from a pool
 static void test_common_state_pool(testing & t) {
     t.test("get and put", [](testing & t) {
@@ -1585,6 +1603,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("tokens_same_text", test_tokens_same_text);
     t.test("common_state_pool", test_common_state_pool);
     t.test("ready_settle", test_ready_settle);
     t.test("server_block_pool", test_server_block_pool);
