@@ -80,6 +80,10 @@ int main(int argc, char ** argv) {
     for (const test_case & tc : cases) {
         common_params params;
         params.model.path                = model;
+        // the CPU only, also in a GPU build: no device for the layers or the ops
+        params.devices                   = { nullptr };
+        params.n_gpu_layers              = 0;
+        params.no_op_offload             = true;
         params.n_ctx                     = 512;
         params.n_parallel                = 1;
         params.fit_params                = false;
