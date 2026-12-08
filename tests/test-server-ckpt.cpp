@@ -66,6 +66,15 @@ struct test_server {
 
     bool start(const common_params & params_in) {
         params = params_in;
+
+        // the CPU only, also in a GPU build: no device for the layers, the ops or the draft
+        params.devices                   = { nullptr };
+        params.n_gpu_layers              = 0;
+        params.no_op_offload             = true;
+        params.fit_params                = false;
+        params.speculative.draft.devices = { nullptr };
+        params.speculative.draft.n_gpu_layers = 0;
+
         if (!ctx.load_model(params)) {
             return false;
         }

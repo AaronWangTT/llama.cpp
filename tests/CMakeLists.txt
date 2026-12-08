@@ -334,6 +334,8 @@ if (TARGET test-speculative-mtp)
     if (TARGET test-server-ckpt)
         llama_test(test-server-ckpt LABEL behavior ARGS -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf" --mtp-model "${MTP_MODEL_DIR}/qwen35moe-moe-mtp.gguf")
         set_tests_properties(test-server-ckpt PROPERTIES FIXTURES_REQUIRED "recurrent-rollback-model;mtp-models")
+        # CPU only: in a CUDA or HIP build the GPU backend is not registered (GGML_DISABLE_CUDA), the test also asks for no device
+        set_property(TEST test-server-ckpt APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
     endif()
 endif()
 
