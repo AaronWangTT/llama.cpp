@@ -42,10 +42,20 @@ static void check(bool ok, const char * what) {
     }
 }
 
+// token ids away from the control tokens at both ends of the vocabulary: 500 on each side, a quarter of the small vocabulary of a
+// generated test model
+static int tok_lo(int n_vocab) {
+    return std::min(500, n_vocab / 4);
+}
+
+static int tok_span(int n_vocab) {
+    return n_vocab - 2*tok_lo(n_vocab);
+}
+
 static llama_tokens make_tokens(int n, int seed, int n_vocab) {
     llama_tokens res(n);
     for (int i = 0; i < n; i++) {
-        res[i] = (llama_token) ((1000 + (int64_t) seed * 7919 + (int64_t) i * 104729) % (n_vocab - 1000) + 500);
+        res[i] = (llama_token) ((1000 + (int64_t) seed * 7919 + (int64_t) i * 104729) % tok_span(n_vocab) + tok_lo(n_vocab));
     }
     return res;
 }
@@ -431,7 +441,7 @@ static bool run_smpl(llama_context * ctx_dft, int n_vocab, int n_embd, bool rebu
         common_batch batch(ctx_dft);
         int32_t idx = -1;
         for (int k = 0; k < n_tokens; k++) {
-            idx = batch.add((llama_token) (500 + (i * 131 + k * 17) % (n_vocab - 1000)), pos++, SEQ, k + 1 == n_tokens);
+            idx = batch.add((llama_token) (tok_lo(n_vocab) + (i * 131 + k * 17) % tok_span(n_vocab)), pos++, SEQ, k + 1 == n_tokens);
             batch.set_embd_state(idx, { h.data(), 1, (size_t) n_embd });
         }
         if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
@@ -558,7 +568,7 @@ static void run_hnorm(const common_params & params, llama_model * model_tgt, lla
     // one output per sequence, as in the draft context of the server
     common_batch batch(ctx);
     for (int t = 0; t < n_rows; t++) {
-        const int32_t idx = batch.add((llama_token) (500 + 97 * t % (n_vocab - 1000)), t, SEQ, t + 1 == n_rows);
+        const int32_t idx = batch.add((llama_token) (tok_lo(n_vocab) + 97 * t % tok_span(n_vocab)), t, SEQ, t + 1 == n_rows);
         batch.set_embd_state(idx, { h.data() + (size_t) t * n_embd_out, 1, (size_t) n_embd_out });
     }
     const bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
@@ -670,7 +680,7 @@ static void run(common_params & params) {
     const llama_tokens P = make_tokens(32, 3, n_vocab);
     const llama_tokens Q = make_tokens(48, 4, n_vocab);
     const llama_tokens S = make_tokens(8,  5, n_vocab);
-    const llama_token  id_last = 777;
+    const llama_token  id_last = tok_lo(n_vocab) + 277 % tok_span(n_vocab); // 777 for a vocabulary of 1000 or more
 
     // pos0
     std::vector<uint8_t> fp_new;

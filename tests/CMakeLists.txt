@@ -205,10 +205,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
-    # needs a model with an MTP head, run it by hand: test-speculative-mtp -m MODEL
+    # needs a model with an MTP head: test-speculative-mtp -m MODEL; ctest runs it on a generated one (below)
     llama_build(test-speculative-mtp.cpp)
-    # host.graph_cache; needs a model that keeps recurrent-state snapshots (qwen35, qwen35moe, qwen4exp), run it by hand:
-    # test-graph-cache -m MODEL [-ngl N]
+    # host.graph_cache; needs a model that keeps recurrent-state snapshots (qwen35, qwen35moe, qwen4exp):
+    # test-graph-cache -m MODEL [-ngl N]; ctest runs it on generated ones (below)
     llama_build(test-graph-cache.cpp)
     target_include_directories(test-speculative-mtp PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-speculative-mtp PRIVATE server-context)
@@ -308,6 +308,24 @@ set_tests_properties(
 llama_build_and_test(test-recurrent-rollback.cpp LINK llama ARGS
     -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf")
 set_tests_properties(test-recurrent-rollback PROPERTIES FIXTURES_REQUIRED recurrent-rollback-model)
+
+# host.graph_cache on the generated recurrent models of qwen35moe and qwen4exp
+if (TARGET test-graph-cache)
+    llama_test(test-graph-cache LABEL behavior ARGS -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf")
+    set_tests_properties(test-graph-cache PROPERTIES FIXTURES_REQUIRED recurrent-rollback-model)
+    llama_test(test-graph-cache NAME test-graph-cache-qwen4 LABEL behavior ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf")
+    set_tests_properties(test-graph-cache-qwen4 PROPERTIES FIXTURES_REQUIRED generate-models)
+endif()
+
+# the MTP draft of a generated qwen35moe model with one MTP layer
+if (TARGET test-speculative-mtp)
+    set(MTP_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-mtp-models")
+    file(MAKE_DIRECTORY "${MTP_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-mtp-model LABEL main ARGS -a qwen35moe -s 4711 -d 0.5 --mtp -o "${MTP_MODEL_DIR}")
+    set_tests_properties(test-generate-mtp-model PROPERTIES FIXTURES_SETUP mtp-model)
+    llama_test(test-speculative-mtp LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen35moe-moe-mtp.gguf")
+    set_tests_properties(test-speculative-mtp PROPERTIES FIXTURES_REQUIRED mtp-model)
+endif()
 
 if (NOT WIN32)
     # qwen4.fill_noleaf: the qwen4exp graphs read no leaf from a compute buffer and give the logits of GGML_KPERF_OFF=qwen4.fill_noleaf

@@ -21,9 +21,13 @@
 //            of the scheduler (the old buffers are freed), then llama_memory_seq_rm removes the whole sequence (recurrent models
 //            roll back only n_rs_seq tokens, a whole sequence always), so the KV view and the shapes of before come back: the
 //            graphs cached before the growth are allocated again in the new buffers; on must reuse more graphs than off
+// Not covered: a cached graph that the scheduler cannot allocate as before (the allocation fails, or the graph splits otherwise).
+// llama_context::gf_cache_realloc then drops it and the graph is built again, the path of a graph that is not cached. With one
+// backend the splits cannot change, and no test makes the allocation of a cached graph fail.
 #include "common.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -109,9 +113,11 @@ static run_result run(llama_model * model, scenario sc, const char * cache_env) 
         return r;
     }
 
-    // a fixed token stream (no tokenizer needed): ids from a small LCG, away from the control tokens at the start
+    // a fixed token stream (no tokenizer needed): ids from a small LCG, away from the control tokens at the start (100 ids, less
+    // in the small vocabularies of generated test models)
     uint32_t lcg = 12345;
-    auto next_id = [&]() { lcg = lcg*1103515245u + 12345u; return (llama_token) (100 + (lcg >> 8) % (uint32_t) (n_vocab - 200)); };
+    const int32_t id0 = std::min(100, n_vocab / 4);
+    auto next_id = [&]() { lcg = lcg*1103515245u + 12345u; return (llama_token) (id0 + (lcg >> 8) % (uint32_t) (n_vocab - 2*id0)); };
 
     llama_pos pos[3] = { 0, 0, 0 };
     llama_token last[3] = { 0, 0, 0 };

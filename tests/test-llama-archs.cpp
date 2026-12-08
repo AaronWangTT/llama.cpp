@@ -190,6 +190,7 @@ static void usage(char ** argv) {
     LOG("  -s, --seed <seed>        Set the random seed for tensor initialization and token generation\n");
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
+    LOG("  --mtp                    With -o: the models of the architectures with an MTP head get one MTP layer (<arch>-moe-mtp.gguf)\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
@@ -970,10 +971,11 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const bool load_mtp = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
+    model_params.load_mtp = load_mtp;
     std::vector<ggml_backend_dev_t> devs_copy = devs;
     devs_copy.push_back(nullptr);
     model_params.devices = devs_copy.data();
@@ -1336,7 +1338,43 @@ static bool arch_supported(const llm_arch arch) {
     return true;
 }
 
-static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir) {
+// the architectures whose test model can carry one MTP layer (nextn), for --mtp
+static bool mtp_implemented(const llm_arch arch) {
+    return arch == LLM_ARCH_QWEN35MOE;
+}
+
+// llama_model_saver writes the per-layer array of the recurrent layers for the trunk layers only, the loader wants one value per
+// block: the saved file gets the value of the MTP layer (not recurrent) appended
+static void mtp_fix_recurrent_layers(const llm_arch arch, const std::string & path) {
+    ggml_context * data_ctx = nullptr;
+    gguf_context_ptr saved(gguf_init_from_file(path.c_str(), { /*no_alloc =*/ false, &data_ctx }));
+    GGML_ASSERT(saved && data_ctx != nullptr);
+    const std::string key = llama_arch_kv_name(arch, LLM_KV_ATTENTION_RECURRENT_LAYERS);
+    const std::string key_n_layer = llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT);
+    const int64_t id = gguf_find_key(saved.get(), key.c_str());
+    const uint32_t n_layer = gguf_get_val_u32(saved.get(), gguf_find_key(saved.get(), key_n_layer.c_str()));
+    if (id < 0 || gguf_get_kv_type(saved.get(), id) != GGUF_TYPE_ARRAY || gguf_get_arr_type(saved.get(), id) != GGUF_TYPE_UINT32 ||
+            gguf_get_arr_n(saved.get(), id) + 1 != n_layer) {
+        GGML_ABORT("%s: %s is not an array of %u - 1 values of type u32", path.c_str(), key.c_str(), n_layer);
+    }
+    const uint32_t * v = (const uint32_t *) gguf_get_arr_data(saved.get(), id);
+    std::vector<uint32_t> recr(v, v + gguf_get_arr_n(saved.get(), id));
+    recr.push_back(0);
+    // a new context with the keys and the tensors of the file (a context read from a file cannot be written again)
+    gguf_context_ptr out(gguf_init_empty());
+    gguf_set_kv(out.get(), saved.get());
+    gguf_set_arr_data(out.get(), key.c_str(), GGUF_TYPE_UINT32, recr.data(), recr.size());
+    for (int64_t i = 0; i < gguf_get_n_tensors(saved.get()); ++i) {
+        gguf_add_tensor(out.get(), ggml_get_tensor(data_ctx, gguf_get_tensor_name(saved.get(), i)));
+    }
+    const std::string tmp = path + ".tmp";
+    GGML_ASSERT(gguf_write_to_file(out.get(), tmp.c_str(), false));
+    std::filesystem::rename(tmp, path);
+    ggml_free(data_ctx);
+}
+
+static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir,
+        const bool mtp) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -1369,6 +1407,9 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
         if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
             continue;
         }
+        if (mtp && !mtp_implemented(arch)) {
+            continue;
+        }
         for (bool moe : {false, true}) {
             if (moe && !moe_implemented(arch)) {
                 continue;
@@ -1376,15 +1417,29 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
             if (!moe && moe_mandatory(arch)) {
                 continue;
             }
+            if (mtp && !moe) {
+                continue;
+            }
             if (!llama_arch_supports_save(arch) || !arch_supported(arch)) {
                 LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                 continue;
             }
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
-            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
-            const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? "-moe.gguf" : "-dense.gguf");
+            if (mtp) {
+                // one more block, the last one is the MTP layer
+                const std::string key_n_layer = llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT);
+                const int64_t id = gguf_find_key(gguf_ctx.get(), key_n_layer.c_str());
+                GGML_ASSERT(id >= 0);
+                gguf_set_val_u32(gguf_ctx.get(), key_n_layer.c_str(), gguf_get_val_u32(gguf_ctx.get(), id) + 1);
+                gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), 1);
+            }
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, mtp);
+            const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? (mtp ? "-moe-mtp.gguf" : "-moe.gguf") : "-dense.gguf");
             LOG_INF("%s: '%s %s' -> %s ...", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", path.c_str());
             llama_model_save_to_file(model.get(), path.c_str());
+            if (mtp) {
+                mtp_fix_recurrent_layers(arch, path);
+            }
             const std::uintmax_t size = std::filesystem::file_size(path);
             LOG_CNT(" (%.2f MB)\n", (double) size / (1024.0 * 1024.0));
         }
@@ -2924,6 +2979,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool mtp = false;
     bool leaves = false;
     int  leaves_child_fd = -1;
     bool leaves_child_fa = false;
@@ -3001,6 +3057,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--mtp") == 0) {
+            mtp = true;
         } else if (strcmp(argv[i], "--leaves") == 0) {
             leaves = true;
         } else if (strcmp(argv[i], "--leaves-child") == 0) {
@@ -3040,7 +3098,7 @@ int main(int argc, char ** argv) {
 
     try {
         if (!out.empty()) {
-            return save_models(arch_filter, seed, stdev, verbosity, out);
+            return save_models(arch_filter, seed, stdev, verbosity, out, mtp);
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
