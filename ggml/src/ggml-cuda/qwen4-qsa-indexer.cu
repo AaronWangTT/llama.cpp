@@ -1719,6 +1719,7 @@ enum {
     QSA_TK_ST_T_SEED = 6, QSA_TK_ST_T_SCAN, QSA_TK_ST_T_FLUSH, QSA_TK_ST_T_BAND, QSA_TK_ST_T_REFINE, QSA_TK_ST_T_SORT,
     QSA_TK_ST_PA_ROWS, QSA_TK_ST_PA_OVF, QSA_TK_ST_PA_FEW, QSA_TK_ST_PA_CAND, QSA_TK_ST_PA_GROUPS,
     QSA_TK_ST_T_PA1, QSA_TK_ST_T_PA2, QSA_TK_ST_T_PA3, QSA_TK_ST_T_PA4, QSA_TK_ST_T_PA,
+    QSA_TK_ST_PA_GOVF, // the PA_OVF rows with more groups than glist holds: no pass 4, no candidates counted
     QSA_TK_ST_COUNT,
 };
 
@@ -3366,9 +3367,10 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
     phase_end(QSA_TK_ST_T_PA4);
     const int n_pa = sh_cand_cnt;
     if (trace && tid == 0) {
+        const bool pass4 = n_groups <= QSA_CERT_B_CAP;
         atomicAdd(&trace_stats[QSA_TK_ST_PA_GROUPS], uint32_t(n_groups));
-        atomicAdd(&trace_stats[QSA_TK_ST_PA_CAND], uint32_t(n_pa));
-        atomicAdd(&trace_stats[n_groups <= QSA_CERT_B_CAP && n_pa <= QSA_CERT_B_CAP ? QSA_TK_ST_PA_ROWS : QSA_TK_ST_PA_OVF], 1u);
+        atomicAdd(&trace_stats[pass4 ? QSA_TK_ST_PA_CAND : QSA_TK_ST_PA_GOVF], pass4 ? uint32_t(n_pa) : 1u);
+        atomicAdd(&trace_stats[pass4 && n_pa <= QSA_CERT_B_CAP ? QSA_TK_ST_PA_ROWS : QSA_TK_ST_PA_OVF], 1u);
     }
     if (n_groups > QSA_CERT_B_CAP || n_pa > QSA_CERT_B_CAP) {
         // more candidates than u.sort_keys holds
@@ -3999,15 +4001,17 @@ void launch_cert_v2_typed(
                 CUDA_CHECK(hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate, ctx.device));
             }
             const double ms = 1.0 / std::max(1, wall_khz);
-            const double pa = double(std::max<uint32_t>(1, st[QSA_TK_ST_PA_ROWS] + st[QSA_TK_ST_PA_OVF]));
+            const double pa      = double(std::max<uint32_t>(1, st[QSA_TK_ST_PA_ROWS] + st[QSA_TK_ST_PA_OVF]));
+            const double pa_cand = double(std::max<uint32_t>(1, st[QSA_TK_ST_PA_ROWS] + st[QSA_TK_ST_PA_OVF] - st[QSA_TK_ST_PA_GOVF]));
             GGML_LOG_INFO("QWEN4_QSA_TOPK_SPLIT_STATS %s kernel=%s rows=%ld pool=%d pa_rows=%u pa_ovf=%u pa_few=%u pa_avg_cand=%.1f pa_avg_groups=%.1f "
                 "blk_ms_seed=%.3f blk_ms_scan=%.3f blk_ms_flush=%.3f blk_ms_band=%.3f blk_ms_refine=%.3f blk_ms_sort=%.3f "
-                "blk_ms_pa1=%.3f blk_ms_pa2=%.3f blk_ms_pa3=%.3f blk_ms_pa4=%.3f blk_ms_pa=%.3f\n",
+                "blk_ms_pa1=%.3f blk_ms_pa2=%.3f blk_ms_pa3=%.3f blk_ms_pa4=%.3f blk_ms_pa=%.3f pa_govf=%u\n",
                 op_name, stream2 ? "stream2" : "stream", long(n_rows), n_pool, st[QSA_TK_ST_PA_ROWS], st[QSA_TK_ST_PA_OVF], st[QSA_TK_ST_PA_FEW],
-                st[QSA_TK_ST_PA_CAND] / pa, st[QSA_TK_ST_PA_GROUPS] / pa,
+                st[QSA_TK_ST_PA_CAND] / pa_cand, st[QSA_TK_ST_PA_GROUPS] / pa,
                 st[QSA_TK_ST_T_SEED] * ms, st[QSA_TK_ST_T_SCAN] * ms, st[QSA_TK_ST_T_FLUSH] * ms, st[QSA_TK_ST_T_BAND] * ms,
                 st[QSA_TK_ST_T_REFINE] * ms, st[QSA_TK_ST_T_SORT] * ms,
-                st[QSA_TK_ST_T_PA1] * ms, st[QSA_TK_ST_T_PA2] * ms, st[QSA_TK_ST_T_PA3] * ms, st[QSA_TK_ST_T_PA4] * ms, st[QSA_TK_ST_T_PA] * ms);
+                st[QSA_TK_ST_T_PA1] * ms, st[QSA_TK_ST_T_PA2] * ms, st[QSA_TK_ST_T_PA3] * ms, st[QSA_TK_ST_T_PA4] * ms, st[QSA_TK_ST_T_PA] * ms,
+                st[QSA_TK_ST_PA_GOVF]);
         }
     }
 }
