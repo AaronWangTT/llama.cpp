@@ -3026,34 +3026,48 @@ static int test_ckpt_staged_child(const size_t seed, const float stdev, const in
         n += get_b;
         a.update_dft(lctx, 0, flags, &pool);
         const int get_d = log.count("HOST_CKPT_STAGED_HIT get") - n;
+        n += get_d;
+        // a copy with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE keeps its flags: the tensor data stays in the memory of the context
+        common_prompt_checkpoint dev;
+        dev.update_tgt(lctx, 0, flags | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+        const int get_dev = log.count("HOST_CKPT_STAGED_HIT get") - n;
 
         decode_range(lctx, &tokens[40], 1, 40, 0, true);
         const uint64_t h_ref = logits_hash(lctx, n_vocab);
 
         // each checkpoint restores the state of 40 tokens: the next token gives the same logits
-        int set[2];
-        bool restored[2];
-        bool logits[2];
-        for (int i = 0; i < 2; i++) {
-            const common_prompt_checkpoint & c = i == 0 ? a : b;
+        // (the target side of a and b, the draft side of a, and the copy on the device)
+        int set[4];
+        bool restored[4];
+        bool logits[4];
+        for (int i = 0; i < 4; i++) {
             const int n0 = log.count("HOST_CKPT_STAGED_HIT set");
-            restored[i] = c.load_tgt(lctx, 0, flags) && llama_memory_seq_rm(llama_get_memory(lctx), 0, 40, -1);
+            bool ok_load = false;
+            switch (i) {
+                case 0: ok_load = a.load_tgt(lctx, 0, flags); break;
+                case 1: ok_load = b.load_tgt(lctx, 0, flags); break;
+                case 2: ok_load = a.load_dft(lctx, 0, flags); break;
+                case 3: ok_load = dev.load_tgt(lctx, 0, flags | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE); break;
+            }
+            restored[i] = ok_load && llama_memory_seq_rm(llama_get_memory(lctx), 0, 40, -1);
             set[i] = log.count("HOST_CKPT_STAGED_HIT set") - n0;
             decode_range(lctx, &tokens[40], 1, 40, 0, true);
             logits[i] = logits_hash(lctx, n_vocab) == h_ref;
         }
 
-        fprintf(out, "%s raw %d same %d %d %d pinned %d %d get %d %d %d set %d %d restore %d %d logits %d %d %016" PRIx64 "\n",
+        fprintf(out, "%s raw %d same %d %d %d pinned %d %d get %d %d %d %d set %d %d %d %d restore %d %d %d %d logits %d %d %d %d %016" PRIx64 "\n",
                 llama_arch_name(am.first), (int) raw, (int) same(a.data_tgt), (int) same(b.data_tgt), (int) same(a.data_dft),
-                (int) a.data_tgt.is_pinned(), (int) b.data_tgt.is_pinned(), get_a, get_b, get_d, set[0], set[1],
-                (int) restored[0], (int) restored[1], (int) logits[0], (int) logits[1], h_ref);
+                (int) a.data_tgt.is_pinned(), (int) b.data_tgt.is_pinned(), get_a, get_b, get_d, get_dev, set[0], set[1], set[2], set[3],
+                (int) restored[0], (int) restored[1], (int) restored[2], (int) restored[3],
+                (int) logits[0], (int) logits[1], (int) logits[2], (int) logits[3], h_ref);
     }
     fclose(out);
     return 0;
 }
 
-// host.ckpt_staged: a context checkpoint in pageable memory is copied with LLAMA_STATE_SEQ_FLAGS_STAGED (one trace line per copy), one in
-// pinned memory without it; the bytes and the restored state are the same as without the entry. On the CPU there is no staging buffer, so
+// host.ckpt_staged: a context checkpoint in pageable memory is copied with LLAMA_STATE_SEQ_FLAGS_STAGED (one trace line per copy, target
+// and draft side), one in pinned memory and one with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE without it; the bytes and the restored state are the
+// same as without the entry. On the CPU there is no staging buffer, so
 // this checks the block path of the state copies and the choice of the flag; the copies through a staging buffer are in test-backend-staged
 static int test_ckpt_staged(const char * self, const size_t seed, const float stdev) {
     const std::string on  = run_check_child(self, "--ckpt-staged-child", seed, stdev, { { "GGML_KPERF_TRACE", "host.ckpt_staged" } });
@@ -3068,8 +3082,8 @@ static int test_ckpt_staged(const char * self, const size_t seed, const float st
         const std::string l_off = leaves_field(off, arch);
         const std::string common_part = "raw 1 same 1 1 1 pinned 0 1 ";
         const bool this_ok =
-            l_on.rfind(common_part + "get 1 0 1 set 1 0 restore 1 1 logits 1 1 ", 0) == 0 &&
-            l_off.rfind(common_part + "get 0 0 0 set 0 0 restore 1 1 logits 1 1 ", 0) == 0 &&
+            l_on.rfind(common_part + "get 1 0 1 0 set 1 0 1 0 restore 1 1 1 1 logits 1 1 1 1 ", 0) == 0 &&
+            l_off.rfind(common_part + "get 0 0 0 0 set 0 0 0 0 restore 1 1 1 1 logits 1 1 1 1 ", 0) == 0 &&
             l_on.substr(l_on.rfind(' ') + 1) == l_off.substr(l_off.rfind(' ') + 1);
         LOG("host.ckpt_staged, %s: %s\n", arch, this_ok ? "OK" : "FAIL");
         ok = ok && this_ok;
