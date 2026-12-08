@@ -274,6 +274,9 @@ llama_test(
 set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
+# the generators of the models write them from the CPU: in a CUDA or HIP build the GPU backend is not registered (GGML_DISABLE_CUDA),
+# the GPU runtime is not started; the same for the CPU tests of these models below
+set_property(TEST test-generate-models APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
@@ -309,6 +312,7 @@ set_tests_properties(
     test-generate-recurrent-rollback-model
     PROPERTIES FIXTURES_SETUP recurrent-rollback-model
 )
+set_property(TEST test-generate-recurrent-rollback-model APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
 llama_build_and_test(test-recurrent-rollback.cpp LINK llama ARGS
     -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf")
@@ -320,6 +324,7 @@ if (TARGET test-graph-cache)
     set_tests_properties(test-graph-cache PROPERTIES FIXTURES_REQUIRED recurrent-rollback-model)
     llama_test(test-graph-cache NAME test-graph-cache-qwen4 LABEL behavior ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf")
     set_tests_properties(test-graph-cache-qwen4 PROPERTIES FIXTURES_REQUIRED generate-models)
+    set_property(TEST test-graph-cache test-graph-cache-qwen4 APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
 # the MTP draft of generated qwen35moe and qwen4exp models with one MTP layer
@@ -331,6 +336,7 @@ if (TARGET test-speculative-mtp)
     llama_test(test-speculative-mtp LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen35moe-moe-mtp.gguf")
     llama_test(test-speculative-mtp NAME test-speculative-mtp-qwen4 LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen4exp-moe-mtp.gguf")
     set_tests_properties(test-speculative-mtp test-speculative-mtp-qwen4 PROPERTIES FIXTURES_REQUIRED mtp-models)
+    set_property(TEST test-generate-mtp-models test-speculative-mtp test-speculative-mtp-qwen4 APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
     if (TARGET test-server-ckpt)
         llama_test(test-server-ckpt LABEL behavior ARGS -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf" --mtp-model "${MTP_MODEL_DIR}/qwen35moe-moe-mtp.gguf")
         set_tests_properties(test-server-ckpt PROPERTIES FIXTURES_REQUIRED "recurrent-rollback-model;mtp-models")
@@ -342,6 +348,7 @@ endif()
 # a qwen4exp MTP draft model without token embedding and output head (--spec-draft-target-io): the contexts that cannot take those of
 # ctx_other are refused with an error, the one that can is made
 llama_test(test-llama-archs NAME test-qwen4-target-io LABEL behavior ARGS -s 1 --target-io)
+set_property(TEST test-qwen4-target-io APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
 if (NOT WIN32 AND LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
     # llama-mtp-graft (tools/mtp-graft, configured after this directory) on generated files: the output, the links to the other
@@ -355,17 +362,20 @@ if (NOT WIN32)
     # qwen4.fill_noleaf: the qwen4exp graphs read no leaf from a compute buffer and give the logits of GGML_KPERF_OFF=qwen4.fill_noleaf
     # (each setting in a child process of its own)
     llama_test(test-llama-archs NAME test-qwen4-fill-noleaf LABEL behavior ARGS -s 1 --leaves)
+    set_property(TEST test-qwen4-fill-noleaf APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # qwen4.ple_mlock: the PLE table of a qwen4exp model is locked in RAM after the load, only in an anonymous CPU buffer, with a
     # warning when RLIMIT_MEMLOCK is too low, and unlocked before the model frees it (each setting in a child process of its own)
     llama_test(test-llama-archs NAME test-qwen4-ple-mlock LABEL behavior ARGS -s 1 --ple-mlock)
+    set_property(TEST test-qwen4-ple-mlock APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
 # qwen35moe.mtpstore_reserve: the compute buffers of an MTP draft context (qwen35moe, qwen4exp) and of its target do not grow in the
 # steps of the server, and decode names the ubatch of a graph that grows them (CPU)
 llama_test(test-llama-archs NAME test-mtp-reserve LABEL behavior ARGS -s 1 --mtp-reserve)
+set_property(TEST test-mtp-reserve APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
 if (NOT WIN32)
     # host.ckpt_staged: context checkpoints in pageable memory are copied with LLAMA_STATE_SEQ_FLAGS_STAGED, pinned ones without it; the

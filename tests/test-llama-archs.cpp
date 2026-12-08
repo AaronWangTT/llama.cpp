@@ -1996,9 +1996,8 @@ static std::string run_leaves_child(const char * self, const size_t seed, const 
     GGML_ASSERT(pid >= 0);
     if (pid == 0) {
         close(fds[0]);
-        // the check runs on the CPU: a HIP or CUDA build registers no GPU device in the child (-1 is no device index)
-        setenv("HIP_VISIBLE_DEVICES",  "-1", 1);
-        setenv("CUDA_VISIBLE_DEVICES", "-1", 1);
+        // the check runs on the CPU: a CUDA or HIP build does not register its backend in the child, the GPU runtime is not started
+        setenv("GGML_DISABLE_CUDA", "1", 1);
         unsetenv("GGML_KPERF_TRACE");
         if (off) {
             setenv("GGML_KPERF_OFF", "qwen4.fill_noleaf", 1);
