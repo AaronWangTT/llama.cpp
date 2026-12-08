@@ -1,4 +1,4 @@
-// Fixture for Qwen4-specific MoE extensions:
+// Fixture for the Qwen4-specific MoE extensions:
 //   1. qwen35moe.ffn1 (T=1) and qwen35moe.ffnm / ffnm_q32 (T=2,3,4) with res == nullptr (residual-less output for dsv4_hc_post):
 //      bit-exact vs stock router + top-k + routed experts + gated shared expert on ROCm0, for both
 //      (Q5_K up/gate, Q6_K down, Q8_0 shexp -> ffnm_q32 ON) and (Q5_K all -> blk.40 MTP fallback).

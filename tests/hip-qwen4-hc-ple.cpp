@@ -1060,7 +1060,7 @@ static bool test_ple_tail(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bo
 
 // qwen4.ple_query: sigmoid -> scale -> hc_post -> RESHAPE -> RMS_NORM -> MUL(w_q) -> MUL(key, query) -> SUM_ROWS; fused vs stock, bit for bit
 // alias: the row sums in the memory of x (gallocr may place them there: the hc_post is the last reader of x)
-// self_key: s = sum_rows(query * query), which qwen4.ple_query must decline
+// self_key: s = sum_rows(query * query), which qwen4.ple_query must decline (the self-input case of qwen4.ple_tail)
 static bool test_ple_query(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, bool alias = false, bool self_key = false) {
     const int64_t n_embd = 2048;
     const int64_t hc     = 4;

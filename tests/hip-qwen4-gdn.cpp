@@ -1,4 +1,4 @@
-// Fixture for Qwen4-specific GDN extensions:
+// Fixture for the Qwen4-specific GDN extensions:
 //   1. prepn (T=2,4,8) with token-strided qkv (nb[1]=12288*4), beta/alpha (nb[1]=64*4) -> bit-exact vs stock.
 //   2. post1/postn (T=1,2,4,8) with use_sigmoid=true and token-strided z -> bit-exact vs stock rms_norm*w*sigmoid(z).
 //   3. decq8 (q35moe_lf_post1<true>) on post1/postn (T=1,4) -> Q8_0 mul_mat, hash matches OFF & trace hits.

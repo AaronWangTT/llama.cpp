@@ -1,4 +1,4 @@
-// Standalone gfx1103 GPU fixture & threshold scan for sparse prefill attention:
+// Standalone gfx1103 GPU fixture & threshold scan for the sparse prefill attention:
 //   Layer 1: upstream sparse MMA FlashAttention on AMD WMMA (fattn.cu)
 //   Layer 2: qwen4.qsa_pfattn (direct tile-sparse Q8_0 / F16 prefill attention)
 //
@@ -796,7 +796,7 @@ int main(int argc, char ** argv) {
     run_guard_tests(backend);
     run_null_kv_rows_tests(backend, n_fail);
 
-    // force entire 64-row KV tiles to be masked (-inf) for a warp while V holds -1.0f and -0.0f,
+    // Force entire 64-row KV tiles to be masked (-inf) for a warp while V holds -1.0f and -0.0f,
     // verifying Layer 2 Tier-1 warp_active skip matches Layer 1 (hip.sparse_wmma) bit-for-bit on F16 and Q8_0 K/V.
     for (ggml_type kv_t : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
         CaseCfg cfg = {

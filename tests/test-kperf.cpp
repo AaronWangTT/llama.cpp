@@ -1007,7 +1007,7 @@ int main() {
             bad +=  ggml_kperf_on(GGML_KPERF_QWEN35_GDN1);
             bad += !ggml_kperf_on(GGML_KPERF_HIP_MOE_NCOLS32);
 
-            // concurrent threads with distinct thread-local model scopes (qwen35moe vs qwen4exp)
+            // Concurrent threads with distinct thread-local model scopes (qwen35moe vs qwen4exp)
             // after process-wide intersection must see only their own arch's entries with no cross-thread bleed.
             ggml_kperf_set_model("qwen35moe");
             std::atomic<int> tbad{0};
