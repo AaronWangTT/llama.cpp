@@ -317,15 +317,20 @@ if (TARGET test-graph-cache)
     set_tests_properties(test-graph-cache-qwen4 PROPERTIES FIXTURES_REQUIRED generate-models)
 endif()
 
-# the MTP draft of a generated qwen35moe model with one MTP layer
+# the MTP draft of generated qwen35moe and qwen4exp models with one MTP layer
 if (TARGET test-speculative-mtp)
     set(MTP_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-mtp-models")
     file(MAKE_DIRECTORY "${MTP_MODEL_DIR}")
-    llama_test(test-llama-archs NAME test-generate-mtp-model LABEL main ARGS -a qwen35moe -s 4711 -d 0.5 --mtp -o "${MTP_MODEL_DIR}")
-    set_tests_properties(test-generate-mtp-model PROPERTIES FIXTURES_SETUP mtp-model)
+    llama_test(test-llama-archs NAME test-generate-mtp-models LABEL main ARGS -a "^(qwen35moe|qwen4exp)$" -s 4711 -d 0.5 --mtp -o "${MTP_MODEL_DIR}")
+    set_tests_properties(test-generate-mtp-models PROPERTIES FIXTURES_SETUP mtp-models)
     llama_test(test-speculative-mtp LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen35moe-moe-mtp.gguf")
-    set_tests_properties(test-speculative-mtp PROPERTIES FIXTURES_REQUIRED mtp-model)
+    llama_test(test-speculative-mtp NAME test-speculative-mtp-qwen4 LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen4exp-moe-mtp.gguf")
+    set_tests_properties(test-speculative-mtp test-speculative-mtp-qwen4 PROPERTIES FIXTURES_REQUIRED mtp-models)
 endif()
+
+# a qwen4exp MTP draft model without token embedding and output head (--spec-draft-target-io): the contexts that cannot take those of
+# ctx_other are refused with an error, the one that can is made
+llama_test(test-llama-archs NAME test-qwen4-target-io LABEL behavior ARGS -s 1 --target-io)
 
 if (NOT WIN32)
     # qwen4.fill_noleaf: the qwen4exp graphs read no leaf from a compute buffer and give the logits of GGML_KPERF_OFF=qwen4.fill_noleaf

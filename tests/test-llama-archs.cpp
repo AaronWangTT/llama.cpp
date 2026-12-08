@@ -195,6 +195,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --leaves                 Check that qwen4exp graphs read no leaf from a compute buffer (qwen4.fill_noleaf, CPU only)\n");
+    LOG("  --target-io              Check the contexts of a qwen4exp MTP draft model without token embedding and output head (CPU only)\n");
     LOG("  --ple-mlock              Check the lock of the qwen4exp PLE table in RAM (qwen4.ple_mlock, CPU only, Linux)\n");
     LOG("  --mtp-reserve            Check that the compute buffers of an MTP draft and its target do not grow (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
@@ -1340,36 +1341,59 @@ static bool arch_supported(const llm_arch arch) {
 
 // the architectures whose test model can carry one MTP layer (nextn), for --mtp
 static bool mtp_implemented(const llm_arch arch) {
-    return arch == LLM_ARCH_QWEN35MOE;
+    return arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
 }
 
-// llama_model_saver writes the per-layer array of the recurrent layers for the trunk layers only, the loader wants one value per
-// block: the saved file gets the value of the MTP layer (not recurrent) appended
-static void mtp_fix_recurrent_layers(const llm_arch arch, const std::string & path) {
+// --mtp: the u32 arrays of one value per trunk layer get the value of the MTP layer, as in the released models: not recurrent, and
+// the compress ratio of the last trunk layer (an attention layer); true if an array was changed
+static bool mtp_extend_layer_arrays(gguf_context * ctx, const llm_arch arch, const uint32_t n_layer_trunk) {
+    bool changed = false;
+    for (const llm_kv kv : { LLM_KV_ATTENTION_RECURRENT_LAYERS, LLM_KV_ATTENTION_COMPRESS_RATIOS }) {
+        const std::string key = llama_arch_kv_name(arch, kv);
+        const int64_t id = gguf_find_key(ctx, key.c_str());
+        if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_ARRAY || gguf_get_arr_n(ctx, id) != n_layer_trunk) {
+            continue;
+        }
+        GGML_ASSERT(gguf_get_arr_type(ctx, id) == GGUF_TYPE_UINT32 && n_layer_trunk > 0);
+        const uint32_t * v = (const uint32_t *) gguf_get_arr_data(ctx, id);
+        std::vector<uint32_t> vals(v, v + n_layer_trunk);
+        vals.push_back(kv == LLM_KV_ATTENTION_RECURRENT_LAYERS ? 0 : vals.back());
+        gguf_set_arr_data(ctx, key.c_str(), GGUF_TYPE_UINT32, vals.data(), vals.size());
+        changed = true;
+    }
+    return changed;
+}
+
+// --mtp: the metadata of the test model of arch with one more block, the MTP layer; n_layer_trunk: the blocks without it
+static gguf_context_ptr mtp_gguf_ctx(const llm_arch arch, uint32_t & n_layer_trunk) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+    const std::string key_n_layer = llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT);
+    const int64_t id = gguf_find_key(gguf_ctx.get(), key_n_layer.c_str());
+    GGML_ASSERT(id >= 0);
+    n_layer_trunk = gguf_get_val_u32(gguf_ctx.get(), id);
+    gguf_set_val_u32(gguf_ctx.get(), key_n_layer.c_str(), n_layer_trunk + 1);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), 1);
+    mtp_extend_layer_arrays(gguf_ctx.get(), arch, n_layer_trunk);
+    return gguf_ctx;
+}
+
+// llama_model_saver writes these arrays for the trunk layers only, the loader wants one value per block: the saved file gets the
+// value of the MTP layer appended
+static void mtp_fix_saved_layer_arrays(const llm_arch arch, const std::string & path, const uint32_t n_layer_trunk) {
     ggml_context * data_ctx = nullptr;
     gguf_context_ptr saved(gguf_init_from_file(path.c_str(), { /*no_alloc =*/ false, &data_ctx }));
     GGML_ASSERT(saved && data_ctx != nullptr);
-    const std::string key = llama_arch_kv_name(arch, LLM_KV_ATTENTION_RECURRENT_LAYERS);
-    const std::string key_n_layer = llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT);
-    const int64_t id = gguf_find_key(saved.get(), key.c_str());
-    const uint32_t n_layer = gguf_get_val_u32(saved.get(), gguf_find_key(saved.get(), key_n_layer.c_str()));
-    if (id < 0 || gguf_get_kv_type(saved.get(), id) != GGUF_TYPE_ARRAY || gguf_get_arr_type(saved.get(), id) != GGUF_TYPE_UINT32 ||
-            gguf_get_arr_n(saved.get(), id) + 1 != n_layer) {
-        GGML_ABORT("%s: %s is not an array of %u - 1 values of type u32", path.c_str(), key.c_str(), n_layer);
-    }
-    const uint32_t * v = (const uint32_t *) gguf_get_arr_data(saved.get(), id);
-    std::vector<uint32_t> recr(v, v + gguf_get_arr_n(saved.get(), id));
-    recr.push_back(0);
     // a new context with the keys and the tensors of the file (a context read from a file cannot be written again)
     gguf_context_ptr out(gguf_init_empty());
     gguf_set_kv(out.get(), saved.get());
-    gguf_set_arr_data(out.get(), key.c_str(), GGUF_TYPE_UINT32, recr.data(), recr.size());
-    for (int64_t i = 0; i < gguf_get_n_tensors(saved.get()); ++i) {
-        gguf_add_tensor(out.get(), ggml_get_tensor(data_ctx, gguf_get_tensor_name(saved.get(), i)));
+    if (mtp_extend_layer_arrays(out.get(), arch, n_layer_trunk)) {
+        for (int64_t i = 0; i < gguf_get_n_tensors(saved.get()); ++i) {
+            gguf_add_tensor(out.get(), ggml_get_tensor(data_ctx, gguf_get_tensor_name(saved.get(), i)));
+        }
+        const std::string tmp = path + ".tmp";
+        GGML_ASSERT(gguf_write_to_file(out.get(), tmp.c_str(), false));
+        std::filesystem::rename(tmp, path);
     }
-    const std::string tmp = path + ".tmp";
-    GGML_ASSERT(gguf_write_to_file(out.get(), tmp.c_str(), false));
-    std::filesystem::rename(tmp, path);
     ggml_free(data_ctx);
 }
 
@@ -1424,21 +1448,14 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
                 LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                 continue;
             }
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
-            if (mtp) {
-                // one more block, the last one is the MTP layer
-                const std::string key_n_layer = llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT);
-                const int64_t id = gguf_find_key(gguf_ctx.get(), key_n_layer.c_str());
-                GGML_ASSERT(id >= 0);
-                gguf_set_val_u32(gguf_ctx.get(), key_n_layer.c_str(), gguf_get_val_u32(gguf_ctx.get(), id) + 1);
-                gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), 1);
-            }
+            uint32_t n_layer_trunk = 0;
+            gguf_context_ptr gguf_ctx = mtp ? mtp_gguf_ctx(arch, n_layer_trunk) : get_gguf_ctx(arch, moe);
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, mtp);
             const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? (mtp ? "-moe-mtp.gguf" : "-moe.gguf") : "-dense.gguf");
             LOG_INF("%s: '%s %s' -> %s ...", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", path.c_str());
             llama_model_save_to_file(model.get(), path.c_str());
             if (mtp) {
-                mtp_fix_recurrent_layers(arch, path);
+                mtp_fix_saved_layer_arrays(arch, path, n_layer_trunk);
             }
             const std::uintmax_t size = std::filesystem::file_size(path);
             LOG_CNT(" (%.2f MB)\n", (double) size / (1024.0 * 1024.0));
@@ -2270,6 +2287,98 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
     return ok ? 0 : 1;
 }
 
+// --spec-draft-target-io: a qwen4exp MTP draft model loaded with no_tok_embd_output has no token embedding and no output head and
+// takes those of the model of ctx_other; the context constructor refuses what it cannot take (no MTP context, no ctx_other, a model
+// of another n_embd or vocabulary, a model without them) with an error, before the graphs are reserved (CPU only)
+struct target_io_log {
+    std::string errors;
+};
+
+static void target_io_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        static_cast<target_io_log *>(user_data)->errors += text;
+    }
+}
+
+static int test_target_io(const size_t seed, const float stdev) {
+    bool ok = true;
+    auto check = [&](bool cond, const std::string & what) {
+        LOG("%s: %s\n", cond ? "OK  " : "FAIL", what.c_str());
+        ok = ok && cond;
+    };
+
+    // the qwen4exp model with an MTP layer, written to a file: no_tok_embd_output acts at a load from a file
+    uint32_t n_layer_trunk = 0;
+    const std::string path = get_tmp_gguf_path();
+    {
+        gguf_context_ptr gguf_ctx = mtp_gguf_ctx(LLM_ARCH_QWEN4EXP, n_layer_trunk);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, true);
+        llama_model_save_to_file(model.get(), path.c_str());
+    }
+    mtp_fix_saved_layer_arrays(LLM_ARCH_QWEN4EXP, path, n_layer_trunk);
+
+    ggml_backend_dev_t no_devs[] = { nullptr };
+    auto load = [&](bool no_io) {
+        llama_model_params mp = llama_model_default_params();
+        mp.devices            = no_devs;
+        mp.progress_callback  = silent_model_load_progress;
+        mp.load_mtp           = true;
+        mp.no_tok_embd_output = no_io;
+        return llama_model_ptr(llama_model_load_from_file(path.c_str(), mp));
+    };
+    llama_model_ptr target = load(false);
+    llama_model_ptr draft  = load(true);
+    std::filesystem::remove(path);
+    if (!target || !draft) {
+        check(false, "the target and the draft model load");
+        return 1;
+    }
+
+    auto params = [](llama_context_type type, llama_context * other) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 256;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.n_ubatch        = 64;
+        cp.ctx_type        = type;
+        cp.ctx_other       = other;
+        return cp;
+    };
+    llama_context_ptr ctx_tgt(llama_init_from_model(target.get(), params(LLAMA_CONTEXT_TYPE_DEFAULT, nullptr)));
+    check(ctx_tgt != nullptr, "the target context");
+
+    // targets that do not fit: a model of another n_embd (step35), of another vocabulary (chameleon)
+    std::vector<std::pair<std::string, std::pair<llama_model_ptr, llama_context_ptr>>> others;
+    for (const llm_arch arch : { LLM_ARCH_STEP35, LLM_ARCH_CHAMELEON }) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch));
+        others.emplace_back(llama_arch_name(arch), get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}));
+    }
+
+    target_io_log log;
+    llama_log_set(target_io_log_cb, &log);
+    auto refused = [&](const std::string & what, llama_context_type type, llama_context * other, const std::string & want) {
+        log.errors.clear();
+        llama_context_ptr ctx(llama_init_from_model(draft.get(), params(type, other)));
+        check(ctx == nullptr && log.errors.find(want) != std::string::npos, what + ": refused (" + want + ")");
+    };
+    const std::string no_other = "needs an MTP context with ctx_other";
+    const std::string no_fit   = "has no token embedding or output head of";
+    refused("a context that is not an MTP context", LLAMA_CONTEXT_TYPE_DEFAULT, ctx_tgt.get(), no_other);
+    refused("an MTP context without ctx_other", LLAMA_CONTEXT_TYPE_MTP, nullptr, no_other);
+    for (auto & [name, mc] : others) {
+        refused("an MTP context with the " + name + " model as ctx_other", LLAMA_CONTEXT_TYPE_MTP, mc.second.get(), no_fit);
+    }
+    log.errors.clear();
+    llama_context_ptr ctx_dft(llama_init_from_model(draft.get(), params(LLAMA_CONTEXT_TYPE_MTP, ctx_tgt.get())));
+    check(ctx_dft != nullptr && log.errors.empty(), "an MTP context with the target as ctx_other is made, the graphs take its token embedding and output head");
+    llama_log_set(nullptr, nullptr);
+
+    // the draft context goes before the target model (ctx_other and its model outlive the draft context)
+    ctx_dft.reset();
+    LOG("qwen4exp target io: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 #if defined(__linux__)
 // qwen4.ple_mlock: one process per setting (the kperf table reads the environment once, VmLck and RLIMIT_MEMLOCK belong to the
 // process). A child loads the qwen4exp model of the test on the CPU (its PLE table has 512 rows of 64 values, far below a memlock
@@ -2981,6 +3090,7 @@ int main(int argc, char ** argv) {
     bool kv_shift = false;
     bool mtp = false;
     bool leaves = false;
+    bool target_io = false;
     int  leaves_child_fd = -1;
     bool leaves_child_fa = false;
     bool ple_mlock = false;
@@ -3061,6 +3171,8 @@ int main(int argc, char ** argv) {
             mtp = true;
         } else if (strcmp(argv[i], "--leaves") == 0) {
             leaves = true;
+        } else if (strcmp(argv[i], "--target-io") == 0) {
+            target_io = true;
         } else if (strcmp(argv[i], "--leaves-child") == 0) {
             if (i + 2 < argc) {
                 leaves_child_fd = std::stoi(argv[++i]);
@@ -3108,6 +3220,9 @@ int main(int argc, char ** argv) {
         }
         if (leaves) {
             return test_leaves(argv[0], seed, stdev);
+        }
+        if (target_io) {
+            return test_target_io(seed, stdev);
         }
         if (ple_mlock_child_fd >= 0) {
             return test_ple_mlock_child(seed, stdev, ple_mlock_child_fd, ple_mlock_child_name, ple_mlock_child_path);
