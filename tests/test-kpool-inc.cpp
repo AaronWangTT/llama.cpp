@@ -9,7 +9,11 @@
 // must be the same with GGML_KPERF_OFF=qwen4.kpool_persist, which re-pools every pool after a restore.
 // A state write/read keeps the position, 2D position and token of every idx cell (the 2D position of a pool's first member is where
 // its pooled key is rotated), as the attention cache it mirrors does, also in the model of an MTP draft file (M-RoPE, no PLE),
-// and qwen4.kpool_persist keeps the pooled keys of every configuration.
+// and qwen4.kpool_persist keeps the pooled keys of every configuration whose idx cells keep that ext.
+// The record of qwen4.kpool_persist in a state: restores of a state with it, without it (an older state), with another version,
+// another k-pool, an empty record (the pools re-pool), a record of 2 MiB and a state cut inside the record (the restore throws and
+// drops the sequence from all caches), a state with the record read with the entry off (skipped), the state of an empty sequence,
+// and the state of one sequence read into another one. A model without PLE and without M-RoPE keeps no ext: the entry is off there.
 
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -30,12 +34,14 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iterator>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -50,6 +56,8 @@ struct config {
     // the model of an MTP draft file of qwen4exp: M-RoPE (its attention cells keep their ext) and no PLE (the idx cache does not
     // ask for an ext of its own); M-RoPE caches take no seq_add or seq_div. Else no RoPE and the PLE that keeps the idx ext.
     bool     draft;
+    // false: no PLE and no M-RoPE, the cells keep no ext and qwen4.kpool_persist is off in the memory
+    bool     ext = true;
 };
 
 const config configs[] = {
@@ -58,6 +66,7 @@ const config configs[] = {
     { "order-streams",       true,  false, 2, 4, false },
     { "order-one-seq",       true,  true,  1, 1, false },
     { "draft-order-unified", true,  true,  3, 4, true  },
+    { "noext-order-unified", true,  true,  2, 1, false, false },
     { "draft-order-streams", true,  false, 2, 4, true  },
 };
 
@@ -143,6 +152,30 @@ struct io_write : llama_io_write_i {
     size_t n_bytes() override { return buf.size(); }
 };
 
+// as io_read, but a read past the end throws, as the reader of a file does
+struct io_read_throw : llama_io_read_i {
+    const std::vector<uint8_t> & buf;
+    size_t pos = 0;
+
+    explicit io_read_throw(const std::vector<uint8_t> & buf) : buf(buf) {}
+
+    void read(void * dst, size_t size) override {
+        if (pos + size > buf.size()) {
+            throw std::runtime_error("read past the end of the state");
+        }
+        memcpy(dst, buf.data() + pos, size);
+        pos += size;
+    }
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (pos + size > buf.size()) {
+            throw std::runtime_error("read past the end of the state");
+        }
+        ggml_backend_tensor_set(tensor, buf.data() + pos, offset, size);
+        pos += size;
+    }
+    size_t n_bytes() override { return pos; }
+};
+
 struct io_read : llama_io_read_i {
     const std::vector<uint8_t> & buf;
     size_t pos = 0;
@@ -169,6 +202,7 @@ int n_chunk_bad = 0;
 int n_chunk_one = 0; // chunked layouts whose last chunk holds one pool
 int n_ext_seq   = 0; // sequences restored by a state read
 int n_ext_bad   = 0; // of them, idx cells that came back with another position, 2D position or token
+int n_variant_bad = 0; // restores of a changed k-pool record that did not end as expected
 
 uint64_t fnv(const void * data, size_t size) {
     uint64_t h = 1469598103934665603ull;
@@ -462,8 +496,8 @@ struct runner {
         GGML_ASSERT(r.pos == w.buf.size());
         fprintf(out, "%s %d state %d bytes %zu\n", cfg.name, step, s, w.buf.size());
 
-        // the idx cells keep what they had, and what the attention cells they mirror have
-        for (llama_seq_id q = s0; q < s1; ++q) {
+        // the idx cells keep what they had, and what the attention cells they mirror have (with an ext to keep)
+        for (llama_seq_id q = s0; q < s1 && cfg.ext; ++q) {
             const auto idx  = cells_ext(mem->get_mem_idx(), q);
             const auto attn = cells_ext(mem->get_mem_attn(), q);
             const auto & ref = before[q - s0];
@@ -482,6 +516,111 @@ struct runner {
                 }
                 fprintf(stderr, "\n");
             }
+        }
+    }
+
+    // a state into sequence s; false if the read threw (the memory then dropped the sequence)
+    bool restore(const std::vector<uint8_t> & buf, llama_seq_id s) {
+        io_read_throw r(buf);
+        try {
+            mem->state_read(r, s);
+        } catch (const std::exception &) {
+            return false;
+        }
+        GGML_ASSERT(r.pos == buf.size());
+        return true;
+    }
+
+    bool seq_empty(llama_seq_id s) const {
+        return mem->get_mem_attn()->seq_pos_max(s) < 0 && mem->get_mem_idx()->seq_pos_max(s) < 0 && mem->get_mem_recr()->seq_pos_max(s) < 0;
+    }
+
+    // qwen4.kpool_persist: restores of the state of sequence s with the record of the entry changed. Each process makes the same
+    // variants: the record in front of the idx section of the state (40 bytes for one sequence), made here when the memory writes
+    // none, and the state without it. Every restore is followed by 2 decode steps, the pooled keys of which the P lines compare.
+    void persist_variants(llama_seq_id s) {
+        io_write w;
+        mem->state_write(w, s);
+        io_write wi;
+        mem->get_mem_idx()->state_write(wi, s);
+        const size_t idx_off = w.buf.size() - wi.buf.size();
+        const size_t rec_len = 3*sizeof(uint32_t) + 5*sizeof(uint32_t) + 2*sizeof(int32_t);
+        const uint32_t magic = 0x50504b51;
+        uint32_t head = 0;
+        if (idx_off >= rec_len) {
+            memcpy(&head, w.buf.data() + idx_off - rec_len, sizeof(head));
+        }
+        const bool has_rec = head == magic;
+        std::vector<uint8_t> with = w.buf;
+        std::vector<uint8_t> without = w.buf;
+        size_t r0 = idx_off;
+        if (has_rec) {
+            r0 -= rec_len;
+            without.erase(without.begin() + r0, without.begin() + idx_off);
+        } else {
+            const uint32_t hdr[] = { magic, 1, 5*sizeof(uint32_t) + 2*sizeof(int32_t), kpool, model.hparams.indexer_head_size,
+                model.hparams.n_embd_head_k_full, (uint32_t) cfg.by_order, 1 };
+            const int32_t sp[2] = { s, 0 };
+            const uint8_t * a = (const uint8_t *) hdr;
+            const uint8_t * b = (const uint8_t *) sp;
+            std::vector<uint8_t> rec(a, a + sizeof(hdr));
+            rec.insert(rec.end(), b, b + sizeof(sp));
+            with.insert(with.begin() + r0, rec.begin(), rec.end());
+        }
+        const auto set_u32 = [](std::vector<uint8_t> b, size_t off, uint32_t v) {
+            memcpy(b.data() + off, &v, sizeof(v));
+            return b;
+        };
+        std::vector<uint8_t> empty_rec = set_u32(with, r0 + 8, 0);
+        empty_rec.erase(empty_rec.begin() + r0 + 12, empty_rec.begin() + r0 + rec_len);
+        struct variant {
+            const char *         name;
+            std::vector<uint8_t> buf;
+            bool                 ok;
+        };
+        const variant variants[] = {
+            { "record",            with,                                       true  },
+            { "no record",         without,                                    true  },
+            { "version 2",         set_u32(with, r0 + 4, 2),                   true  },
+            { "another k-pool",    set_u32(with, r0 + 12, kpool + 4),          true  },
+            { "empty record",      empty_rec,                                  true  },
+            { "record of 2 MiB",   set_u32(with, r0 + 8, 2u << 20),            false },
+            { "cut in the record", std::vector<uint8_t>(with.begin(), with.begin() + r0 + 20), false },
+        };
+        for (const variant & v : variants) {
+            GGML_ASSERT(mem->seq_rm(s, -1, -1));
+            const bool ok = restore(v.buf, s);
+            const bool dropped = !ok && seq_empty(s);
+            fprintf(out, "%s %d persist variant %s: %s\n", cfg.name, step, v.name, ok ? "restored" : dropped ? "refused, the sequence dropped" : "refused");
+            if (ok != v.ok || (!ok && !dropped)) {
+                ++n_variant_bad;
+                fprintf(stderr, "FAIL: %s step %d: the state with the k-pool record variant '%s' %s\n", cfg.name, step, v.name,
+                        ok ? "was restored" : dropped ? "was refused" : "was refused and the sequence not dropped");
+            }
+            if (!ok) {
+                GGML_ASSERT(restore(without, s));
+            }
+            decode(s, 2);
+        }
+
+        // the state of an empty sequence: nothing restored, the sequence stays empty
+        GGML_ASSERT(mem->seq_rm(s, -1, -1));
+        io_write we;
+        mem->state_write(we, s);
+        const bool ok_empty = restore(we.buf, s) && seq_empty(s);
+        fprintf(out, "%s %d persist empty sequence: %s\n", cfg.name, step, ok_empty ? "restored, empty" : "WRONG");
+        n_variant_bad += !ok_empty;
+        GGML_ASSERT(restore(with, s));
+        decode(s, 2);
+
+        // the state of sequence s read into another sequence: its pooled keys as a re-pool gives them
+        if (cfg.n_seq >= 2) {
+            const llama_seq_id t = s == 0 ? 1 : 0;
+            GGML_ASSERT(mem->seq_rm(t, -1, -1));
+            const bool ok_cross = restore(with, t);
+            fprintf(out, "%s %d persist state of sequence %d into %d: %s\n", cfg.name, step, s, t, ok_cross ? "restored" : "WRONG");
+            n_variant_bad += !ok_cross;
+            decode(t, 3);
         }
     }
 
@@ -599,6 +738,8 @@ struct runner {
         state_roundtrip(0);
         state_roundtrip(0);
         decode(0, 6);
+
+        persist_variants(0);
     }
 };
 
@@ -614,12 +755,16 @@ int run_child(bool inc, bool persist, int fd) {
 
     static int hits = 0;
     static int hits_persist = 0;
+    static int miss_persist = 0;
     llama_log_set([](ggml_log_level, const char * text, void *) {
         if (strstr(text, "QWEN4_KPOOL_INC_HIT")) {
             ++hits;
         }
         if (strstr(text, "QWEN4_KPOOL_PERSIST_HIT")) {
             ++hits_persist;
+        }
+        if (strstr(text, "QWEN4_KPOOL_PERSIST_MISS")) {
+            ++miss_persist;
         }
     }, nullptr);
 
@@ -632,6 +777,7 @@ int run_child(bool inc, bool persist, int fd) {
 
     for (const auto & cfg : configs) {
         const int hits_persist0 = hits_persist;
+        const int miss_persist0 = miss_persist;
 
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
         auto & hp = model->hparams;
@@ -653,13 +799,13 @@ int run_child(bool inc, bool persist, int fd) {
             hp.ple_n_heads = 0;
         } else {
             // the cells keep their ext (2D position) through a state restore, as with the PLE of the real model
-            hp.ple_n_heads = 1;
+            hp.ple_n_heads = cfg.ext ? 1 : 0;
         }
         model->layers.resize(hp.n_layer_all);
 
         runner r(cfg, *model, out);
         r.run();
-        fprintf(out, "%s steps %d persist restores %d\n", cfg.name, r.step, hits_persist - hits_persist0);
+        fprintf(out, "%s steps %d persist restores %d misses %d\n", cfg.name, r.step, hits_persist - hits_persist0, miss_persist - miss_persist0);
     }
 
     // the fast path ran for every set_input_kpool call, the reference for none: the line is the same for both
@@ -667,6 +813,7 @@ int run_child(bool inc, bool persist, int fd) {
     fprintf(out, "persist restores %d\n", hits_persist);
     fprintf(out, "pos chunks %d bad %d one-pool tails %d\n", n_chunk_ok + n_chunk_bad, n_chunk_bad, n_chunk_one);
     fprintf(out, "restored sequences %d with other idx cells %d\n", n_ext_seq, n_ext_bad);
+    fprintf(out, "k-pool record variants with another end %d\n", n_variant_bad);
     fclose(out);
 
     llama_backend_free();
@@ -788,8 +935,30 @@ int main() {
     };
     bool persist_ok = true;
     for (const auto & [what, n] : persist_counts(inc)) {
-        if (n == 0) {
-            fprintf(stderr, "FAIL: qwen4.kpool_persist kept the pooled keys of no restore: %s\n", what.empty() ? "all" : what.c_str());
+        // a configuration whose cells keep no ext has the entry off in its memory
+        const bool no_ext = what.rfind("noext", 0) == 0;
+        if (no_ext ? n != 0 : n == 0) {
+            fprintf(stderr, "FAIL: qwen4.kpool_persist kept the pooled keys of %d restores: %s\n", n, what.empty() ? "all" : what.c_str());
+            persist_ok = false;
+        }
+    }
+    // the misses: the restores of no record, version 2, another k-pool, an empty record, the empty sequence, and the restores
+    // without the record after the 2 refused ones
+    for (const auto & [what, n] : persist_counts(inc)) {
+        if (what.empty() || what.rfind("noext", 0) == 0) {
+            continue;
+        }
+        const size_t at = inc.find(what + "persist restores ");
+        const size_t m  = at == std::string::npos ? std::string::npos : inc.find(" misses ", at);
+        const int misses = m == std::string::npos ? -1 : atoi(inc.c_str() + m + 8);
+        if (misses != 7) {
+            fprintf(stderr, "FAIL: qwen4.kpool_persist logged %d misses (want 7): %s\n", misses, what.c_str());
+            persist_ok = false;
+        }
+    }
+    for (const std::string * s : { &ref, &nop }) {
+        if (s->find("k-pool record variants with another end 0\n") == std::string::npos) {
+            fprintf(stderr, "FAIL: a restore of a changed k-pool record did not end as expected (see above)\n");
             persist_ok = false;
         }
     }
