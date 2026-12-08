@@ -2,11 +2,15 @@
 // trust must hold the bytes of the pooled half of its idx cache row (llama_memory_hybrid_idx::kcmp_check), and the
 // T < 8 graphs must have used the tables. Model path: argv[1] or LLAMA_KCMP_MODEL; skipped (exit code 77) when missing.
 // Scenario 11 checks qwen4.kpool_persist: the pooled keys of the ubatches against a re-pool of every pool and after a restore.
+// Scenarios 12 and 13: 2 sequences of a unified cache that share their cells after a seq_cp have more pools than the cells hold,
+// above the pool lists of the reserve (12) and above the pages of the tables (13).
 #include "llama.h"
+#include "llama-ext.h"
 #include "llama-memory-hybrid-idx.h"
 
 #include "ggml-kperf.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -100,6 +104,27 @@ struct ctx_t {
             ++g_fail;
         }
         return ok;
+    }
+
+    // the logits of the n outputs of the last decode are finite
+    bool finite(int n) {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        for (int i = 0; i < n; ++i) {
+            const float * v = llama_get_logits_ith(ctx, i);
+            if (!v) return false;
+            for (int j = 0; j < n_vocab; ++j) {
+                if (!std::isfinite(v[j])) return false;
+            }
+        }
+        return true;
+    }
+
+    size_t compute_size() const {
+        size_t res = 0;
+        for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+            res += mb.compute;
+        }
+        return res;
     }
 
     void report(const char * what, bool ok_extra = true, const char * extra = "") {
@@ -394,6 +419,81 @@ int main(int argc, char ** argv) {
             c.check("after stream copy");
         }
         c.report("4. non-unified seq_cp (stream copy)");
+    }
+
+    // 12. unified, 2 sequences that share the pools of 3000 tokens after a seq_cp: a ubatch of both has more pools than the 1024 the
+    //     4096 cells hold, the size of the pool lists of the reserve; the graph is built again (ggml-alloc grows the buffer if it
+    //     needs more) and its HIP graph captured again; then each sequence alone, which is below the reserve again
+    {
+        ctx_t e;
+        if (!make_ctx(e, model, 4096, 2, true)) {
+            llama_model_free(model);
+            return 1;
+        }
+        const uint32_t kpool = e.mem->get_kpool();
+        e.prefill(0, 3000);
+        const size_t size0 = e.compute_size();
+        llama_memory_seq_cp(llama_get_memory(e.ctx), 0, 1, -1, -1);
+        e.n_past[1] = e.n_past[0];
+        const uint32_t n_pool_2 = 2 * uint32_t(e.n_past[0] / kpool);
+        bool ok = n_pool_2 > 4096 / kpool;
+        for (int i = 0; i < 40; ++i) {
+            ok = e.decode({ 0, 1 }, 1) && e.finite(2) && ok;
+            e.check("2 sequences above the pool reserve");
+        }
+        for (int i = 0; i < 20; ++i) {
+            ok = e.decode({ i % 2 }, 1) && e.finite(1) && ok;
+            e.check("one of 2 sequences");
+        }
+        char extra[160];
+        snprintf(extra, sizeof(extra), "pools of the 2 sequences %u (reserve %u), compute %.2f -> %.2f MiB, decodes %s", n_pool_2, 4096 / kpool,
+            size0 / 1048576.0, e.compute_size() / 1048576.0, ok ? "ok" : "FAILED OR NOT FINITE");
+        e.report("12. unified 2 sequences above the pool reserve", ok, extra);
+    }
+
+    // 13. unified, 2 sequences that share the pools of 10000 tokens after a seq_cp: they need 20 table pages of 256 pools, the
+    //     tables of 16384 cells have 18; the pools without a page read the idx cache. After seq_rm of the first sequence its pages
+    //     go back to the free list and the second sequence takes the pages it lacked.
+    {
+        ctx_t d;
+        if (!make_ctx(d, model, 16384, 2, true)) {
+            llama_model_free(model);
+            return 1;
+        }
+        const uint32_t kpool = d.mem->get_kpool();
+        const auto * st = d.mem->kcmp_state();
+        auto owned = [&](llama_seq_id s) {
+            uint32_t n = 0;
+            for (uint32_t pg = 0; pg < st->n_page_seq; ++pg) {
+                n += st->page_of[(size_t) s*st->n_page_seq + pg] >= 0;
+            }
+            return n;
+        };
+        auto needed = [&](llama_seq_id s) {
+            return (uint32_t(d.n_past[s] / kpool) + st->n_page_slot - 1) / st->n_page_slot;
+        };
+        d.prefill(0, 10000);
+        const uint32_t n_page = uint32_t(st->rec_cell.size() / st->n_page_slot);
+        llama_memory_seq_cp(llama_get_memory(d.ctx), 0, 1, -1, -1);
+        d.n_past[1] = d.n_past[0];
+        bool ok = true;
+        for (int i = 0; i < 40; ++i) {
+            ok = d.decode({ 0, 1 }, 1) && d.finite(2) && ok;
+            if (i % 10 == 9) d.check("2 sequences, tables out of pages");
+        }
+        const uint32_t need0 = needed(0), need1 = needed(1), own0 = owned(0), own1 = owned(1);
+        const size_t   n_free = st->page_free.size();
+        const bool exhausted = n_free == 0 && own0 + own1 == n_page && need0 + need1 > n_page && own1 < need1;
+        d.rm(0, 0);
+        for (int i = 0; i < 20; ++i) {
+            ok = d.decode({ 1 }, 1) && d.finite(1) && ok;
+            d.check("after seq_rm of the other sequence");
+        }
+        const bool reused = owned(0) == 0 && owned(1) == needed(1) && owned(1) > own1;
+        char extra[200];
+        snprintf(extra, sizeof(extra), "%u pages, needed %u + %u, owned %u + %u, free %zu; after seq_rm owned %u + %u of %u; decodes %s", n_page,
+            need0, need1, own0, own1, n_free, owned(0), owned(1), needed(1), ok ? "ok" : "FAILED OR NOT FINITE");
+        d.report("13. unified 2 sequences above the table pages", ok && exhausted && reused, extra);
     }
 
     llama_model_free(model);
