@@ -358,6 +358,8 @@ static std::vector<int32_t> bench_times(ggml_backend_t backend, const std::vecto
 }
 
 int main(int argc, char ** argv) {
+    // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc < 2) {
         fprintf(stderr, "usage: hip-topk-rows BACKEND_DIR [--bench [--cold]] [--rows FILE]\n");
         return 2;

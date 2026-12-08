@@ -310,6 +310,8 @@ void check_refused(ggml_backend_dev_t dev, const char * name, int T, int n_kv, i
 } // namespace
 
 int main(int argc, char ** argv) {
+    // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: hip-qsa-dec ABS_LIBDIR [--bench]\n");
         return 2;

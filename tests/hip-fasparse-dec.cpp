@@ -481,6 +481,8 @@ static std::vector<std::vector<float>> read_outputs(const char * path, size_t n_
 }
 
 int main(int argc, char ** argv) {
+    // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     check(argc >= 2, "usage: hip-fasparse-dec ABS_LIBDIR");
     const char * libdir = argv[1];
 

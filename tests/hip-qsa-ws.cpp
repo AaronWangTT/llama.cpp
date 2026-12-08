@@ -552,6 +552,8 @@ void run_replay(ggml_backend_t backend, const inputs & in, int what, bool galloc
 } // namespace
 
 int main(int argc, char ** argv) {
+    // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc < 2) {
         fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
         return 2;

@@ -303,6 +303,8 @@ static std::vector<case_result> read_results(const char * path, size_t n_cases) 
 }
 
 int main(int argc, char ** argv) {
+    // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     check(argc >= 2, "usage: hip-fa-rows ABS_LIBDIR");
     const char * libdir = argv[1];
 

@@ -1571,6 +1571,8 @@ static void run_coarse_bench(ggml_backend_t backend, ggml_backend_dev_t dev, con
 }
 
 int main(int argc, char ** argv) {
+    // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc < 2) {
         fprintf(stderr, "usage: hip-qsa-indexer BACKEND_DIR [--bench | --bench-coarse [N_POOL T]]\n");
         return 2;

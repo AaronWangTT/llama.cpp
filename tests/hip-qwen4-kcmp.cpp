@@ -148,6 +148,8 @@ bool make_ctx(ctx_t & c, llama_model * model, uint32_t n_ctx, uint32_t n_seq, bo
 } // namespace
 
 int main(int argc, char ** argv) {
+    // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     const char * path = argc > 1 ? argv[1] : std::getenv("LLAMA_KCMP_MODEL");
     if (!path || !*path) {
         printf("SKIP: no model (argv[1] or LLAMA_KCMP_MODEL)\n");

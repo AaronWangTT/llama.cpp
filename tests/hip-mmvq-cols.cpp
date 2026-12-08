@@ -131,6 +131,8 @@ static void run_case(ggml_backend_t backend, const mm_case & c, std::mt19937 & r
 }
 
 int main(int argc, char ** argv) {
+    // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: hip-mmvq-cols /abs/path/to/lib/dir\n");
         return 2;
