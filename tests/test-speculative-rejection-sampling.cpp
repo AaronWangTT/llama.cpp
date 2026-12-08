@@ -4,15 +4,100 @@
 #include "arg.h"
 #include "log.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <random>
+#include <string>
 #include <unordered_map>
 
 // Tests that common_sampler_sample_and_accept_n_rejection preserves the target
 // distribution regardless of what the draft distribution Q looks like.
+// Also tests that both accept functions stop after an accepted EOG draft token, unless it is the last one
+// (the model needs an EOS token, e.g. --override-kv tokenizer.ggml.eos_token_id=int:100).
+
+static bool check_tokens(const char * what, const std::vector<llama_token> & res, const std::vector<llama_token> & expected, size_t n_expected) {
+    const bool ok = res.size() == n_expected && std::equal(expected.begin(), expected.end(), res.begin());
+
+    std::string s;
+    for (const llama_token t : res) {
+        s += std::to_string(t) + " ";
+    }
+    LOG("%s: %s: result [ %s], expected %zu tokens\n", ok ? "OK  " : "FAIL", what, s.c_str(), n_expected);
+
+    return ok;
+}
+
+static int test_eog_draft(llama_model * model, llama_context * ctx, const llama_token_data_array * dist_tgt, common_params_sampling sampling) {
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    const llama_token eog = llama_vocab_eos(vocab);
+    if (eog == LLAMA_TOKEN_NULL || !llama_vocab_is_eog(vocab, eog)) {
+        LOG_ERR("the model has no EOS token, give it one with --override-kv tokenizer.ggml.eos_token_id=int:<id>\n");
+        return 1;
+    }
+
+    // three ordinary tokens, not the EOG
+    std::vector<llama_token> other;
+    for (llama_token t = 3; other.size() < 3; ++t) {
+        if (!llama_vocab_is_eog(vocab, t)) {
+            other.push_back(t);
+        }
+    }
+    const llama_token a = other[0];
+    const llama_token b = other[1];
+    const llama_token c = other[2];
+
+    auto p_tgt = [&](llama_token id) {
+        for (size_t k = 0; k < dist_tgt->size; ++k) {
+            if (dist_tgt->data[k].id == id) {
+                return dist_tgt->data[k].p;
+            }
+        }
+        return 0.0f;
+    };
+
+    common_sampler_ptr smpl(common_sampler_init(model, sampling));
+
+    // q(x) = p(x)/2 for each draft token: p >= q, so every draft token is accepted without a random draw
+    auto rejection = [&](const llama_tokens & draft) {
+        std::vector<std::vector<llama_token_data>> draft_q;
+        for (const llama_token t : draft) {
+            draft_q.push_back({ { t, 0.0f, 0.5f*p_tgt(t) } });
+        }
+        const std::vector<int> idxs(draft.size() + 1, -1);
+
+        common_sampler_ptr smpl_verify(common_sampler_clone(smpl.get()));
+        return common_sampler_sample_and_accept_n_rejection(smpl_verify.get(), ctx, idxs, draft, draft_q, false);
+    };
+
+    bool ok = true;
+
+    ok &= check_tokens("rejection: draft [EOG a b] stops after the EOG",     rejection({ eog, a, b }), { eog },       1);
+    ok &= check_tokens("rejection: draft [a EOG b] stops after the EOG",     rejection({ a, eog, b }), { a, eog },    2);
+    ok &= check_tokens("rejection: draft [a b EOG] takes the EOG and a bonus", rejection({ a, b, eog }), { a, b, eog }, 4);
+    ok &= check_tokens("rejection: draft [a b c] takes all and a bonus",     rejection({ a, b, c }),   { a, b, c },   4);
+
+    // the match path: greedy, with the EOG the most likely token at every position
+    {
+        common_params_sampling greedy;
+        greedy.samplers   = { COMMON_SAMPLER_TYPE_TEMPERATURE };
+        greedy.temp       = 0.0f;
+        greedy.logit_bias = { { eog, 100.0f } };
+
+        common_sampler_ptr smpl_greedy(common_sampler_init(model, greedy));
+
+        const llama_tokens draft = { eog, eog, eog };
+        const std::vector<int> idxs(draft.size() + 1, -1);
+
+        ok &= check_tokens("match: draft [EOG EOG EOG] stops after the first EOG",
+                common_sampler_sample_and_accept_n(smpl_greedy.get(), ctx, idxs, draft, false), { eog }, 1);
+    }
+
+    return ok ? 0 : 1;
+}
 
 static int test_speculative_rejection_sampling(common_params & params, int n_trials) {
     params.sampling.backend_sampling = false;
@@ -58,6 +143,10 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     common_sampler_ptr smpl_verify(common_sampler_clone(smpl.get()));
     if (!smpl_verify) {
         LOG_ERR("failed to clone target sampler\n");
+        return 1;
+    }
+
+    if (test_eog_draft(model_tgt, ctx_tgt, dist_tgt, sampling) != 0) {
         return 1;
     }
 

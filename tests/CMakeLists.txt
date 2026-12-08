@@ -287,8 +287,9 @@ set_tests_properties(
 
 # To avoid recreating the model use the fixture exclude any option:
 # -FA "^speculative-model$"
+# the dummy vocab has no EOG token, the EOG cases of the test take token 100 as EOS
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
-    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf" --override-kv tokenizer.ggml.eos_token_id=int:100)
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
 # Model for test-recurrent-rollback: with this weight scale a wrong recurrent state moves the logits by 1 or more
