@@ -1330,6 +1330,24 @@ static std::pair<int, int> test_roundtrip(
             printf("\033[1;31mFAIL\033[0m\n");
         }
         ntest++;
+
+        // the context read from the file, its tensors set to the data read, writes the bytes of the original
+        printf("%s: same_bytes_written_again: ", __func__);
+        for (int64_t i = 0; i < gguf_get_n_tensors(gguf_ctx_1); ++i) {
+            const char * name = gguf_get_tensor_name(gguf_ctx_1, i);
+            gguf_set_tensor_data(gguf_ctx_1, name, ggml_get_tensor(ctx_1, name)->data);
+        }
+        std::vector<int8_t> buf_0;
+        std::vector<int8_t> buf_1;
+        gguf_write_to_buf(gguf_ctx_0, buf_0, /*only_meta =*/ false);
+        gguf_write_to_buf(gguf_ctx_1, buf_1, /*only_meta =*/ false);
+        if (buf_0 == buf_1) {
+            printf("\033[1;32mOK\033[0m\n");
+            npass++;
+        } else {
+            printf("\033[1;31mFAIL\033[0m\n");
+        }
+        ntest++;
     }
 
     ggml_backend_buffer_free(bbuf);

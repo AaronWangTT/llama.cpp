@@ -622,7 +622,8 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     std::unordered_set<std::string> seen_tensor_names;
 
     for (int64_t i = 0; ok && i < n_tensors; ++i) {
-        struct gguf_tensor_info info;
+        // the fields that the file does not hold (buffer, data, ...) must be zero: gguf_write_to_file reads them
+        struct gguf_tensor_info info = {};
 
         // tensor name
         {
