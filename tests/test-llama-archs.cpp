@@ -2942,8 +2942,8 @@ static std::string run_check_child(const char * self, const char * mode, const s
     GGML_ASSERT(pid >= 0);
     if (pid == 0) {
         close(fds[0]);
-        setenv("HIP_VISIBLE_DEVICES",  "-1", 1);
-        setenv("CUDA_VISIBLE_DEVICES", "-1", 1);
+        // the check runs on the CPU: a CUDA or HIP build does not register its backend in the child, the GPU runtime is not started
+        setenv("GGML_DISABLE_CUDA", "1", 1);
         for (const char * v : { "GGML_KPERF_OFF", "GGML_KPERF_ON", "GGML_KPERF_TRACE" }) {
             unsetenv(v);
         }

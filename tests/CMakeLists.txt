@@ -384,6 +384,7 @@ if (NOT WIN32)
     # host.prewarm: the warm-up of one full ubatch (at most the context of a sequence) leaves no state behind: the same logits, sampled
     # tokens and warm-up state size as the default warm-up (each setting in a child process of its own)
     llama_test(test-llama-archs NAME test-prewarm LABEL behavior ARGS -s 1 --prewarm)
+    set_property(TEST test-ckpt-staged test-prewarm APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
 # Test context state handling across all architectures, using the generated dummy models
@@ -408,6 +409,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
         ENVIRONMENT "GGML_KPERF_ON=host.prewarm"
     )
+    set_property(TEST test-server-prewarm APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
 llama_build(test-fusion.cpp)
