@@ -18,6 +18,8 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <random>
@@ -198,6 +200,7 @@ static void usage(char ** argv) {
     LOG("  --target-io              Check the contexts of a qwen4exp MTP draft model without token embedding and output head (CPU only)\n");
     LOG("  --ple-mlock              Check the lock of the qwen4exp PLE table in RAM (qwen4.ple_mlock, CPU only, Linux)\n");
     LOG("  --mtp-reserve            Check that the compute buffers of an MTP draft and its target do not grow (CPU only)\n");
+    LOG("  --ckpt-staged            Check the copies of context checkpoints with host.ckpt_staged (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2883,6 +2886,205 @@ static int test_ple_mlock(const char *, const size_t, const float) {
 }
 #endif
 
+#ifndef _WIN32
+// the output of `self <mode> <fd> -s seed -d stdev` as a child process on the CPU, with the variables of env set (the kperf variables of
+// the caller are unset first); the child writes its results to the fd
+static std::string run_check_child(const char * self, const char * mode, const size_t seed, const float stdev,
+        const std::vector<std::pair<std::string, std::string>> & env) {
+    int fds[2];
+    GGML_ASSERT(pipe(fds) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    const pid_t pid = fork();
+    GGML_ASSERT(pid >= 0);
+    if (pid == 0) {
+        close(fds[0]);
+        setenv("HIP_VISIBLE_DEVICES",  "-1", 1);
+        setenv("CUDA_VISIBLE_DEVICES", "-1", 1);
+        for (const char * v : { "GGML_KPERF_OFF", "GGML_KPERF_ON", "GGML_KPERF_TRACE" }) {
+            unsetenv(v);
+        }
+        for (const auto & e : env) {
+            setenv(e.first.c_str(), e.second.c_str(), 1);
+        }
+        const std::string fd_s    = std::to_string(fds[1]);
+        const std::string seed_s  = std::to_string(seed);
+        const std::string stdev_s = std::to_string(stdev);
+        execl(self, self, mode, fd_s.c_str(), "-s", seed_s.c_str(), "-d", stdev_s.c_str(), (char *) nullptr);
+        _exit(127);
+    }
+    close(fds[1]);
+    std::string res;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+        res.append(buf, (size_t) n);
+    }
+    close(fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return "child failed, status " + std::to_string(status) + "\n";
+    }
+    return res;
+}
+
+static uint64_t logits_hash(llama_context * lctx, const uint32_t n_vocab) {
+    const float * logits = llama_get_logits_ith(lctx, -1);
+    uint64_t hash = 1469598103934665603ULL;
+    for (uint32_t j = 0; j < n_vocab; j++) {
+        uint32_t bits;
+        memcpy(&bits, &logits[j], sizeof(bits));
+        hash = (hash ^ bits) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+// the common log goes to a temporary file as well, its lines can be counted
+struct log_capture {
+    std::string path;
+
+    log_capture() {
+        const char * dir = getenv("TMPDIR");
+        std::string tmpl = std::string(dir && dir[0] ? dir : "/tmp") + "/test-llama-archs-log-XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        const int fd = mkstemp(buf.data());
+        if (fd >= 0) {
+            close(fd);
+            path = buf.data();
+            common_log_set_file(common_log_main(), path.c_str());
+        }
+    }
+    ~log_capture() {
+        if (!path.empty()) {
+            common_log_set_file(common_log_main(), nullptr);
+            unlink(path.c_str());
+        }
+    }
+    log_capture(const log_capture &) = delete;
+    log_capture & operator=(const log_capture &) = delete;
+
+    int count(const std::string & text) const {
+        common_log_flush(common_log_main());
+        std::ifstream f(path);
+        const std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        int n = 0;
+        for (size_t p = s.find(text); p != std::string::npos; p = s.find(text, p + text.size())) {
+            n++;
+        }
+        return n;
+    }
+};
+
+// host.ckpt_staged: one line per model, see test_ckpt_staged
+static int test_ckpt_staged_child(const size_t seed, const float stdev, const int fd) {
+    llama_log_set([](ggml_log_level level, const char * text, void *) {
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            fputs(text, stderr);
+        }
+    }, nullptr);
+
+    log_capture log;
+    FILE * out = fdopen(fd, "w");
+    if (log.path.empty() || out == nullptr) {
+        return 1;
+    }
+
+    const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+    for (const auto & am : { std::make_pair(LLM_ARCH_QWEN35, false), std::make_pair(LLM_ARCH_QWEN4EXP, true) }) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(am.first, am.second);
+        auto mc = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_context * lctx = mc.second.get();
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mc.first.get()));
+        const std::vector<llama_token> tokens = get_tokens(41, n_vocab, seed);
+        decode_range(lctx, tokens.data(), 40, 0, 0, false);
+
+        // the partial state of 40 tokens: directly and through the staged path
+        const size_t size = llama_state_seq_get_size_ext(lctx, 0, flags);
+        std::vector<uint8_t> ref(size);
+        std::vector<uint8_t> staged(size);
+        const bool raw = size > 0 && llama_state_seq_get_data_ext(lctx, ref.data(), size, 0, flags) == size &&
+            llama_state_seq_get_data_ext(lctx, staged.data(), size, 0, flags | LLAMA_STATE_SEQ_FLAGS_STAGED) == size && ref == staged;
+        auto same = [&](const common_state_data & d) {
+            return d.size() == size && memcmp(d.data(), ref.data(), size) == 0;
+        };
+
+        // checkpoints in pageable memory and in "pinned" memory (the CPU buffer type in place of the host buffer type of a GPU)
+        common_state_pool pool(8);
+        common_state_pool pool_pin(8, ggml_backend_cpu_buffer_type(), 4*size);
+        common_prompt_checkpoint a;
+        common_prompt_checkpoint b;
+        int n = log.count("HOST_CKPT_STAGED_HIT get");
+        a.update_tgt(lctx, 0, flags, &pool);
+        const int get_a = log.count("HOST_CKPT_STAGED_HIT get") - n;
+        n += get_a;
+        b.update_tgt(lctx, 0, flags, &pool_pin);
+        const int get_b = log.count("HOST_CKPT_STAGED_HIT get") - n;
+        n += get_b;
+        a.update_dft(lctx, 0, flags, &pool);
+        const int get_d = log.count("HOST_CKPT_STAGED_HIT get") - n;
+
+        decode_range(lctx, &tokens[40], 1, 40, 0, true);
+        const uint64_t h_ref = logits_hash(lctx, n_vocab);
+
+        // each checkpoint restores the state of 40 tokens: the next token gives the same logits
+        int set[2];
+        bool restored[2];
+        bool logits[2];
+        for (int i = 0; i < 2; i++) {
+            const common_prompt_checkpoint & c = i == 0 ? a : b;
+            const int n0 = log.count("HOST_CKPT_STAGED_HIT set");
+            restored[i] = c.load_tgt(lctx, 0, flags) && llama_memory_seq_rm(llama_get_memory(lctx), 0, 40, -1);
+            set[i] = log.count("HOST_CKPT_STAGED_HIT set") - n0;
+            decode_range(lctx, &tokens[40], 1, 40, 0, true);
+            logits[i] = logits_hash(lctx, n_vocab) == h_ref;
+        }
+
+        fprintf(out, "%s raw %d same %d %d %d pinned %d %d get %d %d %d set %d %d restore %d %d logits %d %d %016" PRIx64 "\n",
+                llama_arch_name(am.first), (int) raw, (int) same(a.data_tgt), (int) same(b.data_tgt), (int) same(a.data_dft),
+                (int) a.data_tgt.is_pinned(), (int) b.data_tgt.is_pinned(), get_a, get_b, get_d, set[0], set[1],
+                (int) restored[0], (int) restored[1], (int) logits[0], (int) logits[1], h_ref);
+    }
+    fclose(out);
+    return 0;
+}
+
+// host.ckpt_staged: a context checkpoint in pageable memory is copied with LLAMA_STATE_SEQ_FLAGS_STAGED (one trace line per copy), one in
+// pinned memory without it; the bytes and the restored state are the same as without the entry. On the CPU there is no staging buffer, so
+// this checks the block path of the state copies and the choice of the flag; the copies through a staging buffer are in test-backend-staged
+static int test_ckpt_staged(const char * self, const size_t seed, const float stdev) {
+    const std::string on  = run_check_child(self, "--ckpt-staged-child", seed, stdev, { { "GGML_KPERF_TRACE", "host.ckpt_staged" } });
+    const std::string off = run_check_child(self, "--ckpt-staged-child", seed, stdev,
+            { { "GGML_KPERF_TRACE", "host.ckpt_staged" }, { "GGML_KPERF_OFF", "host.ckpt_staged" } });
+    LOG("host.ckpt_staged on:\n%s", on.c_str());
+    LOG("GGML_KPERF_OFF=host.ckpt_staged:\n%s", off.c_str());
+
+    bool ok = true;
+    for (const char * arch : { "qwen35", "qwen4exp" }) {
+        const std::string l_on  = leaves_field(on,  arch);
+        const std::string l_off = leaves_field(off, arch);
+        const std::string common_part = "raw 1 same 1 1 1 pinned 0 1 ";
+        const bool this_ok =
+            l_on.rfind(common_part + "get 1 0 1 set 1 0 restore 1 1 logits 1 1 ", 0) == 0 &&
+            l_off.rfind(common_part + "get 0 0 0 set 0 0 restore 1 1 logits 1 1 ", 0) == 0 &&
+            l_on.substr(l_on.rfind(' ') + 1) == l_off.substr(l_off.rfind(' ') + 1);
+        LOG("host.ckpt_staged, %s: %s\n", arch, this_ok ? "OK" : "FAIL");
+        ok = ok && this_ok;
+    }
+    return ok ? 0 : 1;
+}
+#else
+static int test_ckpt_staged_child(const size_t, const float, const int) {
+    return 1;
+}
+
+static int test_ckpt_staged(const char *, const size_t, const float) {
+    LOG("--ckpt-staged needs fork, skipped\n");
+    return 0;
+}
+#endif
+
 // a K-shift is correct if decoding at [d, d+n) and shifting by -d gives the same probe logits as decoding at [0, n)
 static int test_kv_shift(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
     struct user_data_t {
@@ -3095,6 +3297,8 @@ int main(int argc, char ** argv) {
     bool leaves_child_fa = false;
     bool ple_mlock = false;
     bool mtp_reserve = false;
+    bool ckpt_staged = false;
+    int  ckpt_staged_child_fd = -1;
     int  ple_mlock_child_fd = -1;
     std::string ple_mlock_child_name;
     std::string ple_mlock_child_path;
@@ -3185,6 +3389,15 @@ int main(int argc, char ** argv) {
             ple_mlock = true;
         } else if (strcmp(argv[i], "--mtp-reserve") == 0) {
             mtp_reserve = true;
+        } else if (strcmp(argv[i], "--ckpt-staged") == 0) {
+            ckpt_staged = true;
+        } else if (strcmp(argv[i], "--ckpt-staged-child") == 0) {
+            if (i + 1 < argc) {
+                ckpt_staged_child_fd = std::stoi(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--ple-mlock-child") == 0) {
             if (i + 3 < argc) {
                 ple_mlock_child_fd   = std::stoi(argv[++i]);
@@ -3232,6 +3445,12 @@ int main(int argc, char ** argv) {
         }
         if (mtp_reserve) {
             return test_mtp_reserve(seed, stdev);
+        }
+        if (ckpt_staged_child_fd >= 0) {
+            return test_ckpt_staged_child(seed, stdev, ckpt_staged_child_fd);
+        }
+        if (ckpt_staged) {
+            return test_ckpt_staged(argv[0], seed, stdev);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

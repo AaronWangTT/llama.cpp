@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-kperf.h"
 #include "gguf.h"
 
 #include "build-info.h"
@@ -2690,6 +2691,17 @@ void common_prompt_checkpoint::update_pos(
     this->pos_max  = pos_max;
 }
 
+// host.ckpt_staged: a checkpoint in pageable memory goes through the pinned staging buffer of the context, so the device does not map its pages
+static llama_state_seq_flags ckpt_copy_flags(llama_state_seq_flags flags, const common_state_data & data, const char * op) {
+    if (!ggml_kperf_on(GGML_KPERF_HOST_CKPT_STAGED) || data.is_pinned() || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        return flags;
+    }
+    if (ggml_kperf_trace(GGML_KPERF_HOST_CKPT_STAGED)) {
+        COM_INF("HOST_CKPT_STAGED_HIT %s size %zu\n", op, data.size());
+    }
+    return flags | LLAMA_STATE_SEQ_FLAGS_STAGED;
+}
+
 void common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
@@ -2707,7 +2719,7 @@ void common_prompt_checkpoint::update_tgt(
 
     data_tgt.resize(ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, ckpt_copy_flags(flags, data_tgt, "get"));
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
@@ -2730,7 +2742,7 @@ void common_prompt_checkpoint::update_dft(
 
     data_dft.resize(ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
+    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, ckpt_copy_flags(flags, data_dft, "get"));
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
@@ -2748,7 +2760,7 @@ bool common_prompt_checkpoint::load_tgt(
         return true;
     }
 
-    const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
+    const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, ckpt_copy_flags(flags, data_tgt, "set"));
     return n == data_tgt.size();
 }
 
@@ -2764,7 +2776,7 @@ bool common_prompt_checkpoint::load_dft(
         return true;
     }
 
-    const size_t n = llama_state_seq_set_data_ext(ctx, data_dft.data(), data_dft.size(), seq_id, flags);
+    const size_t n = llama_state_seq_set_data_ext(ctx, data_dft.data(), data_dft.size(), seq_id, ckpt_copy_flags(flags, data_dft, "set"));
     return n == data_dft.size();
 }
 

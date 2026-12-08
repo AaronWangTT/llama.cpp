@@ -3232,7 +3232,7 @@ private:
             SLT_INF(slot, "HOST_CKPT_REUSE_HIT n_tokens %" PRId64 " size %zu free %zu\n", cur.n_tokens, cur.data_tgt.size(), ckpt_pool_tgt->n_free());
         }
 
-        if (ggml_kperf_trace(GGML_KPERF_HOST_CKPT_PINNED) || ggml_kperf_trace(GGML_KPERF_HOST_CKPT_PREFILL)) {
+        if (ggml_kperf_trace(GGML_KPERF_HOST_CKPT_PINNED) || ggml_kperf_trace(GGML_KPERF_HOST_CKPT_PREFILL) || ggml_kperf_trace(GGML_KPERF_HOST_CKPT_STAGED)) {
             SLT_INF(slot, "HOST_CKPT_HASH n_tokens %" PRId64 " size %zu pinned %d hash %016" PRIx64 " pool free %zu pinned %zu\n", cur.n_tokens,
                     cur.data_tgt.size(), cur.data_tgt.is_pinned() ? 1 : 0, common_state_hash(cur.data_tgt.data(), cur.data_tgt.size()),
                     ckpt_pool_tgt ? ckpt_pool_tgt->n_free() : 0, ckpt_pool_tgt ? ckpt_pool_tgt->n_pinned() : 0);

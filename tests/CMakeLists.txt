@@ -356,6 +356,12 @@ endif()
 # steps of the server, and decode names the ubatch of a graph that grows them (CPU)
 llama_test(test-llama-archs NAME test-mtp-reserve LABEL behavior ARGS -s 1 --mtp-reserve)
 
+if (NOT WIN32)
+    # host.ckpt_staged: context checkpoints in pageable memory are copied with LLAMA_STATE_SEQ_FLAGS_STAGED, pinned ones without it; the
+    # same bytes and restored states as with GGML_KPERF_OFF=host.ckpt_staged (each setting in a child process of its own)
+    llama_test(test-llama-archs NAME test-ckpt-staged LABEL behavior ARGS -s 1 --ckpt-staged)
+endif()
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context
