@@ -2,6 +2,8 @@
 // through them (the prompt cache with host.state_bounce, context checkpoints with host.ckpt_staged, slot files with host.slot_io_pool).
 // Run with GGML_KPERF_ON=host.prewarm (a device-validated entry). On the CPU the contexts have no staging buffer, so the info line of
 // the server says "target no": the test checks that the server asks for the buffers, from the line.
+// It also checks that the "kperf:" line of the server is the whole ggml_kperf_describe() line (with a qwen4exp model the line is longer
+// than 2 KiB).
 //   test-server-prewarm -m MODEL
 #include "server-context.h"
 
@@ -102,6 +104,29 @@ int main(int argc, char ** argv) {
         const bool got = count_in_file(log_path, line) > n0;
         const bool this_ok = loaded && got == tc.want;
         printf("%s: loaded %d, staging buffers asked %d, want %d: %s\n", tc.name, (int) loaded, (int) got, (int) tc.want, this_ok ? "OK" : "FAIL");
+        ok = ok && this_ok;
+    }
+
+    // the kperf line of the last load: the whole line of ggml_kperf_describe for the architecture it names
+    {
+        common_log_flush(common_log_main());
+        std::ifstream f(log_path);
+        std::string ln, got;
+        while (std::getline(f, ln)) {
+            const size_t p = ln.find("kperf: arch ");
+            if (p != std::string::npos) {
+                got = ln.substr(p + strlen("kperf: "));
+            }
+        }
+        const size_t a0 = strlen("arch ");
+        const size_t a1 = got.find(',');
+        const std::string arch = got.size() > a0 && a1 != std::string::npos ? got.substr(a0, a1 - a0) : "";
+        const size_t n = ggml_kperf_describe(arch.c_str(), nullptr, 0);
+        std::string want(n + 1, '\0');
+        ggml_kperf_describe(arch.c_str(), want.data(), want.size());
+        want.resize(n);
+        const bool this_ok = !arch.empty() && got == want;
+        printf("kperf line of %s: %zu of %zu characters logged: %s\n", arch.c_str(), got.size(), want.size(), this_ok ? "OK" : "FAIL");
         ok = ok && this_ok;
     }
 

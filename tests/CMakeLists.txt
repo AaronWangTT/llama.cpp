@@ -410,6 +410,13 @@ if (NOT WIN32)
         ENVIRONMENT "GGML_KPERF_ON=host.prewarm"
     )
     set_property(TEST test-server-prewarm APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+    # the same with a qwen4exp model: its kperf line is longer than 2 KiB and must be logged whole
+    llama_test(test-server-prewarm NAME test-server-prewarm-qwen4 LABEL behavior ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf")
+    set_tests_properties(test-server-prewarm-qwen4 PROPERTIES
+        FIXTURES_REQUIRED generate-models
+        ENVIRONMENT "GGML_KPERF_ON=host.prewarm"
+    )
+    set_property(TEST test-server-prewarm-qwen4 APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
 llama_build(test-fusion.cpp)
