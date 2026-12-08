@@ -1600,9 +1600,12 @@ private:
         {
             char arch[64] = "";
             llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
-            char line[2048];
-            ggml_kperf_describe(arch, line, sizeof(line));
-            SRV_INF("kperf: %s\n", line);
+            // the buffer is sized from the length: the line names every entry of the family (more than 2 KiB for qwen4exp)
+            const size_t n = ggml_kperf_describe(arch, nullptr, 0);
+            std::string line(n + 1, '\0');
+            ggml_kperf_describe(arch, line.data(), line.size());
+            line.resize(n);
+            SRV_INF("kperf: %s\n", line.c_str());
         }
 
         // a request drops the checkpoints that its prompt does not share and makes up to about 6 new ones
