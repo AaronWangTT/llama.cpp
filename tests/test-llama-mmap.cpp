@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "../src/llama-mmap.h"
+#include "ggml-kperf.h"
 
 #include <algorithm>
 #include <chrono>
@@ -21,12 +22,19 @@
 #endif
 
 #if defined(__linux__)
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -555,6 +563,166 @@ static void check_mlock_unlock(child_out & out) {
     out.check("nothing stays locked after the unmap", vmlck_kb() == base, std::to_string(vmlck_kb() - base) + " kB");
     llama_log_set(nullptr, nullptr);
 }
+
+// host.prefetch_batch: llama_prefetch gives the merged page ranges of a lazily mapped region to process_madvise(MADV_WILLNEED) in
+// calls of up to IOV_MAX ranges. The kperf table reads the environment once and the fallback state is static: one child per case.
+#if defined(SYS_process_madvise) && defined(SYS_pidfd_open) && !defined(__ANDROID__)
+#define TEST_PREFETCH_BATCH
+#endif
+
+#ifdef TEST_PREFETCH_BATCH
+static void prefetch_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    (void) level;
+    if (std::strstr(text, "HOST_PREFETCH_BATCH_") != nullptr) {
+        static_cast<std::vector<std::string> *>(user_data)->push_back(text);
+    }
+}
+
+// the system call nr returns ENOSYS from now on in this process (seccomp; false where the filter cannot be set)
+static bool deny_syscall(long nr) {
+#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__)
+    const uint32_t arch = AUDIT_ARCH_X86_64;
+#else
+    const uint32_t arch = AUDIT_ARCH_AARCH64;
+#endif
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD  | BPF_W   | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,   arch, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K,             SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_LD  | BPF_W   | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,   (uint32_t) nr, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K,             SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K,             SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { (unsigned short) (sizeof(f) / sizeof(f[0])), f };
+    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
+#else
+    (void) nr;
+    return false;
+#endif
+}
+
+struct prefetch_case {
+    const char * name;
+    const char * on;        // GGML_KPERF_ON, nullptr: unset
+    const char * off;       // GGML_KPERF_OFF, nullptr: unset
+    bool         device;    // ggml_kperf_set_device_ok (the gfx1103 device rule of the entry)
+    bool         batch;     // the entry runs (else: no line)
+    long         deny;      // a system call that returns ENOSYS, 0: none
+    size_t       n_ranges;  // separate page ranges; 1 also adds a range in the same page and one next to it (they merge)
+};
+
+// what the kernel does with the calls of the entry, outside of llama_prefetch: 'h' both work, 'm' process_madvise is refused
+// (the entry falls back after its first call), 'n' pidfd_open is refused (the entry makes no call)
+static char prefetch_kernel_support(const void * addr, size_t page) {
+    const int pidfd = (int) syscall(SYS_pidfd_open, getpid(), 0u);
+    if (pidfd < 0) {
+        return 'n';
+    }
+    struct iovec iov = { const_cast<void *>(addr), page };
+    const ssize_t ret = syscall(SYS_process_madvise, pidfd, &iov, 1, MADV_WILLNEED, 0u);
+    close(pidfd);
+    return ret == (ssize_t) page ? 'h' : 'm';
+}
+
+static void check_prefetch_batch(child_out & out, const std::filesystem::path & path, const prefetch_case & pc) {
+    for (const auto & [var, value] : { std::make_pair("GGML_KPERF_ON", pc.on), std::make_pair("GGML_KPERF_OFF", pc.off) }) {
+        if (value) {
+            setenv(var, value, 1);
+        } else {
+            unsetenv(var);
+        }
+    }
+    setenv("GGML_KPERF_TRACE", "host.prefetch_batch", 1);
+    ggml_kperf_set_device_ok(pc.device);
+    if (!out.check(std::string(pc.name) + ": the kperf table reads the environment of this case", ggml_kperf_trace(GGML_KPERF_HOST_PREFETCH_BATCH))) {
+        return;
+    }
+    out.check(std::string(pc.name) + ": host.prefetch_batch is " + (pc.batch ? "on" : "off"), ggml_kperf_on(GGML_KPERF_HOST_PREFETCH_BATCH) == pc.batch);
+
+    std::vector<std::string> lines;
+    llama_log_set(prefetch_log_cb, &lines);
+
+    llama_file file(path.string().c_str(), "rb");
+    // the whole file is a lazy range: no MAP_POPULATE, no POSIX_MADV_WILLNEED
+    llama_mmap mapping(&file, 0, false, { { 0, file.size() } });
+    const auto * data = static_cast<const uint8_t *>(mapping.addr());
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+
+    char support = prefetch_kernel_support(data, page);
+    if (pc.deny != 0) {
+        if (!deny_syscall(pc.deny)) {
+            out.skip(std::string(pc.name) + ": no seccomp filter in this process");
+            return;
+        }
+        support = pc.deny == SYS_pidfd_open || support == 'n' ? 'n' : 'm';
+    }
+    out.info(std::string(pc.name) + ": kernel support " + (support == 'h' ? "pidfd_open and process_madvise" :
+        support == 'm' ? "pidfd_open, no process_madvise" : "no pidfd_open"));
+
+    // n separate ranges, 2 pages apart (an unaligned start and an end in the next page), and two that the entry skips
+    llama_memory_ranges mr;
+    std::vector<std::pair<size_t, size_t>> want;
+    for (size_t i = 0; i < pc.n_ranges; ++i) {
+        const size_t off = (3*i + 1)*page + 123;
+        want.emplace_back(off, page);
+        mr.push_back({ data + off, page });
+    }
+    if (pc.n_ranges == 1) {
+        mr.push_back({ data + 2*page + 7, 9 });  // the same pages as the first range
+        mr.push_back({ data + 3*page, page });   // the page right behind it
+    }
+    mr.push_back({ nullptr, page });
+    mr.push_back({ data, 0 });
+    llama_prefetch(mr);
+
+    bool data_ok = true;
+    for (const auto & [off, size] : want) {
+        data_ok = data_ok && matches(data + off, off, size);
+    }
+    out.check(std::string(pc.name) + ": the prefetched ranges read the bytes of the file", data_ok);
+
+    // ranges after merging; the ones of a case with more than IOV_MAX ranges take more than one call
+    const size_t n = pc.n_ranges;
+#ifdef IOV_MAX
+    const size_t n_calls = (n + IOV_MAX - 1) / IOV_MAX;
+#else
+    const size_t n_calls = (n + 1023) / 1024;
+#endif
+    std::string want_line;
+    if (pc.batch && n > 1) {
+        if (support == 'h') {
+            want_line = "HOST_PREFETCH_BATCH_HIT ranges " + std::to_string(n) + " of " + std::to_string(n) + ", calls " + std::to_string(n_calls) + "\n";
+        } else if (support == 'm') {
+            want_line = "HOST_PREFETCH_BATCH_MISS process_madvise covered no range, " + std::to_string(n) + " ranges by madvise\n";
+        }
+    }
+    const std::string got = lines.empty() ? "no line" : lines[0];
+    out.check(std::string(pc.name) + ": the trace is " + (want_line.empty() ? "no line" : want_line.substr(0, want_line.size() - 1)),
+        want_line.empty() ? lines.empty() : (lines.size() == 1 && lines[0] == want_line), got);
+
+    // after a refused process_madvise the process stays with madvise: a second call has no line
+    if (support == 'm' && pc.batch && n > 1) {
+        lines.clear();
+        llama_prefetch(mr);
+        out.check(std::string(pc.name) + ": after the fallback a second call stays with madvise (no line)", lines.empty(),
+            lines.empty() ? "" : lines[0]);
+    }
+    llama_log_set(nullptr, nullptr);
+}
+
+static const prefetch_case prefetch_cases[] = {
+    { "device",       nullptr,               nullptr,               true,  true,  0,                   5    },
+    { "kperf-on",     "host.prefetch_batch", nullptr,               false, true,  0,                   5    },
+    { "no-device",    nullptr,               nullptr,               false, false, 0,                   5    },
+    { "off",          nullptr,               "host.prefetch_batch", true,  false, 0,                   5    },
+    { "merged",       nullptr,               nullptr,               true,  true,  0,                   1    },
+    { "iov-max",      nullptr,               nullptr,               true,  true,  0,                   1500 },
+    { "no-pmadvise",  nullptr,               nullptr,               true,  true,  SYS_process_madvise, 5    },
+    { "no-pidfd",     nullptr,               nullptr,               true,  true,  SYS_pidfd_open,      5    },
+};
+#endif // TEST_PREFETCH_BATCH
 #endif
 
 int main() {
@@ -573,6 +741,13 @@ int main() {
     t.test("llama_mlock_range.lock",  [&] (testing & t) { run_in_child(t, check_mlock_range_lock); });
     t.test("llama_mlock_range.hole",  [&] (testing & t) { run_in_child(t, check_mlock_range_hole); });
     t.test("llama_mlock.unlock",      [&] (testing & t) { run_in_child(t, check_mlock_unlock); });
+#ifdef TEST_PREFETCH_BATCH
+    for (const prefetch_case & pc : prefetch_cases) {
+        t.test(std::string("llama_prefetch.") + pc.name, [&] (testing & t) {
+            run_in_child(t, [&] (child_out & out) { check_prefetch_batch(out, test_file.path, pc); });
+        });
+    }
+#endif
 #endif
     return t.summary();
 }
