@@ -432,7 +432,9 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                     ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_topk_stream2;HIP_QSA_TOPK_RAW_OUT=${CMAKE_CURRENT_BINARY_DIR}/hip-qsa-topk-s2-ref.bin")
                 set_tests_properties(hip-qsa-indexer PROPERTIES FIXTURES_REQUIRED qsa_topk_s2_ref
                     ENVIRONMENT "HIP_QSA_TOPK_RAW_REF=${CMAKE_CURRENT_BINARY_DIR}/hip-qsa-topk-s2-ref.bin")
+                # skipped (77) without the model of LLAMA_KCMP_MODEL: ctest lists it as not run, not as passed
                 llama_test(hip-qwen4-kcmp LABEL hip-gfx1103)
+                set_tests_properties(hip-qwen4-kcmp PROPERTIES SKIP_RETURN_CODE 77)
                 # the loop of qwen4.qsa_pfattn for Q8_0 K/V (the reference of qwen4.qsa_pfattn_pipe), also 0-ULP vs hip.sparse_wmma
                 llama_test(hip-qsa-pfattn NAME hip-qsa-pfattn-pipe-off LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 set_tests_properties(hip-qsa-pfattn-pipe-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_pfattn_pipe")

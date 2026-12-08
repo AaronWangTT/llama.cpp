@@ -1,6 +1,6 @@
 // qwen4.qsa_kcompact invariant driver (real Qwen4 model, gfx1103): after every checked step, each slot the host records
 // trust must hold the bytes of the pooled half of its idx cache row (llama_memory_hybrid_idx::kcmp_check), and the
-// T < 8 graphs must have used the tables. Model path: argv[1] or LLAMA_KCMP_MODEL; skipped when missing.
+// T < 8 graphs must have used the tables. Model path: argv[1] or LLAMA_KCMP_MODEL; skipped (exit code 77) when missing.
 // Scenario 11 checks qwen4.kpool_persist: the pooled keys of the ubatches against a re-pool of every pool and after a restore.
 #include "llama.h"
 #include "llama-memory-hybrid-idx.h"
@@ -153,13 +153,13 @@ int main(int argc, char ** argv) {
     const char * path = argc > 1 ? argv[1] : std::getenv("LLAMA_KCMP_MODEL");
     if (!path || !*path) {
         printf("SKIP: no model (argv[1] or LLAMA_KCMP_MODEL)\n");
-        return 0;
+        return 77;
     }
     if (FILE * f = std::fopen(path, "rb")) {
         std::fclose(f);
     } else {
         printf("SKIP: %s not found\n", path);
-        return 0;
+        return 77;
     }
     if (!std::getenv("GGML_KPERF_TRACE")) {
         setenv("GGML_KPERF_TRACE", "qwen4.kpool_persist", 1);
@@ -181,7 +181,7 @@ int main(int argc, char ** argv) {
     if (!ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
         printf("SKIP: qwen4.qsa_kcompact is off\n");
         llama_model_free(model);
-        return 0;
+        return 77;
     }
 
     {
