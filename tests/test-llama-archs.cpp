@@ -17,6 +17,7 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <random>
 #include <regex>
@@ -28,6 +29,14 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
+#if defined(__GLIBC__)
+#include <malloc.h>
 #endif
 
 static bool arch_matches(const std::string & filter, llm_arch arch) {
@@ -184,6 +193,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --leaves                 Check that qwen4exp graphs read no leaf from a compute buffer (qwen4.fill_noleaf, CPU only)\n");
+    LOG("  --ple-mlock              Check the lock of the qwen4exp PLE table in RAM (qwen4.ple_mlock, CPU only, Linux)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -1966,6 +1976,508 @@ static int test_leaves(const char *, const size_t, const float) {
 }
 #endif
 
+#if defined(__linux__)
+// qwen4.ple_mlock: one process per setting (the kperf table reads the environment once, VmLck and RLIMIT_MEMLOCK belong to the
+// process). A child loads the qwen4exp model of the test on the CPU (its PLE table has 512 rows of 64 values, far below a memlock
+// limit of 8 MiB, so the lock can succeed here), decodes, frees the model and writes what it saw to fd. One setting loads the same
+// model with a PLE table above 8 MiB under a limit of 8 MiB (the limit of a service without LimitMEMLOCK=)
+static constexpr long ple_limit_8mib = 8*1024*1024;
+
+struct ple_setting {
+    const char *         name;
+    const char *         on;        // GGML_KPERF_ON, nullptr: unset
+    const char *         off;       // GGML_KPERF_OFF, nullptr: unset
+    bool                 device;    // the device rule of the entry is met (a gfx1103 HIP device)
+    long                 limit;     // soft RLIMIT_MEMLOCK in bytes, -1: unchanged
+    bool                 big;       // the model with the PLE table above 8 MiB (a file)
+    bool                 file;      // load a GGUF file of the test with llama_model_load_from_file, else the model from metadata
+    enum llama_load_mode load_mode; // of the file
+    enum llama_lazy_mode lazy_mode; // of the file
+    bool                 locked;    // expected: the table is locked
+    bool                 warned;    // expected: one warning of the entry
+};
+
+static const ple_setting ple_settings[] = {
+    // name              on                 off                device limit           big    file   load_mode              lazy_mode            locked warned
+    { "on",              "qwen4.ple_mlock", nullptr,           false, -1,             false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, true,  false },
+    { "device",          nullptr,           nullptr,           true,  -1,             false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, true,  false },
+    { "limit0",          "qwen4.ple_mlock", nullptr,           false, 0,              false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, true  },
+    { "off",             "qwen4.ple_mlock", "qwen4.ple_mlock", false, -1,             false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, false },
+    { "device-off",      nullptr,           "qwen4.ple_mlock", true,  -1,             false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, false },
+    { "no-device",       nullptr,           nullptr,           false, -1,             false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, false },
+    // the file read into an anonymous CPU buffer: the path of the server on an APU (no mmap, no lazy table)
+    { "file",            "qwen4.ple_mlock", nullptr,           false, -1,             false, true,  LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, true,  false },
+    // the same path with the table above the limit of 8 MiB and the device (on by default, no variable): one warning, the table
+    // stays pageable
+    { "file-limit-8mib", nullptr,           nullptr,           true,  ple_limit_8mib, true,  true,  LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, true  },
+    // the load mode locks the whole buffer itself: no second lock of the entry
+    { "file-mlock",      "qwen4.ple_mlock", nullptr,           false, -1,             false, true,  LLAMA_LOAD_MODE_MLOCK, LLAMA_LAZY_MODE_OFF, false, false },
+    // a lazy table (rows read on demand from the file) and a mapped file are not anonymous memory
+    { "file-mmap-lazy",  "qwen4.ple_mlock", nullptr,           false, -1,             false, true,  LLAMA_LOAD_MODE_MMAP,  LLAMA_LAZY_MODE_ON,  false, false },
+    { "file-mmap",       "qwen4.ple_mlock", nullptr,           false, -1,             false, true,  LLAMA_LOAD_MODE_MMAP,  LLAMA_LAZY_MODE_OFF, false, false },
+};
+
+static const ple_setting * find_ple_setting(const std::string & name) {
+    for (const ple_setting & ps : ple_settings) {
+        if (name == ps.name) {
+            return &ps;
+        }
+    }
+    return nullptr;
+}
+
+static const char * ple_tensor_name = "per_layer_token_embd.weight";
+
+// the size of the PLE table in a GGUF file
+static size_t ple_bytes_of_file(const std::string & path) {
+    gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context_ptr gfile(gguf_init_from_file(path.c_str(), gparams));
+    const int64_t tid = gfile ? gguf_find_tensor(gfile.get(), ple_tensor_name) : -1;
+    return tid >= 0 ? gguf_get_tensor_size(gfile.get(), tid) : 0;
+}
+
+static long ple_vmlck_kb() {
+    FILE * f = fopen("/proc/self/status", "r");
+    if (f == nullptr) {
+        return -1;
+    }
+    char line[256];
+    long kb = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmLck:", 6) == 0) {
+            kb = strtol(line + 6, nullptr, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return kb;
+}
+
+// the name of the mapping of /proc/self/maps that holds addr ("[heap]", "" for anonymous memory), "-" if none does
+static std::string ple_mapping_of(uintptr_t addr) {
+    FILE * f = fopen("/proc/self/maps", "r");
+    if (f == nullptr) {
+        return "?";
+    }
+    char line[1024];
+    std::string res = "-";
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long lo = 0;
+        unsigned long hi = 0;
+        int name_pos = 0;
+        if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %n", &lo, &hi, &name_pos) >= 2 && addr >= lo && addr < hi) {
+            res = std::string(line + name_pos);
+            while (!res.empty() && (res.back() == '\n' || res.back() == ' ')) {
+                res.pop_back();
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return res;
+}
+
+struct ple_log {
+    int         n_locked = 0; // INFO lines of a successful lock
+    int         n_range  = 0; // trace lines with the locked range
+    int         n_warn   = 0; // WARN lines of the entry
+    int         n_other  = 0; // other lines of the entry
+    int         n_mlock_warn = 0; // warnings of the lock of --load-mode mlock (llama_mlock)
+    std::string warn;
+    std::string cpu_buffer; // the size line of the CPU model buffer
+    uintptr_t   range_addr = 0;
+};
+
+static void ple_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * pl = (ple_log *) user_data;
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+    if (strstr(text, "failed to mlock")) {
+        pl->n_mlock_warn++;
+    }
+    if (strstr(text, "CPU model buffer size =")) {
+        pl->cpu_buffer = text;
+        while (!pl->cpu_buffer.empty() && pl->cpu_buffer.back() == '\n') {
+            pl->cpu_buffer.pop_back();
+        }
+    }
+    const char * p = strstr(text, "load_tensors: qwen4.ple_mlock: ");
+    if (p == nullptr) {
+        return;
+    }
+    if (level == GGML_LOG_LEVEL_INFO && strstr(p, "locked the PLE table in RAM (")) {
+        pl->n_locked++;
+    } else if (level == GGML_LOG_LEVEL_INFO && strstr(p, "locked range ")) {
+        pl->n_range++;
+        void * addr = nullptr;
+        if (sscanf(strstr(p, "locked range ") + strlen("locked range "), "%p", &addr) == 1) {
+            pl->range_addr = (uintptr_t) addr;
+        }
+    } else if (level == GGML_LOG_LEVEL_WARN) {
+        pl->n_warn++;
+        pl->warn = text;
+        while (!pl->warn.empty() && pl->warn.back() == '\n') {
+            pl->warn.pop_back();
+        }
+    } else {
+        pl->n_other++;
+    }
+}
+
+static int test_ple_mlock_child(const size_t seed, const float stdev, const int fd, const std::string & name, const std::string & path) {
+    const ple_setting * ps = find_ple_setting(name);
+    if (ps == nullptr) {
+        return 1;
+    }
+#if defined(__GLIBC__)
+    // the CPU buffer of the model comes from the heap, and stays mapped after free (no trim): a range that is not unlocked before
+    // the buffer is freed stays in VmLck after llama_model_free
+    mallopt(M_MMAP_THRESHOLD, 32*1024*1024);
+    mallopt(M_TRIM_THRESHOLD, 1024*1024*1024);
+#endif
+    ple_log pl;
+    llama_log_set(ple_log_cb, &pl);
+
+    // the device rule as the setting says, whatever backends this build has: a HIP backend sets it when it registers
+    ggml_backend_dev_count();
+    ggml_kperf_set_device_ok(ps->device);
+
+    const long vmlck_base = ple_vmlck_kb();
+    llama_model_ptr model;
+    if (ps->file) {
+        llama_model_params mparams = llama_model_default_params();
+        ggml_backend_dev_t no_devs[] = { nullptr };
+        mparams.devices           = no_devs;
+        mparams.progress_callback = silent_model_load_progress;
+        mparams.load_mode         = ps->load_mode;
+        mparams.lazy_mode         = ps->lazy_mode;
+        model.reset(llama_model_load_from_file(path.c_str(), mparams));
+    } else {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+        model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    }
+    if (!model) {
+        return 1;
+    }
+    const long vmlck_loaded = ple_vmlck_kb();
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    if (!lctx) {
+        return 1;
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(72, n_vocab, seed);
+    common_batch batch(lctx.get());
+    uint64_t hash = 1469598103934665603ULL;
+    uint32_t pos = 0;
+    for (const uint32_t n : { 70u, 1u, 1u }) {
+        batch.clear();
+        for (uint32_t i = 0; i < n; i++) {
+            batch.add(tokens[pos + i], pos + i, 0, true);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            return 1;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            const float * logits = llama_get_logits_ith(lctx.get(), i);
+            for (uint32_t j = 0; j < n_vocab; j++) {
+                uint32_t bits;
+                memcpy(&bits, &logits[j], sizeof(bits));
+                hash = (hash ^ bits) * 1099511628211ULL;
+            }
+        }
+        pos += n;
+    }
+    const long vmlck_decoded = ple_vmlck_kb();
+    lctx.reset();
+    model.reset();
+    const long vmlck_freed = ple_vmlck_kb();
+
+    // the size of the table, from the file of the setting (the same model for the settings that do not load a file)
+    const size_t ple_bytes = ple_bytes_of_file(path);
+
+    FILE * out = fdopen(fd, "w");
+    if (out == nullptr) {
+        return 1;
+    }
+    fprintf(out, "locked %d\n", pl.n_locked);
+    fprintf(out, "range %d\n", pl.n_range);
+    fprintf(out, "warned %d\n", pl.n_warn);
+    fprintf(out, "other %d\n", pl.n_other);
+    fprintf(out, "warn %s\n", pl.warn.c_str());
+    fprintf(out, "mlock_warned %d\n", pl.n_mlock_warn);
+    fprintf(out, "cpu_buffer %s\n", pl.cpu_buffer.c_str());
+    fprintf(out, "ple_bytes %zu\n", ple_bytes);
+    fprintf(out, "page %ld\n", sysconf(_SC_PAGESIZE));
+    fprintf(out, "vmlck_base %ld\n", vmlck_base);
+    fprintf(out, "vmlck_loaded %ld\n", vmlck_loaded);
+    fprintf(out, "vmlck_decoded %ld\n", vmlck_decoded);
+    fprintf(out, "vmlck_freed %ld\n", vmlck_freed);
+    // where the locked range was, after the free (the trace line gives its start)
+    fprintf(out, "freed_mapping %s\n", pl.range_addr ? ple_mapping_of(pl.range_addr).c_str() : "?");
+    fprintf(out, "logits %016" PRIx64 "\n", hash);
+    fclose(out);
+    return 0;
+}
+
+// the output of a child (self: the path of this binary) with --ple-mlock-child for one setting
+static std::string run_ple_mlock_child(const char * self, const size_t seed, const float stdev, const char * name, const std::string & path,
+        const char * on, const char * off, const char * trace, const long limit) {
+    int fds[2];
+    GGML_ASSERT(pipe(fds) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    const pid_t pid = fork();
+    GGML_ASSERT(pid >= 0);
+    if (pid == 0) {
+        close(fds[0]);
+        for (const auto & [var, value] : { std::make_pair("GGML_KPERF_ON", on), std::make_pair("GGML_KPERF_OFF", off),
+                                            std::make_pair("GGML_KPERF_TRACE", trace) }) {
+            if (value) {
+                setenv(var, value, 1);
+            } else {
+                unsetenv(var);
+            }
+        }
+        if (limit >= 0) {
+            // lowering the soft limit needs no privilege
+            struct rlimit lim;
+            if (getrlimit(RLIMIT_MEMLOCK, &lim) != 0) {
+                _exit(126);
+            }
+            lim.rlim_cur = (rlim_t) limit;
+            if (setrlimit(RLIMIT_MEMLOCK, &lim) != 0) {
+                _exit(126);
+            }
+        }
+        const std::string fd_s    = std::to_string(fds[1]);
+        const std::string seed_s  = std::to_string(seed);
+        const std::string stdev_s = std::to_string(stdev);
+        execl(self, self, "--ple-mlock-child", fd_s.c_str(), name, path.c_str(),
+                "-s", seed_s.c_str(), "-d", stdev_s.c_str(), (char *) nullptr);
+        _exit(127);
+    }
+    close(fds[1]);
+    std::string res;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+        res.append(buf, (size_t) n);
+    }
+    close(fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return "child failed, status " + std::to_string(status) + "\n";
+    }
+    return res;
+}
+
+// root or CAP_IPC_LOCK: RLIMIT_MEMLOCK does not limit mlock
+static bool ple_mlock_without_limit() {
+    if (geteuid() == 0) {
+        return true;
+    }
+    FILE * f = fopen("/proc/self/status", "r");
+    if (f == nullptr) {
+        return false;
+    }
+    char line[256];
+    unsigned long long cap = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "CapEff:", 7) == 0) {
+            cap = strtoull(line + 7, nullptr, 16);
+            break;
+        }
+    }
+    fclose(f);
+    return (cap >> 14) & 1; // CAP_IPC_LOCK
+}
+
+// the GGUF file of the test, in TMPDIR; removed at the end
+struct ple_tmp_file {
+    std::string path;
+
+    ple_tmp_file() {
+        const char * dir = getenv("TMPDIR");
+        std::string tmpl = std::string(dir && dir[0] ? dir : "/tmp") + "/test-llama-archs-ple-XXXXXX.gguf";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        const int fd = mkstemps(buf.data(), 5);
+        if (fd >= 0) {
+            close(fd);
+            path = buf.data();
+        }
+    }
+    ~ple_tmp_file() {
+        if (!path.empty()) {
+            unlink(path.c_str());
+        }
+    }
+    ple_tmp_file(const ple_tmp_file &) = delete;
+    ple_tmp_file & operator=(const ple_tmp_file &) = delete;
+};
+
+// the model of the test with each PLE head range scale times as long (the same rows of the hashed gather, a larger table)
+static gguf_context_ptr get_gguf_ctx_scaled_ple(const uint64_t scale) {
+    gguf_context_ptr ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    const std::string key_off = llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_PLE_HEAD_OFFSETS);
+    const std::string key_voc = llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_PLE_HEAD_VOCAB_SIZES);
+    const int64_t id_voc = gguf_find_key(ctx.get(), key_voc.c_str());
+    GGML_ASSERT(id_voc >= 0 && gguf_get_arr_type(ctx.get(), id_voc) == GGUF_TYPE_UINT64);
+    const size_t n = gguf_get_arr_n(ctx.get(), id_voc);
+    const uint64_t * voc = (const uint64_t *) gguf_get_arr_data(ctx.get(), id_voc);
+    std::vector<uint64_t> sizes(n);
+    std::vector<uint64_t> offsets(n);
+    uint64_t row = 0;
+    for (size_t h = 0; h < n; h++) {
+        sizes[h]   = voc[h]*scale;
+        offsets[h] = row;
+        row += sizes[h];
+    }
+    gguf_set_arr_data(ctx.get(), key_voc.c_str(), GGUF_TYPE_UINT64, sizes.data(), n);
+    gguf_set_arr_data(ctx.get(), key_off.c_str(), GGUF_TYPE_UINT64, offsets.data(), n);
+    return ctx;
+}
+
+static int test_ple_mlock(const char * self, const size_t seed, const float stdev) {
+    // the models of the test as GGUF files, for the settings that load a file (llama_model_init_from_user always loads
+    // with LLAMA_LOAD_MODE_NONE): the model of the test, and the same model with a PLE table above 8 MiB
+    ple_tmp_file file;
+    ple_tmp_file file_big;
+    if (file.path.empty() || file_big.path.empty()) {
+        LOG_ERR("%s: cannot create a temporary file: %s\n", __func__, strerror(errno));
+        return 1;
+    }
+    size_t ple_bytes_big = 0;
+    {
+        llama_log_set([](ggml_log_level level, const char * text, void *) {
+            if (level == GGML_LOG_LEVEL_ERROR) {
+                fputs(text, stderr);
+            }
+        }, nullptr);
+        {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+            llama_model_save_to_file(model.get(), file.path.c_str());
+        }
+        const size_t ple_bytes = ple_bytes_of_file(file.path);
+        if (ple_bytes == 0) {
+            LOG_ERR("%s: the file of the test has no %s\n", __func__, ple_tensor_name);
+            return 1;
+        }
+        const uint64_t scale = (ple_limit_8mib + 1024*1024)/ple_bytes + 1;
+        gguf_context_ptr gguf_ctx = get_gguf_ctx_scaled_ple(scale);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_model_save_to_file(model.get(), file_big.path.c_str());
+        ple_bytes_big = ple_bytes_of_file(file_big.path);
+        if (ple_bytes_big <= (size_t) ple_limit_8mib) {
+            LOG_ERR("%s: the large PLE table has %zu bytes, not above 8 MiB\n", __func__, ple_bytes_big);
+            return 1;
+        }
+    }
+    const bool no_limit = ple_mlock_without_limit();
+    struct rlimit lim;
+    const bool lim_ok = getrlimit(RLIMIT_MEMLOCK, &lim) == 0;
+
+    bool ok = true;
+    std::map<std::string, std::string> logits_ref;
+    for (const ple_setting & ps : ple_settings) {
+        if (ps.limit >= 0 && no_limit) {
+            LOG("qwen4.ple_mlock, %s: skipped (root or CAP_IPC_LOCK, RLIMIT_MEMLOCK does not apply)\n", ps.name);
+            continue;
+        }
+        if (ps.limit >= 0 && (!lim_ok || (lim.rlim_max != RLIM_INFINITY && (uint64_t) ps.limit > (uint64_t) lim.rlim_max))) {
+            LOG("qwen4.ple_mlock, %s: skipped (the hard RLIMIT_MEMLOCK is below %ld bytes)\n", ps.name, ps.limit);
+            continue;
+        }
+        // the trace line gives the start of the locked range
+        const std::string res = run_ple_mlock_child(self, seed, stdev, ps.name, ps.big ? file_big.path : file.path, ps.on, ps.off,
+            ps.locked ? "qwen4.ple_mlock" : nullptr, ps.limit);
+        LOG("qwen4.ple_mlock, %s:\n%s", ps.name, res.c_str());
+
+        auto num = [&](const char * key) {
+            const std::string v = leaves_field(res, key);
+            return v.empty() ? -1L : std::stol(v);
+        };
+        std::vector<std::string> bad;
+        auto check = [&](const char * what, bool cond) {
+            if (!cond) {
+                bad.push_back(what);
+            }
+        };
+        const long page_kb    = num("page")/1024;
+        const long ple_bytes  = num("ple_bytes");
+        const long base       = num("vmlck_base");
+        const long d_loaded   = num("vmlck_loaded")  - base;
+        const long d_decoded  = num("vmlck_decoded") - base;
+        const long d_freed    = num("vmlck_freed")   - base;
+        check("the child ran", base >= 0 && ple_bytes > 0 && page_kb > 0);
+        check("the table of the setting", !ps.big || ple_bytes == (long) ple_bytes_big);
+        check("lines of a lock", num("locked") == (ps.locked ? 1 : 0) && num("range") == (ps.locked ? 1 : 0));
+        check("warnings", num("warned") == (ps.warned ? 1 : 0) && num("other") == 0);
+        if (ps.warned) {
+            // the size of the table, the error and the limit: "0 bytes" (EPERM or ENOMEM), "8 MiB" (ENOMEM)
+            char size[64];
+            snprintf(size, sizeof(size), "(%.2f MiB): ", ple_bytes/1024.0/1024.0);
+            const std::string warn = leaves_field(res, "warn");
+            const std::string limit = ps.limit == 0 ? "0 bytes" : std::to_string(ps.limit/(1024*1024)) + " MiB";
+            const bool err_ok = warn.find(strerror(ENOMEM)) != std::string::npos ||
+                (ps.limit == 0 && warn.find(strerror(EPERM)) != std::string::npos);
+            check("the warning names the entry, the size of the table, the error and the limit",
+                warn.find("qwen4.ple_mlock") != std::string::npos && warn.find(size) != std::string::npos && err_ok &&
+                warn.find("RLIMIT_MEMLOCK is " + limit + " (") != std::string::npos);
+        }
+        if (ps.locked) {
+            // the table rounded out to pages: at most one page more than its whole pages
+            const long want_kb = (ple_bytes + page_kb*1024 - 1)/(page_kb*1024)*page_kb;
+            check("VmLck grows by the table", d_loaded >= want_kb && d_loaded <= want_kb + page_kb);
+            check("the context locks nothing more", d_decoded == d_loaded);
+            check("unlocked when the model is freed", d_freed == 0);
+#if defined(__GLIBC__)
+            // otherwise the check above would pass without the unlock too
+            const std::string mapping = leaves_field(res, "freed_mapping");
+            check("the freed table stays mapped (heap)", mapping != "-" && mapping != "?");
+#endif
+        } else if (ps.load_mode == LLAMA_LOAD_MODE_MLOCK) {
+            // the load mode locked the whole CPU buffer, or warned that it could not (a limit below the buffer size)
+            check("the lock of the load mode ran", d_loaded > 0 || num("mlock_warned") > 0);
+        } else {
+            check("VmLck unchanged", d_loaded == 0 && d_decoded == 0 && d_freed == 0);
+        }
+        // the lock changes no value: the same logits for each model, from the metadata or from the file
+        const std::string logits = leaves_field(res, "logits");
+        std::string & ref = logits_ref[ps.big ? "big" : "test"];
+        if (ref.empty()) {
+            ref = logits;
+        }
+        check("the same logits", !logits.empty() && logits == ref);
+
+        for (const std::string & b : bad) {
+            LOG("qwen4.ple_mlock, %s: FAIL: %s\n", ps.name, b.c_str());
+        }
+        LOG("qwen4.ple_mlock, %s: %s\n", ps.name, bad.empty() ? "OK" : "FAIL");
+        ok = ok && bad.empty();
+    }
+    return ok ? 0 : 1;
+}
+#else
+static int test_ple_mlock_child(const size_t, const float, const int, const std::string &, const std::string &) {
+    return 1;
+}
+
+static int test_ple_mlock(const char *, const size_t, const float) {
+    LOG("--ple-mlock needs Linux, skipped\n");
+    return 0;
+}
+#endif
+
 // a K-shift is correct if decoding at [d, d+n) and shifting by -d gives the same probe logits as decoding at [0, n)
 static int test_kv_shift(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
     struct user_data_t {
@@ -2174,6 +2686,10 @@ int main(int argc, char ** argv) {
     bool leaves = false;
     int  leaves_child_fd = -1;
     bool leaves_child_fa = false;
+    bool ple_mlock = false;
+    int  ple_mlock_child_fd = -1;
+    std::string ple_mlock_child_name;
+    std::string ple_mlock_child_path;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2253,6 +2769,17 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--ple-mlock") == 0) {
+            ple_mlock = true;
+        } else if (strcmp(argv[i], "--ple-mlock-child") == 0) {
+            if (i + 3 < argc) {
+                ple_mlock_child_fd   = std::stoi(argv[++i]);
+                ple_mlock_child_name = argv[++i];
+                ple_mlock_child_path = argv[++i];
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2279,6 +2806,12 @@ int main(int argc, char ** argv) {
         }
         if (leaves) {
             return test_leaves(argv[0], seed, stdev);
+        }
+        if (ple_mlock_child_fd >= 0) {
+            return test_ple_mlock_child(seed, stdev, ple_mlock_child_fd, ple_mlock_child_name, ple_mlock_child_path);
+        }
+        if (ple_mlock) {
+            return test_ple_mlock(argv[0], seed, stdev);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

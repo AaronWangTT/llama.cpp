@@ -315,6 +315,12 @@ if (NOT WIN32)
     llama_test(test-llama-archs NAME test-qwen4-fill-noleaf LABEL behavior ARGS -s 1 --leaves)
 endif()
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # qwen4.ple_mlock: the PLE table of a qwen4exp model is locked in RAM after the load, only in an anonymous CPU buffer, with a
+    # warning when RLIMIT_MEMLOCK is too low, and unlocked before the model frees it (each setting in a child process of its own)
+    llama_test(test-llama-archs NAME test-qwen4-ple-mlock LABEL behavior ARGS -s 1 --ple-mlock)
+endif()
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context

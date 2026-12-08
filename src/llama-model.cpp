@@ -24,6 +24,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-kperf.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1446,6 +1447,10 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    // qwen4.ple_mlock: the locked pages of the PLE table. Declared after ctxs_bufs, so it is destroyed (unlocked) before the
+    // buffers are freed; do not clear ctxs_bufs in a body of ~impl(), that would free the table while its pages are still locked
+    llama_mlock_range ple_lock;
+
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
@@ -2329,6 +2334,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
     }
+
+    // qwen4.ple_mlock: each token gathers one row per PLE head at hashed places of the table, so a table that reclaim swapped out
+    // in part costs random major faults in every ubatch; lock its pages, all of them resident after the load, before the context
+    // allocations come. Only a table in an anonymous CPU buffer: not a lazy table (rows read on demand from the file), not a
+    // mapped file, not one that --load-mode mlock / mmap+mlock locks already. A model without the table (also a separate draft
+    // file of the MTP head) is skipped.
+#if defined(__linux__)
+    if (per_layer_tok_embd != nullptr && per_layer_tok_embd->data != nullptr && per_layer_tok_embd->buffer != nullptr &&
+            ggml_nbytes(per_layer_tok_embd) > 0 &&
+            ggml_kperf_on_for(GGML_KPERF_QWEN4_PLE_MLOCK, llm_arch_name(arch)) &&
+            !use_mlock && !ml.lazy.has(per_layer_tok_embd) &&
+            ggml_backend_buffer_get_type(per_layer_tok_embd->buffer) == ggml_backend_cpu_buffer_type()) {
+        const double  size_mib = ggml_nbytes(per_layer_tok_embd)/1024.0/1024.0;
+        const int64_t t_start  = ggml_time_us();
+        int err = 0;
+        if (pimpl->ple_lock.lock(per_layer_tok_embd->data, ggml_nbytes(per_layer_tok_embd), err)) {
+            LLAMA_LOG_INFO("%s: qwen4.ple_mlock: locked the PLE table in RAM (%.2f MiB, %.2f s)\n",
+                __func__, size_mib, (ggml_time_us() - t_start)/1e6);
+            if (ggml_kperf_trace(GGML_KPERF_QWEN4_PLE_MLOCK)) {
+                LLAMA_LOG_INFO("%s: qwen4.ple_mlock: locked range %p + %zu bytes\n",
+                    __func__, pimpl->ple_lock.addr(), pimpl->ple_lock.size());
+            }
+        } else {
+            LLAMA_LOG_WARN("%s: qwen4.ple_mlock: could not lock the PLE table in RAM (%.2f MiB): %s; RLIMIT_MEMLOCK is %s "
+                "(raise it: systemd LimitMEMLOCK=, ulimit -l; GGML_KPERF_OFF=qwen4.ple_mlock turns this off)\n",
+                __func__, size_mib, std::strerror(err), llama_mlock_limit_str().c_str());
+        }
+    }
+#endif
 
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
