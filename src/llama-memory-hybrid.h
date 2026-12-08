@@ -55,6 +55,9 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
+    // a prompt of one sequence (the recurrent layers have other kernels for it), with a single attention stream
+    std::vector<llama_memory_reserve> init_full_alt() override;
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
@@ -99,7 +102,8 @@ public:
     explicit llama_memory_hybrid_context(llama_memory_status status);
 
     // init full
-    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem);
+    // n_kv_max > 0: the attention cells end there (see llama_kv_cache_context)
+    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem, uint32_t n_kv_max = 0);
 
     // init update
     explicit llama_memory_hybrid_context(

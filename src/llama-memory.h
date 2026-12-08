@@ -99,6 +99,12 @@ struct llama_memory_context_i {
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
 
+// a state of the memory for a reserve graph, and the sequences of its ubatch (0: n_seq_max)
+struct llama_memory_reserve {
+    llama_memory_context_ptr mctx;
+    uint32_t n_seqs = 0;
+};
+
 // general concept of LLM memory
 // the KV cache is a type of LLM memory, but there can be other types
 struct llama_memory_i {
@@ -124,6 +130,11 @@ struct llama_memory_i {
 
     // simulate full cache, used for allocating worst-case compute buffers
     virtual llama_memory_context_ptr init_full() = 0;
+
+    // the reserve graphs other than the one of init_full() at n_seq_max sequences, where a graph takes another form (f.ex. other
+    // kernels for one sequence, another attention path while the cache holds few cells), also used for allocating worst-case
+    // compute buffers
+    virtual std::vector<llama_memory_reserve> init_full_alt() { return {}; }
 
     // prepare for any pending memory updates, such as shifts, copies, etc.
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update

@@ -2067,13 +2067,21 @@ static int test_leaves(const char *, const size_t, const float) {
 // qwen35moe.mtpstore_reserve: the MTP draft context of the server reserves every graph that it runs when it is created, its compute
 // buffer does not grow (qwen35moe and qwen4exp with an MTP block, CPU)
 struct mtp_reserve_log {
-    std::vector<std::string> grew; // the warnings of decode about a compute buffer that grew
+    std::vector<std::string> grew;    // the warnings of decode about a compute buffer that grew
+    std::vector<std::string> reserve; // the graphs of the reserves
+    std::vector<std::string> dense;   // the graphs with the dense attention of qwen4.qsa_dense_shallow (its trace)
 };
 
 static void mtp_reserve_log_cb(ggml_log_level level, const char * text, void * user_data) {
     auto * ml = (mtp_reserve_log *) user_data;
     if (level == GGML_LOG_LEVEL_WARN && strstr(text, " compute buffer grew from ") != nullptr) {
         ml->grew.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (strstr(text, "graph_reserve: reserving a graph for ubatch with ") != nullptr) {
+        ml->reserve.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (strstr(text, "QWEN4_QSA_DENSE_SHALLOW_HIT ") != nullptr) {
+        ml->dense.emplace_back(text, strcspn(text, "\n"));
     }
     if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -2086,6 +2094,21 @@ static size_t compute_size(const llama_context * ctx) {
         res += mb.compute;
     }
     return res;
+}
+
+// a reserve line of a graph of n_tokens tokens of n_seqs sequences (the format of llama_context::graph_reserve)
+static bool has_reserve(const std::vector<std::string> & lines, uint32_t n_tokens, uint32_t n_seqs, int32_t n_outputs = -1) {
+    char want[96];
+    snprintf(want, sizeof(want), "n_tokens = %4u, n_seqs = %2u, n_outputs = ", n_tokens, n_seqs);
+    char outs[16];
+    snprintf(outs, sizeof(outs), "%4d", n_outputs);
+    for (const auto & l : lines) {
+        const size_t p = l.find(want);
+        if (p != std::string::npos && (n_outputs < 0 || l.compare(p + strlen(want), strlen(outs), outs) == 0)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static int test_mtp_reserve(const size_t seed, const float stdev) {
@@ -2123,6 +2146,8 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
         cparams.n_threads_batch = 4;
         cparams.n_rs_seq        = n_max;
         llama_context_ptr ctx_tgt(llama_init_from_model(model.get(), cparams));
+        const std::vector<std::string> reserve_tgt = ml.reserve;
+        ml.reserve.clear();
 
         llama_context_params cparams_dft = cparams;
         cparams_dft.ctx_type              = LLAMA_CONTEXT_TYPE_MTP;
@@ -2134,6 +2159,16 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
         if (!ctx_tgt || !ctx_dft) {
             throw std::runtime_error("failed to create the llama contexts");
         }
+
+        // the prompt ubatches of the server are often one sequence: the reserves take that graph too (the target with its
+        // outputs, the qwen4exp draft with its store-only graph; the qwen35moe draft has an attention cache only, whose graph
+        // does not change with the sequences), next to the graph of n_seq sequences
+        const bool ok_one = has_reserve(reserve_tgt, cparams.n_ubatch, n_seq) && has_reserve(reserve_tgt, cparams.n_ubatch, 1) &&
+                            has_reserve(ml.reserve, cparams.n_ubatch, n_seq, 0) &&
+                            (arch != LLM_ARCH_QWEN4EXP || has_reserve(ml.reserve, cparams.n_ubatch, 1, 0));
+        LOG("%s: mtp reserve: the pp graphs of %u sequences and of one sequence reserved in the target and the draft: %s\n",
+            llm_arch_name(arch), n_seq, ok_one ? "OK" : "FAIL");
+        ok = ok && ok_one;
 
         common_params_speculative sparams;
         sparams.types               = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
@@ -2289,6 +2324,69 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
             size_dft1, compute_size(ctx_dft.get()), ml.grew.empty() ? "" : ml.grew.back().c_str(), ok_grew ? "OK" : "FAIL");
 
         ok = ok && ok_dft && ok_tgt && ok_warn && ok_grew;
+    }
+
+    // qwen4.qsa_dense_shallow: the reserve takes the dense attention of a shallow prompt, its mask over the cells of the pools of the
+    // top-k budget (a top-k of 16 pools of 4 cells here: 256 cells after padding, a quarter of the cache); a mask over more cells
+    // (all the cells of the cache without kv rows, those of the other sequences too) takes the sparse path the reserve holds
+    if (!ggml_kperf_on_for(GGML_KPERF_QWEN4_QSA_DENSE_SHALLOW, "qwen4exp")) {
+        LOG("qwen4exp: dense shallow reserve: qwen4.qsa_dense_shallow is off, skipped\n");
+    } else if (!ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_DENSE_SHALLOW)) {
+        LOG("qwen4exp: dense shallow reserve: needs GGML_KPERF_TRACE=qwen4.qsa_dense_shallow (ctest sets it): FAIL\n");
+        ok = false;
+    } else {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        const std::vector<llama_token> tokens = get_tokens(512, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+
+        for (const bool fa : { true, false }) {
+            ml = {};
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = 1024;
+            cparams.n_batch         = 64;
+            cparams.n_ubatch        = 64;
+            cparams.n_seq_max       = 2;
+            cparams.kv_unified      = true;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            cparams.flash_attn_type = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            if (!ctx) {
+                throw std::runtime_error("failed to create the llama context");
+            }
+            // the reserve: a dense graph of n_ubatch tokens at the mask width of the budget
+            const bool ok_res = std::any_of(ml.dense.begin(), ml.dense.end(), [](const std::string & l) {
+                return l.find("T=64 ") != std::string::npos && l.find(" kv=256") != std::string::npos;
+            });
+
+            common_batch batch(ctx.get());
+            size_t i_tok = 0;
+            auto decode = [&](llama_seq_id s, uint32_t n, llama_pos pos0) {
+                batch.clear();
+                for (uint32_t i = 0; i < n; i++) {
+                    batch.add(tokens[i_tok++], pos0 + (llama_pos) i, s, i + 1 == n);
+                }
+                if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    throw std::runtime_error("failed to decode");
+                }
+            };
+            // sequence 0 takes 320 cells (dense for its first 64 tokens), then sequence 1 starts a prompt of one ubatch
+            for (uint32_t i = 0; i < 320; i += 64) {
+                decode(0, 64, (llama_pos) i);
+            }
+            ml.dense.clear();
+            decode(1, 64, 0);
+            const bool dense1 = !ml.dense.empty();
+            // with kv rows the mask of sequence 1 spans its own 64 cells (256 after padding): dense; without them it spans the
+            // 384 cells of both sequences (512 after padding), wider than the reserve: sparse
+            const bool ok_path = dense1 == fa;
+            const bool ok_warn = ml.grew.empty();
+            LOG("qwen4exp: dense shallow reserve, flash attention %s: dense graph in the reserve: %s; prompt of sequence 1 after 320 "
+                "cells of sequence 0: %s (want %s): %s; growth warnings %zu: %s\n", fa ? "on" : "off", ok_res ? "OK" : "FAIL",
+                dense1 ? "dense" : "sparse", fa ? "dense" : "sparse", ok_path ? "OK" : "FAIL", ml.grew.size(), ok_warn ? "OK" : "FAIL");
+            ok = ok && ok_res && ok_path && ok_warn;
+        }
     }
 
     // a memory update that grows the compute buffer (the K-shift of a Q8_0 cache makes F32 copies of K) is not a growth of decode

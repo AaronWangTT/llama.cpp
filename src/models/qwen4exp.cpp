@@ -517,6 +517,13 @@ static bool qwen4exp_qsa_dense_shallow(
     if (mctx_hyb->get_n_kpool_ub() > hparams.indexer_top_k / hparams.indexer_kpool) {
         return false;
     }
+    // the dense mask spans the cell lists of the ubatch's sequences (kv rows) or all the cells: at most the width that the
+    // reserve takes for it (cells outside the pools, f.ex. after a gap in the positions, can make the lists longer)
+    const auto * attn = mctx_hyb->get_attn();
+    const uint32_t n_kv_rows = cparams.fused_kv_rows ? attn->get_n_kv_rows() : 0;
+    if ((n_kv_rows > 0 ? n_kv_rows : attn->get_n_kv()) > mctx_hyb->get_kpool_dense_n_kv()) {
+        return false;
+    }
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         if (ubatch.n_seq_id[i] != 1) {
             return false;

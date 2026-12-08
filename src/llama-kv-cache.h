@@ -203,6 +203,9 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
+    // n_cells padded as get_n_kv_rows() pads a cell list, at most the cache size
+    uint32_t get_n_kv_pad(uint32_t n_cells) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -402,8 +405,10 @@ public:
     llama_kv_cache_context(llama_memory_status status);
 
     // used to create a full-cache context
+    // n_kv_max > 0: the cells (and the kv_rows) end there, for the graph of a state where the cache holds at most that many cells
     llama_kv_cache_context(
-            llama_kv_cache * kv);
+            llama_kv_cache * kv,
+            uint32_t n_kv_max = 0);
 
     // used to create an update context
     llama_kv_cache_context(

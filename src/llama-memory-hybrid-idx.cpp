@@ -324,6 +324,28 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_full() {
     return std::make_unique<llama_memory_hybrid_idx_context>(this);
 }
 
+std::vector<llama_memory_reserve> llama_memory_hybrid_idx::init_full_alt() {
+    // the full state of one sequence (the base), then the shallow state of n_seq_max sequences and of one
+    std::vector<llama_memory_reserve> res = llama_memory_hybrid::init_full_alt();
+    if (mem_idx && get_kpool_budget() > 0) {
+        const bool one = !res.empty();
+        res.push_back({ std::make_unique<llama_memory_hybrid_idx_context>(this, true), 0 });
+        if (one) {
+            res.push_back({ std::make_unique<llama_memory_hybrid_idx_context>(this, true), 1 });
+        }
+    }
+    return res;
+}
+
+uint32_t llama_memory_hybrid_idx::get_kpool_dense_n_kv() const {
+    const uint32_t kpool = get_kpool();
+    if (kpool == 0) {
+        return 0;
+    }
+    const uint64_t n = (uint64_t) kpool*get_kpool_budget() + (uint64_t) get_mem_attn()->get_n_seq_max()*(kpool - 1);
+    return get_mem_attn()->get_n_kv_pad((uint32_t) std::min<uint64_t>(n, get_mem_attn()->get_size()));
+}
+
 llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_memory_hybrid_idx_context>(this, lctx, optimize);
 }
@@ -981,15 +1003,15 @@ std::vector<uint8_t> llama_memory_hybrid_idx::kpool_pooled_rows(llama_seq_id seq
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_status status) :
     llama_memory_hybrid_context(status) {}
 
-llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem) :
-    llama_memory_hybrid_context(mem),
+llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool shallow) :
+    llama_memory_hybrid_context(mem, shallow ? mem->get_kpool_dense_n_kv() : 0),
     mem(mem),
     // graph reservation walks a full context, and qwen4exp builds the sparse attention only when this is set
     // without it the reserved worst case is the dense graph, so ggml-alloc must grow the buffer on the first decode
     ns_ubatch(mem->get_mem_idx() == nullptr ?
         std::vector<uint32_t>() : std::vector<uint32_t>{ mem->get_mem_idx()->get_n_stream() }),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
-        new llama_kv_cache_context(mem->get_mem_idx())) {
+        new llama_kv_cache_context(mem->get_mem_idx(), shallow ? mem->get_kpool_dense_n_kv() : 0)) {
     if (kpool_track()) {
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
@@ -1000,6 +1022,11 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         st.n_pool_ub   = st.n_pool_real;
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
+        // a shallow prompt: the pools of the ubatch's sequences fill the budget (the re-pool list stays at its worst case)
+        if (shallow) {
+            st.n_pool_ub     = std::min(st.n_pool_ub, mem->get_kpool_budget());
+            st.strict_pos_ub = true;
+        }
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
@@ -1303,6 +1330,10 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 bool llama_memory_hybrid_idx_context::kpool_ub_strict_pos() const {
     return kpool_cur().strict_pos_ub;
+}
+
+uint32_t llama_memory_hybrid_idx_context::get_kpool_dense_n_kv() const {
+    return mem != nullptr ? mem->get_kpool_dense_n_kv() : 0;
 }
 
 bool llama_memory_hybrid_idx_context::kcmp_on() const {

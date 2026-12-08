@@ -1022,6 +1022,24 @@ void llama_context::sched_reserve() {
                 __func__, (n_tokens_tg + n_seqs - 1)/n_seqs*n_seqs);
     }
 
+    // the other pp graphs of the memory: a graph can take another form there (f.ex. the kernels of a prompt of one sequence, the
+    // dense attention of a shallow prompt) and need more; the buffers keep the largest
+    if (memory && !cparams.training) {
+        std::vector<size_t> sizes(backend_buf_exp_size.size(), 0);
+        for (const auto & alt : memory->init_full_alt()) {
+            const uint32_t n_seqs_alt    = alt.n_seqs > 0 ? std::min(alt.n_seqs, n_seqs) : n_seqs;
+            const uint32_t n_outputs_alt = n_seqs_alt < n_seqs ? std::min(n_outputs_pp, n_seqs_alt*cparams.n_outputs_max_per_seq) : n_outputs_pp;
+            if (!graph_reserve(n_tokens, n_seqs_alt, n_outputs_alt, alt.mctx.get(), model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr)) {
+                throw std::runtime_error("failed to allocate compute pp buffers");
+            }
+            if (model.no_alloc()) {
+                for (size_t i = 0; i < sizes.size(); ++i) {
+                    backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes[i]);
+                }
+            }
+        }
+    }
+
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
@@ -3659,6 +3677,12 @@ ggml_cgraph * llama_context::graph_reserve(
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
+
+    // a context that reads the state rows of its source on the device reads them for tokens without output (the catch-up of an
+    // MTP draft, see common_speculative), a graph of another form than the one of a host state input
+    if (n_outputs < ubatch.n_tokens && supports_state_row()) {
+        ubatch.data->embd_state_row.assign(ubatch.n_tokens, 0);
+    }
 
     auto * res = gf_res_reserve.get();
 

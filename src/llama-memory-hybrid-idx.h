@@ -193,6 +193,9 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
+    // also the state of a shallow prompt: the dense attention of qwen4.qsa_dense_shallow, its mask at get_kpool_dense_n_kv() cells
+    std::vector<llama_memory_reserve> init_full_alt() override;
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     void clear(bool data) override;
@@ -223,6 +226,10 @@ public:
     uint32_t get_kpool_budget() const {
         return hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_top_k / hparams_idx.indexer_kpool : 0;
     }
+
+    // The cells of the sequences of a ubatch whose pools fit the budget (each a tail of kpool - 1 cells at most), padded as the
+    // attention mask: the widest mask of a dense attention over them, which the reserve takes (init_full_alt)
+    uint32_t get_kpool_dense_n_kv() const;
 
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
@@ -342,7 +349,8 @@ public:
     explicit llama_memory_hybrid_idx_context(llama_memory_status status);
 
     // used to create a full-cache context
-    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem);
+    // shallow: the ubatch's sequences hold the pools of the top-k budget and get_kpool_dense_n_kv() cells (see init_full_alt)
+    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool shallow = false);
 
     // used to create an update context
     llama_memory_hybrid_idx_context(
@@ -381,6 +389,7 @@ public:
     uint32_t get_n_kpool_ub () const; // Unpadded total complete pools across sequences present in the current ubatch.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     bool     kpool_ub_strict_pos() const; // True when every sequence in the current ubatch has strictly increasing 1D positions.
+    uint32_t get_kpool_dense_n_kv() const; // see llama_memory_hybrid_idx::get_kpool_dense_n_kv
     const ggml_tensor * get_idx_k_storage(int32_t il) const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones

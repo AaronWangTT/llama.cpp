@@ -1383,8 +1383,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
-
     uint32_t n_max = 0;
 
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
@@ -1399,9 +1397,15 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
     }
 
-    // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
-    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+    return get_n_kv_pad(n_max);
+}
+
+uint32_t llama_kv_cache::get_n_kv_pad(uint32_t n_cells) const {
+    // pad like n_kv so that the graph can be reused
+    const uint32_t n_pad_cur = 256;
+
+    return std::min(std::max(n_pad_cur, GGML_PAD(n_cells, n_pad_cur)), get_size());
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -3280,8 +3284,9 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
 
 llama_kv_cache_context::llama_kv_cache_context(
-        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+        llama_kv_cache * kv,
+        uint32_t n_kv_max) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+    n_kv = n_kv_max > 0 ? std::min(n_kv_max, kv->get_size()) : kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
