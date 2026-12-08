@@ -1349,39 +1349,6 @@ static bool mtp_implemented(const llm_arch arch) {
     return arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
 }
 
-// --mtp: the u32 arrays of one value per trunk layer get the value of the MTP layer, as in the released models: not recurrent, and
-// the compress ratio of the last trunk layer (an attention layer); true if an array was changed
-static bool mtp_extend_layer_arrays(gguf_context * ctx, const llm_arch arch, const uint32_t n_layer_trunk) {
-    bool changed = false;
-    for (const llm_kv kv : { LLM_KV_ATTENTION_RECURRENT_LAYERS, LLM_KV_ATTENTION_COMPRESS_RATIOS }) {
-        const std::string key = llama_arch_kv_name(arch, kv);
-        const int64_t id = gguf_find_key(ctx, key.c_str());
-        if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_ARRAY || gguf_get_arr_n(ctx, id) != n_layer_trunk) {
-            continue;
-        }
-        GGML_ASSERT(gguf_get_arr_type(ctx, id) == GGUF_TYPE_UINT32 && n_layer_trunk > 0);
-        const uint32_t * v = (const uint32_t *) gguf_get_arr_data(ctx, id);
-        std::vector<uint32_t> vals(v, v + n_layer_trunk);
-        vals.push_back(kv == LLM_KV_ATTENTION_RECURRENT_LAYERS ? 0 : vals.back());
-        gguf_set_arr_data(ctx, key.c_str(), GGUF_TYPE_UINT32, vals.data(), vals.size());
-        changed = true;
-    }
-    return changed;
-}
-
-// --mtp: the metadata of the test model of arch with one more block, the MTP layer; n_layer_trunk: the blocks without it
-static gguf_context_ptr mtp_gguf_ctx(const llm_arch arch, uint32_t & n_layer_trunk) {
-    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
-    const std::string key_n_layer = llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT);
-    const int64_t id = gguf_find_key(gguf_ctx.get(), key_n_layer.c_str());
-    GGML_ASSERT(id >= 0);
-    n_layer_trunk = gguf_get_val_u32(gguf_ctx.get(), id);
-    gguf_set_val_u32(gguf_ctx.get(), key_n_layer.c_str(), n_layer_trunk + 1);
-    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), 1);
-    mtp_extend_layer_arrays(gguf_ctx.get(), arch, n_layer_trunk);
-    return gguf_ctx;
-}
-
 // --mtp: the logits of the target context and of the MTP draft context (h rows of zeros) for tokens (CPU)
 static std::vector<float> mtp_logits(llama_model * model, const std::vector<llama_token> & tokens) {
     llama_context_params cp = llama_context_default_params();
@@ -1488,8 +1455,7 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
                 LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                 continue;
             }
-            uint32_t n_layer_trunk = 0;
-            gguf_context_ptr gguf_ctx = mtp ? mtp_gguf_ctx(arch, n_layer_trunk) : get_gguf_ctx(arch, moe);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, 0, mtp ? 1 : 0);
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, mtp);
             const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? (mtp ? "-moe-mtp.gguf" : "-moe.gguf") : "-dense.gguf");
             LOG_INF("%s: '%s %s' -> %s ...", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", path.c_str());
@@ -2350,10 +2316,9 @@ static int test_target_io(const size_t seed, const float stdev) {
     };
 
     // the qwen4exp model with an MTP layer, written to a file: no_tok_embd_output acts at a load from a file
-    uint32_t n_layer_trunk = 0;
     const std::string path = get_tmp_gguf_path();
     {
-        gguf_context_ptr gguf_ctx = mtp_gguf_ctx(LLM_ARCH_QWEN4EXP, n_layer_trunk);
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 0, 1);
         llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, true);
         llama_model_save_to_file(model.get(), path.c_str());
     }
