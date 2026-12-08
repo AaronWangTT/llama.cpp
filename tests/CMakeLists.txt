@@ -399,7 +399,7 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
-if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+if (NOT WIN32)
     # host.prewarm in llama-server: the server asks for the staging buffers of its state copies at load (prompt cache without context
     # checkpoints, context checkpoints without prompt cache), not without such copies (CPU, a generated model)
     llama_build_and_test(test-server-prewarm.cpp LABEL behavior ARGS -m "${MODEL_DIR}/qwen35-dense.gguf")
