@@ -1003,7 +1003,8 @@ struct llama_mlock::impl {
     }
 
     static void raw_unlock(void * addr, size_t size) {
-        if (munlock(addr, size)) {
+        // ENOMEM: a part of the range is not mapped anymore (the loader unmaps the unused parts of a file mapping), munmap unlocked it
+        if (munlock(addr, size) && errno != ENOMEM) {
             LLAMA_LOG_WARN("warning: failed to munlock buffer: %s\n", std::strerror(errno));
         }
     }
@@ -1062,6 +1063,12 @@ struct llama_mlock::impl {
 #endif
 
     impl() : addr(NULL), size(0), failed_already(false) {}
+
+    ~impl() {
+        if (size) {
+            raw_unlock(addr, size);
+        }
+    }
 
     void init(void * ptr) {
         GGML_ASSERT(addr == NULL && size == 0);

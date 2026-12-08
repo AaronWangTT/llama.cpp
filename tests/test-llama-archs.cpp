@@ -2448,6 +2448,8 @@ static int test_ple_mlock(const char * self, const size_t seed, const float stde
         } else if (ps.load_mode == LLAMA_LOAD_MODE_MLOCK) {
             // the load mode locked the whole CPU buffer, or warned that it could not (a limit below the buffer size)
             check("the lock of the load mode ran", d_loaded > 0 || num("mlock_warned") > 0);
+            // the buffer comes from the heap and stays mapped after the free (see the child), so only an unlock gives this
+            check("the load mode unlocks the buffer when the model is freed", d_loaded == 0 || d_freed == 0);
         } else {
             check("VmLck unchanged", d_loaded == 0 && d_decoded == 0 && d_freed == 0);
         }

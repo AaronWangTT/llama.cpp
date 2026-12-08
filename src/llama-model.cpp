@@ -1440,15 +1440,15 @@ struct llama_model::impl {
     // model memory mapped files
     llama_mmaps mappings;
 
-    // objects representing data potentially being locked in memory
-    llama_mlocks mlock_bufs;
+    // the locks of the mapped files, declared after mappings: unlocked before the files are unmapped
     llama_mlocks mlock_mmaps;
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
-    // qwen4.ple_mlock: the locked pages of the PLE table. Declared after ctxs_bufs, so it is destroyed (unlocked) before the
-    // buffers are freed; do not clear ctxs_bufs in a body of ~impl(), that would free the table while its pages are still locked
+    // the locks of the buffers (load mode mlock) and, with qwen4.ple_mlock, of the PLE table. Declared after ctxs_bufs, so they are destroyed
+    // (unlocked) before the buffers are freed; do not clear ctxs_bufs in a body of ~impl(), that would free them while they are locked
+    llama_mlocks      mlock_bufs;
     llama_mlock_range ple_lock;
 
     buft_list_t cpu_buft_list;

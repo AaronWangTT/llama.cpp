@@ -1,5 +1,6 @@
 #include "testing.h"
 
+#include "llama.h"
 #include "../src/llama-mmap.h"
 
 #include <algorithm>
@@ -507,6 +508,53 @@ static void check_mlock_range_hole(child_out & out) {
     munmap(p, page);
     munmap(p + 2*page, page);
 }
+
+static int n_log_warn = 0;
+
+static void count_log_warn(ggml_log_level level, const char *, void *) {
+    n_log_warn += level == GGML_LOG_LEVEL_WARN;
+}
+
+// llama_mlock (the locks of the load mode mlock): the destructor unlocks, also a range that the loader partly unmapped
+static void check_mlock_unlock(child_out & out) {
+    const uint64_t MiB = 1024*1024;
+    if (!mlock_without_limit() && hard_memlock() < 4*MiB) {
+        out.skip("the hard RLIMIT_MEMLOCK is below 4 MiB");
+        return;
+    }
+    if (!mlock_without_limit()) {
+        set_soft_memlock(std::min<uint64_t>(8*MiB, hard_memlock()));
+    }
+    llama_log_set(count_log_warn, nullptr);
+
+    const long   base = vmlck_kb();
+    const size_t size = 2*MiB;
+    uint8_t * p = map_anon(size);
+    if (!out.check("map 2 MiB", p != nullptr)) {
+        return;
+    }
+    {
+        llama_mlock lock;
+        lock.init(p);
+        lock.grow_to(MiB);
+        out.check("grow_to locks the range", vmlck_kb() - base == (long) (MiB/1024), std::to_string(vmlck_kb() - base) + " kB");
+        lock.grow_to(size);
+        out.check("grow_to locks the rest", vmlck_kb() - base == (long) (size/1024), std::to_string(vmlck_kb() - base) + " kB");
+    }
+    out.check("the destructor unlocks", vmlck_kb() == base, std::to_string(vmlck_kb() - base) + " kB");
+
+    // the loader unmaps the parts of a file mapping that hold no CPU tensor while the lock of the mapping lives
+    {
+        llama_mlock lock;
+        lock.init(p);
+        lock.grow_to(size);
+        out.check("unmap the first half of the locked range", munmap(p, MiB) == 0);
+    }
+    out.check("the destructor of a partly unmapped range does not warn", n_log_warn == 0, std::to_string(n_log_warn) + " warnings");
+    munmap(p + MiB, MiB);
+    out.check("nothing stays locked after the unmap", vmlck_kb() == base, std::to_string(vmlck_kb() - base) + " kB");
+    llama_log_set(nullptr, nullptr);
+}
 #endif
 
 int main() {
@@ -524,6 +572,7 @@ int main() {
     t.test("llama_mlock_range.limit", [&] (testing & t) { run_in_child(t, check_mlock_range_limit); });
     t.test("llama_mlock_range.lock",  [&] (testing & t) { run_in_child(t, check_mlock_range_lock); });
     t.test("llama_mlock_range.hole",  [&] (testing & t) { run_in_child(t, check_mlock_range_hole); });
+    t.test("llama_mlock.unlock",      [&] (testing & t) { run_in_child(t, check_mlock_unlock); });
 #endif
     return t.summary();
 }
