@@ -3544,9 +3544,9 @@ void llama_context::gf_cache_record(size_t i) {
 }
 
 // LLAMA_GRAPH_CACHE_PERMUTE=1 (tests only, see test-graph-cache): before each allocation of a cached graph, its first MUL_MAT
-// whose weight and input an earlier MUL_MAT also reads moves in front of that one, as a backend graph_optimize may reorder the
-// nodes (the CUDA backend moves the shared expert next to the routed experts). The order stays valid: the moved node reads only
-// its weight and an input computed before, and no node in between writes into that input
+// with a leaf weight that reads the same input as an earlier MUL_MAT moves in front of that one, as a backend graph_optimize may
+// reorder the nodes (the CUDA backend moves the shared expert next to the routed experts). The order stays valid: the moved node
+// reads only its weight (a leaf) and an input computed before, and no node in between is a view of that input
 void llama_context::gf_cache_test_permute(ggml_cgraph * gf) {
     ggml_tensor ** nodes = ggml_graph_nodes(gf);
     const int n_nodes = ggml_graph_n_nodes(gf);
