@@ -1898,6 +1898,8 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                 const float2 fh = __half22float2(kv[2 * j + 1]);
                 half  h0, h1, h2s, h3;
                 float r0, r1, r2, r3;
+                // HLOOP needs these halves finite (and Q_packed, from the same function): its relu is exact only for scores that are
+                // not NaN. A faster key load (e.g. F16 keys stored as they are) must not skip this conversion.
                 qsa_f32_to_f16_ftz(fl.x, h0,  r0, local_bad);
                 qsa_f32_to_f16_ftz(fl.y, h1,  r1, local_bad);
                 qsa_f32_to_f16_ftz(fh.x, h2s, r2, local_bad);
