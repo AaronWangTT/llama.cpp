@@ -488,6 +488,9 @@ llama_context::llama_context(
         if (n_gf_cache > 0) {
             LLAMA_LOG_INFO("%s: host.graph_cache: up to %u more graphs (n_rs_seq %u)\n", __func__, n_gf_cache, n_rs);
         }
+        // tests only (test-graph-cache): reorder the nodes of a cached graph before each allocation, as a backend graph_optimize may
+        const char * LLAMA_GRAPH_CACHE_PERMUTE = getenv("LLAMA_GRAPH_CACHE_PERMUTE");
+        gf_cache_permute = n_gf_cache > 0 && LLAMA_GRAPH_CACHE_PERMUTE && atoi(LLAMA_GRAPH_CACHE_PERMUTE) != 0;
     }
 
     {
@@ -2378,17 +2381,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        // host.graph_cache: the sources as built, before the split points some at copies of the scheduler
+        // host.graph_cache: the nodes and their sources as built, before the split reorders nodes or points sources at copies of
+        // the scheduler
         if (n_gf_cache > 0) {
             if (res->sampling_has_inputs) {
                 gf_res_sampling = nullptr; // the samplers point into this graph, which is allocated only below
             }
             auto & e = gf_cache[i_res];
-            const int n_nodes = ggml_graph_n_nodes(gf);
-            e.src.resize((size_t) n_nodes*GGML_MAX_SRC);
-            for (int k = 0; k < n_nodes; ++k) {
-                const ggml_tensor * t = ggml_graph_node(gf, k);
-                std::copy(t->src, t->src + GGML_MAX_SRC, e.src.begin() + (size_t) k*GGML_MAX_SRC);
+            ggml_tensor ** nodes = ggml_graph_nodes(gf);
+            e.nodes.assign(nodes, nodes + ggml_graph_n_nodes(gf));
+            e.src.resize(e.nodes.size()*GGML_MAX_SRC);
+            for (size_t k = 0; k < e.nodes.size(); ++k) {
+                std::copy(e.nodes[k]->src, e.nodes[k]->src + GGML_MAX_SRC, e.src.begin() + k*GGML_MAX_SRC);
+            }
+            if (gf_cache_permute) {
+                gf_cache_test_permute(gf);
             }
         }
 
@@ -3513,13 +3520,13 @@ void llama_context::gf_cache_forget() {
 void llama_context::gf_cache_record(size_t i) {
     auto & e = gf_cache[i];
     ggml_cgraph * gf = gf_res_prev[i]->get_gf();
-    const int n_nodes = ggml_graph_n_nodes(gf);
-    GGML_ASSERT(e.src.size() == (size_t) n_nodes*GGML_MAX_SRC);
+    const size_t n_nodes = e.nodes.size();
+    GGML_ASSERT(n_nodes == (size_t) ggml_graph_n_nodes(gf) && e.src.size() == n_nodes*GGML_MAX_SRC);
 
-    // the backend of every node after the split
+    // the backend of every node after the split, by node: the split may have reordered gf->nodes
     e.backend.resize(n_nodes);
-    for (int k = 0; k < n_nodes; ++k) {
-        e.backend[k] = ggml_backend_sched_get_tensor_backend(sched.get(), ggml_graph_node(gf, k));
+    for (size_t k = 0; k < n_nodes; ++k) {
+        e.backend[k] = ggml_backend_sched_get_tensor_backend(sched.get(), e.nodes[k]);
     }
     e.n_splits = ggml_backend_sched_get_n_splits(sched.get());
 
@@ -3536,12 +3543,49 @@ void llama_context::gf_cache_record(size_t i) {
     }
 }
 
+// LLAMA_GRAPH_CACHE_PERMUTE=1 (tests only, see test-graph-cache): before each allocation of a cached graph, its first MUL_MAT
+// whose weight and input an earlier MUL_MAT also reads moves in front of that one, as a backend graph_optimize may reorder the
+// nodes (the CUDA backend moves the shared expert next to the routed experts). The order stays valid: the moved node reads only
+// its weight and an input computed before, and no node in between writes into that input
+void llama_context::gf_cache_test_permute(ggml_cgraph * gf) {
+    ggml_tensor ** nodes = ggml_graph_nodes(gf);
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    const auto root = [](const ggml_tensor * t) {
+        while (t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return t;
+    };
+    for (int j = 1; j < n_nodes; ++j) {
+        const ggml_tensor * b = nodes[j];
+        if (b->op != GGML_OP_MUL_MAT || b->view_src != nullptr || b->src[0]->op != GGML_OP_NONE) {
+            continue;
+        }
+        for (int i = 0; i < j; ++i) {
+            const ggml_tensor * a = nodes[i];
+            if (a->op != GGML_OP_MUL_MAT || a->src[1] != b->src[1]) {
+                continue;
+            }
+            bool ok = true;
+            for (int k = i; ok && k < j; ++k) {
+                ok = nodes[k]->view_src == nullptr || root(nodes[k]) != root(b->src[1]);
+            }
+            if (ok) {
+                LLAMA_LOG_DEBUG("%s: LLAMA_GRAPH_CACHE_PERMUTE: %s moved in front of %s (graph of %d nodes)\n", __func__, b->name, a->name, n_nodes);
+                std::rotate(nodes + i, nodes + j, nodes + j + 1);
+                return;
+            }
+            break;
+        }
+    }
+}
+
 bool llama_context::gf_cache_realloc(size_t i) {
     llm_graph_result * res = gf_res_prev[i].get();
     auto & e = gf_cache[i];
     ggml_cgraph * gf = res->get_gf();
-    const int n_nodes = ggml_graph_n_nodes(gf);
-    GGML_ASSERT(e.src.size() == (size_t) n_nodes*GGML_MAX_SRC && e.backend.size() == (size_t) n_nodes);
+    const size_t n_nodes = e.nodes.size();
+    GGML_ASSERT(n_nodes == (size_t) ggml_graph_n_nodes(gf) && e.src.size() == n_nodes*GGML_MAX_SRC && e.backend.size() == n_nodes);
 
     gf_res_prev_active = nullptr;
     ggml_backend_sched_reset(sched.get());
@@ -3553,22 +3597,26 @@ bool llama_context::gf_cache_realloc(size_t i) {
         t->data   = nullptr;
         t->buffer = nullptr;
     }
-    // the sources as built, and the backends of the first split (also the ones set while the graph was built)
-    for (int k = 0; k < n_nodes; ++k) {
-        ggml_tensor * t = ggml_graph_node(gf, k);
-        std::copy(e.src.begin() + (size_t) k*GGML_MAX_SRC, e.src.begin() + (size_t) (k + 1)*GGML_MAX_SRC, t->src);
+    // the nodes in the order as built (the last split may have reordered them), their sources as built, and the backends of the
+    // first split (also the ones set while the graph was built); the backend reorders the nodes again from this order
+    std::copy(e.nodes.begin(), e.nodes.end(), ggml_graph_nodes(gf));
+    for (size_t k = 0; k < n_nodes; ++k) {
+        std::copy(e.src.begin() + k*GGML_MAX_SRC, e.src.begin() + (k + 1)*GGML_MAX_SRC, e.nodes[k]->src);
     }
-    for (int k = 0; k < n_nodes; ++k) {
+    for (size_t k = 0; k < n_nodes; ++k) {
         if (e.backend[k] != nullptr) {
-            ggml_backend_sched_set_tensor_backend(sched.get(), ggml_graph_node(gf, k), e.backend[k]);
+            ggml_backend_sched_set_tensor_backend(sched.get(), e.nodes[k], e.backend[k]);
         }
+    }
+    if (gf_cache_permute) {
+        gf_cache_test_permute(gf);
     }
 
     bool same = ggml_backend_sched_alloc_graph(sched.get(), gf);
     if (same) {
         same = ggml_backend_sched_get_n_splits(sched.get()) == e.n_splits;
-        for (int k = 0; same && k < n_nodes; ++k) {
-            same = ggml_backend_sched_get_tensor_backend(sched.get(), ggml_graph_node(gf, k)) == e.backend[k];
+        for (size_t k = 0; same && k < n_nodes; ++k) {
+            same = ggml_backend_sched_get_tensor_backend(sched.get(), e.nodes[k]) == e.backend[k];
         }
         if (!same) {
             static std::atomic<bool> logged { false };

@@ -324,6 +324,7 @@ private:
     // host.graph_cache: allocate the built graph i again as its first split placed it; false (the scheduler is reset and no
     // graph is active) if the allocation fails or the split differs, then the graph has to be built again
     bool gf_cache_realloc(size_t i);
+    void gf_cache_test_permute(ggml_cgraph * gf);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -504,10 +505,13 @@ private:
     // host.graph_cache: the state of each graph of gf_res_prev
     struct gf_cache_entry {
         uint64_t used = 0; // last use (gf_res_clock), 0 - not built
-        // the sources of the nodes as built: the split of the scheduler points sources at its copies of inputs from other
+        // the nodes in the order as built: a backend may reorder the nodes of the graph when the scheduler splits it (the split
+        // graphs are views of gf->nodes, e.g. the CUDA graph_optimize moves the shared expert next to the routed experts)
+        std::vector<ggml_tensor *> nodes;
+        // the sources of nodes[k] as built: the split of the scheduler points sources at its copies of inputs from other
         // backends, which its next reset frees, so a graph that is allocated again gets its own sources back first
         std::vector<ggml_tensor *> src;
-        // the backend of each node after the first split (with the ones set while the graph was built, which a reset of the
+        // the backend of nodes[k] after the first split (with the ones set while the graph was built, which a reset of the
         // scheduler forgets) and the number of splits: a graph allocated again gets the backends back and must split the same
         std::vector<ggml_backend_t> backend;
         int n_splits = 0;
@@ -520,6 +524,7 @@ private:
     llm_graph_result * gf_res_sampling = nullptr;
     uint64_t gf_res_clock = 0;
     uint32_t n_gf_cache   = 0;
+    bool     gf_cache_permute = false; // LLAMA_GRAPH_CACHE_PERMUTE=1, tests only: see gf_cache_test_permute()
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;

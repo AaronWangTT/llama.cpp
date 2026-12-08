@@ -9,6 +9,10 @@
 //   on   the default number of cached graphs (n_rs_seq + 5)
 //   one  LLAMA_GRAPH_CACHE=1: one cached graph, so the shapes of the script evict each other and other shapes are built again
 //        in the same arenas (the device graph of an arena is keyed by its first node and must be captured again)
+//   perm on with LLAMA_GRAPH_CACHE_PERMUTE=1 (a hook for this test): before each allocation of a cached graph one MUL_MAT moves
+//        in front of an earlier one that reads the same input, as the graph_optimize of a backend reorders the nodes of the
+//        split graphs (views of the nodes of the graph; the CPU backend does not); a cached graph allocated again must get back
+//        the node order and the sources as built
 // and compares every output of every step bit for bit with off: the logits rows of the sequences without a backend sampler, the
 // token and the probabilities of the sequences with one. Scenarios:
 //   plain    no backend sampler: 3 sequences, ubatches of 1 to 3 sequences with 1 to 4 tokens each (the verify and catch-up
@@ -68,12 +72,30 @@ struct run_result {
 
 enum scenario { SC_PLAIN, SC_SAMPLERS, SC_GROWTH };
 
-static run_result run(llama_model * model, scenario sc, const char * cache_env) {
+// the lines of the permutation hook of the context (LLAMA_GRAPH_CACHE_PERMUTE) are counted, the others go to stderr
+static int n_permuted = 0;
+
+static void log_cb(ggml_log_level level, const char * text, void * user_data) {
+    GGML_UNUSED(level);
+    GGML_UNUSED(user_data);
+    if (strstr(text, "LLAMA_GRAPH_CACHE_PERMUTE") != nullptr) {
+        n_permuted++;
+        return;
+    }
+    fputs(text, stderr);
+}
+
+static run_result run(llama_model * model, scenario sc, const char * cache_env, bool permute = false) {
     run_result r;
     if (cache_env) {
         setenv("LLAMA_GRAPH_CACHE", cache_env, 1);
     } else {
         unsetenv("LLAMA_GRAPH_CACHE");
+    }
+    if (permute) {
+        setenv("LLAMA_GRAPH_CACHE_PERMUTE", "1", 1);
+    } else {
+        unsetenv("LLAMA_GRAPH_CACHE_PERMUTE");
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -248,6 +270,7 @@ int main(int argc, char ** argv) {
     }
 
     llama_backend_init();
+    llama_log_set(log_cb, nullptr);
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
     llama_model * model = llama_model_load_from_file(path.c_str(), mp);
@@ -261,12 +284,17 @@ int main(int argc, char ** argv) {
         const run_result off = run(model, sc, "0");
         const run_result on  = run(model, sc, nullptr);
         const run_result one = run(model, sc, "1");
+        const int n_permuted0 = n_permuted;
+        const run_result perm = run(model, sc, nullptr, true);
         const std::string n = names[sc];
-        check(off.ok && on.ok && one.ok, n + ": every decode succeeded");
+        check(off.ok && on.ok && one.ok && perm.ok, n + ": every decode succeeded");
         check(!off.outputs.empty() && on.outputs == off.outputs, n + ": cache on gives the outputs of cache off (" +
               std::to_string(on.outputs.size()) + " outputs)");
         check(one.outputs == off.outputs, n + ": one cached graph (evictions, other shapes built in the same arena) gives the outputs of cache off");
-        printf("     %s: graphs reused: off %d, on %d, one %d\n", n.c_str(), off.n_reused, on.n_reused, one.n_reused);
+        check(perm.outputs == off.outputs, n + ": cache on with nodes reordered at each allocation gives the outputs of cache off");
+        check(n_permuted > n_permuted0 && (perm.n_reused > off.n_reused || sc == SC_SAMPLERS),
+              n + ": the reordered run moved nodes (" + std::to_string(n_permuted - n_permuted0) + " allocations) and reused cached graphs");
+        printf("     %s: graphs reused: off %d, on %d, one %d, perm %d\n", n.c_str(), off.n_reused, on.n_reused, one.n_reused, perm.n_reused);
         uint64_t h = 1469598103934665603ULL;
         for (uint64_t x : off.outputs) {
             h = fnv1a(&x, sizeof(x), h);
