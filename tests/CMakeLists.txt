@@ -332,6 +332,14 @@ endif()
 # ctx_other are refused with an error, the one that can is made
 llama_test(test-llama-archs NAME test-qwen4-target-io LABEL behavior ARGS -s 1 --target-io)
 
+if (NOT WIN32 AND LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
+    # llama-mtp-graft (tools/mtp-graft, configured after this directory) on generated files: the output, the links to the other
+    # shards, the refusals; one case writes tensors of 64 MiB + 64 KiB in the build directory
+    llama_build(test-mtp-graft.cpp LINK ggml-base)
+    add_dependencies(test-mtp-graft llama-mtp-graft)
+    llama_test(test-mtp-graft LABEL behavior ARGS $<TARGET_FILE:llama-mtp-graft> ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
 if (NOT WIN32)
     # qwen4.fill_noleaf: the qwen4exp graphs read no leaf from a compute buffer and give the logits of GGML_KPERF_OFF=qwen4.fill_noleaf
     # (each setting in a child process of its own)
