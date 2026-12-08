@@ -33,9 +33,10 @@ const char * const families[] = { "hip", "host", "qwen35", "qwen35moe", "qwen4" 
 // device-validated entries: they depend on the backend or the OS and were validated only with a gfx1103 HIP device,
 // on by default only after ggml_kperf_set_device_ok(true), elsewhere with GGML_KPERF_ON
 // (qwen4.ple_mlock: the memory limits and the reclaim of the machine decide its effect; another box with a high memlock limit
-// would get the table unreclaimable by default)
+// would get the table unreclaimable by default; host.prewarm: the first-use allocations of the HIP runtime decide its effect, and a full
+// ubatch at each load costs seconds on a CPU backend)
 const ggml_kperf device_entries[] = { GGML_KPERF_HOST_REPLAN_ASYNC, GGML_KPERF_HOST_UPLOAD_EVICT, GGML_KPERF_HOST_PREFETCH_BATCH,
-                                      GGML_KPERF_QWEN4_PLE_MLOCK };
+                                      GGML_KPERF_QWEN4_PLE_MLOCK, GGML_KPERF_HOST_PREWARM };
 
 struct state {
     bool        on[GGML_KPERF_COUNT]    = {};

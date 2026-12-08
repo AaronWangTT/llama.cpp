@@ -1059,6 +1059,9 @@ struct common_init_result {
     // for a recurrent or hybrid model without SWA the size of every context checkpoint of a sequence (host.ckpt_prefill)
     size_t warmup_state_size_partial = 0;
 
+    // the number of tokens of the warmup decode, 0 without a warmup (host.prewarm: one full ubatch)
+    size_t warmup_n_tokens = 0;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

@@ -1,5 +1,6 @@
 #include "common.h"
 #include "log.h"
+#include "sampling.h"
 #include "speculative.h"
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -201,6 +202,7 @@ static void usage(char ** argv) {
     LOG("  --ple-mlock              Check the lock of the qwen4exp PLE table in RAM (qwen4.ple_mlock, CPU only, Linux)\n");
     LOG("  --mtp-reserve            Check that the compute buffers of an MTP draft and its target do not grow (CPU only)\n");
     LOG("  --ckpt-staged            Check the copies of context checkpoints with host.ckpt_staged (CPU only)\n");
+    LOG("  --prewarm                Check the full-ubatch warm-up of host.prewarm against the default one (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -3074,6 +3076,127 @@ static int test_ckpt_staged(const char * self, const size_t seed, const float st
     }
     return ok ? 0 : 1;
 }
+
+// the word after "key " in s, "" if there is none
+static std::string word_after(const std::string & s, const std::string & key) {
+    const size_t a = s.find(key + " ");
+    if (a == std::string::npos) {
+        return "";
+    }
+    const size_t b = a + key.size() + 1;
+    return s.substr(b, s.find_first_of(" \n", b) - b);
+}
+
+// host.prewarm: one line per context setting, see test_prewarm
+static int test_prewarm_child(const size_t seed, const float stdev, const int fd) {
+    llama_log_set([](ggml_log_level level, const char * text, void *) {
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            fputs(text, stderr);
+        }
+    }, nullptr);
+
+    // common_init_from_params loads a file
+    const char * dir = getenv("TMPDIR");
+    std::string tmpl = std::string(dir && dir[0] ? dir : "/tmp") + "/test-llama-archs-prewarm-XXXXXX.gguf";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    const int fd_model = mkstemps(buf.data(), 5);
+    if (fd_model < 0) {
+        return 1;
+    }
+    close(fd_model);
+    const std::string path = buf.data();
+    {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN35, false);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_model_save_to_file(model.get(), path.c_str());
+    }
+
+    FILE * out = fdopen(fd, "w");
+    if (out == nullptr) {
+        unlink(path.c_str());
+        return 1;
+    }
+    // { n_ctx, n_parallel, n_ubatch }: one sequence of the training context with an ubatch of 64, and 4 sequences of 256 cells with an
+    // ubatch of 512 (the context of a sequence is below the ubatch; n_ctx_seq is a multiple of 256)
+    struct prewarm_cfg {
+        int32_t n_ctx;
+        int32_t n_parallel;
+        int32_t n_ubatch;
+    };
+    for (const prewarm_cfg & cfg : { prewarm_cfg { 0, 1, 64 }, prewarm_cfg { 1024, 4, 512 } }) {
+        common_params params;
+        params.model.path              = path;
+        params.n_ctx                   = cfg.n_ctx;
+        params.n_parallel              = cfg.n_parallel;
+        params.n_batch                 = cfg.n_ubatch;
+        params.n_ubatch                = cfg.n_ubatch;
+        params.fit_params              = false;
+        params.cpuparams.n_threads     = 4;
+        params.cpuparams_batch.n_threads = 4;
+        params.sampling.seed           = 42;
+        params.sampling.temp           = 0.8f;
+
+        common_init_result_ptr init = common_init_from_params(params);
+        llama_context * lctx = init->context();
+        if (lctx == nullptr) {
+            unlink(path.c_str());
+            return 1;
+        }
+        llama_memory_t mem = llama_get_memory(lctx);
+        bool empty = true;
+        for (int s = 0; s < cfg.n_parallel; s++) {
+            empty = empty && llama_memory_seq_pos_max(mem, s) == -1;
+        }
+        const llama_perf_context_data perf = llama_perf_context(lctx);
+        const bool perf_reset = perf.t_p_eval_ms == 0.0 && perf.t_eval_ms == 0.0;
+
+        // a prompt, then tokens of the sampler of the init result
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(init->model()));
+        const std::vector<llama_token> tokens = get_tokens(16, n_vocab, seed);
+        decode_range(lctx, tokens.data(), (uint32_t) tokens.size(), 0, 0, false);
+        const uint64_t h = logits_hash(lctx, n_vocab);
+        common_sampler * smpl = init->sampler(0);
+        std::string sampled;
+        for (int i = 0; i < 8; i++) {
+            const llama_token id = common_sampler_sample(smpl, lctx, -1);
+            common_sampler_accept(smpl, id, true);
+            sampled += " " + std::to_string(id);
+            decode_range(lctx, &id, 1, (llama_pos) tokens.size() + i, 0, true);
+        }
+        fprintf(out, "ctx%d ubatch %u ctx_seq %u warmup %zu empty %d perf_reset %d size %zu logits %016" PRIx64 " sampled%s\n", cfg.n_ctx,
+                llama_n_ubatch(lctx), llama_n_ctx_seq(lctx), init->warmup_n_tokens, (int) empty, (int) perf_reset,
+                init->warmup_state_size_partial, h, sampled.c_str());
+    }
+    fclose(out);
+    unlink(path.c_str());
+    return 0;
+}
+
+// host.prewarm (device-validated, on here through GGML_KPERF_ON): the warm-up of common_init_from_params decodes one full ubatch, at most
+// the context of one sequence; after it the memory is empty, the perf times are reset, and the warm-up state size, the logits of a
+// prompt and the sampled tokens are the ones of the default warm-up of 1 or 2 tokens (without a gfx1103 device)
+static int test_prewarm(const char * self, const size_t seed, const float stdev) {
+    const std::string on  = run_check_child(self, "--prewarm-child", seed, stdev, { { "GGML_KPERF_ON", "host.prewarm" } });
+    const std::string off = run_check_child(self, "--prewarm-child", seed, stdev, {});
+    LOG("host.prewarm on (GGML_KPERF_ON):\n%s", on.c_str());
+    LOG("host.prewarm off (no gfx1103 device):\n%s", off.c_str());
+
+    bool ok = true;
+    for (const auto & cfg : { std::make_pair("ctx0", "64"), std::make_pair("ctx1024", "256") }) {
+        const std::string l_on  = leaves_field(on,  cfg.first);
+        const std::string l_off = leaves_field(off, cfg.first);
+        const std::string rest_on  = l_on.substr(std::min(l_on.size(), l_on.find(" empty ")));
+        const std::string rest_off = l_off.substr(std::min(l_off.size(), l_off.find(" empty ")));
+        const std::string n_off = word_after(l_off, "warmup");
+        const bool this_ok =
+            word_after(l_on, "warmup") == cfg.second && (n_off == "1" || n_off == "2") &&
+            rest_on.rfind(" empty 1 perf_reset 1 size ", 0) == 0 && rest_on == rest_off;
+        LOG("host.prewarm, %s: %s\n", cfg.first, this_ok ? "OK" : "FAIL");
+        ok = ok && this_ok;
+    }
+    return ok ? 0 : 1;
+}
 #else
 static int test_ckpt_staged_child(const size_t, const float, const int) {
     return 1;
@@ -3081,6 +3204,15 @@ static int test_ckpt_staged_child(const size_t, const float, const int) {
 
 static int test_ckpt_staged(const char *, const size_t, const float) {
     LOG("--ckpt-staged needs fork, skipped\n");
+    return 0;
+}
+
+static int test_prewarm_child(const size_t, const float, const int) {
+    return 1;
+}
+
+static int test_prewarm(const char *, const size_t, const float) {
+    LOG("--prewarm needs fork, skipped\n");
     return 0;
 }
 #endif
@@ -3299,6 +3431,8 @@ int main(int argc, char ** argv) {
     bool mtp_reserve = false;
     bool ckpt_staged = false;
     int  ckpt_staged_child_fd = -1;
+    bool prewarm = false;
+    int  prewarm_child_fd = -1;
     int  ple_mlock_child_fd = -1;
     std::string ple_mlock_child_name;
     std::string ple_mlock_child_path;
@@ -3398,6 +3532,15 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--prewarm") == 0) {
+            prewarm = true;
+        } else if (strcmp(argv[i], "--prewarm-child") == 0) {
+            if (i + 1 < argc) {
+                prewarm_child_fd = std::stoi(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--ple-mlock-child") == 0) {
             if (i + 3 < argc) {
                 ple_mlock_child_fd   = std::stoi(argv[++i]);
@@ -3451,6 +3594,12 @@ int main(int argc, char ** argv) {
         }
         if (ckpt_staged) {
             return test_ckpt_staged(argv[0], seed, stdev);
+        }
+        if (prewarm_child_fd >= 0) {
+            return test_prewarm_child(seed, stdev, prewarm_child_fd);
+        }
+        if (prewarm) {
+            return test_prewarm(argv[0], seed, stdev);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

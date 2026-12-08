@@ -18,6 +18,7 @@
 #include "fit.h"
 #include "ggml-kperf.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // staging API: llama_state_staging_reserve
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1643,6 +1644,21 @@ private:
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
+        }
+
+        // host.prewarm: the pinned staging buffers of the state copies are allocated now, not at their first use after ready (also with --no-warmup)
+        if (ggml_kperf_on(GGML_KPERF_HOST_PREWARM)) {
+            const bool staged =
+                (prompt_cache && ggml_kperf_on(GGML_KPERF_HOST_STATE_BOUNCE)) ||
+                (params_base.n_ctx_checkpoints > 0 && ggml_kperf_on(GGML_KPERF_HOST_CKPT_STAGED)) ||
+                (!params_base.slot_save_path.empty() && ggml_kperf_on(GGML_KPERF_HOST_SLOT_IO_POOL));
+            if (staged) {
+                const int64_t t_start = ggml_time_us();
+                const bool ok_tgt = llama_state_staging_reserve(ctx_tgt);
+                const bool ok_dft = ctx_dft != nullptr && llama_state_staging_reserve(ctx_dft);
+                SRV_INF("prewarm: pinned staging buffers for state copies: target %s, draft %s (%.2f ms)\n", ok_tgt ? "yes" : "no",
+                        ctx_dft == nullptr ? "none" : ok_dft ? "yes" : "no", (ggml_time_us() - t_start) / 1000.0);
+            }
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {

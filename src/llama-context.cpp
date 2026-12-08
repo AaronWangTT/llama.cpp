@@ -5967,6 +5967,10 @@ size_t llama_state_seq_set_data_blocks(llama_context * ctx, const uint8_t * cons
     return ctx->state_seq_set_data_blocks(seq_id, blocks, block_size, size, flags);
 }
 
+bool llama_state_staging_reserve(llama_context * ctx) {
+    return ctx != nullptr && ctx->state_staging_reserve();
+}
+
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
     ctx->synchronize();
 

@@ -188,6 +188,9 @@ struct llama_context {
     size_t state_seq_get_data_blocks(llama_seq_id seq_id,       uint8_t * const * blocks, size_t block_size, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data_blocks(llama_seq_id seq_id, const uint8_t * const * blocks, size_t block_size, size_t size, llama_state_seq_flags flags);
 
+    // the staging buffer of LLAMA_STATE_SEQ_FLAGS_STAGED now, not at its first use; false if the context has none
+    bool state_staging_reserve() { return state_staging() != nullptr; }
+
     bool state_load_file(
             const char * filepath,
            llama_token * tokens_out,

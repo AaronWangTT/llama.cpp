@@ -167,6 +167,14 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
 
 //
+// state
+//
+
+// allocates the pinned staging buffer of the context for LLAMA_STATE_SEQ_FLAGS_STAGED now instead of at its first use
+// returns false if the context has none (no host buffer type, or the allocation failed): staged copies are direct then
+LLAMA_API bool llama_state_staging_reserve(struct llama_context * ctx);
+
+//
 // grammar
 //
 

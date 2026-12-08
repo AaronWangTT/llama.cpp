@@ -1539,7 +1539,16 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             tmp.clear();
             tmp.push_back(decoder_start_token_id);
         }
+        const int64_t t_start = ggml_time_us();
+        const bool prewarm = ggml_kperf_on(GGML_KPERF_HOST_PREWARM);
         if (llama_model_has_decoder(model)) {
+            // host.prewarm: one full ubatch, so the allocations of the first prompt happen at load (not for encoder or embedding models)
+            if (prewarm && !llama_model_has_encoder(model) && llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_NONE && !params.embedding) {
+                const size_t n = std::min({ llama_n_ubatch(lctx), llama_n_batch(lctx), llama_n_ctx_seq(lctx) });
+                if (n > tmp.size()) {
+                    tmp.resize(n, tmp.back());
+                }
+            }
             tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
             common_batch batch = common_batch_get_one(lctx, tmp);
             std::vector<float> zeros;
@@ -1548,10 +1557,15 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
             // reads the cell metadata only
             res->warmup_state_size_partial = llama_state_seq_get_size_ext(lctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            res->warmup_n_tokens = tmp.size();
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
         llama_perf_context_reset(lctx);
+
+        if (prewarm) {
+            COM_INF("warm-up: %zu tokens, %.1f ms\n", res->warmup_n_tokens, (ggml_time_us() - t_start) / 1000.0);
+        }
 
         // reset samplers to reset RNG state after warmup to the seeded state
         res->reset_samplers();
