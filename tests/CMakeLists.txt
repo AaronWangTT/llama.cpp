@@ -486,6 +486,14 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 llama_test_cmd(${CMAKE_CURRENT_SOURCE_DIR}/q35moe-hip-memops-ab.sh NAME q35moe-hip-memops LABEL hip-gfx1103-shared
                     ARGS $<TARGET_FILE:q35moe-hip-memops> $<TARGET_FILE_DIR:ggml-hip> "${LLAMA_CTEST_HIP_QWEN35MOE_MODEL}" "${LLAMA_CTEST_HIP_CORPUS}")
                 set_tests_properties(q35moe-hip-memops PROPERTIES SKIP_RETURN_CODE 77)
+                # the fixtures that keep the results of a reference run in files write them to TMPDIR (q35moe-hip-pfplanar about 2.4 GB):
+                # a directory of the build, not /tmp (often a tmpfs in RAM)
+                set(LLAMA_TEST_HIP_TMPDIR ${CMAKE_CURRENT_BINARY_DIR}/hip-tmp)
+                file(MAKE_DIRECTORY ${LLAMA_TEST_HIP_TMPDIR})
+                foreach(hip_fixture hip-topk-rows q35moe-hip-fa4pipe q35moe-hip-fa4valu q35moe-hip-fa8q8 q35moe-hip-pfkeep q35moe-hip-pfplanar
+                        q35moe-hip-pfslice qwen35-hip-fagqa4 qwen35-hip-pfqpre)
+                    set_property(TEST ${hip_fixture} APPEND PROPERTY ENVIRONMENT "TMPDIR=${LLAMA_TEST_HIP_TMPDIR}")
+                endforeach()
             endif()
         endif()
         llama_test(test-hip-kernel-scratch LABEL behavior ARGS $<TARGET_FILE:ggml-hip>)

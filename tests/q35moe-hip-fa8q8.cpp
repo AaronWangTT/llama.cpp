@@ -236,14 +236,16 @@ int main(int argc, char ** argv) {
     std::vector<FILE *> refs;
     std::vector<std::string> paths;
     for (const char * mode : { "entry", "all" }) {
-        char path[] = "/tmp/q35moe-hip-fa8q8-XXXXXX";
-        const int fd = mkstemp(path);
+        // mkstemp in TMPDIR (default /tmp)
+        const char * tmpdir = std::getenv("TMPDIR");
+        std::string path = std::string(tmpdir && tmpdir[0] ? tmpdir : "/tmp") + "/q35moe-hip-fa8q8-XXXXXX";
+        const int fd = mkstemp(path.data());
         check(fd >= 0, "temporary file");
         close(fd);
         setenv("GGML_KPERF_OFF", std::strcmp(mode, "all") == 0 ? "all" : "qwen35moe.fa8q8", 1);
         const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref " + mode + " '" + path + "'";
         check(std::system(cmd.c_str()) == 0, "reference run");
-        FILE * f = std::fopen(path, "rb");
+        FILE * f = std::fopen(path.c_str(), "rb");
         check(f != nullptr, "reference file");
         refs.push_back(f);
         paths.push_back(path);

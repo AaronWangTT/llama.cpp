@@ -181,8 +181,10 @@ int main(int argc, char ** argv) {
     }
 
     // the same cases with the entry off
-    char path[] = "/tmp/qwen35-hip-fagqa4-XXXXXX";
-    const int fd = mkstemp(path);
+    // mkstemp in TMPDIR (default /tmp)
+    const char * tmpdir = std::getenv("TMPDIR");
+    std::string path = std::string(tmpdir && tmpdir[0] ? tmpdir : "/tmp") + "/qwen35-hip-fagqa4-XXXXXX";
+    const int fd = mkstemp(path.data());
     check(fd >= 0, "temporary file");
     close(fd);
     char exe[4096];
@@ -194,7 +196,7 @@ int main(int argc, char ** argv) {
     const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref '" + path + "'";
     check(std::system(cmd.c_str()) == 0, "reference run");
 
-    FILE * f = std::fopen(path, "rb");
+    FILE * f = std::fopen(path.c_str(), "rb");
     check(f != nullptr, "reference file");
     long n_diff = 0;
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -216,7 +218,7 @@ int main(int argc, char ** argv) {
     int ref_hits = -1;
     check(std::fread(&ref_hits, sizeof(ref_hits), 1, f) == 1, "read");
     std::fclose(f);
-    std::remove(path);
+    std::remove(path.c_str());
 
     std::printf("hash %016llx, hits %d of %zu ops (reference run %d), worst cpu nmse %.2e\n", (unsigned long long) hash, g_hits, cases.size(), ref_hits, worst);
     check(n_hit_bad == 0, "an op did not take qwen35.fagqa4");

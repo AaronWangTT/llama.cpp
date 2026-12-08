@@ -221,8 +221,10 @@ int main(int argc, char ** argv) {
     }
 
     // the same cases with the entry off
-    char path[] = "/tmp/q35moe-hip-fa4valu-XXXXXX";
-    const int fd = mkstemp(path);
+    // mkstemp in TMPDIR (default /tmp)
+    const char * tmpdir = std::getenv("TMPDIR");
+    std::string path = std::string(tmpdir && tmpdir[0] ? tmpdir : "/tmp") + "/q35moe-hip-fa4valu-XXXXXX";
+    const int fd = mkstemp(path.data());
     check(fd >= 0, "temporary file");
     close(fd);
     char exe[4096];
@@ -234,7 +236,7 @@ int main(int argc, char ** argv) {
     const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref '" + path + "'";
     check(std::system(cmd.c_str()) == 0, "reference run");
 
-    FILE * f = std::fopen(path, "rb");
+    FILE * f = std::fopen(path.c_str(), "rb");
     check(f != nullptr, "reference file");
     long n_diff = 0;
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -259,7 +261,7 @@ int main(int argc, char ** argv) {
     int ref_counts[3] = { -1, -1, -1 };
     check(std::fread(ref_counts, sizeof(ref_counts), 1, f) == 1, "read");
     std::fclose(f);
-    std::remove(path);
+    std::remove(path.c_str());
 
     std::printf("hash %016llx, hits %d of %zu ops (reference run %d), fagqa4 used lines %d / %d, not used %d / %d, worst cpu nmse %.2e\n",
         (unsigned long long) hash, g_hits, cases.size(), ref_counts[0], g_used, ref_counts[1], g_unused, ref_counts[2], worst);

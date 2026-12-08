@@ -388,14 +388,16 @@ int main(int argc, char ** argv) {
     const char * ref_name[NR] = { "before", "stock", "novalu" };
     const char * ref_off[NR]  = { "qwen35moe.fa4pipe", "qwen35moe.fagqa4", "qwen35moe.fa4valu" };
     for (int ir = 0; ir < NR; ++ir) {
-        char path[] = "/tmp/q35moe-hip-fa4pipe-XXXXXX";
-        const int fd = mkstemp(path);
+        // mkstemp in TMPDIR (default /tmp)
+        const char * tmpdir = std::getenv("TMPDIR");
+        std::string path = std::string(tmpdir && tmpdir[0] ? tmpdir : "/tmp") + "/q35moe-hip-fa4pipe-XXXXXX";
+        const int fd = mkstemp(path.data());
         check(fd >= 0, "temporary file");
         close(fd);
         setenv("GGML_KPERF_OFF", ref_off[ir], 1);
         const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref " + ref_name[ir] + " '" + path + "'";
         check(std::system(cmd.c_str()) == 0, "reference run");
-        FILE * f = std::fopen(path, "rb");
+        FILE * f = std::fopen(path.c_str(), "rb");
         check(f != nullptr, "reference file");
         want[ir].resize(cases.size());
         for (size_t i = 0; i < cases.size(); ++i) {
@@ -412,7 +414,7 @@ int main(int argc, char ** argv) {
             ref_counts[ir][0] += h;
         }
         std::fclose(f);
-        std::remove(path);
+        std::remove(path.c_str());
     }
 
     long n_diff = 0;
