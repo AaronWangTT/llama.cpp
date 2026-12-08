@@ -212,6 +212,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build(test-graph-cache.cpp)
     target_include_directories(test-speculative-mtp PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-speculative-mtp PRIVATE server-context)
+    # context checkpoints and the slot state of a server context in this process: test-server-ckpt -m MODEL [--mtp-model MTP_MODEL]
+    llama_build(test-server-ckpt.cpp)
+    target_include_directories(test-server-ckpt PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-ckpt PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -327,6 +331,10 @@ if (TARGET test-speculative-mtp)
     llama_test(test-speculative-mtp LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen35moe-moe-mtp.gguf")
     llama_test(test-speculative-mtp NAME test-speculative-mtp-qwen4 LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen4exp-moe-mtp.gguf")
     set_tests_properties(test-speculative-mtp test-speculative-mtp-qwen4 PROPERTIES FIXTURES_REQUIRED mtp-models)
+    if (TARGET test-server-ckpt)
+        llama_test(test-server-ckpt LABEL behavior ARGS -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf" --mtp-model "${MTP_MODEL_DIR}/qwen35moe-moe-mtp.gguf")
+        set_tests_properties(test-server-ckpt PROPERTIES FIXTURES_REQUIRED "recurrent-rollback-model;mtp-models")
+    endif()
 endif()
 
 # a qwen4exp MTP draft model without token embedding and output head (--spec-draft-target-io): the contexts that cannot take those of

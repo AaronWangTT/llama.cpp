@@ -5591,13 +5591,13 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+            const bool use_ckpt_tgt =
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
             // verify and try to accept the draft
             {
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
-
                 // only the restore of the checkpoint below reads the saved sampler
                 const bool save_smpl = use_ckpt_tgt || !ggml_kperf_on(GGML_KPERF_HOST_LAZY_CLONE);
 
@@ -5666,8 +5666,6 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
-
                 slot.spec_draft = std::move(accepted);
             }
 
@@ -5694,35 +5692,53 @@ private:
             }
 
             // add accepted tokens to the prompt
-            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+            const int32_t n_keep = slot.prompt.n_tokens() - n_draft;
+
+            slot.prompt.tokens.keep_first(n_keep);
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            size_t n_out   = 0;
+            bool   is_stop = false;
 
-            for (size_t i = 0; i < ids.size(); ++i) {
+            while (!is_stop && n_out < ids.size()) {
                 completion_token_output result;
 
-                result.tok          = ids[i];
+                result.tok          = ids[n_out];
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // set later
 
                 // post_sampling_probs is not supported with speculative decoding
                 if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
-                    populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
+                    populate_token_probs(slot, result, false, params_base.special, spec_i_batch[n_out]);
                 }
 
                 slot.stats.n_gen += 1;
+                n_out++;
 
-                if (!process_token(result, slot)) {
-                    slot.print_timings();
-                    send_final_response(slot);
-                    slot.release();
+                is_stop = !process_token(result, slot);
+            }
 
-                    return;
-                }
+            // a stop before the last token (EOG, stop string, limit): the state does not keep the stop token and the tokens after it, as
+            // without a draft; the memory goes back there as after a partial acceptance (one rollback, so it comes after the stop check)
+            size_t n_keep_ids = ids.size() - 1;
+            if (is_stop && n_out < ids.size() && !use_ckpt_tgt) {
+                n_keep_ids = n_out - 1;
+                slot.prompt.tokens.keep_first(n_keep + n_keep_ids);
+            }
+
+            common_speculative_accept(spec.get(), slot.id, n_keep_ids);
+
+            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
+            if (is_stop) {
+                slot.print_timings();
+                send_final_response(slot);
+                slot.release();
+
+                return;
             }
 
             slot.print_timings_tg();
