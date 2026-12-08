@@ -354,6 +354,9 @@ llama_test_cmd(python3
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
 )
+# without the Python packages of the conversion code (numpy, torch, safetensors, transformers) these two are skipped, not failed
+set_tests_properties(test-conversion-fp8 test-kv-cache-scales PROPERTIES
+    SKIP_REGULAR_EXPRESSION "ModuleNotFoundError: No module named '(numpy|torch|safetensors|transformers)'")
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
