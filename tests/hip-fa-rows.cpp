@@ -369,8 +369,16 @@ int main(int argc, char ** argv) {
         { "replay_q35_slices2",    "qwen35",   32768,  1500,  1536, 2,   64, LIST_SCATTER, GGML_TYPE_Q8_0, true,  true,  -1, -1,  0, 256, 4, 16, false, GGML_TYPE_COUNT, false, false, true },
     };
 
-    const std::string p_fast = std::string(libdir) + "/.hip_fa_rows_fast.bin";
-    const std::string p_ref  = std::string(libdir) + "/.hip_fa_rows_ref.bin";
+    // the children write their results to new files of mkstemp in TMPDIR (default /tmp)
+    const char * tmpdir = std::getenv("TMPDIR");
+    const std::string tmp_dir = tmpdir && tmpdir[0] ? tmpdir : "/tmp";
+    std::string p_fast = tmp_dir + "/hip-fa-rows-fast-XXXXXX";
+    std::string p_ref  = tmp_dir + "/hip-fa-rows-ref-XXXXXX";
+    for (std::string * p : { &p_fast, &p_ref }) {
+        const int fd = mkstemp(p->data());
+        check(fd >= 0, "temporary file");
+        close(fd);
+    }
 
     for (int fast = 1; fast >= 0; --fast) {
         const pid_t pid = fork();
@@ -385,6 +393,8 @@ int main(int argc, char ** argv) {
 
     const auto v_fast = read_results(p_fast.c_str(), cases.size());
     const auto v_ref  = read_results(p_ref.c_str(),  cases.size());
+    std::remove(p_fast.c_str());
+    std::remove(p_ref.c_str());
 
     int n_fail = 0;
     for (size_t i = 0; i < cases.size(); ++i) {
@@ -421,8 +431,6 @@ int main(int argc, char ** argv) {
         n_fail += !ok;
     }
 
-    std::remove(p_fast.c_str());
-    std::remove(p_ref.c_str());
     if (n_fail) {
         std::printf("%d OF %zu CASES FAILED\n", n_fail, cases.size());
         return 1;

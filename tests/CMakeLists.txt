@@ -574,8 +574,8 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 # a directory of the build, not /tmp (often a tmpfs in RAM)
                 set(LLAMA_TEST_HIP_TMPDIR ${CMAKE_CURRENT_BINARY_DIR}/hip-tmp)
                 file(MAKE_DIRECTORY ${LLAMA_TEST_HIP_TMPDIR})
-                foreach(hip_fixture hip-topk-rows q35moe-hip-fa4pipe q35moe-hip-fa4valu q35moe-hip-fa8q8 q35moe-hip-pfkeep q35moe-hip-pfplanar
-                        q35moe-hip-pfslice qwen35-hip-fagqa4 qwen35-hip-pfqpre)
+                foreach(hip_fixture hip-topk-rows hip-fa-rows q35moe-hip-fa4pipe q35moe-hip-fa4valu q35moe-hip-fa8q8 q35moe-hip-pfkeep
+                        q35moe-hip-pfplanar q35moe-hip-pfslice qwen35-hip-fagqa4 qwen35-hip-pfqpre)
                     set_property(TEST ${hip_fixture} APPEND PROPERTY ENVIRONMENT "TMPDIR=${LLAMA_TEST_HIP_TMPDIR}")
                 endforeach()
             endif()
