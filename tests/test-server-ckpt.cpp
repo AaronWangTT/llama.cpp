@@ -3,6 +3,10 @@
 //   test-server-ckpt -m MODEL [--mtp-model MTP_MODEL]     MODEL: a recurrent model (qwen35moe, qwen4exp); MTP_MODEL: the same with an
 //                                                         MTP head, for "stop" (a model with an MTP head does not load without it)
 //
+//   system-end: a conversation [system message with the tools][developer message][user message], then a second one with the same
+//               tools and another developer message: with --checkpoint-system-end it starts at the end of the system message, without
+//               it the prompt is processed from 0; after the list of checkpoints is full, with --checkpoint-keep-system, a prompt
+//               with another first user message still starts at the first user message, and a third conversation at the system end
 //   stop:       MTP drafts that are all accepted (synthetic acceptance) and a stop string inside them: the state keeps the tokens
 //               before the stop token only, and the next prompt that continues the output is a pure append
 #include "arg.h"
@@ -137,6 +141,106 @@ static common_chat_msg_spans make_spans(std::initializer_list<std::pair<common_c
     return res;
 }
 
+// system-end: the tools (40 tokens), a developer message (16), a user message (12); turns of 16 tokens (the generated models have a
+// context of 256 tokens)
+static void run_system_end(const common_params & params_base, bool system_end) {
+    const char * arm = system_end ? "on" : "off";
+
+    common_params params = params_base;
+    params.n_parallel             = 1;
+    params.n_ctx                  = 256;
+    params.n_batch                = 32;
+    params.n_ubatch               = 16;
+    params.n_ctx_checkpoints      = 8;
+    params.checkpoint_min_step    = 8192;
+    params.checkpoint_keep_system = true;
+    params.checkpoint_system_end  = system_end;
+    params.cache_ram_mib          = 0;
+    params.speculative.types      = {};
+
+    test_server srv;
+    if (!srv.start(params)) {
+        check(false, "system-end: the server context loads the model");
+        return;
+    }
+
+    const int n_vocab = llama_vocab_n_tokens(srv.vocab);
+
+    // S = 40 (the system message is at least n_ubatch long), U = 56; the end of the first prompt - (4 + n_ubatch) is 48, not S
+    const int32_t S = 40;
+    const int32_t U = 56;
+
+    const llama_tokens tools = make_tokens(S, 1, n_vocab);
+    auto developer = [&](int seed) {
+        // the developer messages differ after 3 tokens
+        llama_tokens res = make_tokens(U - S, 2, n_vocab);
+        const llama_tokens tail = make_tokens(U - S - 3, 100 + seed, n_vocab);
+        std::copy(tail.begin(), tail.end(), res.begin() + 3);
+        return res;
+    };
+    auto user = [&](int seed) {
+        return make_tokens(12, 200 + seed, n_vocab);
+    };
+
+    // [system][system][user] and appended [assistant][user] turns
+    auto conversation = [&](int dev, int usr, int n_turns) {
+        llama_tokens toks = cat({ tools, developer(dev), user(usr) });
+        std::vector<std::pair<common_chat_role, size_t>> starts = {
+            { COMMON_CHAT_ROLE_SYSTEM, 0 }, { COMMON_CHAT_ROLE_SYSTEM, (size_t) S }, { COMMON_CHAT_ROLE_USER, (size_t) U } };
+        for (int t = 0; t < n_turns; t++) {
+            starts.push_back({ COMMON_CHAT_ROLE_ASSISTANT, toks.size() });
+            const llama_tokens asst = make_tokens(8, 300 + 10*usr + t, n_vocab);
+            toks.insert(toks.end(), asst.begin(), asst.end());
+            starts.push_back({ COMMON_CHAT_ROLE_USER, toks.size() });
+            const llama_tokens next = make_tokens(8, 400 + 10*usr + t, n_vocab);
+            toks.insert(toks.end(), next.begin(), next.end());
+        }
+        common_chat_msg_spans spans;
+        for (size_t i = 0; i < starts.size(); i++) {
+            const size_t end = i + 1 < starts.size() ? starts[i + 1].second : toks.size();
+            spans.add(starts[i].first, starts[i].second, end - starts[i].second);
+        }
+        return std::make_pair(toks, spans);
+    };
+
+    const json data = { { "n_predict", 2 }, { "temperature", 0.0 }, { "cache_prompt", true } };
+
+    std::string what;
+    auto expect = [&](const char * name, const test_server::result & r, int32_t n_cache) {
+        what = string_format("system-end %s: %s starts at %d (got %d)", arm, name, n_cache, r.n_cache);
+        check(r.ok && r.n_cache == n_cache, what.c_str());
+    };
+
+    {
+        const auto [toks, spans] = conversation(1, 1, 0);
+        expect("the first conversation", srv.complete(toks, spans, data), 0);
+    }
+    {
+        const auto [toks, spans] = conversation(2, 2, 0);
+        expect("a second conversation with the same tools", srv.complete(toks, spans, data), system_end ? S : 0);
+    }
+    // its turns fill the list of checkpoints (two per turn: 4 + n_ubatch and 4 tokens before the end of the prompt)
+    for (int t = 1; t <= 6; t++) {
+        const auto [toks, spans] = conversation(2, 2, t);
+        const auto r = srv.complete(toks, spans, data);
+        what = string_format("system-end %s: turn %d of the second conversation", arm, t);
+        check(r.ok && r.n_cache > U, what.c_str());
+    }
+    {
+        // the checkpoint of the first user message stays: with --checkpoint-system-end it is kept as the one at the end of the system
+        // message is, without it the one 4 + n_ubatch tokens before the end of the first prompt is the first one, and the next one is
+        // not measured against it
+        const auto [toks, spans] = conversation(2, 3, 0);
+        expect("the second conversation with another first user message", srv.complete(toks, spans, data), U);
+    }
+    {
+        const auto [toks, spans] = conversation(3, 4, 0);
+        expect("a third conversation with the same tools", srv.complete(toks, spans, data), system_end ? S : 0);
+    }
+
+    srv.stop();
+}
+
 // stop: MTP n-max 3, all drafts accepted, a stop string that ends at the third generated token (inside the first draft)
 static void run_stop(const common_params & params_base, const std::string & mtp_model) {
     common_params params = params_base;
@@ -228,6 +332,9 @@ int main(int argc, char ** argv) {
     params.warmup = false;
 
     llama_backend_init();
+
+    run_system_end(params, true);
+    run_system_end(params, false);
 
     if (!mtp_model.empty()) {
         run_stop(params, mtp_model);

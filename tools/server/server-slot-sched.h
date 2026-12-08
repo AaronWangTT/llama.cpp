@@ -63,6 +63,10 @@ struct server_prompt {
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
 };
 
+// --checkpoint-keep-system: the context checkpoints (n_tokens, in list order) that stay when the list is full: the first one and the ones
+// at the positions of heads (--checkpoint-system-end), at most max(1, n_max - 1) of them and never all, so one can always be erased
+std::vector<bool> server_ckpt_kept(const std::vector<int64_t> & n_tokens, const std::vector<int64_t> & heads, int32_t n_max);
+
 // host.pcache_pool: the memory of the prompt cache in blocks; the blocks of a state that leaves the cache wait for the next state
 struct server_block_pool {
     static constexpr size_t block_size = 8u*1024*1024;

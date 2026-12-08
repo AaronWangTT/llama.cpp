@@ -1737,6 +1737,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_KEEP_SYSTEM").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-system-end"},
+        {"--no-checkpoint-system-end"},
+        "make a context checkpoint at the end of the first message of a chat prompt when it is a system message of at least --ubatch-size tokens (the system prompt and the tools of an agent), and one at the start of the first user message, when a prompt is processed past them; with --checkpoint-keep-system these checkpoints stay when --ctx-checkpoints is reached; they count toward --ctx-checkpoints (default: disabled)",
+        [](common_params & params, bool value) {
+            params.checkpoint_system_end = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_SYSTEM_END").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--checkpoint-pinned-mib"}, "N",
         string_format("max pinned host memory in MiB for the context checkpoints of the model; more checkpoints use pageable memory. Pinned memory of an integrated GPU counts toward its GTT limit (default: %d, 0 = none)", params.checkpoint_pinned_mib),
         [](common_params & params, int value) {

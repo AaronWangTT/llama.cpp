@@ -60,6 +60,23 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+std::vector<bool> server_ckpt_kept(const std::vector<int64_t> & n_tokens, const std::vector<int64_t> & heads, int32_t n_max) {
+    std::vector<bool> res(n_tokens.size(), false);
+    if (n_tokens.empty()) {
+        return res;
+    }
+
+    size_t n_keep = std::min<size_t>(std::max(1, n_max - 1), n_tokens.size() - 1);
+    for (size_t i = 0; i < n_tokens.size() && n_keep > 0; ++i) {
+        if (i == 0 || std::find(heads.begin(), heads.end(), n_tokens[i]) != heads.end()) {
+            res[i] = true;
+            n_keep--;
+        }
+    }
+
+    return res;
+}
+
 //
 // server_block_pool, server_state_mem
 //

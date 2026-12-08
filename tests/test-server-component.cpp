@@ -519,6 +519,65 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+// --checkpoint-keep-system and --checkpoint-system-end: the context checkpoints that stay when the list is full
+static void test_server_ckpt_kept(testing & t) {
+    auto kept = [](std::vector<int64_t> n_tokens, std::vector<int64_t> heads, int32_t n_max) {
+        std::vector<int> res;
+        const auto mask = server_ckpt_kept(n_tokens, heads, n_max);
+        for (size_t i = 0; i < mask.size(); i++) {
+            if (mask[i]) {
+                res.push_back((int) i);
+            }
+        }
+        return res;
+    };
+    // the index that create_checkpoint() erases: the oldest one that is not kept
+    auto evict = [](std::vector<int64_t> n_tokens, std::vector<int64_t> heads, int32_t n_max) {
+        const auto mask = server_ckpt_kept(n_tokens, heads, n_max);
+        size_t i = 0;
+        while (i < mask.size() && mask[i]) {
+            i++;
+        }
+        return (int) i;
+    };
+
+    t.test("no heads", [&](testing & t) {
+        // as before --checkpoint-system-end: the first one stays unless it is the only one
+        t.assert_true("full list, the first stays", kept({100, 200, 300, 400}, {}, 4) == std::vector<int>{0});
+        t.assert_equal("full list, the second goes", 1, evict({100, 200, 300, 400}, {}, 4));
+        t.assert_equal("one checkpoint, it goes", 0, evict({100}, {}, 1));
+        t.assert_equal("two checkpoints with a max of 1, the second goes first", 1, evict({100, 200}, {}, 1));
+        t.assert_true("empty list", kept({}, {}, 8).empty());
+    });
+
+    t.test("system end and first user message", [&](testing & t) {
+        // [S, U, a .. f]: S and U stay, a goes (the first one alone would let U go)
+        const std::vector<int64_t> list = {9980, 11700, 20000, 28000, 36000, 44000, 52000, 60000};
+        t.assert_true("S and U stay", kept(list, {9980, 11700}, 8) == std::vector<int>({0, 1}));
+        t.assert_equal("the oldest after them goes", 2, evict(list, {9980, 11700}, 8));
+        t.assert_equal("without heads U goes", 1, evict(list, {}, 8));
+
+        // S == U (no developer message): one head
+        t.assert_true("one head", kept({9980, 20000, 28000}, {9980}, 3) == std::vector<int>({0}));
+
+        // a checkpoint before S (a prefix shared with another state) is the first one and stays too
+        t.assert_true("first, S and U stay", kept({5000, 9980, 11700, 20000, 28000}, {9980, 11700}, 5) == std::vector<int>({0, 1, 2}));
+
+        // heads that are not in the list keep nothing more
+        t.assert_true("heads not in the list", kept({100, 200, 300}, {9980, 11700}, 3) == std::vector<int>({0}));
+    });
+
+    t.test("small lists", [&](testing & t) {
+        // at most max(1, n_max - 1) stay, so the list always has one to erase
+        t.assert_true("max 2: only the first stays", kept({9980, 11700}, {9980, 11700}, 2) == std::vector<int>({0}));
+        t.assert_equal("max 2: U goes", 1, evict({9980, 11700}, {9980, 11700}, 2));
+        t.assert_true("max 3: S and U stay", kept({9980, 11700, 20000}, {9980, 11700}, 3) == std::vector<int>({0, 1}));
+        t.assert_equal("max 3: the third goes", 2, evict({9980, 11700, 20000}, {9980, 11700}, 3));
+        t.assert_equal("max 1: the only one goes", 0, evict({9980}, {9980, 11700}, 1));
+        t.assert_true("only heads, one is not kept", kept({9980, 11700}, {9980, 11700}, 8) == std::vector<int>({0}));
+    });
+}
+
 // the restore diagnostics: the text after the divergence is compared by pieces, no text is logged
 static void test_tokens_same_text(testing & t) {
     const std::vector<std::string> pieces = {"Hel", "lo", "Hello", " ", "Hello ", "<|im_end|>", "x"};
@@ -1603,6 +1662,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_ckpt_kept", test_server_ckpt_kept);
     t.test("tokens_same_text", test_tokens_same_text);
     t.test("common_state_pool", test_common_state_pool);
     t.test("ready_settle", test_ready_settle);

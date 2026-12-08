@@ -199,6 +199,23 @@ struct common_chat_msg_spans {
         }
         return -1;
     }
+
+    int32_t first_user_message_pos() const {
+        for (const auto & span : spans) {
+            if (span.role == COMMON_CHAT_ROLE_USER) {
+                return (int32_t) span.pos;
+            }
+        }
+        return -1;
+    }
+
+    // the end of the first message if it is a system message of at least min_len tokens and another message follows, else -1
+    int32_t system_end_pos(int32_t min_len) const {
+        if (spans.size() < 2 || spans[0].role != COMMON_CHAT_ROLE_SYSTEM || (int64_t) spans[0].len < min_len) {
+            return -1;
+        }
+        return (int32_t) spans[1].pos;
+    }
 };
 
 struct common_chat_msg_delimiter {

@@ -1826,6 +1826,123 @@ static void test_msgs_oaicompat_json_conversion() {
     }
 }
 
+// --checkpoint-system-end: the end of the first system message and the first user message
+static void test_msg_spans_system_end() {
+    LOG_DBG("%s\n", __func__);
+
+    const common_chat_msg_delimiters delims = {
+        { { COMMON_CHAT_ROLE_SYSTEM,    "", { 20, 21 } },
+          { COMMON_CHAT_ROLE_USER,      "", { 10, 11 } },
+          { COMMON_CHAT_ROLE_ASSISTANT, "", { 10, 12 } },
+          { COMMON_CHAT_ROLE_TOOL,      "", { 10, 13 } } }
+    };
+
+    auto msg = [](std::initializer_list<llama_token> head, size_t len) {
+        llama_tokens res(head);
+        res.resize(len, 100);
+        return res;
+    };
+    auto cat = [](std::initializer_list<llama_tokens> parts) {
+        llama_tokens res;
+        for (const auto & p : parts) {
+            res.insert(res.end(), p.begin(), p.end());
+        }
+        return res;
+    };
+
+    const auto sys_tools = msg({ 20, 21 }, 40);
+    const auto sys_dev   = msg({ 20, 21 }, 10);
+    const auto user      = msg({ 10, 11 }, 6);
+    const auto asst      = msg({ 10, 12 }, 8);
+    const auto tool      = msg({ 10, 13 }, 5);
+
+    // [system (tools), system (developer), user, assistant, tool, user]
+    {
+        const auto spans = delims.split(cat({ sys_tools, sys_dev, user, asst, tool, user }));
+        assert_equals<int32_t>(40, spans.system_end_pos(40));
+        assert_equals<int32_t>(-1, spans.system_end_pos(41));
+        assert_equals<int32_t>(50, spans.first_user_message_pos());
+        assert_equals<int32_t>(69, spans.last_user_message_pos());
+    }
+
+    // [system, user]: both positions are the same
+    {
+        const auto spans = delims.split(cat({ sys_tools, user, asst }));
+        assert_equals<int32_t>(40, spans.system_end_pos(32));
+        assert_equals<int32_t>(40, spans.first_user_message_pos());
+    }
+
+    // no system message first, a system message alone, no messages
+    {
+        assert_equals<int32_t>(-1, delims.split(cat({ user, sys_tools, user })).system_end_pos(1));
+        assert_equals<int32_t>(0,  delims.split(cat({ user, sys_tools, user })).first_user_message_pos());
+        assert_equals<int32_t>(-1, delims.split(sys_tools).system_end_pos(1));
+        assert_equals<int32_t>(-1, delims.split(sys_tools).first_user_message_pos());
+        assert_equals<int32_t>(-1, delims.split({ 100, 101 }).system_end_pos(1));
+        assert_equals<int32_t>(-1, delims.split({ 100, 101 }).first_user_message_pos());
+    }
+
+    // content before the first message does not count toward its length
+    {
+        const auto spans = delims.split(cat({ { 7, 7, 7 }, sys_tools, user }));
+        assert_equals<int32_t>(43, spans.system_end_pos(40));
+        assert_equals<int32_t>(-1, spans.system_end_pos(41));
+    }
+}
+
+// the Qwen4 template: the system block of the effort line and the tools, then the developer message as a system block, then the
+// user message; tokenized with the Qwen3.5 vocab (same control tokens as Qwen4)
+static void test_qwen4_message_spans() {
+    LOG_DBG("%s\n", __func__);
+
+    llama_backend_init();
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file("models/ggml-vocab-qwen35.gguf", mparams), llama_model_free);
+    if (!model) {
+        throw std::runtime_error("cannot load models/ggml-vocab-qwen35.gguf");
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model.get());
+
+    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+
+    const llama_token im_start = common_tokenize(vocab, "<|im_start|>", false, true).at(0);
+
+    common_chat_msg developer;
+    developer.role    = "developer";
+    developer.content = "You are a coding agent. Keep the answers short.";
+
+    for (const bool with_developer : { true, false }) {
+        common_chat_templates_inputs inputs;
+        inputs.messages = with_developer ? std::vector<common_chat_msg>{ developer, message_user } : std::vector<common_chat_msg>{ message_user };
+        inputs.tools    = { special_function_tool };
+
+        common_chat_session session(tmpls.get(), vocab, inputs);
+
+        const llama_tokens tokens = common_tokenize(vocab, session.prompt().str(), false, true);
+        const auto spans = session.message_delimiters().split(tokens);
+
+        // positions of <|im_start|>: the system block, [the developer block,] the user message, the generation prompt
+        std::vector<int32_t> starts;
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i] == im_start) {
+                starts.push_back((int32_t) i);
+            }
+        }
+        assert_equals<size_t>(with_developer ? 4 : 3, starts.size());
+
+        const int32_t pos_user = starts[with_developer ? 2 : 1];
+        assert_equals(std::string("user"), common_token_to_piece(vocab, tokens[pos_user + 1], true));
+
+        assert_equals<int32_t>(starts[1], spans.system_end_pos(64));
+        assert_equals<int32_t>(pos_user, spans.first_user_message_pos());
+        assert_equals<int32_t>(-1, spans.system_end_pos(starts[1] + 1));
+    }
+}
+
 static void test_msg_token_delimiters_split() {
     LOG_DBG("%s\n", __func__);
 
@@ -9688,6 +9805,8 @@ int main(int argc, char ** argv) {
         test_msg_diffs_compute();
         test_msgs_oaicompat_json_conversion();
         test_msg_token_delimiters_split();
+        test_msg_spans_system_end();
+        test_qwen4_message_spans();
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();
         test_developer_role_to_system_workaround();

@@ -1789,6 +1789,10 @@ private:
             }
         }
 
+        if (params_base.checkpoint_system_end && params_base.checkpoint_keep_system && params_base.n_ctx_checkpoints <= 2) {
+            SRV_WRN("--ctx-checkpoints %d: --checkpoint-keep-system keeps only the first context checkpoint, not the one of the first user message\n", params_base.n_ctx_checkpoints);
+        }
+
         model_name = server_get_model_name(params_base);
 
         model_aliases = params_base.model_alias;
@@ -3192,36 +3196,77 @@ private:
         }
     }
 
+    // --checkpoint-system-end: the positions of the prompt of the slot with a context checkpoint, the end of the system message and the
+    // first user message (one position if no other message is between them)
+    std::vector<int64_t> ckpt_heads(const server_slot & slot) const {
+        std::vector<int64_t> res;
+        if (!params_base.checkpoint_system_end || !slot.task) {
+            return res;
+        }
+
+        const auto & spans = slot.task->params.message_spans;
+        for (const int32_t pos : { spans.system_end_pos(llama_n_ubatch(ctx_tgt)), spans.first_user_message_pos() }) {
+            if (pos > 0 && std::find(res.begin(), res.end(), pos) == res.end()) {
+                res.push_back(pos);
+            }
+        }
+
+        return res;
+    }
+
+    // --checkpoint-keep-system: the checkpoints of the slot that stay when the list is full, see server_ckpt_kept()
+    std::vector<bool> ckpt_kept(const server_slot & slot, const std::vector<int64_t> & heads) const {
+        if (!params_base.checkpoint_keep_system) {
+            return std::vector<bool>(slot.prompt.checkpoints.size(), false);
+        }
+
+        std::vector<int64_t> n_tokens;
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            n_tokens.push_back(ckpt->n_tokens);
+        }
+
+        return server_ckpt_kept(n_tokens, heads, params_base.n_ctx_checkpoints);
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
+        const auto heads = ckpt_heads(slot);
+
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-        int64_t last = -1;
-        for (auto it = slot.prompt.checkpoints.begin();
-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
-                it != slot.prompt.checkpoints.end(); ) {
-            const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
-                SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        // --checkpoint-keep-system: the kept checkpoints stay anyway, the next one is not too close to them
+        {
+            const auto kept = ckpt_kept(slot, heads);
 
-                it = slot.prompt.checkpoints.erase(it);
-                continue;
+            int64_t last = -1;
+            size_t  i    = 0;
+            for (auto it = slot.prompt.checkpoints.begin();
+                    slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
+                    it != slot.prompt.checkpoints.end(); ++i) {
+                const auto & cur = **it;
+                if (!kept[i] && cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
+                    SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                            cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+
+                    it = slot.prompt.checkpoints.erase(it);
+                    continue;
+                }
+
+                last = kept[i] ? -1 : cur.n_tokens;
+                ++it;
             }
-
-            // --checkpoint-keep-system: the first checkpoint stays anyway, the next one is not too close to it
-            last = params_base.checkpoint_keep_system && it == slot.prompt.checkpoints.begin() ? -1 : cur.n_tokens;
-            ++it;
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            // --checkpoint-keep-system: the first checkpoint stays unless it is the only one, other prompts can start there
+            // --checkpoint-keep-system: the oldest one that is not kept, other prompts can start at the kept ones
+            const auto kept = ckpt_kept(slot, heads);
+
             auto it = slot.prompt.checkpoints.begin();
-            if (params_base.checkpoint_keep_system && slot.prompt.checkpoints.size() > 1) {
+            for (size_t i = 0; i < kept.size() && kept[i]; ++i) {
                 ++it;
             }
 
@@ -5027,6 +5072,12 @@ private:
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
 
+                    // --checkpoint-system-end
+                    const auto heads = ckpt_heads(slot);
+                    auto is_head = [&](int64_t pos) {
+                        return std::find(heads.begin(), heads.end(), pos) != heads.end();
+                    };
+
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
@@ -5086,6 +5137,11 @@ private:
                             break;
                         }
 
+                        // --checkpoint-system-end: break at the end of the system message and at the first user message
+                        if (do_checkpoint && is_head(slot.prompt.n_tokens())) {
+                            break;
+                        }
+
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
@@ -5129,6 +5185,10 @@ private:
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
                     const bool is_shared_end = n_tokens_start == slot.n_tokens_ckpt_shared;
 
+                    // not again when a checkpoint there was just restored
+                    const bool is_head_start = is_head(n_tokens_start) &&
+                        (slot.prompt.checkpoints.empty() || slot.prompt.checkpoints.back()->n_tokens != n_tokens_start);
+
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
@@ -5151,7 +5211,7 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end && !is_offset_start && !is_shared_end && !params_base.checkpoint_mid_prompt) {
+                        if (!is_user_start && !near_prompt_end && !is_offset_start && !is_shared_end && !is_head_start && !params_base.checkpoint_mid_prompt) {
                             do_checkpoint = false;
                         }
                     }
@@ -5171,7 +5231,7 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end || is_offset_start || is_shared_end ||
+                            is_last_user_message || near_prompt_end || is_offset_start || is_shared_end || is_head_start ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -5182,6 +5242,11 @@ private:
 
                         if (is_shared_end) {
                             SLT_INF(slot, "created context checkpoint near the end of the prefix shared with another state (n_tokens = %d)\n", n_tokens_start);
+                        }
+
+                        if (is_head_start) {
+                            SLT_INF(slot, "created context checkpoint at the %s (n_tokens = %d)\n",
+                                    n_tokens_start == spans.first_user_message_pos() ? "first user message" : "end of the system message", n_tokens_start);
                         }
                     }
                 }
