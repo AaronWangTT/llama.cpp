@@ -502,6 +502,13 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
             target_link_libraries(q35moe-hip-memops PRIVATE llama)
             set(LLAMA_CTEST_HIP_QWEN35MOE_MODEL "" CACHE FILEPATH "Qwen3.6-35B-A3B GGUF for the q35moe-hip-memops test (skipped without it)")
             set(LLAMA_CTEST_HIP_CORPUS          "" CACHE FILEPATH "text of 4000 or more tokens for the q35moe-hip-memops test (skipped without it)")
+            # hip-qwen4-integ: Qwen4 and Qwen3.5-4B in one process (real models through the llama API, skipped without
+            # them; the corpus must give 16000 or more Qwen4 tokens). Empty cache paths leave the LLAMA_INTEG_* variables of the caller.
+            add_executable(hip-qwen4-integ hip-qwen4-integ.cpp)
+            target_compile_features(hip-qwen4-integ PRIVATE cxx_std_17)
+            target_link_libraries(hip-qwen4-integ PRIVATE llama)
+            set(LLAMA_CTEST_HIP_QWEN4_MODEL "" CACHE FILEPATH "Qwen4-35B-A3B GGUF (first shard) for the hip-qwen4-integ test (skipped without it)")
+            set(LLAMA_CTEST_HIP_CLS_MODEL   "" CACHE FILEPATH "Qwen3.5-4B GGUF for the hip-qwen4-integ test (skipped without it)")
             if (LLAMA_CTEST_HIP_GFX1103)
                 foreach(hip_fixture ${LLAMA_TEST_HIP_SHARED})
                     llama_test(${hip_fixture} LABEL hip-gfx1103-shared ARGS $<TARGET_FILE_DIR:ggml-hip>)
@@ -523,6 +530,14 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 llama_test_cmd(${CMAKE_CURRENT_SOURCE_DIR}/q35moe-hip-memops-ab.sh NAME q35moe-hip-memops LABEL hip-gfx1103-shared
                     ARGS $<TARGET_FILE:q35moe-hip-memops> $<TARGET_FILE_DIR:ggml-hip> "${LLAMA_CTEST_HIP_QWEN35MOE_MODEL}" "${LLAMA_CTEST_HIP_CORPUS}")
                 set_tests_properties(q35moe-hip-memops PROPERTIES SKIP_RETURN_CODE 77)
+                llama_test(hip-qwen4-integ LABEL hip-gfx1103-shared)
+                set_tests_properties(hip-qwen4-integ PROPERTIES SKIP_RETURN_CODE 77)
+                foreach(integ_var "LLAMA_INTEG_QWEN4_MODEL=${LLAMA_CTEST_HIP_QWEN4_MODEL}" "LLAMA_INTEG_CLS_MODEL=${LLAMA_CTEST_HIP_CLS_MODEL}"
+                        "LLAMA_INTEG_CORPUS=${LLAMA_CTEST_HIP_CORPUS}")
+                    if (NOT integ_var MATCHES "=$")
+                        set_property(TEST hip-qwen4-integ APPEND PROPERTY ENVIRONMENT "${integ_var}")
+                    endif()
+                endforeach()
                 # the fixtures that keep the results of a reference run in files write them to TMPDIR (q35moe-hip-pfplanar about 2.4 GB):
                 # a directory of the build, not /tmp (often a tmpfs in RAM)
                 set(LLAMA_TEST_HIP_TMPDIR ${CMAKE_CURRENT_BINARY_DIR}/hip-tmp)
