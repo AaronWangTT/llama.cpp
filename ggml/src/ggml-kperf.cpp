@@ -192,12 +192,29 @@ void init() {
         s.off_list = "none";
     }
     // GGML_KPERF_ON acts on the device-validated entries only: a lossy entry named in it would silently stay off
+    std::string dev_names;
+    for (ggml_kperf d : device_entries) {
+        dev_names += std::string(dev_names.empty() ? "" : " ") + entries[d].name;
+    }
     std::istringstream on_names(s.on_list);
     std::string on_name;
     while (on_names >> on_name) {
         const int k = find_entry(on_name.c_str());
         if (k >= 0 && !entries[k].exact) {
             GGML_ABORT("GGML_KPERF_ON: '%s' is a lossy entry, %s=1 turns it on", on_name.c_str(), entries[k].var);
+        }
+        // the device-validated entries that the name turns on
+        std::string dev;
+        for (ggml_kperf d : device_entries) {
+            if (on_name == "all" || on_name == entries[d].name || on_name == family_of(entries[d].name)) {
+                dev += std::string(dev.empty() ? "" : " ") + entries[d].name;
+            }
+        }
+        if (dev.empty()) {
+            GGML_LOG_WARN("GGML_KPERF_ON: '%s' has no effect: the variable turns on only the device-validated entries (%s) and the entries that need them\n",
+                on_name.c_str(), dev_names.c_str());
+        } else if (k < 0) {
+            GGML_LOG_WARN("GGML_KPERF_ON: '%s' turns on %s\n", on_name.c_str(), dev.c_str());
         }
     }
     for (ggml_kperf k : device_entries) {

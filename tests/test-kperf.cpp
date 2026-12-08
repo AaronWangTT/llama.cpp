@@ -28,7 +28,17 @@ struct test_case {
     const char *                                    describe_part; // must appear in the line of describe_arch
     const char *                                    model_arch = nullptr; // optional: call ggml_kperf_set_model(model_arch) before checks
     bool                                            device_ok  = true;    // the HIP backend found a gfx1103 device (the default case)
+    const char *                                    warn_part  = nullptr; // must appear in the warnings of the table
+    const char *                                    warn_none  = nullptr; // must not appear in the warnings of the table
 };
+
+static std::string log_warn;
+
+static void log_warn_cb(ggml_log_level level, const char * text, void *) {
+    if (level == GGML_LOG_LEVEL_WARN) {
+        log_warn += text;
+    }
+}
 
 extern char ** environ;
 
@@ -51,6 +61,7 @@ static int run_case(const test_case & tc) {
     for (const auto & e : tc.env) {
         setenv(e.first, e.second, 1);
     }
+    ggml_log_set(log_warn_cb, nullptr);
     ggml_kperf_set_device_ok(tc.device_ok);
     if (tc.model_arch) {
         ggml_kperf_set_model(tc.model_arch);
@@ -95,6 +106,14 @@ static int run_case(const test_case & tc) {
             fprintf(stderr, "%s: describe(%s) = '%s' has no '%s'\n", tc.name, tc.describe_arch, line, tc.describe_part);
             bad++;
         }
+    }
+    if (tc.warn_part && log_warn.find(tc.warn_part) == std::string::npos) {
+        fprintf(stderr, "%s: the warnings '%s' have no '%s'\n", tc.name, log_warn.c_str(), tc.warn_part);
+        bad++;
+    }
+    if (tc.warn_none && log_warn.find(tc.warn_none) != std::string::npos) {
+        fprintf(stderr, "%s: the warnings '%s' have '%s'\n", tc.name, log_warn.c_str(), tc.warn_none);
+        bad++;
     }
     return bad == 0 ? 0 : 1;
 }
@@ -375,6 +394,25 @@ int main() {
         { "with the device GGML_KPERF_ON changes nothing", { { "GGML_KPERF_ON", "host.upload_evict" } }, false,
             { GGML_KPERF_HOST_REPLAN_ASYNC, GGML_KPERF_HOST_UPLOAD_EVICT, GGML_KPERF_HOST_PREFETCH_BATCH }, {}, {},
             "qwen4exp", "host.replan_async host.upload_evict qwen4.mtp_eh_pairs host.graph_cache qwen4.fill_noleaf host.prefetch_batch qwen4.qsa_coarse_gmax2 qwen4.qsa_coarse_hloop qwen4.ple_mlock; off: none; lossy on: none" },
+        { "GGML_KPERF_ON with a device-validated entry gives no warning", { { "GGML_KPERF_ON", "host.replan_async,qwen4.ple_mlock" } }, false,
+            { GGML_KPERF_HOST_REPLAN_ASYNC, GGML_KPERF_QWEN4_PLE_MLOCK, GGML_KPERF_QWEN4_FILL_NOLEAF }, { GGML_KPERF_HOST_UPLOAD_EVICT, GGML_KPERF_HOST_PREFETCH_BATCH }, {},
+            nullptr, nullptr, "qwen4exp", false, nullptr, "GGML_KPERF_ON" },
+        { "GGML_KPERF_ON with a family warns which entries it turns on", { { "GGML_KPERF_ON", "host" } }, false,
+            { GGML_KPERF_HOST_REPLAN_ASYNC, GGML_KPERF_HOST_UPLOAD_EVICT, GGML_KPERF_HOST_PREFETCH_BATCH }, { GGML_KPERF_QWEN4_PLE_MLOCK }, {},
+            nullptr, nullptr, "qwen4exp", false, "GGML_KPERF_ON: 'host' turns on host.replan_async host.upload_evict host.prefetch_batch\n" },
+        { "GGML_KPERF_ON=all warns which entries it turns on", { { "GGML_KPERF_ON", "all" } }, false,
+            { GGML_KPERF_HOST_REPLAN_ASYNC, GGML_KPERF_HOST_UPLOAD_EVICT, GGML_KPERF_HOST_PREFETCH_BATCH, GGML_KPERF_QWEN4_PLE_MLOCK }, {}, {},
+            nullptr, nullptr, "qwen4exp", false, "GGML_KPERF_ON: 'all' turns on host.replan_async host.upload_evict host.prefetch_batch qwen4.ple_mlock\n" },
+        { "GGML_KPERF_ON with an entry that is not device-validated warns that it has no effect", { { "GGML_KPERF_ON", "hip.moe_ncols32" } }, false,
+            { GGML_KPERF_HIP_MOE_NCOLS32 }, { GGML_KPERF_HOST_REPLAN_ASYNC, GGML_KPERF_HOST_UPLOAD_EVICT, GGML_KPERF_HOST_PREFETCH_BATCH, GGML_KPERF_QWEN4_PLE_MLOCK }, {},
+            nullptr, nullptr, "qwen4exp", false,
+            "GGML_KPERF_ON: 'hip.moe_ncols32' has no effect: the variable turns on only the device-validated entries (host.replan_async host.upload_evict host.prefetch_batch qwen4.ple_mlock) and the entries that need them\n" },
+        { "GGML_KPERF_ON with a family without device-validated entries warns that it has no effect", { { "GGML_KPERF_ON", "qwen35moe" } }, false,
+            { GGML_KPERF_QWEN35MOE_MTPSTORE }, { GGML_KPERF_HOST_REPLAN_ASYNC, GGML_KPERF_HOST_UPLOAD_EVICT, GGML_KPERF_HOST_PREFETCH_BATCH, GGML_KPERF_QWEN4_PLE_MLOCK }, {},
+            nullptr, nullptr, "qwen4exp", false, "GGML_KPERF_ON: 'qwen35moe' has no effect" },
+        { "GGML_KPERF_ON with an entry that needs a device-validated entry warns that it has no effect alone", { { "GGML_KPERF_ON", "qwen4.fill_noleaf" } }, false,
+            {}, { GGML_KPERF_HOST_REPLAN_ASYNC, GGML_KPERF_QWEN4_FILL_NOLEAF }, {},
+            nullptr, nullptr, "qwen4exp", false, "GGML_KPERF_ON: 'qwen4.fill_noleaf' has no effect" },
         { "GGML_KPERF_ON with an unknown name aborts", { { "GGML_KPERF_ON", "host.no_such_entry" } }, true, {}, {}, {}, nullptr, nullptr },
         { "GGML_KPERF_ON with a lossy entry aborts", { { "GGML_KPERF_ON", "qwen35.q6k_mmq" } }, true, {}, {}, {}, nullptr, nullptr },
         { "the device rule also holds for the model scope", {}, false,
