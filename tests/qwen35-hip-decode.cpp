@@ -65,6 +65,15 @@ static const shape SHAPE_QWEN35 = { "qwen35",      2560, { GGML_TYPE_Q6_K, GGML_
 static const shape SHAPE_MOE    = { "qwen35moe",   2048, { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32,  GGML_TYPE_F32  }, true  };
 static const shape SHAPE_MOE_Q  = { "qwen35moe-q", 2048, { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, false };
 
+// the deprecated op on purpose, as in delta-net-base.cpp: ggml_gated_delta_net_ext() has no snapshot slots (K)
+static ggml_tensor * gated_delta_net_slots(ggml_context * c, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * g,
+        ggml_tensor * b, ggml_tensor * s, int64_t K) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    return ggml_gated_delta_net(c, q, k, v, g, b, s, K);
+#pragma GCC diagnostic pop
+}
+
 static void check(bool ok, const char * what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
 }
@@ -202,7 +211,7 @@ static std::vector<float> run(const model & m, int fuse, const inputs & in) {
         ggml_tensor * state = ggml_get_rows(c, m.s, ids);
         ggml_build_forward_expand(gf, state);
         state = ggml_reshape_4d(c, state, S, S, H, 1);
-        ggml_tensor * res = ggml_gated_delta_net(c, q, k, v, gate, beta, state, 1);
+        ggml_tensor * res = gated_delta_net_slots(c, q, k, v, gate, beta, state, 1);
         ggml_tensor * new_state = ggml_view_4d(c, res, S, S, H, 1, S*fs, S*S*fs, D_S*fs, VAL*fs);
         ggml_build_forward_expand(gf, ggml_cpy(c, new_state, cell_of(m.s)));
         out = ggml_view_4d(c, res, S, H, 1, 1, S*fs, VAL*fs, VAL*fs, 0);
@@ -532,7 +541,7 @@ static std::vector<float> run_keep(const model & m, const states_keep & st, int 
         ggml_tensor * state = ggml_get_rows(c, st.s, ids);
         ggml_build_forward_expand(gf, state);
         state = ggml_reshape_4d(c, state, S, S, H, 1);
-        ggml_tensor * res = ggml_gated_delta_net(c, q, k, v, gate, beta, state, K);
+        ggml_tensor * res = gated_delta_net_slots(c, q, k, v, gate, beta, state, K);
         const int64_t n_written = std::min<int64_t>(n_t, K);
         ggml_tensor * src = ggml_view_3d(c, res, D_S, 1, n_written, D_S*fs, D_S*fs, (size_t) VAL*n_t*fs);
         ggml_tensor * dst = ggml_view_3d(c, st.s, D_S, 1, n_written, st.s->nb[1], N_CELLS*st.s->nb[1], in.cell*st.s->nb[1]);
@@ -809,7 +818,7 @@ static std::vector<float> run_gdn_prompt(ggml_backend_t be, const states_keep & 
     ggml_tensor * s    = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, S, H, n_seqs);     ggml_set_input(s);
     // v is a part of the conv output, as in build_layer_attn_linear()
     ggml_tensor * v    = ggml_view_4d(c, cv, S, H, n_t, n_seqs, S*fs, C*fs, C*fs*n_t, 2*KEY*fs);
-    ggml_tensor * gdn  = ggml_gated_delta_net(c, q, k, v, g, b, s, k_slots);
+    ggml_tensor * gdn  = gated_delta_net_slots(c, q, k, v, g, b, s, k_slots);
     if (mark > 0) {
         if (mark == ggml_gdnpf_model_qwen35) {
             ggml_qwen35_gdnpf_mark(gdn);
@@ -1252,7 +1261,7 @@ static std::vector<float> run_gdn_batch(ggml_backend_t be, ggml_tensor * s, ggml
         ggml_tensor * state = ggml_get_rows(c, s, ids);
         ggml_build_forward_expand(gf, state);
         state = ggml_reshape_4d(c, state, S, S, H, 1);
-        ggml_tensor * res = ggml_gated_delta_net(c, q, k, v, g, b, state, N_SLOTS);
+        ggml_tensor * res = gated_delta_net_slots(c, q, k, v, g, b, state, N_SLOTS);
         ggml_tensor * src = ggml_view_3d(c, res, D_S, 1, n_t, D_S*fs, D_S*fs, (size_t) VAL*n_t*fs);
         ggml_tensor * dst = ggml_view_3d(c, s, D_S, 1, n_t, s->nb[1], N_CELLS*s->nb[1], cell*s->nb[1]);
         ggml_build_forward_expand(gf, ggml_cpy(c, src, dst));

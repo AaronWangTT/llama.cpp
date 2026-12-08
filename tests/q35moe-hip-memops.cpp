@@ -65,27 +65,31 @@ static int tok_off = 1000;
 // one batch: for each (seq, pos, n) n tokens of seq from pos, all with logits unless last_only
 struct part { int seq, pos, n; bool last_only = false; };
 
+// adds token t of seq at pos to b, returns its index in the batch
+static int add(llama_batch_ext * b, int seq, llama_token t, llama_pos pos, bool out) {
+    const int k = llama_batch_ext_add_token(b, seq, t);
+    if (k < 0 || !llama_batch_ext_set_pos(b, k, &pos) || !llama_batch_ext_set_output_logits(b, k, out)) { die("batch"); }
+    return k;
+}
+
 static void decode(const std::vector<part> & parts) {
-    int n_tot = 0;
     std::vector<int> outs;
-    for (const auto & p : parts) { n_tot += p.n; }
-    llama_batch b = llama_batch_init(n_tot, 0, 1);
-    b.n_tokens = 0;
+    llama_batch_ext * b = llama_batch_ext_init(ctx);
     for (const auto & p : parts) {
         for (int i = 0; i < p.n; ++i) {
-            const int k = b.n_tokens++;
-            b.token[k] = toks[(tok_off++) % toks.size()];
-            b.pos[k] = p.pos + i; b.n_seq_id[k] = 1; b.seq_id[k][0] = p.seq; b.logits[k] = !p.last_only || i == p.n - 1;
-            if (b.logits[k]) { outs.push_back(k); }
+            const llama_pos pos = p.pos + i;
+            const bool out = !p.last_only || i == p.n - 1;
+            const int k = add(b, p.seq, toks[(tok_off++) % toks.size()], pos, out);
+            if (out) { outs.push_back(k); }
         }
     }
-    if (llama_decode(ctx, b)) { die("decode"); }
+    if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b)) { die("decode"); }
     for (int i : outs) {
         const float * v = llama_get_logits_ith(ctx, i);
         if (!v || !std::all_of(v, v + n_vocab, [](float x) { return std::isfinite(x); })) { die("logits"); }
         h_logits = fnv(h_logits, v, (size_t) n_vocab*sizeof(float));
     }
-    llama_batch_free(b);
+    llama_batch_ext_free(b);
 }
 
 // pos of the next token of seq
@@ -157,13 +161,12 @@ int main(int argc, char ** argv) {
     for (int s = 0; s < 3; ++s) {
         llama_memory_clear(mem, true);
         const int n = 512 - 32*s;
-        llama_batch b = llama_batch_init(n, 0, 1);
-        b.n_tokens = n;
+        llama_batch_ext * b = llama_batch_ext_init(ctx);
         for (int i = 0; i < n; ++i) {
-            b.token[i] = toks[1000*s + i]; b.pos[i] = i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = i == n - 1;
+            add(b, 0, toks[1000*s + i], i, i == n - 1);
         }
-        if (llama_decode(ctx, b)) { die("prompt"); }
-        llama_batch_free(b);
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b)) { die("prompt"); }
+        llama_batch_ext_free(b);
         base[s] = get_seq(0);
     }
 
