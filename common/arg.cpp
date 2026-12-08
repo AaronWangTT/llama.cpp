@@ -1747,6 +1747,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_PINNED_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-pinned-prefill"},
+        {"--no-checkpoint-pinned-prefill"},
+        "make all pinned buffers of --checkpoint-pinned-mib for the context checkpoints when the model is loaded (at most --parallel x --ctx-checkpoints, at least 8), so that the server does not pin memory while it runs; the pinned memory is in use from the load on (default: disabled)",
+        [](common_params & params, bool value) {
+            params.checkpoint_pinned_prefill = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_PINNED_PREFILL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),

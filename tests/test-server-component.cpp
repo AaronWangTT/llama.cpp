@@ -679,6 +679,52 @@ static void test_common_state_pool(testing & t) {
         t.assert_equal("two of them pinned", (size_t) 2, pool.n_pinned());
     });
 
+    // --checkpoint-pinned-prefill
+    t.test("prefill of the pinned budget", [](testing & t) {
+        common_state_pool pool(8, ggml_backend_cpu_buffer_type(), 24*1000 + 999);
+        t.assert_equal("all pinned buffers of the budget", (size_t) 24, pool.prefill_count(1000, 8, 32));
+        t.assert_equal("at most the cap", (size_t) 16, pool.prefill_count(1000, 8, 16));
+        t.assert_equal("at least n_min", (size_t) 8, pool.prefill_count(4000, 8, 32));
+        t.assert_equal("size 0", (size_t) 8, pool.prefill_count(0, 8, 32));
+
+        pool.prefill(1000, pool.prefill_count(1000, 8, 32));
+        t.assert_true("24 free pinned buffers", pool.n_free() == 24 && pool.n_pinned() == 24);
+
+        std::vector<common_state_data> used;
+        for (int i = 0; i < 30; i++) {
+            used.push_back(pool.get(1000));
+        }
+        size_t n_pinned = 0;
+        for (const auto & d : used) {
+            n_pinned += d.is_pinned() ? 1 : 0;
+        }
+        t.assert_true("24 pinned, then pageable, no pinned allocation after the prefill", n_pinned == 24 && pool.n_pinned() == 24 && pool.n_free() == 0);
+        for (auto & d : used) {
+            pool.put(std::move(d));
+        }
+        t.assert_equal("the pinned buffers and the pageable ones come back", (size_t) 30, pool.n_free());
+    });
+
+    t.test("prefill of a small pinned budget", [](testing & t) {
+        // a budget of 6 buffers: 8 buffers as without the option, 6 of them pinned
+        common_state_pool pool(8, ggml_backend_cpu_buffer_type(), 6*1000 + 500);
+        const size_t n = pool.prefill_count(1000, 8, 64);
+        pool.prefill(1000, n);
+        t.assert_true("8 buffers, 6 pinned", n == 8 && pool.n_free() == 8 && pool.n_pinned() == 6);
+
+        common_state_pool pageable(8);
+        t.assert_equal("no pinned buffer type", (size_t) 8, pageable.prefill_count(1000, 8, 64));
+    });
+
+    t.test("prefilled pinned buffers of another size", [](testing & t) {
+        common_state_pool pool(8, ggml_backend_cpu_buffer_type(), 24*1000);
+        pool.prefill(1000, pool.prefill_count(1000, 8, 32));
+        t.assert_equal("24 pinned", (size_t) 24, pool.n_pinned());
+        common_state_data a = pool.get(1200);
+        t.assert_true("the first checkpoint has another size: the buffers are dropped, the pool starts again with its size",
+                a.size() == 1200 && a.is_pinned() && pool.n_pinned() == 1 && pool.n_free() == 0);
+    });
+
     // host.ckpt_pinned_flow
     t.test("a pinned buffer moves to pageable memory", [](testing & t) {
         common_state_pool pool(2, ggml_backend_cpu_buffer_type(), 2*1000);

@@ -2512,6 +2512,10 @@ common_state_data common_state_pool::get(size_t n) {
 
     if (n != size && size_prefill) {
         // the prefill size was not the checkpoint size: start again with this one
+        if (!buffers.empty() || !pinned.empty()) {
+            COM_WRN("checkpoint pool: the checkpoint size %zu is not the size of the buffers made at load (%zu), their %zu free buffers (%zu pinned) are dropped\n",
+                    n, size, buffers.size() + pinned.size(), pinned.size());
+        }
         buffers.clear();
         n_pin -= pinned.size();
         pinned.clear();
@@ -2584,6 +2588,16 @@ void common_state_pool::prefill(size_t n, size_t count) {
         memset(res.data(), 0, n);
         buffers.push_back(std::move(res));
     }
+}
+
+size_t common_state_pool::prefill_count(size_t n, size_t n_min, size_t n_cap) const {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (buft == nullptr || n == 0) {
+        return n_min;
+    }
+
+    return std::max(n_min, std::min(size_pinned_max / n, n_cap));
 }
 
 void common_state_pool::clear() {

@@ -683,6 +683,7 @@ struct common_params {
     bool    checkpoint_mid_prompt = false; // context checkpoints between the batches of a prompt, min step apart
     bool    checkpoint_keep_system = false; // context checkpoint at the end of a prefix shared with another state, the first checkpoint stays
     int32_t checkpoint_pinned_mib = 2048; // max pinned host memory for the context checkpoints of the target context (host.ckpt_pinned), 0 = none
+    bool    checkpoint_pinned_prefill = false; // the checkpoint pool gets all pinned buffers of checkpoint_pinned_mib at load (host.ckpt_prefill)
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 
@@ -1419,6 +1420,10 @@ struct common_state_pool {
     // host.ckpt_prefill: the size of the pool is n, and it gets `count` free buffers (pinned ones while the budget allows, pageable ones written once
     // so that their pages are in place); nothing if the size of the pool is already another one
     void prefill(size_t n, size_t count);
+
+    // --checkpoint-pinned-prefill: the count for prefill() that takes all pinned buffers of n bytes of the budget, at most n_cap, at least n_min
+    // (n_min without pinned buffers)
+    size_t prefill_count(size_t n, size_t n_min, size_t n_cap) const;
 
     // free the buffers that the pool keeps
     void clear();

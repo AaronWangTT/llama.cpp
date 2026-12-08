@@ -1606,9 +1606,18 @@ private:
             const size_t ckpt_size = llama_init->warmup_state_size_partial;
             if (ggml_kperf_on(GGML_KPERF_HOST_CKPT_PREFILL) && ckpt_size > 0 && params_base.n_ctx_checkpoints > 0) {
                 const int64_t t_start = ggml_time_us();
-                ckpt_pool_tgt->prefill(ckpt_size, 8);
-                SRV_INF("checkpoint pool: %zu free buffers of %.3f MiB, %zu pinned, %.2f ms\n", ckpt_pool_tgt->n_free(),
-                        ckpt_size / (1024.0 * 1024.0), ckpt_pool_tgt->n_pinned(), (ggml_time_us() - t_start) / 1000.0);
+                // --checkpoint-pinned-prefill: all pinned buffers of the budget, at most the checkpoints that the slots hold at once
+                const size_t n_cap     = (size_t) params_base.n_parallel * (size_t) params_base.n_ctx_checkpoints;
+                const size_t n_prefill = params_base.checkpoint_pinned_prefill ? ckpt_pool_tgt->prefill_count(ckpt_size, 8, n_cap) : 8;
+                ckpt_pool_tgt->prefill(ckpt_size, n_prefill);
+                SRV_INF("checkpoint pool: %zu free buffers of %.3f MiB, %zu pinned, %.2f ms%s\n", ckpt_pool_tgt->n_free(),
+                        ckpt_size / (1024.0 * 1024.0), ckpt_pool_tgt->n_pinned(), (ggml_time_us() - t_start) / 1000.0,
+                        params_base.checkpoint_pinned_prefill ? string_format(" (--checkpoint-pinned-prefill: %zu asked)", n_prefill).c_str() : "");
+                const size_t n_want_pinned = buft_pinned ? std::min(n_prefill, size_pinned_max / ckpt_size) : 0;
+                if (ckpt_pool_tgt->n_pinned() < n_want_pinned) {
+                    SRV_WRN("checkpoint pool: %zu of %zu pinned buffers at load, the pinned allocation failed, more checkpoints use pageable memory\n",
+                            ckpt_pool_tgt->n_pinned(), n_want_pinned);
+                }
             }
         }
 
