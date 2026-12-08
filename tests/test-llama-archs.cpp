@@ -2290,6 +2290,47 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
 
         ok = ok && ok_dft && ok_tgt && ok_warn && ok_grew;
     }
+
+    // a memory update that grows the compute buffer (the K-shift of a Q8_0 cache makes F32 copies of K) is not a growth of decode
+    {
+        ml = {};
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 2048;
+        cparams.n_batch         = 8;
+        cparams.n_ubatch        = 8;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.type_k          = GGML_TYPE_Q8_0;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create the llama context");
+        }
+        const std::vector<llama_token> tokens = get_tokens(64, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+        common_batch batch(ctx.get());
+        auto decode = [&](uint32_t i0, uint32_t n, llama_pos pos0) {
+            batch.clear();
+            for (uint32_t i = 0; i < n; i++) {
+                batch.add(tokens[i0 + i], pos0 + (llama_pos) i, 0, i + 1 == n);
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("failed to decode");
+            }
+        };
+        for (uint32_t i = 0; i < 64; i += 8) {
+            decode(i, 8, (llama_pos) i);
+        }
+        ml.grew.clear();
+        const size_t size0 = compute_size(ctx.get());
+        llama_memory_seq_add(llama_get_memory(ctx.get()), 0, 0, -1, 16);
+        decode(0, 1, 64 + 16);
+        const size_t size1 = compute_size(ctx.get());
+        const bool ok_upd = size1 > size0 && ml.grew.empty();
+        LOG("llama: memory update: compute %zu -> %zu bytes in the K-shift, growth warnings %zu: %s\n", size0, size1, ml.grew.size(),
+            ok_upd ? "OK" : "FAIL");
+        ok = ok && ok_upd;
+    }
     llama_log_set(nullptr, nullptr);
     return ok ? 0 : 1;
 }

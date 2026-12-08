@@ -1233,6 +1233,13 @@ bool llama_context::memory_update(bool optimize) {
         }
     }
 
+    // the graph of the update and the reserve can grow the compute buffers: decode names only the growth of its own graphs
+    if (!model.no_alloc()) {
+        for (size_t i = 0; i < backend_ptrs.size() && i < backend_buf_seen.size(); ++i) {
+            backend_buf_seen[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        }
+    }
+
     return true;
 }
 

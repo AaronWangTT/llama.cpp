@@ -373,7 +373,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 # qwen35moe.mtpstore_reserve: the compute buffers of an MTP draft context (qwen35moe, qwen4exp) and of its target do not grow in the
-# steps of the server, and decode names the ubatch of a graph that grows them (CPU)
+# steps of the server, and decode names the ubatch of a graph that grows them, not a growth in a memory update (CPU)
 llama_test(test-llama-archs NAME test-mtp-reserve LABEL behavior ARGS -s 1 --mtp-reserve)
 set_property(TEST test-mtp-reserve APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
