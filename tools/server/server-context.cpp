@@ -1655,21 +1655,6 @@ private:
             return false;
         }
 
-        // host.prewarm: the pinned staging buffers of the state copies are allocated now, not at their first use after ready (also with --no-warmup)
-        if (ggml_kperf_on(GGML_KPERF_HOST_PREWARM)) {
-            const bool staged =
-                (prompt_cache && ggml_kperf_on(GGML_KPERF_HOST_STATE_BOUNCE)) ||
-                (params_base.n_ctx_checkpoints > 0 && ggml_kperf_on(GGML_KPERF_HOST_CKPT_STAGED)) ||
-                (!params_base.slot_save_path.empty() && ggml_kperf_on(GGML_KPERF_HOST_SLOT_IO_POOL));
-            if (staged) {
-                const int64_t t_start = ggml_time_us();
-                const bool ok_tgt = llama_state_staging_reserve(ctx_tgt);
-                const bool ok_dft = ctx_dft != nullptr && llama_state_staging_reserve(ctx_dft);
-                SRV_INF("prewarm: pinned staging buffers for state copies: target %s, draft %s (%.2f ms)\n", ok_tgt ? "yes" : "no",
-                        ctx_dft == nullptr ? "none" : ok_dft ? "yes" : "no", (ggml_time_us() - t_start) / 1000.0);
-            }
-        }
-
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
@@ -1772,6 +1757,22 @@ private:
                     params_base.checkpoint_offsets.size(), params_base.checkpoint_mid_prompt);
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
+        }
+
+        // host.prewarm: the pinned staging buffers of the state copies are allocated now, not at their first use after ready (also with --no-warmup);
+        // here the draft context and the prompt cache are final, at the first load and at a wake from sleep
+        if (ggml_kperf_on(GGML_KPERF_HOST_PREWARM)) {
+            const bool staged =
+                (prompt_cache && ggml_kperf_on(GGML_KPERF_HOST_STATE_BOUNCE)) ||
+                (params_base.n_ctx_checkpoints > 0 && ggml_kperf_on(GGML_KPERF_HOST_CKPT_STAGED)) ||
+                (!params_base.slot_save_path.empty() && ggml_kperf_on(GGML_KPERF_HOST_SLOT_IO_POOL));
+            if (staged) {
+                const int64_t t_start = ggml_time_us();
+                const bool ok_tgt = llama_state_staging_reserve(ctx_tgt);
+                const bool ok_dft = ctx_dft != nullptr && llama_state_staging_reserve(ctx_dft);
+                SRV_INF("prewarm: pinned staging buffers for state copies: target %s, draft %s (%.2f ms)\n", ok_tgt ? "yes" : "no",
+                        ctx_dft == nullptr ? "none" : ok_dft ? "yes" : "no", (ggml_time_us() - t_start) / 1000.0);
+            }
         }
 
         model_name = server_get_model_name(params_base);
