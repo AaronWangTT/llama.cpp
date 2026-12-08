@@ -1446,10 +1446,12 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
-    // the locks of the buffers (load mode mlock) and, with qwen4.ple_mlock, of the PLE table. Declared after ctxs_bufs, so they are destroyed
-    // (unlocked) before the buffers are freed; do not clear ctxs_bufs in a body of ~impl(), that would free them while they are locked
+    // the locks of the buffers (load mode mlock) and, with qwen4.ple_mlock, of the PLE table and the token embedding table. Declared after
+    // ctxs_bufs, so they are destroyed (unlocked) before the buffers are freed; do not clear ctxs_bufs in a body of ~impl(), that would free
+    // them while they are locked
     llama_mlocks      mlock_bufs;
     llama_mlock_range ple_lock;
+    llama_mlock_range tok_embd_lock;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -2337,29 +2339,64 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // qwen4.ple_mlock: each token gathers one row per PLE head at hashed places of the table, so a table that reclaim swapped out
     // in part costs random major faults in every ubatch; lock its pages, all of them resident after the load, before the context
-    // allocations come. Only a table in an anonymous CPU buffer: not a lazy table (rows read on demand from the file), not a
-    // mapped file, not one that --load-mode mlock / mmap+mlock locks already. A model without the table (also a separate draft
-    // file of the MTP head) is skipped.
+    // allocations come. The token embedding table gets a lock of its own: a new text gathers about one random page of it per new
+    // token. Only a table in an anonymous CPU buffer: not a lazy table (rows read on demand from the file), not a mapped file, not
+    // one that --load-mode mlock / mmap+mlock locks already. A table that the model does not have (a separate draft file of the MTP
+    // head has neither) is skipped. One warning names the tables that could not be locked.
 #if defined(__linux__)
-    if (per_layer_tok_embd != nullptr && per_layer_tok_embd->data != nullptr && per_layer_tok_embd->buffer != nullptr &&
-            ggml_nbytes(per_layer_tok_embd) > 0 &&
-            ggml_kperf_on_for(GGML_KPERF_QWEN4_PLE_MLOCK, llm_arch_name(arch)) &&
-            !use_mlock && !ml.lazy.has(per_layer_tok_embd) &&
-            ggml_backend_buffer_get_type(per_layer_tok_embd->buffer) == ggml_backend_cpu_buffer_type()) {
-        const double  size_mib = ggml_nbytes(per_layer_tok_embd)/1024.0/1024.0;
-        const int64_t t_start  = ggml_time_us();
-        int err = 0;
-        if (pimpl->ple_lock.lock(per_layer_tok_embd->data, ggml_nbytes(per_layer_tok_embd), err)) {
-            LLAMA_LOG_INFO("%s: qwen4.ple_mlock: locked the PLE table in RAM (%.2f MiB, %.2f s)\n",
-                __func__, size_mib, (ggml_time_us() - t_start)/1e6);
-            if (ggml_kperf_trace(GGML_KPERF_QWEN4_PLE_MLOCK)) {
-                LLAMA_LOG_INFO("%s: qwen4.ple_mlock: locked range %p + %zu bytes\n",
-                    __func__, pimpl->ple_lock.addr(), pimpl->ple_lock.size());
+    if (ggml_kperf_on_for(GGML_KPERF_QWEN4_PLE_MLOCK, llm_arch_name(arch)) && !use_mlock) {
+        const char * func = __func__;
+        std::string failed; // the tables that could not be locked, and their sizes
+        std::string failed_mib;
+        int         failed_err = 0;
+
+        auto lockable = [&](const ggml_tensor * t) {
+            return t != nullptr && t->data != nullptr && t->buffer != nullptr && ggml_nbytes(t) > 0 && !ml.lazy.has(t) &&
+                ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cpu_buffer_type();
+        };
+        auto lock_table = [&](llama_mlock_range & range_lock, const ggml_tensor * t, const char * name, const char * range_name,
+                uintptr_t begin, uintptr_t end) {
+            const double  size_mib = ggml_nbytes(t)/1024.0/1024.0;
+            const int64_t t_start  = ggml_time_us();
+            int err = 0;
+            if (range_lock.lock((const void *) begin, end - begin, err)) {
+                LLAMA_LOG_INFO("%s: qwen4.ple_mlock: locked %s in RAM (%.2f MiB, %.2f s)\n",
+                    func, name, size_mib, (ggml_time_us() - t_start)/1e6);
+                if (ggml_kperf_trace(GGML_KPERF_QWEN4_PLE_MLOCK)) {
+                    LLAMA_LOG_INFO("%s: qwen4.ple_mlock: locked %s %p + %zu bytes\n", func, range_name, range_lock.addr(), range_lock.size());
+                }
+            } else {
+                failed     += (failed.empty() ? "" : " and ") + std::string(name);
+                failed_mib += (failed_mib.empty() ? "" : " + ") + format("%.2f", size_mib);
+                failed_err  = failed_err != 0 ? failed_err : err;
             }
-        } else {
-            LLAMA_LOG_WARN("%s: qwen4.ple_mlock: could not lock the PLE table in RAM (%.2f MiB): %s; RLIMIT_MEMLOCK is %s "
+        };
+
+        if (lockable(per_layer_tok_embd)) {
+            const uintptr_t begin = (uintptr_t) per_layer_tok_embd->data;
+            lock_table(pimpl->ple_lock, per_layer_tok_embd, "the PLE table", "range", begin, begin + ggml_nbytes(per_layer_tok_embd));
+        }
+        if (lockable(tok_embd)) {
+            // the two tables can be next to each other in one buffer: a page at their seam stays with the PLE lock only (munlock does not
+            // count locks, so the undo of a failed lock or the first unlock would unlock it for both)
+            uintptr_t begin = (uintptr_t) tok_embd->data;
+            uintptr_t end   = begin + ggml_nbytes(tok_embd);
+            const uintptr_t ple_begin = (uintptr_t) pimpl->ple_lock.addr();
+            const uintptr_t ple_end   = ple_begin + pimpl->ple_lock.size();
+            if (begin >= ple_begin && begin < ple_end) {
+                begin = ple_end;
+            }
+            if (end > ple_begin && end <= ple_end) {
+                end = ple_begin;
+            }
+            if (end > begin) {
+                lock_table(pimpl->tok_embd_lock, tok_embd, "the token embedding table", "token embedding range", begin, end);
+            }
+        }
+        if (!failed.empty()) {
+            LLAMA_LOG_WARN("%s: qwen4.ple_mlock: could not lock %s in RAM (%s MiB): %s; RLIMIT_MEMLOCK is %s "
                 "(raise it: systemd LimitMEMLOCK=, ulimit -l; GGML_KPERF_OFF=qwen4.ple_mlock turns this off)\n",
-                __func__, size_mib, std::strerror(err), llama_mlock_limit_str().c_str());
+                __func__, failed.c_str(), failed_mib.c_str(), std::strerror(failed_err), llama_mlock_limit_str().c_str());
         }
     }
 #endif

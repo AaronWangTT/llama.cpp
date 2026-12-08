@@ -2429,41 +2429,47 @@ static int test_target_io(const size_t seed, const float stdev) {
 // qwen4.ple_mlock: one process per setting (the kperf table reads the environment once, VmLck and RLIMIT_MEMLOCK belong to the
 // process). A child loads the qwen4exp model of the test on the CPU (its PLE table has 512 rows of 64 values, far below a memlock
 // limit of 8 MiB, so the lock can succeed here), decodes, frees the model and writes what it saw to fd. One setting loads the same
-// model with a PLE table above 8 MiB under a limit of 8 MiB (the limit of a service without LimitMEMLOCK=)
+// model with a PLE table above 8 MiB under a limit of 8 MiB (the limit of a service without LimitMEMLOCK=). The entry locks the
+// token embedding table too, with a lock of its own
 static constexpr long ple_limit_8mib = 8*1024*1024;
+// a limit with room for the locked range of the PLE table only (computed from the file), not for the token embedding table too
+static constexpr long ple_limit_ple_only = -2;
 
 struct ple_setting {
     const char *         name;
     const char *         on;        // GGML_KPERF_ON, nullptr: unset
     const char *         off;       // GGML_KPERF_OFF, nullptr: unset
     bool                 device;    // the device rule of the entry is met (a gfx1103 HIP device)
-    long                 limit;     // soft RLIMIT_MEMLOCK in bytes, -1: unchanged
+    long                 limit;     // soft RLIMIT_MEMLOCK in bytes, -1: unchanged, ple_limit_ple_only
     bool                 big;       // the model with the PLE table above 8 MiB (a file)
     bool                 file;      // load a GGUF file of the test with llama_model_load_from_file, else the model from metadata
     enum llama_load_mode load_mode; // of the file
     enum llama_lazy_mode lazy_mode; // of the file
-    bool                 locked;    // expected: the table is locked
+    bool                 locked;    // expected: the PLE table is locked
+    bool                 tok;       // expected: the token embedding table is locked
     bool                 warned;    // expected: one warning of the entry
 };
 
 static const ple_setting ple_settings[] = {
-    // name              on                 off                device limit           big    file   load_mode              lazy_mode            locked warned
-    { "on",              "qwen4.ple_mlock", nullptr,           false, -1,             false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, true,  false },
-    { "device",          nullptr,           nullptr,           true,  -1,             false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, true,  false },
-    { "limit0",          "qwen4.ple_mlock", nullptr,           false, 0,              false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, true  },
-    { "off",             "qwen4.ple_mlock", "qwen4.ple_mlock", false, -1,             false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, false },
-    { "device-off",      nullptr,           "qwen4.ple_mlock", true,  -1,             false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, false },
-    { "no-device",       nullptr,           nullptr,           false, -1,             false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, false },
+    // name              on                 off                device limit               big    file   load_mode              lazy_mode            locked tok    warned
+    { "on",              "qwen4.ple_mlock", nullptr,           false, -1,                 false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, true,  true,  false },
+    { "device",          nullptr,           nullptr,           true,  -1,                 false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, true,  true,  false },
+    { "limit0",          "qwen4.ple_mlock", nullptr,           false, 0,                  false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, false, true  },
+    { "off",             "qwen4.ple_mlock", "qwen4.ple_mlock", false, -1,                 false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, false, false },
+    { "device-off",      nullptr,           "qwen4.ple_mlock", true,  -1,                 false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, false, false },
+    { "no-device",       nullptr,           nullptr,           false, -1,                 false, false, LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, false, false },
     // the file read into an anonymous CPU buffer: the path of the server on an APU (no mmap, no lazy table)
-    { "file",            "qwen4.ple_mlock", nullptr,           false, -1,             false, true,  LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, true,  false },
-    // the same path with the table above the limit of 8 MiB and the device (on by default, no variable): one warning, the table
-    // stays pageable
-    { "file-limit-8mib", nullptr,           nullptr,           true,  ple_limit_8mib, true,  true,  LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, true  },
+    { "file",            "qwen4.ple_mlock", nullptr,           false, -1,                 false, true,  LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, true,  true,  false },
+    // the same path with the PLE table above the limit of 8 MiB and the device (on by default, no variable): one warning, the PLE
+    // table stays pageable, the token embedding table (far below 8 MiB here) is locked
+    { "file-limit-8mib", nullptr,           nullptr,           true,  ple_limit_8mib,     true,  true,  LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, false, true,  true  },
+    // room for the PLE table only: one warning, the token embedding table stays pageable, its failed lock leaves the PLE lock whole
+    { "file-limit-ple",  "qwen4.ple_mlock", nullptr,           false, ple_limit_ple_only, false, true,  LLAMA_LOAD_MODE_NONE,  LLAMA_LAZY_MODE_OFF, true,  false, true  },
     // the load mode locks the whole buffer itself: no second lock of the entry
-    { "file-mlock",      "qwen4.ple_mlock", nullptr,           false, -1,             false, true,  LLAMA_LOAD_MODE_MLOCK, LLAMA_LAZY_MODE_OFF, false, false },
+    { "file-mlock",      "qwen4.ple_mlock", nullptr,           false, -1,                 false, true,  LLAMA_LOAD_MODE_MLOCK, LLAMA_LAZY_MODE_OFF, false, false, false },
     // a lazy table (rows read on demand from the file) and a mapped file are not anonymous memory
-    { "file-mmap-lazy",  "qwen4.ple_mlock", nullptr,           false, -1,             false, true,  LLAMA_LOAD_MODE_MMAP,  LLAMA_LAZY_MODE_ON,  false, false },
-    { "file-mmap",       "qwen4.ple_mlock", nullptr,           false, -1,             false, true,  LLAMA_LOAD_MODE_MMAP,  LLAMA_LAZY_MODE_OFF, false, false },
+    { "file-mmap-lazy",  "qwen4.ple_mlock", nullptr,           false, -1,                 false, true,  LLAMA_LOAD_MODE_MMAP,  LLAMA_LAZY_MODE_ON,  false, false, false },
+    { "file-mmap",       "qwen4.ple_mlock", nullptr,           false, -1,                 false, true,  LLAMA_LOAD_MODE_MMAP,  LLAMA_LAZY_MODE_OFF, false, false, false },
 };
 
 static const ple_setting * find_ple_setting(const std::string & name) {
@@ -2476,13 +2482,30 @@ static const ple_setting * find_ple_setting(const std::string & name) {
 }
 
 static const char * ple_tensor_name = "per_layer_token_embd.weight";
+static const char * tok_tensor_name = "token_embd.weight";
 
-// the size of the PLE table in a GGUF file
-static size_t ple_bytes_of_file(const std::string & path) {
+// the size of a table (the PLE table by default) in a GGUF file
+static size_t ple_bytes_of_file(const std::string & path, const char * name = ple_tensor_name) {
     gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
     gguf_context_ptr gfile(gguf_init_from_file(path.c_str(), gparams));
-    const int64_t tid = gfile ? gguf_find_tensor(gfile.get(), ple_tensor_name) : -1;
+    const int64_t tid = gfile ? gguf_find_tensor(gfile.get(), name) : -1;
     return tid >= 0 ? gguf_get_tensor_size(gfile.get(), tid) : 0;
+}
+
+// RLIMIT_MEMLOCK as the warning prints it (llama_mlock_limit_str), for a limit of whole pages
+static std::string ple_limit_str(const long v) {
+    if (v == 0) {
+        return "0 bytes";
+    }
+    if (v < 1024*1024) {
+        return std::to_string(v/1024) + " KiB";
+    }
+    if (v % (1024*1024) == 0) {
+        return std::to_string(v/(1024*1024)) + " MiB";
+    }
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.2f MiB", v/1024.0/1024.0);
+    return buf;
 }
 
 static long ple_vmlck_kb() {
@@ -2527,15 +2550,30 @@ static std::string ple_mapping_of(uintptr_t addr) {
 }
 
 struct ple_log {
-    int         n_locked = 0; // INFO lines of a successful lock
-    int         n_range  = 0; // trace lines with the locked range
+    int         n_locked = 0; // INFO lines of a successful lock of the PLE table
+    int         n_range  = 0; // trace lines with its locked range
+    int         n_tok_locked = 0; // the same for the token embedding table
+    int         n_tok_range  = 0;
     int         n_warn   = 0; // WARN lines of the entry
     int         n_other  = 0; // other lines of the entry
     int         n_mlock_warn = 0; // warnings of the lock of --load-mode mlock (llama_mlock)
     std::string warn;
     std::string cpu_buffer; // the size line of the CPU model buffer
-    uintptr_t   range_addr = 0;
+    uintptr_t   range_addr = 0; // the locked ranges of the trace lines
+    size_t      range_size = 0;
+    uintptr_t   tok_range_addr = 0;
+    size_t      tok_range_size = 0;
 };
+
+// "<addr> + <size> bytes" of a trace line, after its text
+static void ple_parse_range(const char * p, const char * text, uintptr_t & addr, size_t & size) {
+    void * a = nullptr;
+    size_t n = 0;
+    if (sscanf(strstr(p, text) + strlen(text), "%p + %zu", &a, &n) == 2) {
+        addr = (uintptr_t) a;
+        size = n;
+    }
+}
 
 static void ple_log_cb(ggml_log_level level, const char * text, void * user_data) {
     auto * pl = (ple_log *) user_data;
@@ -2557,12 +2595,14 @@ static void ple_log_cb(ggml_log_level level, const char * text, void * user_data
     }
     if (level == GGML_LOG_LEVEL_INFO && strstr(p, "locked the PLE table in RAM (")) {
         pl->n_locked++;
+    } else if (level == GGML_LOG_LEVEL_INFO && strstr(p, "locked the token embedding table in RAM (")) {
+        pl->n_tok_locked++;
     } else if (level == GGML_LOG_LEVEL_INFO && strstr(p, "locked range ")) {
         pl->n_range++;
-        void * addr = nullptr;
-        if (sscanf(strstr(p, "locked range ") + strlen("locked range "), "%p", &addr) == 1) {
-            pl->range_addr = (uintptr_t) addr;
-        }
+        ple_parse_range(p, "locked range ", pl->range_addr, pl->range_size);
+    } else if (level == GGML_LOG_LEVEL_INFO && strstr(p, "locked token embedding range ")) {
+        pl->n_tok_range++;
+        ple_parse_range(p, "locked token embedding range ", pl->tok_range_addr, pl->tok_range_size);
     } else if (level == GGML_LOG_LEVEL_WARN) {
         pl->n_warn++;
         pl->warn = text;
@@ -2648,8 +2688,9 @@ static int test_ple_mlock_child(const size_t seed, const float stdev, const int 
     model.reset();
     const long vmlck_freed = ple_vmlck_kb();
 
-    // the size of the table, from the file of the setting (the same model for the settings that do not load a file)
+    // the sizes of the tables, from the file of the setting (the same model for the settings that do not load a file)
     const size_t ple_bytes = ple_bytes_of_file(path);
+    const size_t tok_bytes = ple_bytes_of_file(path, tok_tensor_name);
 
     FILE * out = fdopen(fd, "w");
     if (out == nullptr) {
@@ -2668,9 +2709,17 @@ static int test_ple_mlock_child(const size_t seed, const float stdev, const int 
     fprintf(out, "vmlck_loaded %ld\n", vmlck_loaded);
     fprintf(out, "vmlck_decoded %ld\n", vmlck_decoded);
     fprintf(out, "vmlck_freed %ld\n", vmlck_freed);
-    // where the locked range was, after the free (the trace line gives its start)
-    fprintf(out, "freed_mapping %s\n", pl.range_addr ? ple_mapping_of(pl.range_addr).c_str() : "?");
+    // where a locked range was, after the free (the trace line gives its start)
+    const uintptr_t freed_addr = pl.range_addr ? pl.range_addr : pl.tok_range_addr;
+    fprintf(out, "freed_mapping %s\n", freed_addr ? ple_mapping_of(freed_addr).c_str() : "?");
     fprintf(out, "logits %016" PRIx64 "\n", hash);
+    fprintf(out, "tok_locked %d\n", pl.n_tok_locked);
+    fprintf(out, "tok_range %d\n", pl.n_tok_range);
+    fprintf(out, "tok_bytes %zu\n", tok_bytes);
+    fprintf(out, "ple_range_addr %" PRIuPTR "\n", pl.range_addr);
+    fprintf(out, "ple_range_size %zu\n", pl.range_size);
+    fprintf(out, "tok_range_addr %" PRIuPTR "\n", pl.tok_range_addr);
+    fprintf(out, "tok_range_size %zu\n", pl.tok_range_size);
     fclose(out);
     return 0;
 }
@@ -2835,20 +2884,29 @@ static int test_ple_mlock(const char * self, const size_t seed, const float stde
     struct rlimit lim;
     const bool lim_ok = getrlimit(RLIMIT_MEMLOCK, &lim) == 0;
 
+    // ple_limit_ple_only: the PLE table of the test model rounded out to pages, at most one page more than its whole pages
+    const long page = sysconf(_SC_PAGESIZE);
+    const long limit_ple_only = ((long) ple_bytes_of_file(file.path) + page - 1)/page*page + page;
+    if ((long) ple_bytes_of_file(file.path, tok_tensor_name) <= 2*page) {
+        LOG_ERR("%s: the token embedding table of the test model fits in 2 pages, it would fit next to the PLE table\n", __func__);
+        return 1;
+    }
+
     bool ok = true;
     std::map<std::string, std::string> logits_ref;
     for (const ple_setting & ps : ple_settings) {
-        if (ps.limit >= 0 && no_limit) {
+        const long limit = ps.limit == ple_limit_ple_only ? limit_ple_only : ps.limit;
+        if (limit >= 0 && no_limit) {
             LOG("qwen4.ple_mlock, %s: skipped (root or CAP_IPC_LOCK, RLIMIT_MEMLOCK does not apply)\n", ps.name);
             continue;
         }
-        if (ps.limit >= 0 && (!lim_ok || (lim.rlim_max != RLIM_INFINITY && (uint64_t) ps.limit > (uint64_t) lim.rlim_max))) {
-            LOG("qwen4.ple_mlock, %s: skipped (the hard RLIMIT_MEMLOCK is below %ld bytes)\n", ps.name, ps.limit);
+        if (limit >= 0 && (!lim_ok || (lim.rlim_max != RLIM_INFINITY && (uint64_t) limit > (uint64_t) lim.rlim_max))) {
+            LOG("qwen4.ple_mlock, %s: skipped (the hard RLIMIT_MEMLOCK is below %ld bytes)\n", ps.name, limit);
             continue;
         }
-        // the trace line gives the start of the locked range
+        // the trace lines give the locked ranges
         const std::string res = run_ple_mlock_child(self, seed, stdev, ps.name, ps.big ? file_big.path : file.path, ps.on, ps.off,
-            ps.locked ? "qwen4.ple_mlock" : nullptr, ps.limit);
+            (ps.locked || ps.tok) ? "qwen4.ple_mlock" : nullptr, limit);
         LOG("qwen4.ple_mlock, %s:\n%s", ps.name, res.c_str());
 
         auto num = [&](const char * key) {
@@ -2863,30 +2921,52 @@ static int test_ple_mlock(const char * self, const size_t seed, const float stde
         };
         const long page_kb    = num("page")/1024;
         const long ple_bytes  = num("ple_bytes");
+        const long tok_bytes  = num("tok_bytes");
         const long base       = num("vmlck_base");
         const long d_loaded   = num("vmlck_loaded")  - base;
         const long d_decoded  = num("vmlck_decoded") - base;
         const long d_freed    = num("vmlck_freed")   - base;
-        check("the child ran", base >= 0 && ple_bytes > 0 && page_kb > 0);
+        check("the child ran", base >= 0 && ple_bytes > 0 && tok_bytes > 0 && page_kb > 0);
         check("the table of the setting", !ps.big || ple_bytes == (long) ple_bytes_big);
-        check("lines of a lock", num("locked") == (ps.locked ? 1 : 0) && num("range") == (ps.locked ? 1 : 0));
+        check("lines of a lock", num("locked") == (ps.locked ? 1 : 0) && num("range") == (ps.locked ? 1 : 0) &&
+            num("tok_locked") == (ps.tok ? 1 : 0) && num("tok_range") == (ps.tok ? 1 : 0));
         check("warnings", num("warned") == (ps.warned ? 1 : 0) && num("other") == 0);
         if (ps.warned) {
-            // the size of the table, the error and the limit: "0 bytes" (EPERM or ENOMEM), "8 MiB" (ENOMEM)
+            // the tables that stay pageable with their sizes, the error and the limit: "0 bytes" (EPERM or ENOMEM), else ENOMEM
+            std::string names;
+            std::string sizes;
             char size[64];
-            snprintf(size, sizeof(size), "(%.2f MiB): ", ple_bytes/1024.0/1024.0);
+            if (!ps.locked) {
+                snprintf(size, sizeof(size), "%.2f", ple_bytes/1024.0/1024.0);
+                names = "the PLE table";
+                sizes = size;
+            }
+            if (!ps.tok) {
+                snprintf(size, sizeof(size), "%.2f", tok_bytes/1024.0/1024.0);
+                names += std::string(names.empty() ? "" : " and ") + "the token embedding table";
+                sizes += std::string(sizes.empty() ? "" : " + ") + size;
+            }
             const std::string warn = leaves_field(res, "warn");
-            const std::string limit = ps.limit == 0 ? "0 bytes" : std::to_string(ps.limit/(1024*1024)) + " MiB";
             const bool err_ok = warn.find(strerror(ENOMEM)) != std::string::npos ||
-                (ps.limit == 0 && warn.find(strerror(EPERM)) != std::string::npos);
-            check("the warning names the entry, the size of the table, the error and the limit",
-                warn.find("qwen4.ple_mlock") != std::string::npos && warn.find(size) != std::string::npos && err_ok &&
-                warn.find("RLIMIT_MEMLOCK is " + limit + " (") != std::string::npos);
+                (limit == 0 && warn.find(strerror(EPERM)) != std::string::npos);
+            check("the warning names the entry, the tables that stay pageable with their sizes, the error and the limit",
+                warn.find("qwen4.ple_mlock: could not lock " + names + " in RAM (" + sizes + " MiB): ") != std::string::npos && err_ok &&
+                warn.find("RLIMIT_MEMLOCK is " + ple_limit_str(limit) + " (") != std::string::npos);
         }
-        if (ps.locked) {
-            // the table rounded out to pages: at most one page more than its whole pages
-            const long want_kb = (ple_bytes + page_kb*1024 - 1)/(page_kb*1024)*page_kb;
-            check("VmLck grows by the table", d_loaded >= want_kb && d_loaded <= want_kb + page_kb);
+        if (ps.locked || ps.tok) {
+            // each table rounded out to pages, at most one page more than its whole pages; the token embedding table can leave
+            // the page at the seam to the PLE lock, so the ranges share no page and VmLck grows by both
+            auto want_kb = [&](long bytes) { return (bytes + page_kb*1024 - 1)/(page_kb*1024)*page_kb; };
+            const long ple_addr = num("ple_range_addr");
+            const long ple_kb   = num("ple_range_size")/1024;
+            const long tok_addr = num("tok_range_addr");
+            const long tok_kb   = num("tok_range_size")/1024;
+            check("the locked range of the PLE table", ps.locked ?
+                (ple_addr > 0 && ple_kb >= want_kb(ple_bytes) && ple_kb <= want_kb(ple_bytes) + page_kb) : ple_kb == 0);
+            check("the locked range of the token embedding table", ps.tok ?
+                (tok_addr > 0 && tok_kb >= want_kb(tok_bytes) - page_kb && tok_kb <= want_kb(tok_bytes) + page_kb) : tok_kb == 0);
+            check("the ranges share no page", !ps.locked || !ps.tok || ple_addr + ple_kb*1024 <= tok_addr || tok_addr + tok_kb*1024 <= ple_addr);
+            check("VmLck grows by the locked ranges", d_loaded == ple_kb + tok_kb);
             check("the context locks nothing more", d_decoded == d_loaded);
             check("unlocked when the model is freed", d_freed == 0);
 #if defined(__GLIBC__)

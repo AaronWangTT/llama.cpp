@@ -366,8 +366,9 @@ if (NOT WIN32)
 endif()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # qwen4.ple_mlock: the PLE table of a qwen4exp model is locked in RAM after the load, only in an anonymous CPU buffer, with a
-    # warning when RLIMIT_MEMLOCK is too low, and unlocked before the model frees it (each setting in a child process of its own)
+    # qwen4.ple_mlock: the PLE table and the token embedding table of a qwen4exp model are locked in RAM after the load, only in an
+    # anonymous CPU buffer, with one warning when RLIMIT_MEMLOCK is too low, and unlocked before the model frees them (each setting in a
+    # child process of its own)
     llama_test(test-llama-archs NAME test-qwen4-ple-mlock LABEL behavior ARGS -s 1 --ple-mlock)
     set_property(TEST test-qwen4-ple-mlock APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
