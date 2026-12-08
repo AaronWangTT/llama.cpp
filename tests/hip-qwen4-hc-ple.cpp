@@ -21,6 +21,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <string>
 #include <vector>
 
 static int g_pf_made           = 0;
@@ -1436,6 +1438,26 @@ int main(int argc, char ** argv) {
     for (int t : { 128, 1024 }) {
         ok &= test_hc_down_q8(rocm, cpu, 256, t, true, false, 4, true, 1); // the norm output over x: the alias form, hc_down_q8 fused
         ok &= test_hc_down_q8(rocm, cpu, 256, t, true, false, 4, true, 2); // the norm output over post: no 5-node form
+    }
+    // qwen4.hc_up_occ case by case: hc 12 with the norm inline (the norm_lds copy takes 2 rounds, 32*hc > 256) and a partial last
+    // tile of tokens takes it when the entry is on; n_lo 128 and 512 (no pin_y) never take it. The other guard of the entry (the LDS
+    // of the norm beyond the limit) needs hc > 50, more streams than these kernels take.
+    {
+        const bool occ_want = ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_OCC);
+        const auto occ_case = [&](bool hit_want, const std::string & what, const std::function<bool()> & run) {
+            const int occ0 = g_up_occ_hits;
+            const bool run_ok = run();
+            const bool hit = g_up_occ_hits > occ0;
+            printf("%s qwen4.hc_up_occ %s: %s\n", run_ok && hit == hit_want ? "PASS" : "FAIL", what.c_str(), hit ? "taken" : "not taken");
+            return run_ok && hit == hit_want;
+        };
+        for (int t : { 90, 120 }) {
+            ok &= occ_case(occ_want, "hc 12, norm inline, T " + std::to_string(t), [&] { return test_hc_down_q8(rocm, cpu, 256, t, true, false, 12); });
+        }
+        for (int64_t n_lo : { 128, 512 }) {
+            ok &= occ_case(false, "up_pre n_lo " + std::to_string(n_lo), [&] { return test_hc_up_pre(rocm, cpu, n_lo, 128, true); });
+        }
+        ok &= occ_case(false, "down_q8 n_lo 128", [&] { return test_hc_down_q8(rocm, cpu, 128, 128, true, false); });
     }
     for (int t : { 64, 65, 300, 1024 }) {
         ok &= test_ple_tail(rocm, cpu, t, true);
