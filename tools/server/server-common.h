@@ -841,6 +841,27 @@ static inline server_state server_state_from_str(const std::string & str) {
 // the model name reported by the server: the first alias, else the model's repo or path
 std::string server_get_model_name(const common_params & params);
 
+// --ready-settle: the counters of /proc/vmstat that compaction, reclaim and swap-out move
+const std::vector<std::string> & server_vmstat_keys();
+
+// the values of server_vmstat_keys() in the text of /proc/vmstat (0 for a missing key); false if the text has none of them
+bool server_vmstat_parse(const std::string & text, std::vector<uint64_t> & values);
+
+struct server_settle_result {
+    bool    readable  = false; // the first read gave the counters
+    bool    quiet     = false; // they did not change for quiet_ms; else the wait ended at max_ms or at a failed read
+    int64_t t_ms      = 0;
+    int     n_changes = 0;
+    std::vector<uint64_t> first;
+    std::vector<uint64_t> last;
+};
+
+// reads the counters every min(poll_ms, quiet_ms) until they did not change for quiet_ms, at most max_ms
+server_settle_result server_settle(int64_t max_ms, int64_t quiet_ms, int64_t poll_ms,
+        const std::function<bool(std::vector<uint64_t> &)> & read,
+        const std::function<int64_t()> & now_ms,
+        const std::function<void(int64_t)> & sleep_ms);
+
 // the role of this process and, when it is a child of a router, its side of the protocol
 struct server_role {
     // serializes the notify_to_router writes

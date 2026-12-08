@@ -3983,6 +3983,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--ready-settle"}, "N",
+        string_format("before the server reports ready, wait until /proc/vmstat shows no memory compaction, reclaim or swap-out for --ready-settle-quiet milliseconds, at most N seconds: the compaction that the allocations of the load start moves pages that GPU processes map, and with ROCm each move stops the queues of the process (Linux; default: %d, 0 = off)", params.ready_settle),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("ready-settle must be non-negative");
+            }
+            params.ready_settle = value;
+        }
+    ).set_env("LLAMA_ARG_READY_SETTLE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ready-settle-quiet"}, "N",
+        string_format("milliseconds without compaction, reclaim or swap-out that end the wait of --ready-settle (default: %d)", params.ready_settle_quiet),
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("ready-settle-quiet must be positive");
+            }
+            params.ready_settle_quiet = value;
+        }
+    ).set_env("LLAMA_ARG_READY_SETTLE_QUIET").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",
         [](common_params & params) {

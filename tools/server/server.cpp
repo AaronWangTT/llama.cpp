@@ -15,9 +15,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cinttypes>
 #include <clocale>
 #include <exception>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
 #include <unordered_map>
@@ -632,6 +636,37 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 // instance
 //
 
+// --ready-settle: the allocations of the load start a compaction run of the kernel; it moves pages that GPU processes map, and with ROCm
+// each move stops the queues of that process (KFD eviction), so the server reports ready after it
+static void server_ready_settle(const common_params & params) {
+    if (params.ready_settle <= 0) {
+        return;
+    }
+    auto read = [](std::vector<uint64_t> & values) {
+        std::ifstream f("/proc/vmstat");
+        if (!f) {
+            return false;
+        }
+        std::stringstream ss;
+        ss << f.rdbuf();
+        return server_vmstat_parse(ss.str(), values);
+    };
+    const server_settle_result res = server_settle((int64_t) params.ready_settle * 1000, params.ready_settle_quiet, 100, read,
+            [] { return ggml_time_ms(); },
+            [](int64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
+    if (!res.readable) {
+        SRV_WRN("%s", "ready settle: /proc/vmstat has no compaction counters, no wait\n");
+        return;
+    }
+    std::string deltas;
+    const auto & keys = server_vmstat_keys();
+    for (size_t i = 0; i < keys.size(); i++) {
+        deltas += string_format(" %s +%" PRIu64, keys[i].c_str(), res.last[i] - res.first[i]);
+    }
+    const char * end = res.quiet ? "quiet" : res.t_ms >= (int64_t) params.ready_settle * 1000 ? "max wait" : "vmstat read failed";
+    SRV_INF("ready settle: %.2f s (%s, %d changes), vmstat:%s\n", res.t_ms / 1000.0, end, res.n_changes, deltas.c_str());
+}
+
 static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
     // a router child reports its state to the router, a single-model server to its own /models/sse clients
     const bool managed = role.is_managed_by_router();
@@ -751,6 +786,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     routes.update_meta(ctx_server);
+    server_ready_settle(params);
     ctx_http.is_ready.store(true);
 
     SRV_INF("%s", "model loaded\n");

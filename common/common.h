@@ -710,6 +710,8 @@ struct common_params {
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
+    int32_t ready_settle       = 0;    // max seconds to wait before ready until the kernel does not compact or reclaim memory (0 = off)
+    int32_t ready_settle_quiet = 2000; // milliseconds without compaction or reclaim that end that wait
 
     std::vector<std::string> api_keys;
 

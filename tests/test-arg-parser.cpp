@@ -277,6 +277,21 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), grammar_eos_params, LLAMA_EXAMPLE_COMMON));
     }
 
+    // the settle wait before ready and the pinned prefill of the checkpoint pool (llama-server)
+    {
+        common_params settle_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--ready-settle", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), settle_params, LLAMA_EXAMPLE_SERVER));
+        argv = {"binary_name", "-m", "model_file.gguf", "--ready-settle-quiet", "0"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), settle_params, LLAMA_EXAMPLE_SERVER));
+
+        common_params ok_params;
+        assert(ok_params.ready_settle == 0 && ok_params.ready_settle_quiet == 2000 && !ok_params.checkpoint_pinned_prefill);
+        argv = {"binary_name", "-m", "model_file.gguf", "--ready-settle", "30", "--ready-settle-quiet", "1500", "--checkpoint-pinned-prefill"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ok_params, LLAMA_EXAMPLE_SERVER));
+        assert(ok_params.ready_settle == 30 && ok_params.ready_settle_quiet == 1500 && ok_params.checkpoint_pinned_prefill);
+    }
+
     printf("test-arg-parser: test valid usage\n\n");
 
     argv = {"binary_name", "-m", "model_file.gguf"};

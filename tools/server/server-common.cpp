@@ -2408,6 +2408,76 @@ server_role::~server_role() {
     }
 }
 
+const std::vector<std::string> & server_vmstat_keys() {
+    static const std::vector<std::string> keys = {
+        "compact_migrate_scanned", "compact_daemon_migrate_scanned", "compact_free_scanned", "pgscan_kswapd", "pgscan_direct",
+        "pgmigrate_success", "pswpout",
+    };
+    return keys;
+}
+
+bool server_vmstat_parse(const std::string & text, std::vector<uint64_t> & values) {
+    const auto & keys = server_vmstat_keys();
+    values.assign(keys.size(), 0);
+
+    bool found = false;
+    std::istringstream ss(text);
+    std::string line;
+    while (std::getline(ss, line)) {
+        const size_t sp = line.find(' ');
+        if (sp == std::string::npos) {
+            continue;
+        }
+        const auto it = std::find(keys.begin(), keys.end(), line.substr(0, sp));
+        if (it == keys.end()) {
+            continue;
+        }
+        values[it - keys.begin()] = std::strtoull(line.c_str() + sp + 1, nullptr, 10);
+        found = true;
+    }
+    return found;
+}
+
+server_settle_result server_settle(int64_t max_ms, int64_t quiet_ms, int64_t poll_ms,
+        const std::function<bool(std::vector<uint64_t> &)> & read,
+        const std::function<int64_t()> & now_ms,
+        const std::function<void(int64_t)> & sleep_ms) {
+    server_settle_result res;
+
+    const int64_t t0 = now_ms();
+    if (!read(res.first)) {
+        return res;
+    }
+    res.readable = true;
+    res.last = res.first;
+
+    const int64_t step = std::max<int64_t>(1, std::min(poll_ms, quiet_ms));
+    int64_t t_chg = t0;
+    std::vector<uint64_t> cur;
+    while (true) {
+        sleep_ms(step);
+        if (!read(cur)) {
+            break;
+        }
+        const int64_t now = now_ms();
+        if (cur != res.last) {
+            res.last = cur;
+            res.n_changes++;
+            t_chg = now;
+        }
+        if (now - t_chg >= quiet_ms) {
+            res.quiet = true;
+            break;
+        }
+        if (now - t0 >= max_ms) {
+            break;
+        }
+    }
+    res.t_ms = now_ms() - t0;
+
+    return res;
+}
+
 std::string server_get_model_name(const common_params & params) {
     if (!params.model_alias.empty()) {
         // backward compat: use first alias as model name

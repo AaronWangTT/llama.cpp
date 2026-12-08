@@ -813,6 +813,89 @@ static void test_common_state_pool(testing & t) {
     });
 }
 
+// --ready-settle
+static void test_ready_settle(testing & t) {
+    t.test("vmstat parse", [](testing & t) {
+        std::vector<uint64_t> v;
+        const bool ok = server_vmstat_parse("nr_free_pages 123\ncompact_migrate_scanned 10\npgscan_kswapd 5\npswpout 7\nbroken\npgmigrate_success 3\n", v);
+        t.assert_true("found", ok);
+        t.assert_true("the values in the order of the keys, 0 for a missing key", v == std::vector<uint64_t>({ 10, 0, 0, 5, 0, 3, 7 }));
+        t.assert_true("no key", !server_vmstat_parse("nr_free_pages 1\nnr_zone_inactive_anon 2\n", v));
+        t.assert_true("empty text", !server_vmstat_parse("", v));
+    });
+
+    // a clock of the test: sleep advances it, the counters are a function of it
+    struct fake {
+        int64_t t = 0;
+        std::function<uint64_t(int64_t)> value;
+        int n_read_ok = -1; // reads that succeed, -1: all
+
+        server_settle_result run(int64_t max_ms, int64_t quiet_ms, int64_t poll_ms) {
+            return server_settle(max_ms, quiet_ms, poll_ms,
+                [this](std::vector<uint64_t> & v) {
+                    if (n_read_ok == 0) {
+                        return false;
+                    }
+                    if (n_read_ok > 0) {
+                        n_read_ok--;
+                    }
+                    v.assign(server_vmstat_keys().size(), 0);
+                    v[0] = value(t);
+                    return true;
+                },
+                [this] { return t; },
+                [this](int64_t ms) { t += ms; });
+        }
+    };
+
+    t.test("quiet after the changes", [](testing & t) {
+        fake f;
+        f.value = [](int64_t t) { return (uint64_t) std::min<int64_t>(t, 1500) / 100; };
+        const server_settle_result r = f.run(30000, 2000, 100);
+        t.assert_true("readable and quiet", r.readable && r.quiet);
+        t.assert_equal("2000 ms after the last change at 1500 ms", (int64_t) 3500, r.t_ms);
+        t.assert_equal("one change per read until then", 15, r.n_changes);
+        t.assert_true("first and last values", r.first[0] == 0 && r.last[0] == 15);
+    });
+
+    t.test("changes until the max", [](testing & t) {
+        fake f;
+        f.value = [](int64_t t) { return (uint64_t) t; };
+        const server_settle_result r = f.run(30000, 2000, 100);
+        t.assert_true("not quiet", r.readable && !r.quiet);
+        t.assert_equal("ends at the max", (int64_t) 30000, r.t_ms);
+        t.assert_equal("a change at each read", 300, r.n_changes);
+    });
+
+    t.test("quiet from the start", [](testing & t) {
+        fake f;
+        f.value = [](int64_t) { return (uint64_t) 42; };
+        const server_settle_result r = f.run(30000, 2000, 100);
+        t.assert_true("quiet after the quiet time", r.quiet && r.t_ms == 2000 && r.n_changes == 0);
+
+        // a quiet time below the poll period is the step
+        fake g;
+        g.value = [](int64_t) { return (uint64_t) 42; };
+        const server_settle_result r2 = g.run(30000, 50, 100);
+        t.assert_true("step of the quiet time", r2.quiet && r2.t_ms == 50);
+    });
+
+    t.test("counters that cannot be read", [](testing & t) {
+        fake f;
+        f.value = [](int64_t t) { return (uint64_t) t; };
+        f.n_read_ok = 0;
+        const server_settle_result r = f.run(30000, 2000, 100);
+        t.assert_true("no wait", !r.readable && !r.quiet && r.t_ms == 0 && f.t == 0);
+
+        // a read fails after 5 reads: the wait ends there
+        fake g;
+        g.value = [](int64_t t) { return (uint64_t) t; };
+        g.n_read_ok = 5;
+        const server_settle_result r2 = g.run(30000, 2000, 100);
+        t.assert_true("ends at the failed read", r2.readable && !r2.quiet && r2.t_ms == 500 && r2.n_changes == 4);
+    });
+}
+
 // host.pcache_pool
 static void test_server_block_pool(testing & t) {
     const size_t bs = server_block_pool::block_size;
@@ -1503,6 +1586,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("common_state_pool", test_common_state_pool);
+    t.test("ready_settle", test_ready_settle);
     t.test("server_block_pool", test_server_block_pool);
     t.test("server_pipe",   test_server_pipe);
     t.test("decision_escape", test_decision_escape);
