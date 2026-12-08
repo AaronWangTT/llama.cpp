@@ -453,10 +453,6 @@ private:
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
 
-    // > 0: the reserve has no graph with outputs above this many tokens (see graph_store_only), set in sched_reserve()
-    uint32_t n_tokens_out_reserve = 0;
-    bool     warned_out_reserve   = false;
-
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {
         const ggml_tensor *  ids = nullptr;
@@ -495,6 +491,7 @@ private:
     std::vector<ggml_backend_t>             backend_ptrs;
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+    std::vector<size_t>                     backend_buf_seen;     // buffer sizes after the last reserve or growth, see decode
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     // [0], [1]: the graphs without / with outputs; [2..]: host.graph_cache (n_gf_cache more graphs, made when first needed), so

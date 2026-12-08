@@ -1,5 +1,6 @@
 #include "common.h"
 #include "log.h"
+#include "speculative.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -194,6 +195,7 @@ static void usage(char ** argv) {
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --leaves                 Check that qwen4exp graphs read no leaf from a compute buffer (qwen4.fill_noleaf, CPU only)\n");
     LOG("  --ple-mlock              Check the lock of the qwen4exp PLE table in RAM (qwen4.ple_mlock, CPU only, Linux)\n");
+    LOG("  --mtp-reserve            Check that the compute buffers of an MTP draft and its target do not grow (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -264,7 +266,8 @@ struct kv_writer {
     }
 };
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+// n_layer_nextn: MTP blocks after the layers of the model (qwen35moe, qwen4exp)
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const uint32_t n_layer_nextn = 0) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -368,7 +371,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head_kv = 2;
         n_layer   = 4;
     }
-    n_layer = std::max(n_layer, n_layer_min);
+    n_layer = std::max(n_layer, n_layer_min) + n_layer_nextn;
     const uint32_t n_embd_head = n_embd / n_head;
 
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llama_arch_name(arch));
@@ -378,6 +381,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_FEATURES_LENGTH,           n_embd);
     ms.add_kv(LLM_KV_BLOCK_COUNT,               n_layer);
     ms.add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT, uint32_t(1));
+    if (n_layer_nextn > 0) {
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, n_layer_nextn);
+    }
 
     if (arch == LLM_ARCH_K2_HORIZON) {
         ms.add_kv(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, 128.0f);
@@ -1976,6 +1982,236 @@ static int test_leaves(const char *, const size_t, const float) {
 }
 #endif
 
+// qwen35moe.mtpstore_reserve: the MTP draft context of the server reserves every graph that it runs when it is created, its compute
+// buffer does not grow (qwen35moe and qwen4exp with an MTP block, CPU)
+struct mtp_reserve_log {
+    std::vector<std::string> grew; // the warnings of decode about a compute buffer that grew
+};
+
+static void mtp_reserve_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * ml = (mtp_reserve_log *) user_data;
+    if (level == GGML_LOG_LEVEL_WARN && strstr(text, " compute buffer grew from ") != nullptr) {
+        ml->grew.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+static size_t compute_size(const llama_context * ctx) {
+    size_t res = 0;
+    for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+        res += mb.compute;
+    }
+    return res;
+}
+
+static int test_mtp_reserve(const size_t seed, const float stdev) {
+    mtp_reserve_log ml;
+    llama_log_set(mtp_reserve_log_cb, &ml);
+
+    const uint32_t n_seq = 4;
+    const int32_t  n_max = 3;
+
+    bool ok = true;
+    for (const llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP }) {
+        ml = {};
+
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, 1);
+        llama_model_params mparams = llama_model_default_params();
+        ggml_backend_dev_t no_devs[] = { nullptr };
+        mparams.devices           = no_devs;
+        mparams.progress_callback = silent_model_load_progress;
+        mparams.load_mtp          = true;
+        tensor_data_params tensor_params = { seed, stdev };
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, mparams));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+        // the server: a unified cache of n_seq slots, the target keeps n_max rollback states, the draft one output per sequence
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 1024;
+        cparams.n_batch         = 128;
+        cparams.n_ubatch        = 64;
+        cparams.n_seq_max       = n_seq;
+        cparams.kv_unified      = true;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.n_rs_seq        = n_max;
+        llama_context_ptr ctx_tgt(llama_init_from_model(model.get(), cparams));
+
+        llama_context_params cparams_dft = cparams;
+        cparams_dft.ctx_type              = LLAMA_CONTEXT_TYPE_MTP;
+        cparams_dft.ctx_other             = ctx_tgt.get();
+        cparams_dft.n_rs_seq              = 0;
+        cparams_dft.n_outputs_max         = n_seq;
+        cparams_dft.n_outputs_max_per_seq = 1;
+        llama_context_ptr ctx_dft(llama_init_from_model(model.get(), cparams_dft));
+        if (!ctx_tgt || !ctx_dft) {
+            throw std::runtime_error("failed to create the llama contexts");
+        }
+
+        common_params_speculative sparams;
+        sparams.types               = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        sparams.draft.n_max         = n_max;
+        sparams.draft.probabilistic = true;
+        sparams.draft.ctx_tgt       = ctx_tgt.get();
+        sparams.draft.ctx_dft       = ctx_dft.get();
+        common_speculative_ptr spec(common_speculative_init(sparams, n_seq));
+
+        const std::vector<llama_token> tokens = get_tokens(4096, n_vocab, seed);
+        size_t i_tok = 0;
+        llama_tokens seq_tokens[n_seq];
+        llama_token  id_last[n_seq] = {};
+        common_batch batch(ctx_tgt.get());
+
+        auto decode = [&]() {
+            if (llama_process(ctx_tgt.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || !common_speculative_process(spec.get(), batch)) {
+                throw std::runtime_error("failed to decode");
+            }
+        };
+        auto argmax = [&](int32_t idx) {
+            const float * logits = llama_get_logits_ith(ctx_tgt.get(), idx);
+            return (llama_token) (std::max_element(logits, logits + n_vocab) - logits);
+        };
+        // a prompt chunk of each listed sequence in one batch, only the last token of a chunk has an output
+        auto prompt = [&](const std::vector<std::pair<llama_seq_id, uint32_t>> & parts) {
+            batch.clear();
+            std::vector<std::pair<llama_seq_id, int32_t>> outs;
+            for (const auto & [s, n] : parts) {
+                for (uint32_t i = 0; i < n; i++) {
+                    const int32_t idx = batch.add(tokens[i_tok], (llama_pos) seq_tokens[s].size(), s, i + 1 == n);
+                    seq_tokens[s].push_back(tokens[i_tok++]);
+                    if (i + 1 == n) {
+                        outs.emplace_back(s, idx);
+                    }
+                }
+            }
+            decode();
+            for (const auto & [s, idx] : outs) {
+                id_last[s] = argmax(idx);
+                common_speculative_begin(spec.get(), s, seq_tokens[s]);
+            }
+        };
+        // a draft of each listed sequence, a target batch of the last tokens and the drafts, n_acc[s] drafts accepted
+        auto step = [&](const std::vector<llama_seq_id> & seqs, const int * n_acc) {
+            llama_tokens draft[n_seq];
+            std::vector<std::vector<llama_token_data>> draft_q[n_seq];
+            for (llama_seq_id s : seqs) {
+                auto & dp = common_speculative_get_draft_params(spec.get(), s);
+                dp = {};
+                dp.drafting = true;
+                dp.n_max    = n_max;
+                dp.pos0     = (llama_pos) seq_tokens[s].size();
+                dp.id_last  = id_last[s];
+                dp.prompt   = &seq_tokens[s];
+                dp.result   = &draft[s];
+                dp.result_q = &draft_q[s];
+                dp.temp     = 0.6f;
+                dp.seed     = 1234;
+            }
+            common_speculative_draft(spec.get());
+            for (llama_seq_id s : seqs) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), s, (llama_pos) seq_tokens[s].size(), -1);
+            }
+            batch.clear();
+            int32_t i_beg[n_seq] = {};
+            for (llama_seq_id s : seqs) {
+                const llama_pos pos0 = (llama_pos) seq_tokens[s].size();
+                i_beg[s] = batch.add(id_last[s], pos0, s, true);
+                for (size_t i = 0; i < draft[s].size(); i++) {
+                    batch.add(draft[s][i], pos0 + 1 + (llama_pos) i, s, true);
+                }
+            }
+            decode();
+            for (llama_seq_id s : seqs) {
+                const int n = std::min<int>(n_acc[s], (int) draft[s].size());
+                const llama_token next = argmax(i_beg[s] + n);
+                common_speculative_accept(spec.get(), s, (uint16_t) n);
+                seq_tokens[s].push_back(id_last[s]);
+                seq_tokens[s].insert(seq_tokens[s].end(), draft[s].begin(), draft[s].begin() + n);
+                id_last[s] = next;
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt.get()), s, (llama_pos) seq_tokens[s].size(), -1);
+                llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), s, (llama_pos) seq_tokens[s].size(), -1);
+            }
+        };
+
+        static const int n_acc[6][n_seq] = { { 3, 0, 1, 2 }, { 0, 3, 2, 1 }, { 1, 1, 3, 0 }, { 2, 2, 0, 3 }, { 3, 3, 3, 3 }, { 0, 0, 0, 0 } };
+
+        // four requests, their prompts in batches of two
+        prompt({ { 0, 100 }, { 1, 28 } });
+
+        // the sizes of the reserve of the first decode (the samplers of the draft ask for one); a growth in that decode is in the warnings
+        const size_t size_tgt0 = compute_size(ctx_tgt.get());
+        const size_t size_dft0 = compute_size(ctx_dft.get());
+
+        prompt({ { 2, 64 }, { 3, 37 } });
+        for (int i = 0; i < 6; i++) {
+            step({ 0, 1, 2, 3 }, n_acc[i]);
+        }
+        step({ 1 }, n_acc[0]);
+        step({ 0, 2 }, n_acc[1]);
+
+        // one request for n_seq completions: the other slots take the cells of the prompt (copy_state_to of the server)
+        common_memory mem;
+        mem.init(ctx_tgt.get(), ctx_dft.get());
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; s++) {
+            mem.seq_rm(s, -1, -1);
+            common_speculative_reset(spec.get(), s);
+            seq_tokens[s].clear();
+        }
+        prompt({ { 0, 128 } });
+        prompt({ { 0, 128 } });
+        prompt({ { 0, 100 } });
+        for (llama_seq_id s = 1; s < (llama_seq_id) n_seq; s++) {
+            mem.seq_cp(0, s, -1, -1);
+            std::vector<uint8_t> data;
+            common_speculative_reset(spec.get(), s);
+            if (common_speculative_get_state(spec.get(), 0, data)) {
+                common_speculative_set_state(spec.get(), s, data);
+            }
+            seq_tokens[s] = seq_tokens[0];
+            id_last[s]    = id_last[0];
+            common_speculative_begin(spec.get(), s, seq_tokens[s]);
+        }
+        for (int i = 0; i < 6; i++) {
+            step({ 0, 1, 2, 3 }, n_acc[i]);
+        }
+
+        const size_t size_tgt1 = compute_size(ctx_tgt.get());
+        const size_t size_dft1 = compute_size(ctx_dft.get());
+        const bool ok_dft  = size_dft1 == size_dft0;
+        const bool ok_tgt  = size_tgt1 == size_tgt0;
+        const bool ok_warn = ml.grew.empty();
+        LOG("%s: mtp reserve: draft compute %zu -> %zu bytes: %s; target compute %zu -> %zu bytes: %s; growth warnings %zu: %s\n",
+            llm_arch_name(arch), size_dft0, size_dft1, ok_dft ? "OK" : "FAIL", size_tgt0, size_tgt1, ok_tgt ? "OK" : "FAIL",
+            ml.grew.size(), ok_warn ? "OK" : "FAIL");
+
+        // a draft graph that the reserve does not hold (the whole MTP block at n_ubatch tokens): decode names its ubatch
+        const int32_t n_embd_h = llama_model_n_embd_out(model.get());
+        const std::vector<float> h(n_embd_h, 0.0f);
+        common_batch batch_dft(ctx_dft.get());
+        for (uint32_t i = 0; i < cparams.n_ubatch; i++) {
+            const int32_t idx = batch_dft.add(tokens[i], (llama_pos) (seq_tokens[0].size() + i), 0, i + 1 == cparams.n_ubatch);
+            batch_dft.set_embd_state(idx, { h.data(), 1, (size_t) n_embd_h });
+        }
+        if (llama_process(ctx_dft.get(), LLAMA_PROCESS_TYPE_DECODE, batch_dft.get()) != 0) {
+            throw std::runtime_error("failed to decode the draft batch");
+        }
+        char want[64];
+        snprintf(want, sizeof(want), "at a ubatch of %u tokens (1 sequences, 1 outputs)", cparams.n_ubatch);
+        const bool ok_grew = compute_size(ctx_dft.get()) > size_dft1 && ml.grew.size() == 1 && ml.grew[0].find(want) != std::string::npos;
+        LOG("%s: mtp reserve: a draft batch above the reserve: draft compute %zu -> %zu bytes, warning '%s': %s\n", llm_arch_name(arch),
+            size_dft1, compute_size(ctx_dft.get()), ml.grew.empty() ? "" : ml.grew.back().c_str(), ok_grew ? "OK" : "FAIL");
+
+        ok = ok && ok_dft && ok_tgt && ok_warn && ok_grew;
+    }
+    llama_log_set(nullptr, nullptr);
+    return ok ? 0 : 1;
+}
+
 #if defined(__linux__)
 // qwen4.ple_mlock: one process per setting (the kperf table reads the environment once, VmLck and RLIMIT_MEMLOCK belong to the
 // process). A child loads the qwen4exp model of the test on the CPU (its PLE table has 512 rows of 64 values, far below a memlock
@@ -2689,6 +2925,7 @@ int main(int argc, char ** argv) {
     int  leaves_child_fd = -1;
     bool leaves_child_fa = false;
     bool ple_mlock = false;
+    bool mtp_reserve = false;
     int  ple_mlock_child_fd = -1;
     std::string ple_mlock_child_name;
     std::string ple_mlock_child_path;
@@ -2773,6 +3010,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--ple-mlock") == 0) {
             ple_mlock = true;
+        } else if (strcmp(argv[i], "--mtp-reserve") == 0) {
+            mtp_reserve = true;
         } else if (strcmp(argv[i], "--ple-mlock-child") == 0) {
             if (i + 3 < argc) {
                 ple_mlock_child_fd   = std::stoi(argv[++i]);
@@ -2814,6 +3053,9 @@ int main(int argc, char ** argv) {
         }
         if (ple_mlock) {
             return test_ple_mlock(argv[0], seed, stdev);
+        }
+        if (mtp_reserve) {
+            return test_mtp_reserve(seed, stdev);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

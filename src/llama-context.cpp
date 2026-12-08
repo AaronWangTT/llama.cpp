@@ -1017,10 +1017,9 @@ void llama_context::sched_reserve() {
     }
 
     // graph_reserve rounds the tokens up to a multiple of n_seqs
-    n_tokens_out_reserve = pp_store_only ? (n_tokens_tg + n_seqs - 1)/n_seqs*n_seqs : 0;
     if (pp_store_only) {
         LLAMA_LOG_INFO("%s: graphs without outputs only store K and V: pp graph reserved without outputs, graphs with outputs up to %u tokens\n",
-                __func__, n_tokens_out_reserve);
+                __func__, (n_tokens_tg + n_seqs - 1)/n_seqs*n_seqs);
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -1057,6 +1056,7 @@ void llama_context::sched_reserve() {
                     backend_buf_exp_size[i] / 1024.0 / 1024.0);
         }
     }
+    backend_buf_seen = backend_buf_exp_size;
 
     {
         const bool diff = n_nodes_pp != n_nodes_tg || n_splits_pp != n_splits_tg ||
@@ -2896,15 +2896,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
-        if (n_tokens_out_reserve > 0 && n_outputs > 0 && ubatch.n_tokens > n_tokens_out_reserve && !warned_out_reserve) {
-            LLAMA_LOG_WARN("%s: a ubatch of %u tokens with %d outputs is larger than the reserved graphs with outputs (%u tokens), the compute buffer can grow\n",
-                    __func__, ubatch.n_tokens, n_outputs, n_tokens_out_reserve);
-            warned_out_reserve = true;
-        }
-
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        // a graph that the reserve does not hold grows a compute buffer: name its ubatch
+        if (res && !model.no_alloc()) {
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                const size_t size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+                if (size > backend_buf_seen[i]) {
+                    LLAMA_LOG_WARN("%s: %s compute buffer grew from %.2f MiB to %.2f MiB at a ubatch of %u tokens (%u sequences, %d outputs%s)\n",
+                            __func__, ggml_backend_buft_name(backend_buft[i]), backend_buf_seen[i]/1024.0/1024.0, size/1024.0/1024.0,
+                            ubatch.n_tokens, ubatch.n_seqs_unq, n_outputs,
+                            ubatch.data && !ubatch.data->embd_state_row.empty() ? ", h rows of the target" : "");
+                    backend_buf_seen[i] = size;
+                }
+            }
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
