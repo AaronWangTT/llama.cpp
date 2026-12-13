@@ -67,6 +67,7 @@
 //   dstate      cob vs sep: draft state, speculative state, next proposal of B             EQ
 //   dprop       cob vs sep: the proposals of B in the script                               EQ
 //   alone       cob vs B alone (the fresh ref with --fresh-pair, else ref)                 EQ
+//   spec-row    --pmin, each arm: speculative state vs the last accepted verify row        EQ
 // --scope split runs ctl-*, split and dstate only (the Stage A same-layout part). --expect-diff (the fail-before arm: --no-sched-invariant
 // or a build without one sequence per ubatch) runs ctl-* (EQ) and split (every check DIFF). Exit code: 0 PASS, 1 FAIL (a check off its
 // expected result or a state fault: a restore / removal of a verified start that gives other positions or is refused; it stays a FAIL
@@ -77,9 +78,11 @@
 // roles: the sequence s takes the p-min exit of draft-mtp at draft step (s + r) mod N (LLAMA_TEST_DRAFT_PMIN, the exit after the
 // step's sample) except the one whose step would be N-1, which drafts to n-max (3): drafts of 0, 1, (2,) 3 tokens. Script: s0.draft
 // (one draft call of all, or each alone), s1.verify (the sampled token and the draft of each sequence; ONE target call of all
-// sequences = the outer verify call of the server, or one call per sequence; then the MTP catch-up, the acceptance of each sequence by
-// rejection with the target logits and the draft candidates (common_sampler_sample_and_accept_n_rejection, a target sampler per
-// sequence), the rejected rows removed after all calls of the step, common_speculative_accept), the states of every sequence, the draft
+// sequences = the outer verify call of the server, or one call per sequence; after each call the MTP catch-up, the acceptance of each
+// sequence of the call by rejection with the target logits and the draft candidates (common_sampler_sample_and_accept_n_rejection, a
+// target sampler per sequence) and its common_speculative_accept before the next target call, as the server accepts every slot of a
+// call before its next call: with the h_nextn rows on the device the drafter reads the row of the last accepted token at the accept,
+// from the rows of the last target call; the rejected rows removed after all calls of the step), the states of every sequence, the draft
 // memory made again from the draft states in sequence order (each must be in position order and read back the same: the removed rows
 // left holes that s2.next would fill in the order of each arm's calls, i.e. in another cell order per arm), then
 // s2.next (the next draft of all, or each alone). Records per sequence S<s>/...: the draft (length + tokens) and candidates, the logits and
@@ -88,7 +91,9 @@
 // exit at step k, 3 to n-max), else INVALID (the exits did not happen in the loop: never judged). Checks per sequence, cob (all in the
 // same calls) vs sep (each in calls of its own): split (verify rows, accepted tokens, target state), dprop (the draft of s0), dstate
 // (draft and speculative state, the next draft) EQ; accepted tokens that differ are a DIFF of split and of dstate (the states then have
-// other lengths and are not compared). ctl-inproc: cob vs a second cob at r = 0. The summary counts the checks per temperature.
+// other lengths and are not compared). spec-row, in every arm: the speculative state of each sequence is its h_nextn record of the
+// last accepted verify row (S<s>/s1.verify/r<m>/H, m accepted draft tokens) EQ; a pending row read after another call wrote over the
+// rows is a DIFF. ctl-inproc: cob vs a second cob at r = 0. The summary counts the checks per temperature.
 // States: by default B, A, C, D are prefilled in this process. --write-states DIR prefills them, writes them with a producer manifest and
 // exits; --states DIR reads them (never prefills: a missing file is INVALID) and checks the producer's configuration against its own.
 #include "build-info.h"
@@ -529,8 +534,9 @@ static bool state_records(const bytes & b, llama_seq_id seq, int n_pos, const st
 // records, groups and the comparator
 //
 
-enum grp_t { G_CTL_INPROC, G_CTL_FRESH, G_CTL_PROC, G_CTL_NX, G_SPLIT, G_DSTATE, G_DPROP, G_ALONE, G_REP, G_STATE, G_COUNT };
-static const char * GRP_NAME[G_COUNT] = { "ctl-inproc", "ctl-fresh", "ctl-proc", "ctl-export", "split", "dstate", "dprop", "alone", "repeat", "state" };
+enum grp_t { G_CTL_INPROC, G_CTL_FRESH, G_CTL_PROC, G_CTL_NX, G_SPLIT, G_DSTATE, G_DPROP, G_ALONE, G_REP, G_STATE, G_SPEC_ROW, G_COUNT };
+static const char * GRP_NAME[G_COUNT] = { "ctl-inproc", "ctl-fresh", "ctl-proc", "ctl-export", "split", "dstate", "dprop", "alone", "repeat", "state",
+                                           "spec-row" };
 
 // the group of a record when two arms of the same request are compared (cob vs sep); every record is in alone / ctl-* / repeat
 static grp_t key_group(const std::string & k) {
@@ -2081,13 +2087,20 @@ static bool pm_run(const std::string & name, int n, int rot, bool cob, float tem
             }
         }
     }
-    // s1.verify: the calls, then for each sequence its accepted tokens, the removal of the rejected rows and the acceptance in the drafter
+    // s1.verify: the calls, then for each sequence its accepted tokens, the removal of the rejected rows and the acceptance in the drafter.
+    // The acceptance of a sequence in the drafter comes before the next target call, as in the server (it accepts every slot of a call
+    // before its next call): with the h_nextn rows on the device, common_speculative_accept reads the row of the last accepted token from
+    // the rows of the last target call, and the next call writes its rows from row 0 again. So sep accepts each sequence right after its
+    // own call; the rejected rows are removed after all calls in both arms (the same cells).
     if (ok) {
         if (cob) {
             ok = pm_verify_call(R, q, all, "s1.verify");
         } else {
             for (llama_seq_id s : all) {
                 ok = ok && pm_verify_call(R, q, { s }, "s1.verify");
+                if (ok) {
+                    common_speculative_accept(R.spec, s, (uint16_t) (q[s].acc.size() - 1));
+                }
             }
         }
     }
@@ -2097,7 +2110,9 @@ static bool pm_run(const std::string & name, int n, int rot, bool cob, float tem
         q[s].hist.insert(q[s].hist.end(), q[s].acc.begin(), q[s].acc.begin() + m);
         R.len[s] += 1 + m;
         ok = mem_rm(s, R.len[s], name + ": s1.verify");
-        common_speculative_accept(R.spec, s, (uint16_t) m);
+        if (cob) {
+            common_speculative_accept(R.spec, s, (uint16_t) m);
+        }
         q[s].id_last = q[s].acc.back();
     }
     // the states of every sequence, then s2.next
@@ -2206,6 +2221,32 @@ static void pm_check(const std::string & name, llama_seq_id s, const rowset & a,
     check(G_SPLIT,  name + " S" + std::to_string(s), true, select(x, { G_SPLIT }),  select(y, { G_SPLIT }));
     check(G_DPROP,  name + " S" + std::to_string(s), true, select(x, { G_DPROP }),  select(y, { G_DPROP }));
     check(G_DSTATE, name + " S" + std::to_string(s), true, select(x, { G_DSTATE }), select(y, { G_DSTATE }));
+}
+
+// spec-row, one pmin arm: the speculative state of each sequence after the step (the pending MTP row) is the h_nextn row of its last
+// accepted verify row as its own target call gave it (S<s>/s1.verify/r<m>/H); a row that a later call wrote over is a DIFF
+static void pm_spec_row(const std::string & name, int n, const rowset & r) {
+    for (llama_seq_id s = 0; s < n; s++) {
+        const std::string pre = "S" + std::to_string(s) + "/";
+        const auto a = r.find(pre + "s1.verify/A");
+        const int  m = a == r.end() ? -1 : (int) (a->second.size()/sizeof(llama_token)) - 1;
+        const std::string ks = pre + "end/spec";
+        const std::string kh = pre + "s1.verify/r" + std::to_string(m) + "/H";
+        const auto sp = r.find(ks);
+        const auto h  = m < 0 ? r.end() : r.find(kh);
+        if (sp == r.end() || h == r.end()) {
+            harness_error(std::string(GRP_NAME[G_SPEC_ROW]) + " " + name + " S" + std::to_string(s) + ": record " +
+                    (sp == r.end() ? ks : m < 0 ? pre + "s1.verify/A" : kh) + " missing");
+            continue;
+        }
+        if (sp->second.size() != h->second.size()) {
+            harness_error(std::string(GRP_NAME[G_SPEC_ROW]) + " " + name + " S" + std::to_string(s) + ": the speculative state (" +
+                    std::to_string(sp->second.size()) + " bytes) is not one h_nextn row (" + std::to_string(h->second.size()) + " bytes)");
+            continue;
+        }
+        check(G_SPEC_ROW, name + " S" + std::to_string(s) + " vs r" + std::to_string(m) + "/H", true, rowset{ { ks, sp->second } },
+                rowset{ { ks, h->second } });
+    }
 }
 
 //
@@ -3374,6 +3415,7 @@ int main(int argc, char ** argv) {
     judged[G_STATE] = judged[G_CTL_INPROC];
     if (pmin) {
         judged[G_CTL_NX] = judged[G_ALONE] = false;
+        judged[G_SPEC_ROW] = judged[G_DSTATE];
     }
     // the route lines are bound in the default arm and the U25 arm of the contract and the split scope (the GPU: class F or the U25
     // switch; the CPU harness: the scheduler-only fixture); the other arms leave them unbound
@@ -3757,7 +3799,7 @@ int main(int argc, char ** argv) {
     }
 
     if (pmin) {
-        printf("PMIN sequences %s, rotations 0 .. N-1, T %s: per sequence split / dprop / dstate cob vs sep EQ, ctl-inproc cob vs cob2 (r 0) EQ\n",
+        printf("PMIN sequences %s, rotations 0 .. N-1, T %s: per sequence split / dprop / dstate cob vs sep EQ, spec-row per arm EQ, ctl-inproc cob vs cob2 (r 0) EQ\n",
                 pmin_s.c_str(), temps_s.c_str());
         std::map<std::string, rowset> pr;
         int n_checks_t[2][G_COUNT] = {}, n_bad_t[2][G_COUNT] = {};
@@ -3778,6 +3820,7 @@ int main(int argc, char ** argv) {
                             break;
                         }
                         pr[k + "/" + arm] = r.rows;
+                        pm_spec_row(k + "/" + arm, n, r.rows);
                     }
                     if (!all_ok) {
                         break;
@@ -3797,7 +3840,7 @@ int main(int argc, char ** argv) {
         }
         for (size_t it = 0; it < temps.size() && it < 2; it++) {
             printf("PMIN %s:", tname(temps[it]).c_str());
-            for (grp_t g : { G_CTL_INPROC, G_SPLIT, G_DPROP, G_DSTATE }) {
+            for (grp_t g : { G_CTL_INPROC, G_SPLIT, G_DPROP, G_DSTATE, G_SPEC_ROW }) {
                 printf(" %s %d checks, %d not as expected;", GRP_NAME[g], n_checks_t[it][g], n_bad_t[it][g]);
             }
             printf("\n");
