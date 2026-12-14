@@ -46,6 +46,7 @@ struct ggml_cuda_witness_rec {
     int n_fused  = 0;
     int n_checks = 0;
     int n_ok     = 0;
+    bool lost    = false; // an append failed: the record is incomplete and is logged as lost
 };
 
 struct ggml_cuda_graph {

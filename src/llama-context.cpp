@@ -15,6 +15,7 @@
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
+#include "llama-witness.h"
 #include "llama.h"
 
 #include "ggml-alloc.h"
@@ -188,6 +189,37 @@ static bool llama_dispatch_witness_on() {
     }();
     return on;
 }
+
+namespace {
+// GGML_DISPATCH_WITNESS=1: the end line of the record of a ubatch, written on every exit of its graph compute: close() with the status
+// when the compute returns, the destructor with status=exception when it throws. Nothing here throws: a log callback that throws loses
+// the line (the record then has no end line, which a judge of the records refuses), it does not fail the ubatch
+struct dispatch_witness_end {
+    const uint64_t id; // 0: the witness is off
+    bool closed = false;
+
+    explicit dispatch_witness_end(uint64_t id) : id(id) {}
+
+    void close(ggml_status status) noexcept {
+        closed = true;
+        if (id != 0) {
+            try {
+                LLAMA_LOG_INFO("DISPATCH_WITNESS llama-end id=%llu status=%d\n", (unsigned long long) id, (int) status);
+            } catch (...) {
+            }
+        }
+    }
+
+    ~dispatch_witness_end() {
+        if (id != 0 && !closed) {
+            try {
+                LLAMA_LOG_INFO("DISPATCH_WITNESS llama-end id=%llu status=exception\n", (unsigned long long) id);
+            } catch (...) {
+            }
+        }
+    }
+};
+} // namespace
 
 llama_context::llama_context(
         const llama_model & model,
@@ -2639,17 +2671,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    // the backend lines of this graph compute come between the witness line and its end line, which carry the same id
+    // the backend lines of this graph compute come between the witness line and its end line, which carry the same id; the end line
+    // is written on every exit of the compute, and nothing of the witness can fail the ubatch (both are noexcept)
     static std::atomic<uint64_t> witness_id{0};
     const uint64_t wid = llama_dispatch_witness_on() ? ++witness_id : 0;
     if (wid != 0) {
         dispatch_witness(wid, ubatch, res->get_gf(), !reuse ? "build" : res == witness_active ? "reuse" : "cache", n_replans - witness_replans);
     }
+    dispatch_witness_end witness_end(wid);
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-    if (wid != 0) {
-        LLAMA_LOG_INFO("DISPATCH_WITNESS llama-end id=%llu status=%d\n", (unsigned long long) wid, (int) status);
-    }
+    witness_end.close(status);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2663,84 +2695,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
 // GGML_DISPATCH_WITNESS=1: one line per ubatch: the ubatch, how its graph was obtained, the re-plans the scheduler reported for its
 // allocation (a scheduler with one buffer re-plans inside the allocator without reporting it), the backend samplers in the graph, and
-// FNV-1a digests of the graph (op, type, ne, nb, op params and source edges of each node) and of the placement (buffer, by the order
-// in which the walk meets it, and offset in it of each node and source), which is what the address checks of the backends read; the
-// backend adds its decisions (ggml-cuda); an end line with the same id follows the graph compute
-void llama_context::dispatch_witness(uint64_t id, const llama_ubatch & ubatch, ggml_cgraph * gf, const char * event, int32_t n_replan) const {
-    uint64_t topo  = 1469598103934665603ULL;
-    uint64_t place = 1469598103934665603ULL;
-    auto mix = [](uint64_t & h, uint64_t v) {
-        for (int i = 0; i < 8; ++i) {
-            h ^= (v >> (8*i)) & 0xff;
-            h *= 1099511628211ULL;
-        }
-    };
-    auto mix_str = [&](uint64_t & h, const char * str) {
-        for (; str && *str; ++str) {
-            h ^= (uint8_t) *str;
-            h *= 1099511628211ULL;
-        }
-        mix(h, 0);
-    };
-
+// the digests of the graph and of its placement (llama_dispatch_witness_digest, llama-witness.h); the backend adds its decisions
+// (ggml-cuda); an end line with the same id follows the graph compute. The whole body is one try block: a failure (an allocation of
+// the maps or strings, or of the log line, or a log callback that throws) gives the line "DISPATCH_WITNESS llama id=N lost" instead,
+// which a judge of the records refuses, and never an exception out of the ubatch
+void llama_context::dispatch_witness(uint64_t id, const llama_ubatch & ubatch, ggml_cgraph * gf, const char * event, int32_t n_replan) const noexcept try {
+    const llama_witness_digest digest = llama_dispatch_witness_digest(gf);
     const int n_nodes = ggml_graph_n_nodes(gf);
-    std::unordered_map<const ggml_tensor *, int> node_idx;
-    for (int i = 0; i < n_nodes; ++i) {
-        node_idx[ggml_graph_node(gf, i)] = i;
-    }
-    // the buffers by the order in which the walk meets them: two buffers of one type stay apart, and the ids do not depend on addresses
-    std::unordered_map<ggml_backend_buffer_t, int> buf_idx;
-
-    // shape of a tensor: op, type, ne, nb, op params; a source is named by its node index, else by its own shape and name (a leaf)
-    auto mix_shape = [&](const ggml_tensor * t) {
-        mix(topo, t->op);
-        mix(topo, t->type);
-        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-            mix(topo, (uint64_t) t->ne[d]);
-            mix(topo, (uint64_t) t->nb[d]);
-        }
-        for (int k = 0; k < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++k) {
-            mix(topo, (uint32_t) t->op_params[k]);
-        }
-    };
-    auto mix_edge = [&](const ggml_tensor * t) {
-        if (t == nullptr) {
-            mix(topo, UINT64_MAX);
-            return;
-        }
-        const auto it = node_idx.find(t);
-        if (it != node_idx.end()) {
-            mix(topo, (uint64_t) it->second);
-            return;
-        }
-        mix(topo, UINT64_MAX - 1);
-        mix_shape(t);
-        mix_str(topo, t->name);
-    };
-    auto mix_place = [&](const ggml_tensor * t) {
-        if (t == nullptr || t->buffer == nullptr || t->data == nullptr) {
-            mix(place, UINT64_MAX);
-            return;
-        }
-        const auto ins = buf_idx.emplace(t->buffer, (int) buf_idx.size());
-        mix(place, (uint64_t) ins.first->second);
-        mix_str(place, ggml_backend_buffer_name(t->buffer));
-        mix(place, (uint64_t) ((const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer)));
-    };
-
-    for (int i = 0; i < n_nodes; ++i) {
-        const ggml_tensor * t = ggml_graph_node(gf, i);
-        mix_shape(t);
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            mix_edge(t->src[j]);
-        }
-        mix_edge(t->view_src);
-        mix(topo, (uint64_t) t->view_offs);
-        mix_place(t);
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            mix_place(t->src[j]);
-        }
-    }
 
     std::string seq = "multi";
     if (ubatch.n_seqs_unq == 1) {
@@ -2757,8 +2718,13 @@ void llama_context::dispatch_witness(uint64_t id, const llama_ubatch & ubatch, g
     LLAMA_LOG_INFO("DISPATCH_WITNESS llama id=%llu ctx=%d seq=%s pos=%d..%d n=%u out=%d graph=%s replan=%d samplers=%s topo=%016llx "
             "place=%016llx nodes=%d bufs=%zu\n", (unsigned long long) id,
             witness_ctx_id, seq.c_str(), ubatch.n_tokens > 0 ? ubatch.pos[0] : -1, ubatch.n_tokens > 0 ? ubatch.pos[ubatch.n_tokens - 1] : -1,
-            ubatch.n_tokens, n_outputs, event, n_replan, smp.c_str(), (unsigned long long) topo, (unsigned long long) place, n_nodes,
-            buf_idx.size());
+            ubatch.n_tokens, n_outputs, event, n_replan, smp.c_str(), (unsigned long long) digest.topo, (unsigned long long) digest.place, n_nodes,
+            digest.n_bufs);
+} catch (...) {
+    try {
+        LLAMA_LOG_INFO("DISPATCH_WITNESS llama id=%llu lost\n", (unsigned long long) id);
+    } catch (...) {
+    }
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {

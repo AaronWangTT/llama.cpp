@@ -449,6 +449,39 @@ if (NOT WIN32)
     set_property(TEST test-server-prewarm-qwen4 APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
+# GGML_DISPATCH_WITNESS: the record of a ubatch is closed on every exit of its graph compute (a status, an abort, an exception of an eval
+# callback), and a log callback that throws does not fail the ubatch; with another value than "1" no line is written (CPU, a generated
+# model)
+llama_build_and_test(test-dispatch-witness.cpp LABEL behavior ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf")
+llama_test(test-dispatch-witness NAME test-dispatch-witness-off LABEL behavior ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf" --off)
+set_tests_properties(test-dispatch-witness test-dispatch-witness-off PROPERTIES FIXTURES_REQUIRED generate-models)
+set_property(TEST test-dispatch-witness APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1" "GGML_DISPATCH_WITNESS=1")
+set_property(TEST test-dispatch-witness-off APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1" "GGML_DISPATCH_WITNESS=yes")
+
+# GGML_DISPATCH_WITNESS: the topo digest of a graph with custom ops (their op params keep the addresses of a function and of user data)
+# is the same in two processes of one build, and still tells apart the function, the task count, the user data and the parameters of the
+# op (no model, no backend: the digest of llama-witness.cpp on graphs that are not allocated; the program runs itself as the second
+# process)
+if (NOT WIN32)
+    llama_build_and_test(test-dispatch-witness-topo.cpp ${PROJECT_SOURCE_DIR}/src/llama-witness.cpp LABEL behavior
+                         LINK ggml-base ${CMAKE_DL_LIBS})
+    target_include_directories(test-dispatch-witness-topo PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    set_tests_properties(test-dispatch-witness-topo PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# the loggers of libllama and ggml free the heap buffer of a long line also when the log callback throws (CPU, no model); the test reads
+# the heap in use with mallinfo2 (glibc 2.33 and later), so it is built only where a program that calls it compiles and links
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("#include <malloc.h>
+int main() { return (int) mallinfo2().uordblks; }" LLAMA_TEST_HAVE_MALLINFO2)
+if (LLAMA_TEST_HAVE_MALLINFO2)
+    llama_build_and_test(test-log-throw.cpp LABEL behavior)
+    target_include_directories(test-log-throw PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    set_property(TEST test-log-throw APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+else()
+    message(STATUS "test-log-throw is not built: mallinfo2 is not available")
+endif()
+
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)

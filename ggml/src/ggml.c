@@ -286,32 +286,8 @@ struct ggml_logger_state {
 };
 static struct ggml_logger_state g_logger_state = {ggml_log_callback_default, NULL};
 
-static void ggml_log_internal_v(enum ggml_log_level level, const char * format, va_list args) {
-    if (format == NULL) {
-        return;
-    }
-    va_list args_copy;
-    va_copy(args_copy, args);
-    char buffer[128];
-    int len = vsnprintf(buffer, 128, format, args);
-    if (len < 128) {
-        g_logger_state.log_callback(level, buffer, g_logger_state.log_callback_user_data);
-    } else {
-        char * buffer2 = (char *) calloc(len + 1, sizeof(char));
-        vsnprintf(buffer2, len + 1, format, args_copy);
-        buffer2[len] = 0;
-        g_logger_state.log_callback(level, buffer2, g_logger_state.log_callback_user_data);
-        free(buffer2);
-    }
-    va_end(args_copy);
-}
-
-void ggml_log_internal(enum ggml_log_level level, const char * format, ...) {
-    va_list args;
-    va_start(args, format);
-    ggml_log_internal_v(level, format, args);
-    va_end(args);
-}
+// ggml_log_internal is in ggml-log.cpp: a log callback may be C++ and throw, and C has no cleanup that runs when an exception
+// unwinds this file's frames (the heap buffer of a long line and the va_lists would be left behind)
 
 void ggml_log_callback_default(enum ggml_log_level level, const char * text, void * user_data) {
     (void) level;

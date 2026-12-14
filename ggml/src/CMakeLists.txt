@@ -193,6 +193,7 @@ add_library(ggml-base
             ../include/gguf.h
             ggml.c
             ggml.cpp
+            ggml-log.cpp
             ggml-alloc.c
             ggml-backend.cpp
             ggml-backend-meta.cpp

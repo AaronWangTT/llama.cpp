@@ -326,8 +326,8 @@ public:
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
-    // GGML_DISPATCH_WITNESS=1: one log line for the ubatch before its graph is computed
-    void dispatch_witness(uint64_t id, const llama_ubatch & ubatch, ggml_cgraph * gf, const char * event, int32_t n_replan) const;
+    // GGML_DISPATCH_WITNESS=1: one log line for the ubatch before its graph is computed (a failure gives a line that marks it lost)
+    void dispatch_witness(uint64_t id, const llama_ubatch & ubatch, ggml_cgraph * gf, const char * event, int32_t n_replan) const noexcept;
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(

@@ -59,19 +59,25 @@ void llama_log_set(ggml_log_callback log_callback, void * user_data) {
     g_logger_state.log_callback_user_data = user_data;
 }
 
+// A line of 128 characters or more is formatted into a vector, which is freed also when the allocation or the log callback throws
+// (a C++ callback may); the va_lists are ended in the functions that started them, also on that path.
 static void llama_log_internal_v(ggml_log_level level, const char * format, va_list args) {
     va_list args_copy;
     va_copy(args_copy, args);
-    char buffer[128];
-    int len = vsnprintf(buffer, 128, format, args);
-    if (len < 128) {
-        g_logger_state.log_callback(level, buffer, g_logger_state.log_callback_user_data);
-    } else {
-        char * buffer2 = new char[len + 1];
-        vsnprintf(buffer2, len + 1, format, args_copy);
-        buffer2[len] = 0;
-        g_logger_state.log_callback(level, buffer2, g_logger_state.log_callback_user_data);
-        delete[] buffer2;
+    try {
+        char buffer[128];
+        int len = vsnprintf(buffer, 128, format, args);
+        if (len < 128) {
+            g_logger_state.log_callback(level, buffer, g_logger_state.log_callback_user_data);
+        } else {
+            std::vector<char> buffer2(len + 1);
+            vsnprintf(buffer2.data(), len + 1, format, args_copy);
+            buffer2[len] = 0;
+            g_logger_state.log_callback(level, buffer2.data(), g_logger_state.log_callback_user_data);
+        }
+    } catch (...) {
+        va_end(args_copy);
+        throw;
     }
     va_end(args_copy);
 }
@@ -79,7 +85,12 @@ static void llama_log_internal_v(ggml_log_level level, const char * format, va_l
 void llama_log_internal(ggml_log_level level, const char * format, ...) {
     va_list args;
     va_start(args, format);
-    llama_log_internal_v(level, format, args);
+    try {
+        llama_log_internal_v(level, format, args);
+    } catch (...) {
+        va_end(args);
+        throw;
+    }
     va_end(args);
 }
 

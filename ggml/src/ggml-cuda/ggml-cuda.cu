@@ -2807,49 +2807,66 @@ static void ggml_cuda_witness_note(char kind, int node, int value) {
     if (w == nullptr) {
         return;
     }
-    if (!w->rec.empty()) {
-        w->rec += ',';
+    // an append that fails (std::bad_alloc) must not leave the graph compute (a capture would stay open): the record is marked lost
+    // and logged so, which a judge of the records refuses; the same in the two functions below
+    if (w->lost) {
+        return;
     }
-    w->rec += kind + std::to_string(node);
-    if (kind == 'F') {
-        w->rec += '+' + std::to_string(value);
-        w->n_fused++;
-    } else if (kind == 'P') {
-        w->n_fused++;
-    } else {
-        w->rec += ':' + std::to_string(value);
-        if (kind == 'M') {
-            w->n_checks++;
-            w->n_ok += value != 0;
+    try {
+        if (!w->rec.empty()) {
+            w->rec += ',';
         }
+        w->rec += kind + std::to_string(node);
+        if (kind == 'F') {
+            w->rec += '+' + std::to_string(value);
+            w->n_fused++;
+        } else if (kind == 'P') {
+            w->n_fused++;
+        } else {
+            w->rec += ':' + std::to_string(value);
+            if (kind == 'M') {
+                w->n_checks++;
+                w->n_ok += value != 0;
+            }
+        }
+    } catch (...) {
+        w->lost = true;
     }
 }
 
 // the kernel of a fused matrix product that starts at node i: f mmvf, v mmvq, q mmq, m mmf (one fused group can take several)
 static void ggml_cuda_witness_kernel(int node, char kernel) {
     ggml_cuda_witness_rec * w = ggml_cuda_witness_cur;
-    if (w == nullptr) {
+    if (w == nullptr || w->lost) {
         return;
     }
-    if (!w->rec.empty()) {
-        w->rec += ',';
+    try {
+        if (!w->rec.empty()) {
+            w->rec += ',';
+        }
+        w->rec += 'K' + std::to_string(node) + ':' + kernel;
+    } catch (...) {
+        w->lost = true;
     }
-    w->rec += 'K' + std::to_string(node) + ':' + kernel;
 }
 
 // the MUL_MAT_ID kernel of dst: v mmvq, f mmvf, w mmq_few, q mmq, m mmf, s the per-expert path
 static void ggml_cuda_witness_mmid(const ggml_tensor * dst, char kernel) {
     ggml_cuda_witness_rec * w = ggml_cuda_witness_cur;
-    if (w == nullptr) {
+    if (w == nullptr || w->lost) {
         return;
     }
-    if (!w->rec.empty()) {
-        w->rec += ',';
+    try {
+        if (!w->rec.empty()) {
+            w->rec += ',';
+        }
+        w->rec += 'I';
+        w->rec += dst->name;
+        w->rec += ':';
+        w->rec += kernel;
+    } catch (...) {
+        w->lost = true;
     }
-    w->rec += 'I';
-    w->rec += dst->name;
-    w->rec += ':';
-    w->rec += kernel;
 }
 
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -6294,21 +6311,32 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     if (witness_guard.on) {
         ggml_cuda_witness_cur = nullptr;
         const char * mode = !use_cuda_graph ? "direct" : cuda_graph_update_required ? "capture" : "replay";
+        // the record of a capture is moved into the graph (no allocation) and logged again for each replay of it
+        const ggml_cuda_witness_rec * wr = &witness;
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) {
-            graph->witness = witness;
+            graph->witness = std::move(witness);
+            wr = &graph->witness;
         } else if (use_cuda_graph) {
-            witness = graph->witness;
+            wr = &graph->witness;
         }
 #endif
         uint64_t h = 1469598103934665603ULL;
-        for (const char c : witness.rec) {
+        for (const char c : wr->rec) {
             h ^= (uint8_t) c;
             h *= 1099511628211ULL;
         }
-        GGML_LOG_INFO("DISPATCH_WITNESS cuda mode=%s nodes=%d fused=%d checks=%d/%d concurrent=%zu digest=%016llx rec=%s\n", mode,
-                cgraph->n_nodes, witness.n_fused, witness.n_checks, witness.n_ok, stream_ctx.concurrent_events.size(),
-                (unsigned long long) h, witness.rec.empty() ? "-" : witness.rec.c_str());
+        // a log callback that throws loses the line (the ubatch then lacks a backend line), it does not leave the graph compute
+        try {
+            if (wr->lost) {
+                GGML_LOG_INFO("DISPATCH_WITNESS cuda lost mode=%s nodes=%d\n", mode, cgraph->n_nodes);
+            } else {
+                GGML_LOG_INFO("DISPATCH_WITNESS cuda mode=%s nodes=%d fused=%d checks=%d/%d concurrent=%zu digest=%016llx rec=%s\n", mode,
+                        cgraph->n_nodes, wr->n_fused, wr->n_checks, wr->n_ok, stream_ctx.concurrent_events.size(),
+                        (unsigned long long) h, wr->rec.empty() ? "-" : wr->rec.c_str());
+            }
+        } catch (...) {
+        }
     }
 
 #ifdef GGML_USE_HIP
