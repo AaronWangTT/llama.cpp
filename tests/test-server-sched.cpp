@@ -72,7 +72,9 @@
 //           the rows of several slots, every ubatch of both contexts holds the rows of one sequence, in the order of the call, and B
 //           (slot 1) generates the tokens of B alone
 //   fail-ub: the target call of the generated rows of A (slot 0) and B (slot 1) is aborted in the ubatch of B, after the ubatch of A was
-//           decoded; C (slot 2) prompts in calls of its own meanwhile. Both owners of the call end with one error and got the first
+//           decoded (the callback fires when the memory holds B's rows of the call; the graph of A's ubatch was polled in the call
+//           before; a call that began before the callback was armed is INVALID); C (slot 2) prompts in calls of its own meanwhile (its
+//           prompt rows before and after the failed call are printed). Both owners of the call end with one error and got the first
 //           tokens of their requests alone (none twice), the next request of A reuses no row of the call, C completes with the tokens
 //           of C alone, and the server answers the next request
 //   fail-draft: one KV cache for all slots (kv_unified); C (slot 0, n_predict 6, sent first), A (slot 1) and B (slot 2) draft in the
@@ -6201,14 +6203,13 @@ static void run_gen(const common_params & params_in) {
     srv.stop();
 }
 
-// fail-ub: the abort callback of the target context stops the ubatch that gives B (seq 1) a row at g_ub_pos or later; it runs on the
-// thread of the server, between the ubatches of a call (the memory holds the rows of the ubatches applied so far)
+// abort-off: the abort callback of the target context stops the ubatch that gives B (seq 1) a row at g_ub_pos or later; it runs on the
+// thread of the server, between the nodes of a target graph (the memory holds the rows of the ubatches applied so far)
 static std::atomic<bool> g_ub_armed(false);
 static std::atomic<int>  g_ub_fired(0);
 static llama_context *   g_ub_ctx   = nullptr;
 static llama_pos         g_ub_pos   = 0;
 static llama_pos         g_ub_pos_a = -1; // the last position of A (seq 0) in the memory when it fired
-static size_t            g_ub_rec   = 0;  // the records logged when it fired
 
 static bool abort_ub(void * /*data*/) {
     if (!g_ub_armed) {
@@ -6220,10 +6221,54 @@ static bool abort_ub(void * /*data*/) {
     }
     g_ub_armed = false;
     g_ub_pos_a = llama_memory_seq_pos_max(mem, 0);
-    {
-        std::lock_guard<std::mutex> lock(g_log_mutex);
-        g_ub_rec = g_ubatches.size();
+    g_ub_fired++;
+    return true;
+}
+
+// fail-ub: the abort callback stops the ubatch of B in a call whose rows give B a position at g_ub_pos or later. The call is the last
+// input batch logged (a call logs it before it splits and computes; the draft context computes its own calls between the target calls,
+// on the same thread), and its ubatch of B runs once the memory holds the last row of B of the call: a ubatch is placed in the memory
+// only after the graph of the ubatch before it returned. Until then a poll with the last row of A of the call in the memory is a poll of
+// the graph of A's ubatch (polled after each node). On the thread of the server, under g_log_mutex
+static size_t    g_ub_rec_arm = 0;        // the records logged when it was armed
+static size_t    g_ub_call    = SIZE_MAX; // the record of the input batch of the call it watches, then of the call it stopped
+static int       g_ub_polls_a = 0;        // the polls of that call while its ubatch of A ran
+static llama_pos g_ub_pos_b   = -1;       // the last position of B (seq 1) in the memory when it fired
+static llama_pos g_ub_pos_c   = -1;       // the last position of C (seq 2) in the memory when it fired
+
+static bool abort_ub_b(void * /*data*/) {
+    if (!g_ub_armed) {
+        return false;
     }
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    size_t i_call = SIZE_MAX;
+    for (size_t i = g_ubatches.size(); i-- > 0 && i_call == SIZE_MAX;) {
+        i_call = g_ubatches[i].input ? i : SIZE_MAX;
+    }
+    if (i_call == SIZE_MAX || g_ubatches[i_call].draft) {
+        return false;
+    }
+    llama_pos max_a = -1;
+    llama_pos max_b = -1;
+    for (const auto & r : g_ubatches[i_call].rows) {
+        max_a = r.seq == 0 ? std::max(max_a, r.pos) : max_a;
+        max_b = r.seq == 1 ? std::max(max_b, r.pos) : max_b;
+    }
+    if (i_call != g_ub_call) {
+        g_ub_call    = i_call;
+        g_ub_polls_a = 0;
+    }
+    llama_memory_t mem = llama_get_memory(g_ub_ctx);
+    const llama_pos pa = llama_memory_seq_pos_max(mem, 0);
+    const llama_pos pb = llama_memory_seq_pos_max(mem, 1);
+    if (max_b < g_ub_pos || pb < max_b) {
+        g_ub_polls_a += max_a >= 0 && pa >= max_a && pb < max_b;
+        return false;
+    }
+    g_ub_armed = false;
+    g_ub_pos_a = pa;
+    g_ub_pos_b = pb;
+    g_ub_pos_c = llama_memory_seq_pos_max(mem, 2);
     g_ub_fired++;
     return true;
 }
@@ -6269,10 +6314,14 @@ static void run_fail_ub(const common_params & params_in) {
     }
     check(alone(0, pa, n_gen, tok_a) && alone(1, pb, n_gen, tok_b) && alone(2, pc, 16, tok_c), "fail-ub: A, B and C alone");
 
+    g_ub_armed   = false;
+    g_ub_fired   = 0;
+    g_ub_call    = SIZE_MAX;
+    g_ub_polls_a = 0;
     test_server srv;
     if (!srv.start(params, [](server_context & ctx) {
             g_ub_ctx = ctx.get_llama_context();
-            llama_set_abort_callback(g_ub_ctx, abort_ub, nullptr);
+            llama_set_abort_callback(g_ub_ctx, abort_ub_b, nullptr);
         })) {
         check(false, "fail-ub: the server context loads the model");
         return;
@@ -6286,7 +6335,11 @@ static void run_fail_ub(const common_params & params_in) {
     // a few steps later, while C prompts
     g_ub_pos = (llama_pos) pb.size() + 12;
     auto rdc = srv.post(2, pc, data_n(16, false, false));
-    g_ub_armed = true;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        g_ub_rec_arm = g_ubatches.size();
+        g_ub_armed   = true;
+    }
 
     const auto ra = test_server::wait(*rda);
     const auto rb = test_server::wait(*rdb);
@@ -6294,25 +6347,25 @@ static void run_fail_ub(const common_params & params_in) {
     got_a.insert(got_a.end(), ra.tokens.begin(), ra.tokens.end());
     got_b.insert(got_b.end(), rb.tokens.begin(), rb.tokens.end());
     const auto recs = take_records();
-    printf("fail-ub: fired %d, A %s (%zu tokens), B %s (%zu tokens), C %s, A at pos %d when it fired\n", g_ub_fired.load(),
-            ra.ok ? "ok" : ra.err.c_str(), got_a.size(), rb.ok ? "ok" : rb.err.c_str(), got_b.size(), rc.ok ? "ok" : rc.err.c_str(), g_ub_pos_a);
+    printf("fail-ub: fired %d, A %s (%zu tokens), B %s (%zu tokens), C %s; A at pos %d, B at pos %d when it fired\n", g_ub_fired.load(),
+            ra.ok ? "ok" : ra.err.c_str(), got_a.size(), rb.ok ? "ok" : rb.err.c_str(), got_b.size(), rc.ok ? "ok" : rc.err.c_str(), g_ub_pos_a,
+            g_ub_pos_b);
     check(g_ub_fired == 1 && !g_ub_armed, "fail-ub: one target ubatch was aborted");
 
-    // the failed call: the last input batch logged before the abort, and its ubatches
-    int i_call = -1;
-    for (size_t i = 0; i < recs.size() && i < g_ub_rec; i++) {
-        if (recs[i].input) {
-            i_call = (int) i;
-        }
-    }
-    bool call_ok = i_call >= 0 && !recs[i_call].draft;
+    // the failed call: the input batch of the call that the callback stopped (records since take_records() above), and its ubatches
+    const int i_call = g_ub_fired == 1 && g_ub_call < recs.size() ? (int) g_ub_call : -1;
+    bool call_ok = i_call >= 0 && recs[i_call].input && !recs[i_call].draft;
     llama_pos max_a = -1;
+    llama_pos max_b = -1;
     std::vector<int> ub_seqs; // the sequence of each ubatch of the call, -1 for a ubatch of several
     if (call_ok) {
         for (const auto & r : recs[i_call].rows) {
             call_ok = call_ok && (r.seq == 0 || r.seq == 1) && r.pos >= (llama_pos) pa.size();
             if (r.seq == 0) {
                 max_a = std::max(max_a, r.pos);
+            }
+            if (r.seq == 1) {
+                max_b = std::max(max_b, r.pos);
             }
         }
         for (size_t j = i_call + 1; j < recs.size() && !recs[j].input; j++) {
@@ -6327,18 +6380,31 @@ static void run_fail_ub(const common_params & params_in) {
     for (int s : ub_seqs) {
         printf(" %d", s);
     }
-    printf(", last row of A in it %d\n", max_a);
+    printf(", last row of A in it %d, of B %d; %d polls of the graph of A's ubatch in it\n", max_a, max_b, g_ub_polls_a);
     check(call_ok && ub_seqs == std::vector<int>({ 0, 1 }),
             "fail-ub: the failed call held generated rows of A and B only (not C), in two ubatches, A's first");
-    check(call_ok && max_a >= 0 && g_ub_pos_a >= max_a, "fail-ub: the ubatch of A was decoded when the ubatch of B was aborted");
-    // C prompted in calls of its own after the failed call
-    bool c_after = false;
-    for (size_t j = i_call + 1; i_call >= 0 && j < recs.size(); j++) {
+    // the abort hit the ubatch of B: the memory held the rows of B of the call; the ubatch of A ran before (its graph was polled in the
+    // call) and returned (the ubatch of B is placed after it). The polls are counted from the start of the call only if it was armed then
+    check(call_ok && max_b >= g_ub_pos && g_ub_pos_b >= max_b, "fail-ub: the abort hit the ubatch of B of the failed call (B's rows of it in the memory)");
+    if (call_ok && (size_t) i_call < g_ub_rec_arm) {
+        invalid("fail-ub: armed after the failed call began: the polls of the ubatch of A are not all seen");
+    } else {
+        check(call_ok && g_ub_polls_a > 0 && max_a >= 0 && g_ub_pos_a >= max_a,
+                "fail-ub: the ubatch of A of the failed call ran and returned before the ubatch of B was placed and aborted");
+    }
+    // C prompted in calls of its own: its prompt rows decoded before and after the failed call, its last position at the abort
+    int n_c_before = 0;
+    int n_c_after  = 0;
+    for (size_t j = 0; i_call >= 0 && j < recs.size(); j++) {
         for (const auto & r : recs[j].rows) {
-            c_after = c_after || (recs[j].input && !recs[j].draft && r.seq == 2 && r.pos < (llama_pos) pc.size());
+            if (recs[j].input && !recs[j].draft && r.seq == 2 && r.pos < (llama_pos) pc.size()) {
+                (j < (size_t) i_call ? n_c_before : n_c_after)++;
+            }
         }
     }
-    check(c_after, "fail-ub: C prompted after the failed call");
+    printf("fail-ub: C (prompt of %zu): %d prompt rows decoded before the failed call, %d after; C at pos %d at the abort\n", pc.size(),
+            n_c_before, n_c_after, g_ub_pos_c);
+    check(n_c_after > 0, "fail-ub: C prompted after the failed call");
 
     check(!ra.ok && ra.err == "Decode aborted." && !rb.ok && rb.err == "Decode aborted.",
             "fail-ub: A and B, the owners of the call, end with \"Decode aborted.\"" + (ra.ok || rb.ok ? std::string(" (one completed)") : ""));

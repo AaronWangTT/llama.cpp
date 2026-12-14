@@ -2886,7 +2886,7 @@ static int test_one_seq_rows(const size_t seed, const float stdev) {
         return res;
     };
     auto same = [](const std::vector<float> & a, const std::vector<float> & b) {
-        return a.size() == b.size() && memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+        return a.size() == b.size() && (a.empty() || memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0);
     };
 
     bool ok = true;

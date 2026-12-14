@@ -4,7 +4,10 @@
 //                  [--no-kv-unified] [--no-sched-invariant] [--temp-b T[,T]] [--variants LIST] [--arms LIST]
 //                  [--states DIR | --write-states DIR] [--fresh-pair [--dump-dir DIR]] [--dump FILE]
 //                  [--scope contract|split] [--expect-diff] [--pmin N[,N]]
-//   test-qwen4-cob --judge FILE...      compares the dumps of several processes (no model, no GPU)
+//   test-qwen4-cob [--temp-b T[,T]] [--variants LIST] [--arms LIST] [--refs LIST] --judge [--arms LIST] FILE... [--arms LIST FILE...]...
+//                                       compares the dumps of several processes (no model, no GPU); each dump must hold exactly the arms
+//                                       planned for it: these options (defaults as for a run), a --arms in the list for the dumps after it;
+//                                       --refs: the reference arms per temperature (default ref,ref2,refnx; ref,ref2 for older dumps)
 //   test-qwen4-cob --self-test          checks the comparator and the state parser on built records (no model, no GPU)
 //   --cpu: runs on the CPU (a generated model) to check the harness itself; never a result for the GPU
 //   --plant-fault count|pos: the positive controls of the state check (count: B loses its last draft cell after the restores of the
@@ -75,7 +78,10 @@
 #include "speculative.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cinttypes>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1087,6 +1093,26 @@ static std::string hex_hash(const bytes & b) {
     return s;
 }
 
+// a state file read with --states is the one of the producer manifest when a line "<path> <size> <hash>" of it has the same file name,
+// size and hash (the manifest lies in the same directory, so the directory is not compared), not when its hash is somewhere in the text
+static bool manifest_names(const std::string & m, const std::string & path, size_t size, const std::string & h) {
+    auto name = [](const std::string & f) {
+        const size_t i = f.rfind('/');
+        return i == std::string::npos ? f : f.substr(i + 1);
+    };
+    std::stringstream ss(m);
+    std::string line;
+    while (std::getline(ss, line)) {
+        const size_t p2 = line.rfind(' ');
+        const size_t p1 = p2 == std::string::npos || p2 == 0 ? std::string::npos : line.rfind(' ', p2 - 1);
+        if (p1 != std::string::npos && name(line.substr(0, p1)) == name(path) && line.substr(p1 + 1, p2 - p1 - 1) == std::to_string(size) &&
+                line.substr(p2 + 1) == h) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // a refused removal of a verified suffix is a fault (FAIL), recorded here: callers only stop
 static bool mem_rm(llama_seq_id s, llama_pos p0, const std::string & where) {
     for (llama_context * c : { E.ctx, E.ctx_dft }) {
@@ -1970,96 +1996,225 @@ static std::vector<std::string> split_list(const std::string & s) {
     return res;
 }
 
+// a number of the command line: the whole text is the number (no blank, no rest), in range and finite
+static bool parse_num(const std::string & s, float & v) {
+    char * end = nullptr;
+    errno = 0;
+    v = s.empty() || isspace((unsigned char) s[0]) ? 0.0f : std::strtof(s.c_str(), &end);
+    return end == s.c_str() + s.size() && !s.empty() && errno == 0 && std::isfinite(v);
+}
+
+static bool parse_num(const std::string & s, int & v) {
+    char * end = nullptr;
+    errno = 0;
+    const long x = s.empty() || isspace((unsigned char) s[0]) ? 0 : std::strtol(s.c_str(), &end, 10);
+    v = (int) x;
+    return end == s.c_str() + s.size() && !s.empty() && errno == 0 && x >= INT_MIN && x <= INT_MAX;
+}
+
 static std::string tname(float t) {
     char b[16];
     snprintf(b, sizeof(b), "T%.1f", t);
     return b;
 }
 
+// the matrix of a run or of --judge: every temperature has a label of its own that reads back as the same value (T%.1f: 0.61 would be
+// T0.6), every variant exists, the arms are cob and sep once and cob2 at most once; no arm label comes twice
+static bool matrix_ok(const std::vector<float> & temps, const std::vector<std::string> & var_ids, const std::vector<std::string> & arms,
+        std::string & why) {
+    std::set<std::string> seen;
+    for (float t : temps) {
+        const std::string l = tname(t);
+        char b[32];
+        snprintf(b, sizeof(b), "%g", t);
+        if (std::stof(l.substr(1)) != t) {
+            why = std::string("the temperature ") + b + " has the label " + l + " of another value";
+            return false;
+        }
+        if (!seen.insert(l).second) {
+            why = "the temperature label " + l + " twice";
+            return false;
+        }
+    }
+    for (const auto & id : var_ids) {
+        if (std::none_of(variants().begin(), variants().end(), [&](const vdef & v) { return v.id == id; })) {
+            why = "no variant " + id;
+            return false;
+        }
+        if (!seen.insert("variant " + id).second) {
+            why = "the variant " + id + " twice";
+            return false;
+        }
+    }
+    for (const auto & a : arms) {
+        if (a != "cob" && a != "sep" && a != "cob2") {
+            why = "no arm " + a;
+            return false;
+        }
+        if (!seen.insert("arm " + a).second) {
+            why = "the arm " + a + " twice";
+            return false;
+        }
+    }
+    if (temps.empty() || !seen.count("arm cob") || !seen.count("arm sep")) {
+        why = "a temperature and the arms cob and sep are needed";
+        return false;
+    }
+    return true;
+}
+
+// the arms of the dump of a run (not --ref-only), named as the run in main names them: per temperature of B the reference arms (a run
+// writes ref, ref2 and refnx; the dumps of a build before refnx hold ref and ref2), then per variant the arms of --arms
+static std::set<std::string> arm_roster(const std::vector<float> & temps, const std::vector<const vdef *> & vsel, const std::vector<std::string> & arms,
+        const std::vector<std::string> & refs = { "ref", "ref2", "refnx" }) {
+    std::set<std::string> res;
+    for (float t : temps) {
+        const std::string T = tname(t);
+        for (const auto & r : refs) {
+            res.insert(T + "/" + r);
+        }
+        for (const vdef * v : vsel) {
+            for (const auto & arm : arms) {
+                res.insert(T + "/" + v->id + "/" + arm);
+            }
+        }
+    }
+    return res;
+}
+
+// the arms of a dump are the planned ones: an arm missing or one more is no evidence of the planned matrix
+static bool roster_ok(const std::map<std::string, rowset> & dump, const std::set<std::string> & want, std::string & why) {
+    for (const auto & a : want) {
+        if (!dump.count(a)) {
+            why = "no arm " + a;
+            return false;
+        }
+    }
+    for (const auto & [a, rows] : dump) {
+        if (!want.count(a)) {
+            why = "arm " + a + " is not planned";
+            return false;
+        }
+    }
+    return true;
+}
+
 //
-// --judge: the dumps of several processes of the same configuration (one per fresh process)
-//   ctl-fresh  ref of each process vs ref of the first            EQ
-//   repeat     cob / sep / cob2 of each process vs the first one   EQ
-//   split, dstate  cob vs sep in each process                      EQ
-//   replay     (as repeat) cob vs cob2 in one process              EQ
+// --judge: the dumps of several processes of the same configuration (one per fresh process), each with exactly the arms planned for it
+// (--temp-b, --variants, --arms, --refs; a --arms among the dumps plans the dumps after it). A dump that does not read, has another configuration
+// than the first one that reads or other arms than planned is INVALID and left out; the others are still judged (a FAIL among them stays a
+// FAIL). The first dump judged is the anchor:
+//   ctl-fresh  ref of each dump vs ref of the anchor                         EQ
+//   repeat     each other arm that both planned (ref2, refnx, cob, sep, cob2) vs the anchor   EQ
+//   split, dstate  cob vs sep in each dump                                   EQ
+//   replay     (as repeat) cob vs cob2 in each dump that planned cob2        EQ
 //   dprop, alone   printed as OBSERVED: not part of this judgement (pre-registered)
+// So a cob2 that the anchor did not plan is judged by the replay of its own dump only.
 //
 
-static int judge(const std::vector<std::string> & files) {
-    std::vector<std::map<std::string, rowset>> procs(files.size());
-    std::string config0;
-    for (size_t i = 0; i < files.size(); i++) {
-        std::string config;
-        if (!dump_read(files[i], config, procs[i])) {
-            harness_error("dump " + files[i] + " does not read");
-            continue;
+struct judge_unit {
+    std::string name;
+    std::set<std::string> want; // the planned arms
+    bool read = false;
+    std::string config;
+    std::map<std::string, rowset> arms;
+};
+
+static void judge_units(const std::vector<judge_unit> & units) {
+    // the configuration of the run: that of the first dump that reads with its planned arms
+    std::vector<std::string> why(units.size());
+    const std::string * config0 = nullptr;
+    for (size_t i = 0; i < units.size(); i++) {
+        const judge_unit & u = units[i];
+        if (!u.read) {
+            why[i] = "does not read";
+        } else if (!roster_ok(u.arms, u.want, why[i])) {
+            why[i] = "has not the planned arms: " + why[i];
+        } else if (config0 == nullptr) {
+            config0 = &u.config;
         }
-        if (i == 0) {
-            config0 = config;
-        } else if (config != config0) {
-            harness_error("dump " + files[i] + " has another configuration");
-        }
-        printf("dump %zu: %s: %zu arms\n", i, files[i].c_str(), procs[i].size());
     }
-    printf("configuration: %s\n", config0.c_str());
-    if (config0.find("cpu-harness-only") != std::string::npos) {
+    printf("configuration: %s\n", config0 ? config0->c_str() : "none (no dump reads with its planned arms)");
+    if (config0 && config0->find("cpu-harness-only") != std::string::npos) {
         g_result_tag = " (cpu harness check only, not a GPU result)";
     }
-    printf("MATRIX ctl-fresh EQ, repeat EQ, split EQ, dstate EQ; dprop and alone OBSERVED (not judged here)\n");
-    if (n_harness_err > 0 || procs.empty()) {
-        return finish(std::vector<bool>(G_COUNT, false));
+    std::vector<size_t> ok; // the dumps judged, the first one is the anchor
+    for (size_t i = 0; i < units.size(); i++) {
+        const judge_unit & u = units[i];
+        if (why[i].empty() && u.config != *config0) {
+            why[i] = "has another configuration";
+        }
+        printf("dump %zu: %s: %zu arms, %zu planned%s%s\n", i, u.name.c_str(), u.arms.size(), u.want.size(), why[i].empty() ? "" : ", left out: ",
+                why[i].c_str());
+        if (why[i].empty()) {
+            ok.push_back(i);
+        } else {
+            harness_error("dump " + u.name + " " + why[i]);
+        }
     }
+    if (ok.empty()) {
+        return;
+    }
+    const judge_unit & a0 = units[ok[0]];
+    const std::string p0 = " p" + std::to_string(ok[0]);
     std::map<std::string, std::pair<int, int>> observed; // group -> (comparisons, DIFF)
-    for (const auto & [arm, rows0] : procs[0]) {
-        const size_t p = arm.rfind('/');
-        const std::string base = arm.substr(0, p), kind = arm.substr(p + 1);
-        for (size_t i = 0; i < procs.size(); i++) {
-            auto it = procs[i].find(arm);
-            if (it == procs[i].end()) {
-                harness_error("dump " + std::to_string(i) + " has no arm " + arm);
+    for (size_t i : ok) {
+        const std::string pi = " p" + std::to_string(i);
+        const auto & arms = units[i].arms;
+        for (const auto & [arm, rows] : arms) {
+            const size_t p = arm.rfind('/');
+            const std::string base = arm.substr(0, p), kind = arm.substr(p + 1);
+            auto it0 = a0.arms.find(arm);
+            if (i != ok[0] && it0 != a0.arms.end()) {
+                check(kind == "ref" ? G_CTL_FRESH : G_REP, arm + pi + " vs" + p0, true, it0->second, rows);
+            }
+            if (kind != "cob") {
                 continue;
             }
-            if (i > 0) {
-                check(kind == "ref" ? G_CTL_FRESH : G_REP, arm + " p" + std::to_string(i) + " vs p0", true, rows0, it->second);
+            auto sep = arms.find(base + "/sep");
+            auto cob2 = arms.find(base + "/cob2");
+            auto ref = arms.find(base.substr(0, base.find('/')) + "/ref");
+            if (sep != arms.end()) {
+                check(G_SPLIT,  base + pi, true, select(rows, { G_SPLIT }),  select(sep->second, { G_SPLIT }));
+                check(G_DSTATE, base + pi, true, select(rows, { G_DSTATE }), select(sep->second, { G_DSTATE }));
+                const rowset a = select(rows, { G_DPROP }), b = select(sep->second, { G_DPROP });
+                const bool eq = a == b;
+                observed["dprop"].first++;
+                observed["dprop"].second += !eq;
+                printf("OBSERVED dprop %s%s: %s\n", base.c_str(), pi.c_str(), eq ? "EQ" : "DIFF");
             }
-            if (kind == "cob") {
-                auto sep = procs[i].find(base + "/sep");
-                auto cob2 = procs[i].find(base + "/cob2");
-                auto ref = procs[i].find(base.substr(0, base.find('/')) + "/ref");
-                if (sep != procs[i].end()) {
-                    check(G_SPLIT,  base + " p" + std::to_string(i), true, select(it->second, { G_SPLIT }),  select(sep->second, { G_SPLIT }));
-                    check(G_DSTATE, base + " p" + std::to_string(i), true, select(it->second, { G_DSTATE }), select(sep->second, { G_DSTATE }));
-                    const rowset a = select(it->second, { G_DPROP }), b = select(sep->second, { G_DPROP });
-                    const bool eq = a == b;
-                    observed["dprop"].first++;
-                    observed["dprop"].second += !eq;
-                    printf("OBSERVED dprop %s p%zu: %s\n", base.c_str(), i, eq ? "EQ" : "DIFF");
-                }
-                if (cob2 != procs[i].end()) {
-                    check(G_REP, base + " cob vs cob2 (replay) p" + std::to_string(i), true, it->second, cob2->second);
-                }
-                if (ref != procs[i].end()) {
-                    const bool eq = ref->second == it->second;
-                    int n_d = 0;
-                    std::string first;
-                    for (const auto & [k, v] : it->second) {
-                        auto jt = ref->second.find(k);
-                        if (jt == ref->second.end() || jt->second != v) {
-                            first = n_d++ == 0 || key_order(k) < key_order(first) ? k : first;
-                        }
+            if (cob2 != arms.end()) {
+                check(G_REP, base + " cob vs cob2 (replay)" + pi, true, rows, cob2->second);
+            }
+            if (ref != arms.end()) {
+                const bool eq = ref->second == rows;
+                int n_d = 0;
+                std::string first;
+                for (const auto & [k, v] : rows) {
+                    auto jt = ref->second.find(k);
+                    if (jt == ref->second.end() || jt->second != v) {
+                        first = n_d++ == 0 || key_order(k) < key_order(first) ? k : first;
                     }
-                    observed["alone"].first++;
-                    observed["alone"].second += !eq;
-                    printf("OBSERVED alone %s p%zu: %s %d/%zu%s%s\n", base.c_str(), i, eq ? "EQ" : "DIFF", n_d, it->second.size(), eq ? "" : " first ", first.c_str());
                 }
+                observed["alone"].first++;
+                observed["alone"].second += !eq;
+                printf("OBSERVED alone %s%s: %s %d/%zu%s%s\n", base.c_str(), pi.c_str(), eq ? "EQ" : "DIFF", n_d, rows.size(), eq ? "" : " first ", first.c_str());
             }
         }
     }
     for (const auto & [g, c] : observed) {
         printf("OBSERVED %s: %d comparisons, %d DIFF (not judged here)\n", g.c_str(), c.first, c.second);
     }
+}
+
+static int judge(std::vector<judge_unit> & units) {
+    for (auto & u : units) {
+        u.read = dump_read(u.name, u.config, u.arms);
+    }
+    printf("MATRIX ctl-fresh EQ, repeat EQ, split EQ, dstate EQ; dprop and alone OBSERVED (not judged here)\n");
+    judge_units(units);
     std::vector<bool> judged(G_COUNT, false);
-    judged[G_CTL_FRESH] = procs.size() > 1;
+    judged[G_CTL_FRESH] = units.size() > 1;
     judged[G_REP] = true;
     judged[G_SPLIT] = true;
     judged[G_DSTATE] = true;
@@ -2157,6 +2312,128 @@ static int self_test() {
         rec(R, "k", "x", 1);
         expect(n_harness_err == e0 + 1, "a record written twice: INVALID");
         n_harness_err = e0;
+    }
+    // --judge: the arms of each dump against the requested matrix
+    {
+        std::vector<const vdef *> v1;
+        for (const auto & v : variants()) {
+            if (v.id == "v1") {
+                v1.push_back(&v);
+            }
+        }
+        const std::vector<std::string> arms = { "cob", "sep" };
+        const auto want = arm_roster({ 0.6f, 1.0f }, v1, arms);
+        std::map<std::string, rowset> d06, d0610;
+        for (const auto & n : arm_roster({ 0.6f }, v1, arms)) {
+            d06[n] = a;
+        }
+        for (const auto & n : want) {
+            d0610[n] = a;
+        }
+        std::string why;
+        expect(want.size() == 10 && want.count("T1.0/v1/sep") && want.count("T0.6/refnx"), "roster: T 0.6 and 1.0, v1, cob and sep: 10 arms");
+        expect(roster_ok(d0610, want, why), "roster: a dump with every requested arm, nothing else: ok");
+        expect(!roster_ok(d06, want, why), "roster: a dump of T 0.6 only where T 0.6 and 1.0 are requested: INVALID");
+        expect(!roster_ok(d0610, arm_roster({ 0.6f }, v1, arms), why), "roster: a dump with T 1.0 arms where T 0.6 only is requested: INVALID");
+        auto d_cob2 = d0610;
+        d_cob2["T0.6/v1/cob2"] = a;
+        expect(!roster_ok(d_cob2, want, why), "roster: a dump with an arm cob2 that was not requested: INVALID");
+        expect(matrix_ok({ 0.6f, 1.0f }, { "v1" }, { "sep", "cob", "cob2" }, why), "matrix: T 0.6 and 1.0, v1, sep cob cob2: ok");
+        expect(!matrix_ok({ 0.61f }, {}, arms, why), "matrix: T 0.61 (label T0.6): refused");
+        expect(!matrix_ok({ 0.6f, 0.6f }, {}, arms, why), "matrix: the label T0.6 twice: refused");
+        expect(!matrix_ok({ 0.6f }, { "v1", "v1" }, arms, why), "matrix: the variant v1 twice: refused");
+        expect(!matrix_ok({ 0.6f }, { "v9" }, arms, why), "matrix: an unknown variant: refused");
+        expect(!matrix_ok({ 0.6f }, {}, { "cob", "sep", "cob2", "cob2" }, why), "matrix: the arm cob2 twice: refused");
+    }
+    // --judge over dumps built here: the verdict of the checks of judge_units (0 PASS, 1 FAIL, 2 INVALID) and its ctl-fresh checks
+    {
+        int n_rep = 0;
+        auto run_judge = [&](const std::vector<judge_unit> & us, int & n_fresh) {
+            const verdict_t v0 = g_v;
+            const int e0 = n_harness_err;
+            judge_units(us);
+            int n_bad = 0;
+            for (int g = 0; g < G_COUNT; g++) {
+                n_bad += g_v.n_bad[g] - v0.n_bad[g];
+            }
+            n_fresh = g_v.n_checks[G_CTL_FRESH] - v0.n_checks[G_CTL_FRESH];
+            n_rep   = g_v.n_checks[G_REP] - v0.n_checks[G_REP];
+            const int res = n_bad > 0 ? 1 : n_harness_err > e0 ? 2 : 0;
+            g_v = v0;
+            n_harness_err = e0;
+            return res;
+        };
+        std::vector<const vdef *> v3;
+        for (const auto & v : variants()) {
+            if (v.id == "v3") {
+                v3.push_back(&v);
+            }
+        }
+        rowset rows;
+        rows["B/s1.decode/p10/L"] = bytes(8, 1);
+        rows["B/end/dft/l0/k"]    = bytes(8, 2);
+        // a dump as planned (arms), or with other arms (have); refs ref and ref2 as in the dumps of a build before refnx
+        const std::vector<std::string> refs = { "ref", "ref2" };
+        auto unit = [&](const std::string & name, const std::vector<std::string> & arms, const std::vector<std::string> & have) {
+            judge_unit u;
+            u.name   = name;
+            u.want   = arm_roster({ 0.6f }, v3, arms, refs);
+            u.read   = true;
+            u.config = "c";
+            for (const auto & n : arm_roster({ 0.6f }, v3, have, refs)) {
+                u.arms[n] = rows;
+            }
+            return u;
+        };
+        const std::vector<std::string> cs = { "cob", "sep" }, cs2 = { "cob", "sep", "cob2" };
+        int n_fresh = 0;
+        // a FAIL of complete dumps next to a dump with other arms: left out, the FAIL stands, in both orders
+        judge_unit bad = unit("full, a bad value", cs, cs), full = unit("full", cs, cs), wrong = unit("other arms", cs, cs2);
+        bad.arms["T0.6/v3/cob"]["B/s1.decode/p10/L"][0] ^= 1;
+        expect(run_judge({ bad, full, wrong }, n_fresh) == 1, "judge: [bad value, reference, other arms]: FAIL, not INVALID");
+        expect(run_judge({ wrong, full, bad }, n_fresh) == 1, "judge: [other arms, reference, bad value]: FAIL, not INVALID");
+        expect(run_judge({ wrong, full, full }, n_fresh) == 2 && n_fresh == 1, "judge: [other arms, two equal dumps]: INVALID, the two compared");
+        // the configuration of the run comes from a dump with its planned arms, not from a dump left out
+        judge_unit wrong_cfg = wrong, split_bad = full;
+        wrong_cfg.config = "another";
+        split_bad.arms["T0.6/v3/sep"]["B/s1.decode/p10/L"][0] ^= 1;
+        expect(run_judge({ wrong_cfg, split_bad, split_bad }, n_fresh) == 1 && n_fresh == 1,
+                "judge: [other arms and another configuration, two dumps with a split DIFF]: FAIL, the two judged");
+        judge_unit nx = full;
+        nx.want = arm_roster({ 0.6f }, v3, cs);
+        expect(run_judge({ full, nx }, n_fresh) == 2, "judge: a dump without refnx where refnx is planned: INVALID");
+        // 16 dumps, cob2 planned in u7, u8, u15, u16 only: every dump vs u1, cob2 judged where planned
+        std::vector<judge_unit> us;
+        for (int i = 1; i <= 16; i++) {
+            const bool c2 = i == 7 || i == 8 || i == 15 || i == 16;
+            us.push_back(unit("u" + std::to_string(i), c2 ? cs2 : cs, c2 ? cs2 : cs));
+        }
+        expect(run_judge(us, n_fresh) == 0 && n_fresh == 15 && n_rep == 49,
+                "judge: 16 dumps, cob2 in 4 as planned: PASS, 15 ctl-fresh and 49 repeat checks (ref2, cob, sep vs u1: 45; 4 replays)");
+        auto us_ref = us;
+        us_ref[6].arms["T0.6/ref"]["B/s1.decode/p10/L"][0] ^= 1;
+        expect(run_judge(us_ref, n_fresh) == 1, "judge: 16 dumps, the ref of u7 (a cob2 dump) differs from u1: FAIL");
+        auto us_miss = us;
+        us_miss[7].arms.erase("T0.6/v3/cob2");
+        expect(run_judge(us_miss, n_fresh) == 2 && n_fresh == 14, "judge: 16 dumps, u8 without its planned cob2: INVALID, u8 left out");
+    }
+    // numbers of the command line
+    {
+        float f = 0.0f;
+        int i = 0;
+        expect(parse_num("0.6", f) && f == 0.6f && parse_num("1e0", f) && f == 1.0f, "number: 0.6 and 1e0: ok");
+        expect(!parse_num("0.6x", f) && !parse_num(" 0.6", f) && !parse_num("", f), "number: 0.6x, a leading blank, nothing: refused");
+        expect(!parse_num("nan", f) && !parse_num("inf", f) && !parse_num("1e99", f), "number: nan, inf, 1e99 (out of range): refused");
+        expect(parse_num("8192", i) && i == 8192 && parse_num("-1", i) && i == -1, "number: 8192 and -1: ok");
+        expect(!parse_num("81x", i) && !parse_num("1.5", i) && !parse_num("99999999999", i), "number: 81x, 1.5, 99999999999: refused");
+    }
+    // the producer manifest: a state file is the one of a line with its file name, size and hash
+    {
+        const std::string m = "build 1 abc\nconfig: x\n/d/s0-64.tgt 10 h0\n/d/s2-64.tgt 12 h2\n";
+        expect(manifest_names(m, "/e/s0-64.tgt", 10, "h0"), "manifest: the file name, size and hash of its line: ok (another directory)");
+        expect(!manifest_names(m, "/d/s0-64.tgt", 12, "h2"), "manifest: the size and hash of the line of another file: refused");
+        expect(!manifest_names(m, "/d/s0-64.tgt", 11, "h0"), "manifest: the hash of its line with another size: refused");
+        expect(!manifest_names(m, "/d/s0-64.tgt", 1, "abc"), "manifest: a hash found in the build line: refused");
     }
     // state parser: logical order, pooled keys only in valid pool rows, stale / non-rep pooled halves not compared
     const std::vector<llama_pos> pos_a = { 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -2391,12 +2668,12 @@ static int run_child(const std::vector<std::string> & args, const std::string & 
 
 int main(int argc, char ** argv) {
     std::string model, corpus, states, states_out, shortlist, dump, dump_dir, scope = "contract";
-    std::string temps_s = "0.6,1.0", variants_s, arms_s = "cob,sep", expect_refusal, pmin_s;
+    std::string temps_s = "0.6,1.0", variants_s, arms_s = "cob,sep", refs_s, expect_refusal, pmin_s;
     int depth = 8192, depth_other = 8192, n_ctx = 0, shortlist_n = 0;
     bool expect_diff = false, sched_inv = true, unified = true, fresh_pair = false, ref_only = false, cpu = false;
     // the locked device set of the attention layers of each role, as the witness line prints it (the CPU harness: CPU)
     std::string expect_devs;
-    std::vector<std::string> judge_files;
+    std::vector<std::pair<std::string, std::string>> judge_files; // a dump and the --arms list in force where it was named ("": --arms)
     std::vector<std::string> child_args = { argv[0] };
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -2407,22 +2684,40 @@ int main(int argc, char ** argv) {
             }
             return argv[++i];
         };
+        auto next_num = [&](int & v) {
+            const std::string x = next();
+            if (!parse_num(x, v)) {
+                fprintf(stderr, "%s: not a number: '%s'\n", a.c_str(), x.c_str());
+                exit(2);
+            }
+        };
         const int i0 = i;
         if      (a == "--self-test")          { return self_test(); }
-        else if (a == "--judge")              { while (i + 1 < argc) { judge_files.push_back(argv[++i]); } }
+        else if (a == "--judge")              {
+            std::string arms_u;
+            while (i + 1 < argc) {
+                const std::string f = argv[++i];
+                if (f == "--arms" && i + 1 < argc) {
+                    arms_u = argv[++i];
+                    continue;
+                }
+                judge_files.push_back({ f, arms_u });
+            }
+        }
         else if (a == "-m")                   { model       = next(); }
         else if (a == "--corpus")             { corpus      = next(); }
-        else if (a == "--depth")              { depth       = std::stoi(next()); }
-        else if (a == "--depth-other")        { depth_other = std::stoi(next()); }
-        else if (a == "--ctx")                { n_ctx       = std::stoi(next()); }
+        else if (a == "--depth")              { next_num(depth); }
+        else if (a == "--depth-other")        { next_num(depth_other); }
+        else if (a == "--ctx")                { next_num(n_ctx); }
         else if (a == "--states")             { states      = next(); }
         else if (a == "--write-states")       { states_out  = next(); }
         else if (a == "--shortlist")          { shortlist   = next(); }
-        else if (a == "--shortlist-n")        { shortlist_n = std::stoi(next()); }
+        else if (a == "--shortlist-n")        { next_num(shortlist_n); }
         else if (a == "--temp-b")             { temps_s     = next(); }
         else if (a == "--variants")           { variants_s  = next(); }
         else if (a == "--pmin")               { pmin_s      = next(); }
         else if (a == "--arms")               { arms_s      = next(); }
+        else if (a == "--refs")               { refs_s      = next(); }
         else if (a == "--scope")              { scope       = next(); }
         else if (a == "--dump")               { dump        = next(); continue; }
         else if (a == "--dump-dir")           { dump_dir    = next(); continue; }
@@ -2455,12 +2750,14 @@ int main(int argc, char ** argv) {
     if (cpu) {
         g_result_tag = " (cpu harness check only, not a GPU result)";
     }
-    if (!judge_files.empty()) {
-        return judge(judge_files);
-    }
     std::vector<float> temps;
     for (const auto & t : split_list(temps_s)) {
-        temps.push_back(std::stof(t));
+        float x = 0.0f;
+        if (!parse_num(t, x)) {
+            fprintf(stderr, "--temp-b: not a finite number: '%s'\n", t.c_str());
+            return 2;
+        }
+        temps.push_back(x);
     }
     std::vector<const vdef *> vsel;
     for (const auto & v : variants()) {
@@ -2468,6 +2765,32 @@ int main(int argc, char ** argv) {
         if (want.empty() || std::find(want.begin(), want.end(), v.id) != want.end()) {
             vsel.push_back(&v);
         }
+    }
+    const std::vector<std::string> arms = split_list(arms_s);
+    std::string matrix_why;
+    const bool matrix_good = matrix_ok(temps, split_list(variants_s), arms, matrix_why);
+    if (!judge_files.empty()) {
+        // the planned arms of each dump: the matrix of these options, the arms of the --arms in force where the dump was named
+        const std::vector<std::string> refs = refs_s.empty() ? std::vector<std::string>{ "ref", "ref2", "refnx" } : split_list(refs_s);
+        const std::set<std::string> refs_u(refs.begin(), refs.end());
+        if (refs_u.size() != refs.size() || !refs_u.count("ref") ||
+                std::any_of(refs.begin(), refs.end(), [](const std::string & r) { return r != "ref" && r != "ref2" && r != "refnx"; })) {
+            fprintf(stderr, "--judge: --refs takes ref and also ref2, refnx, each once\n");
+            return 2;
+        }
+        std::vector<judge_unit> units;
+        for (const auto & [f, arms_u] : judge_files) {
+            const std::vector<std::string> arms_f = arms_u.empty() ? arms : split_list(arms_u);
+            if (!matrix_ok(temps, split_list(variants_s), arms_f, matrix_why)) {
+                fprintf(stderr, "--judge: %s (dump %s)\n", matrix_why.c_str(), f.c_str());
+                return 2;
+            }
+            judge_unit u;
+            u.name = f;
+            u.want = arm_roster(temps, vsel, arms_f, refs);
+            units.push_back(std::move(u));
+        }
+        return judge(units);
     }
     std::vector<int> pmin_n;
     for (const auto & x : split_list(pmin_s)) {
@@ -2480,10 +2803,11 @@ int main(int argc, char ** argv) {
                 "--expect-refusal, --check-states, --scope, --variants\n");
         return 2;
     }
-    const std::vector<std::string> arms = split_list(arms_s);
-    const bool arms_ok = std::count(arms.begin(), arms.end(), "cob") == 1 && std::count(arms.begin(), arms.end(), "sep") == 1 &&
-        std::all_of(arms.begin(), arms.end(), [](const std::string & x) { return x == "cob" || x == "sep" || x == "cob2"; });
-    if (model.empty() || corpus.empty() || temps.empty() || vsel.empty() || !arms_ok || (scope != "contract" && scope != "split") ||
+    if (!matrix_good) {
+        fprintf(stderr, "%s\n", matrix_why.c_str());
+        return 2;
+    }
+    if (model.empty() || corpus.empty() || !refs_s.empty() || (scope != "contract" && scope != "split") ||
             (!states.empty() && !states_out.empty()) || (fresh_pair && (ref_only || !states_out.empty() || g_planted)) ||
             (!expect_refusal.empty() && (fresh_pair || !states.empty() || !states_out.empty() || g_planted || expect_diff))) {
         fprintf(stderr, "usage: %s -m MODEL --corpus FILE [options], see the head of tests/test-qwen4-cob.cpp\n", argv[0]);
@@ -2796,9 +3120,9 @@ int main(int argc, char ** argv) {
                         return finish(judged);
                     }
                     const std::string h = hex_hash(*buf);
-                    printf("  state %s%s: %zu bytes, hash %s%s\n", base(s).c_str(), ext, buf->size(), h.c_str(),
-                            m.find(h) == std::string::npos ? " NOT IN THE MANIFEST" : "");
-                    if (m.find(h) == std::string::npos) {
+                    const bool named = manifest_names(m, base(s) + ext, buf->size(), h);
+                    printf("  state %s%s: %zu bytes, hash %s%s\n", base(s).c_str(), ext, buf->size(), h.c_str(), named ? "" : " NOT IN THE MANIFEST");
+                    if (!named) {
                         harness_error("state file " + base(s) + ext + " is not the one of the manifest");
                         return finish(judged);
                     }

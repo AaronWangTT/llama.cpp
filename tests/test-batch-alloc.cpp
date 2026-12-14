@@ -1061,6 +1061,59 @@ static void test_one_seq(testing & t) {
             t.assert_equal(std::string(one_seq ? "one_seq: " : "default: ") + res, exp, res);
         }
     });
+
+    t.test("split_seq_order", [&](testing & t) {
+        // the ubatches of split_seq as "seqs@pos" of their tokens, e.g. "[0+1@0 0@1] [1@1]"
+        auto split_seq_all = [](llama_batch_allocr & ba) {
+            std::string res;
+            while (true) {
+                llama_ubatch ub = ba.split_seq(16);
+                if (ub.n_tokens == 0) {
+                    break;
+                }
+                std::string r;
+                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                    std::vector<llama_seq_id> ids_i(ub.seq_id[i], ub.seq_id[i] + ub.n_seq_id[i]);
+                    std::sort(ids_i.begin(), ids_i.end());
+                    r += i ? " " : "";
+                    for (size_t k = 0; k < ids_i.size(); ++k) {
+                        r += (k ? "+" : "") + std::to_string(ids_i[k]);
+                    }
+                    r += "@" + std::to_string(ub.pos[i]);
+                }
+                res += (res.empty() ? "[" : " [") + r + "]";
+            }
+            return res;
+        };
+
+        // a token of seq 0 and 1 comes back after one token of each seq: with one_seq the ubatch of 0+1 stops at the token of seq 0, so
+        // the token of 0+1 at pos 2 does not go before the tokens at pos 1
+        for (bool one_seq : { false, true }) {
+            batch_builder bb(2, nullptr, 6);
+            bb.add(0, {0, 1}, true);
+            bb.add(1, {0}, true);
+            bb.add(1, {1}, true);
+            bb.add(2, {0, 1}, true);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false, one_seq));
+            const auto exp = one_seq ? std::string("[0+1@0] [0@1] [1@1] [0+1@2]") : std::string("[0+1@0 0@1] [1@1] [0+1@2]");
+            t.assert_equal(one_seq ? "one_seq" : "default", exp, split_seq_all(ba));
+        }
+
+        // a token of a disjoint set does not stop the ubatch
+        {
+            batch_builder bb(2, nullptr, 6);
+            bb.add(0, {0}, true);
+            bb.add(0, {1}, true);
+            bb.add(1, {0}, true);
+            bb.add(1, {1}, true);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false, true));
+            t.assert_equal("disjoint", std::string("[0@0 0@1] [1@0 1@1]"), split_seq_all(ba));
+        }
+    });
 }
 
 static void test_mrope(testing & t) {

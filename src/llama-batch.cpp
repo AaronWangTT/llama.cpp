@@ -877,7 +877,7 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
 
     // this is the starting sequence set
     // we allow adding tokens only if their sequence set is a subset of the current sequence set
-    // (one_seq: only tokens of this very set)
+    // (one_seq: only tokens of this very set, up to the first token of another set that shares a sequence with it)
     auto cur_seq_set = seq_set[cur_idx];
 
     std::vector<int32_t> idxs;
@@ -895,9 +895,14 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
         do {
             ++cur_idx;
         } while (cur_idx < get_n_tokens() && (used[cur_idx] ||
-                    (one_seq ? seq_set[cur_idx] != cur_seq_set : (cur_seq_set & seq_set[cur_idx]) != seq_set[cur_idx])));
+                    (one_seq ? (cur_seq_set & seq_set[cur_idx]).none() : (cur_seq_set & seq_set[cur_idx]) != seq_set[cur_idx])));
 
         if (cur_idx == get_n_tokens()) {
+            break;
+        }
+
+        // one_seq: a later token of this set must not go before a token of a set that shares a sequence with it
+        if (one_seq && seq_set[cur_idx] != cur_seq_set) {
             break;
         }
 
