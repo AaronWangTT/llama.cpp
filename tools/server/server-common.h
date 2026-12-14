@@ -101,6 +101,19 @@ json format_error_response(const std::string & message, const enum error_type ty
 std::filesystem::path get_server_exec_path();
 
 //
+// log
+//
+
+// the line prefixes of the evidence lines of libllama / ggml: the configuration witness and the route / check counters that the gate
+// judges read from a server log (each one whole INFO line); nullptr ends the list
+const char * const * server_log_evidence_prefixes();
+
+// the log callback of llama-server (llama_log_set): as common_log_default_callback, except that an INFO line of libllama / ggml that
+// starts with an evidence prefix (and the CONT parts of that line) has the INFO verbosity of the server's own lines instead of TRACE,
+// so it reaches the log at the default verbosity; every other line is unchanged
+void server_log_callback(enum ggml_log_level level, const char * text, void * user_data);
+
+//
 // random string / id
 //
 
@@ -448,6 +461,8 @@ struct server_slot_stats {
     uint64_t n_draft_tokens      = 0;
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
+    uint64_t n_draft_partial     = 0; // verify steps with a partial acceptance
+    uint64_t n_draft_replay      = 0; // of them, the ones that restored the speculative checkpoint and decode the kept tokens again
 
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
@@ -566,7 +581,17 @@ struct server_metrics {
     uint64_t n_draft_tokens      = 0; // Total draft tokens generated
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
+    uint64_t n_draft_partial     = 0; // Verification steps with a partial acceptance
+    uint64_t n_draft_replay      = 0; // Of them, the ones that restored the speculative checkpoint (replay)
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
+
+    // busy wall (microseconds): the wall time of the steps of the server loop (update_slots()) that began with >= 1 active slot and of
+    // those that began with >= 2 generating slots (a step counts in full for the slots it began with), and the wall time of the decode
+    // calls of the shared batch of the target in them (llama_process and its synchronize when the call has outputs; a compute that runs
+    // on after a call without outputs counts where it is waited for). Draft decodes and the time between the steps do not count.
+    uint64_t t_busy_active_us = 0;
+    uint64_t t_busy_gen2_us   = 0;
+    uint64_t t_busy_decode_us = 0;
 
     void init() {
         t_start = ggml_time_us();

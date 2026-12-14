@@ -872,6 +872,9 @@ struct server_slot {
             SLT_INF(*this,
                     "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
+            SLT_INF(*this,
+                    "   draft replays = %5d of %5d verify steps with a partial acceptance (speculative checkpoint restored)\n",
+                    (int) stats.n_draft_replay, (int) stats.n_draft_partial);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
         }
@@ -1141,6 +1144,8 @@ public:
     }
 
     ~server_context_impl() {
+        print_busy_wall("at the end");
+
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -1753,6 +1758,24 @@ private:
             return false;
         }
 
+        // --sched-invariant: after a partial acceptance the server must not restore the speculative checkpoint and decode the kept tokens
+        // again (the replay returns before common_speculative_accept(), the speculative state is not restored with the checkpoint)
+        if (spec && params_base.sched_invariant) {
+            const int32_t  n_draft_max = common_speculative_n_max(spec.get());
+            const uint32_t n_rs_seq    = llama_n_rs_seq(ctx_tgt);
+            std::string why;
+            if (n_draft_max > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
+                why = "the target memory can only remove whole sequences";
+            } else if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_max > (int32_t) n_rs_seq) {
+                why = string_format("drafts of up to %d tokens, the target keeps %u recurrent-state snapshots", n_draft_max, n_rs_seq);
+            }
+            if (!why.empty()) {
+                SRV_ERR("--sched-invariant: the speculative decoding of this configuration restores a checkpoint after a partial acceptance (%s), which --sched-invariant does not support\n",
+                        why.c_str());
+                return false;
+            }
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
@@ -1893,7 +1916,23 @@ private:
         params = params_base;
 
         if (!is_resume) {
-            return init();
+            if (!init()) {
+                return false;
+            }
+
+            // the parsed settings that a gate reads from the running server: once, after the first load succeeded (not on a resume)
+            SRV_INF("speculative settings: types = %s, n_max = %d, p_min = %.9g, shortlist_n = %d, sched_invariant = %d, shortlist_kept = %d\n",
+                    spec ? common_speculative_type_name_str(params_base.speculative.types).c_str() : "none",
+                    params_base.speculative.draft.n_max, (double) params_base.speculative.draft.p_min, params_base.speculative.draft.shortlist_n,
+                    params_base.sched_invariant ? 1 : 0, params_base.speculative.draft.shortlist_kept ? 1 : 0);
+            // the directory of the slot save / restore endpoint, as the server uses it (empty in the preset)
+            if (params_base.slot_save_path.empty()) {
+                SRV_INF("%s", "slot save path: empty (slot save / restore off)\n");
+            } else {
+                SRV_INF("slot save path: \"%s\" (slot save / restore on)\n", params_base.slot_save_path.c_str());
+            }
+
+            return true;
         }
 
         if (callback_state) {
@@ -4376,6 +4415,13 @@ private:
             }
         }
 
+        // busy wall: this step counts in full for the slots it began with (here at least one is active)
+        int n_generating = 0;
+        for (const auto & slot : slots) {
+            n_generating += slot.is_processing() && !slot.audio_wait && slot.state == SLOT_STATE_GENERATING;
+        }
+        busy_wall_timer busy_wall(&metrics.t_busy_active_us, n_generating >= 2 ? &metrics.t_busy_gen2_us : nullptr);
+
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
@@ -5770,12 +5816,15 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
-        queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
-                llama_synchronize(ctx_tgt);
-            }
-        });
+        {
+            busy_wall_timer busy_decode(&metrics.t_busy_decode_us, nullptr);
+            queue_tasks.yield_to_queue([&]() {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (ret == 0 && has_output) {
+                    llama_synchronize(ctx_tgt);
+                }
+            });
+        }
 
         if (ret != 0) {
             const bool sched_inv = params_base.sched_invariant;
@@ -6205,7 +6254,9 @@ private:
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
+                    slot.stats.n_draft_partial++;
                     if (use_ckpt_tgt) {
+                        slot.stats.n_draft_replay++;
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
@@ -6421,6 +6472,32 @@ private:
         metrics_flush_prompt();
     }
 
+    // the busy-wall counters of this server context (U32): "so far" after each request that generated tokens, "at the end" once when the
+    // context goes away
+    void print_busy_wall(const char * when) const {
+        SRV_INF("busy wall %s: %.3f s with >= 1 active slot, %.3f s with >= 2 generating slots, %.3f s in decode calls of the target\n",
+                when, metrics.t_busy_active_us / 1e6, metrics.t_busy_gen2_us / 1e6, metrics.t_busy_decode_us / 1e6);
+    }
+
+    // adds the wall time from its construction to its end to the counters it was given (busy wall; also on an exception)
+    struct busy_wall_timer {
+        uint64_t * a;
+        uint64_t * b;
+        int64_t    t_start;
+
+        busy_wall_timer(uint64_t * a_, uint64_t * b_) : a(a_), b(b_), t_start(ggml_time_us()) {}
+
+        ~busy_wall_timer() {
+            const uint64_t dt = (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_start);
+            if (a) {
+                *a += dt;
+            }
+            if (b) {
+                *b += dt;
+            }
+        }
+    };
+
     void metrics_on_prediction(const server_slot & slot) {
         const uint64_t t_us    = slot.stats.t_gen_us();
         const uint64_t n       = slot.stats.n_gen;
@@ -6432,6 +6509,8 @@ private:
         metrics.n_draft_tokens      += slot.stats.n_draft_tokens;
         metrics.n_draft_accepted    += slot.stats.n_draft_accepted;
         metrics.n_draft_verif_steps += slot.stats.n_draft_verif_steps;
+        metrics.n_draft_partial     += slot.stats.n_draft_partial;
+        metrics.n_draft_replay      += slot.stats.n_draft_replay;
 
         auto & dst = metrics.n_accepted_per_pos;
         const auto & src = slot.n_accepted_per_pos;
@@ -6442,6 +6521,8 @@ private:
         for (size_t i = 0; i < src.size(); i++) {
             dst[i] += src[i];
         }
+
+        print_busy_wall("so far");
     }
 };
 

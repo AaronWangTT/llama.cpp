@@ -172,6 +172,52 @@ json server_slot_stats::to_json() const {
 }
 
 //
+// log
+//
+
+// one place for the list: a new evidence line of libllama / ggml needs its prefix here, else it stays at the TRACE verbosity
+static const char * const g_log_evidence_prefixes[] = {
+    "LLAMA_CTX_WITNESS ",      // configuration witness of a context
+    "QWEN4_QSA_TOK_",          // QSA per-token route counters and their class U warning
+    "QWEN4_QSA_STORE_ONLY",    // QSA store-only counters
+    "QWEN4_QSA_SCORE_CHECKS",  // non-finite indexer score checks
+    nullptr,
+};
+
+const char * const * server_log_evidence_prefixes() {
+    return g_log_evidence_prefixes;
+}
+
+void server_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
+    // a line can come in parts: an INFO part, then CONT parts up to its newline, all from the same thread
+    thread_local bool evidence_open = false;
+
+    bool evidence = false;
+    if (level == GGML_LOG_LEVEL_CONT) {
+        evidence = evidence_open;
+    } else if (level == GGML_LOG_LEVEL_INFO) {
+        for (const char * const * p = g_log_evidence_prefixes; *p != nullptr && !evidence; ++p) {
+            evidence = strncmp(text, *p, strlen(*p)) == 0;
+        }
+    }
+
+    if (!evidence) {
+        if (level != GGML_LOG_LEVEL_CONT) {
+            evidence_open = false;
+        }
+        common_log_default_callback(level, text, user_data);
+        return;
+    }
+
+    const size_t n = strlen(text);
+    evidence_open = n == 0 || text[n - 1] != '\n';
+
+    if (LOG_LEVEL_INFO <= common_log_get_verbosity_thold()) {
+        common_log_add(common_log_main(), level, "%s", text);
+    }
+}
+
+//
 // random string / id
 //
 

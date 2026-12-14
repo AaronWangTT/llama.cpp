@@ -367,11 +367,14 @@ public:
 
     void pause() {
         {
-            std::lock_guard<std::mutex> lock(mtx);
+            std::unique_lock<std::mutex> lock(mtx);
 
             if (!running) {
                 return;
             }
+
+            // the end entry needs a free place: in a full queue it would make tail == head, an empty queue for the worker
+            cv_full.wait(lock, [this]() { return !is_full(); });
 
             running = false;
 

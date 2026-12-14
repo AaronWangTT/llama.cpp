@@ -1604,6 +1604,26 @@ std::string server_task_result_metrics::to_metrics() {
             "spec_decode_num_drafts_total",
             "Speculative: Total speculative decoding verification steps",
             (double) metrics.n_draft_verif_steps
+        }, {
+            "spec_decode_num_partial_drafts_total",
+            "Speculative: Total verification steps with a partial acceptance",
+            (double) metrics.n_draft_partial
+        }, {
+            "spec_decode_num_ckpt_replays_total",
+            "Speculative: Total verification steps with a partial acceptance that restored the speculative checkpoint",
+            (double) metrics.n_draft_replay
+        }, {
+            "busy_active_seconds_total",
+            "Wall time of the steps of the server loop that began with at least one active slot",
+            metrics.t_busy_active_us / 1.e6
+        }, {
+            "busy_generating2_seconds_total",
+            "Wall time of the steps of the server loop that began with at least two generating slots",
+            metrics.t_busy_gen2_us / 1.e6
+        }, {
+            "busy_decode_seconds_total",
+            "Wall time of the decode calls of the target model in the steps of the server loop",
+            metrics.t_busy_decode_us / 1.e6
         },
     };
 

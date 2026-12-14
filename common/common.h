@@ -360,6 +360,10 @@ struct common_params_speculative_draft {
     std::string shortlist;
     int32_t     shortlist_n = 0;
 
+    // draft-mtp: the shortlist of a sequence gets only the tokens that the sequence keeps, not the draft tokens that the target rejects
+    // (set by --sched-invariant)
+    bool shortlist_kept = false;
+
     // draft-mtp: how the MTP head norms its h input (only models with hyper-connection streams, e.g. qwen4exp, read it); auto: from the model file
     llama_mtp_hnorm_type mtp_hnorm = LLAMA_MTP_HNORM_TYPE_AUTO;
 

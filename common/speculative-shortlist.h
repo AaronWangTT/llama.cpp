@@ -25,6 +25,12 @@ struct common_speculative_shortlist {
     bool     cut    = false;                   // the last rebuild() had more seen tokens than rows for them
     uint64_t n_rebuild = 0;
 
+    // put(), next(), open(), keep(): the list gets only the tokens that the sequence keeps, once per position, in the order of the positions
+    int32_t pos_v    = -1;                     // position of the first token of the open verify run, -1 - no open run
+    std::vector<int32_t> pend;                 // the draft tokens of the open verify run, pend[i] at pos_v + 1 + i
+    int32_t pos_last = -1;                     // position and id of the last token that put() added
+    int32_t id_last  = -1;
+
     // the markers and the seen tokens take at most this many rows, the rest goes to the file order
     int32_t n_keep() const {
         return n - n/4;
@@ -113,6 +119,7 @@ struct common_speculative_shortlist {
 
     // the tokens of the sequence start over with the prompt
     void begin(const int32_t * prompt, size_t n_prompt) {
+        drop();
         std::fill(seen.begin(), seen.end(), 0);
         for (size_t i = 0; i < n_prompt; ++i) {
             const int32_t id = prompt[i];
@@ -151,6 +158,57 @@ struct common_speculative_shortlist {
         if (++n_seen > n_keep() - n_mark) {
             rebuild();
         }
+    }
+
+    // the token of the sequence at pos: a draft token of the open verify run waits for keep(), another token is added once per position
+    void put(int32_t pos, int32_t id) {
+        if (pos_v >= 0 && pos > pos_v) {
+            // the run can come again from its first token (a replay), the new tokens replace the old ones
+            pend.resize(pos - pos_v - 1, -1);
+            pend.push_back(id);
+            return;
+        }
+        if (pos == pos_last && id == id_last) {
+            return;
+        }
+        pos_last = pos;
+        id_last  = id;
+        add(id);
+    }
+
+    // the next token of the sequence is id at pos: the tokens of the open verify run before pos are kept, the others are dropped
+    void next(int32_t pos, int32_t id) {
+        if (pos_v >= 0) {
+            keep((size_t) std::max(0, pos - pos_v - 1));
+        }
+        put(pos, id);
+    }
+
+    // a verify run starts at pos (its first token is already in), its draft tokens follow
+    void open(int32_t pos) {
+        pend.clear();
+        pos_v = pos;
+    }
+
+    // the sequence keeps the first n draft tokens of the open verify run
+    void keep(size_t n) {
+        if (pos_v < 0) {
+            return;
+        }
+        const int32_t pos0 = pos_v;
+        pos_v = -1;
+        for (size_t i = 0; i < std::min(n, pend.size()); ++i) {
+            put(pos0 + 1 + (int32_t) i, pend[i]);
+        }
+        pend.clear();
+    }
+
+    // no open verify run, the next token is added
+    void drop() {
+        pos_v    = -1;
+        pos_last = -1;
+        id_last  = -1;
+        pend.clear();
     }
 
     // the token ids of the list in ascending order

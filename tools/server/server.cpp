@@ -914,6 +914,9 @@ int llama_server(int argc, char ** argv) {
 
     common_init();
 
+    // the evidence lines of libllama (configuration witness, route / check counters) reach the log at the default verbosity
+    llama_log_set(server_log_callback, nullptr);
+
     // start the stream session manager GC right after common init, before any HTTP route can
     // touch it. lifecycle is symmetric, stop_gc() runs in clean_up() before backend free
     server_stream_session_manager_start();

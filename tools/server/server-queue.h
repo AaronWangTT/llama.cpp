@@ -16,6 +16,7 @@ struct server_queue {
 private:
     int id = 0;
     bool running  = false;
+    bool stopped  = false; // terminate() was called: start_loop() does not run after it (guarded by mutex_tasks)
     bool sleeping = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;

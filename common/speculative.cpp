@@ -382,6 +382,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    // (optional) the next target batch of seq_id verifies a draft: id_last at pos0, then the draft tokens; accept() follows
+    virtual void verify(llama_seq_id /*seq_id*/, llama_pos /*pos0*/, llama_token /*id_last*/) {}
+
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -2406,7 +2409,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         i_batch_beg[seq_id] = k;
                     }
                     if (sl_n > 0) {
-                        sl[seq_id].add(batch_in.tokens[k].id);
+                        if (params.shortlist_kept) {
+                            sl[seq_id].put(batch_in.tokens[k].pos[0], batch_in.tokens[k].id);
+                        } else {
+                            sl[seq_id].add(batch_in.tokens[k].id);
+                        }
                     }
                 }
             }
@@ -2583,7 +2590,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             if (sl_n > 0) {
-                sl[seq_id].add(dp.id_last);
+                if (params.shortlist_kept) {
+                    sl[seq_id].next(dp.pos0, dp.id_last);
+                } else {
+                    sl[seq_id].add(dp.id_last);
+                }
                 sl_push(seq_id);
             }
         }
@@ -2738,9 +2749,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
+    void verify(llama_seq_id seq_id, llama_pos pos0, llama_token id_last) override {
+        if (sl_n > 0 && params.shortlist_kept && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            sl[seq_id].next(pos0, id_last);
+            sl[seq_id].open(pos0);
+        }
+    }
+
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (sl_n > 0 && params.shortlist_kept) {
+            sl[seq_id].keep(n_accepted);
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
@@ -2789,6 +2811,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+
+        if (sl_n > 0) {
+            sl[seq_id].drop();
+        }
     }
 };
 
@@ -2809,6 +2835,9 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits);
+
+        // a draft has from size_ngram to size_mgram tokens (common_ngram_simple_draft), none when the m-gram is shorter
+        this->n_max = config.size_mgram < config.size_ngram ? 0 : config.size_mgram;
     }
 
     void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
@@ -3973,15 +4002,21 @@ bool common_speculative_draft(common_speculative * spec) {
 
     auto & dparams = spec->dparams;
 
+    // the sequences asked for a draft
+    std::vector<bool> asked(dparams.size(), false);
+
     {
         int n_drafting = 0;
 
-        for (auto & dp : dparams) {
+        for (size_t seq_id = 0; seq_id < dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
             dp.failed = false;
 
             if (dp.drafting) {
+                asked[seq_id] = true;
                 n_drafting++;
             }
         }
@@ -3994,6 +4029,11 @@ bool common_speculative_draft(common_speculative * spec) {
     bool ok = true;
 
     for (auto & impl : spec->impls) {
+        // an implementation that cannot draft a token is not asked (draft models push their first token before they check n_max)
+        if (impl->n_max <= 0) {
+            continue;
+        }
+
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
@@ -4023,15 +4063,17 @@ bool common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
-                if (dp.n_max > 0) {
-                    if (!result.empty() && (int) result.size() > dp.n_max) {
-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-                        result.resize(dp.n_max);
+                // a draft is never longer than the n_max of its implementation, the bound that common_speculative_n_max() reports
+                // (a positive limit: an implementation with n_max <= 0 is not asked)
+                const size_t n_lim = (size_t) (dp.n_max > 0 ? std::min(dp.n_max, impl->n_max) : impl->n_max);
 
-                        // trim the candidates only if the drafter produced them (n-gram drafters do not)
-                        if (dp.result_q && !dp.result_q->empty()) {
-                            dp.result_q->resize(dp.n_max);
-                        }
+                if (result.size() > n_lim) {
+                    SPC_DBG("truncating draft to %zu tokens\n", n_lim);
+                    result.resize(n_lim);
+
+                    // trim the candidates only if the drafter produced them (n-gram drafters do not)
+                    if (dp.result_q && !dp.result_q->empty()) {
+                        dp.result_q->resize(n_lim);
                     }
                 }
 
@@ -4064,6 +4106,17 @@ bool common_speculative_draft(common_speculative * spec) {
 
         if (dp.drafting) {
             dp.drafting = false;
+        }
+    }
+
+    // every implementation learns which sequences verify a draft next, whichever implementation made the draft
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        const auto & dp = dparams[seq_id];
+
+        if (asked[seq_id] && !dp.result->empty()) {
+            for (auto & impl : spec->impls) {
+                impl->verify(seq_id, dp.pos0, dp.id_last);
+            }
         }
     }
 

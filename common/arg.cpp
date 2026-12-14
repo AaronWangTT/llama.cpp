@@ -1806,9 +1806,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--sched-invariant"},
         {"--no-sched-invariant"},
-        "cut each prompt into pieces of n_ubatch tokens between its own checkpoint breaks, decode the generated tokens of all slots in one call and each prompt run in a call of its own, defer whole pieces when the KV cache is full, and put the tokens of one sequence in each ubatch of the target and the draft context, so that the pieces, decode calls and ubatches of a request do not depend on the other requests (default: disabled)",
+        "cut each prompt into pieces of n_ubatch tokens between its own checkpoint breaks, decode the generated tokens of all slots in one call and each prompt run in a call of its own, defer whole pieces when the KV cache is full, and put the tokens of one sequence in each ubatch of the target and the draft context, so that the pieces, decode calls and ubatches of a request do not depend on the other requests; the draft-mtp shortlist of a request gets only the tokens that it keeps (default: disabled)",
         [](common_params & params, bool value) {
             params.sched_invariant = value;
+            params.speculative.draft.shortlist_kept = value;
         }
     ).set_env("LLAMA_ARG_SCHED_INVARIANT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
