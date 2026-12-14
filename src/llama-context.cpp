@@ -733,6 +733,25 @@ llama_context::llama_context(
             if (ggml_is_quantized(params.type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
             }
+
+            // the attention of a layer runs on the device of the layer, also when it reads the KV cache of another layer (no cache: F32 K/V, no WMMA);
+            // of the AMD WMMA devices only gfx1103 is known here (ggml_kperf_device_ok)
+            bool layer_on_rocm = false;
+            if (memory) {
+                for (uint32_t il = 0; il < hparams.n_layer_all && !layer_on_rocm; ++il) {
+                    ggml_backend_dev_t dev = model.dev_layer(il);
+                    layer_on_rocm = dev && std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0;
+                }
+            }
+
+            if (llama_kqv_wmma_risk(cparams.flash_attn, params.type_v, cparams.offload_kqv, layer_on_rocm, ggml_kperf_device_ok())) {
+                // a Gemma4Assistant context takes the setting of ctx_other, whatever flash_attn_type is
+                const char * fa_label = model.arch == LLM_ARCH_GEMMA4_ASSISTANT ? "off (as in the context the KV cache is shared with)" :
+                                        params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO ? "auto (resolved to off)" : "off";
+                LLAMA_LOG_WARN("%s: flash_attn = %s with a %s V cache on an AMD WMMA device: the KQV product multiplies the +0 weights of masked cells with V on WMMA, "
+                        "so results can depend on masked cells and on the cells of other sequences; use flash attention (-fa on) to avoid this\n",
+                        __func__, fa_label, ggml_type_name(params.type_v));
+            }
         }
     }
 

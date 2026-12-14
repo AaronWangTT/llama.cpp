@@ -359,6 +359,11 @@ endif()
 llama_test(test-llama-archs NAME test-qwen4-target-io LABEL behavior ARGS -s 1 --target-io)
 set_property(TEST test-qwen4-target-io APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
+# the warning of the context constructor for attention without flash attention on an F16/BF16 V cache on AMD WMMA: a copy of the CPU
+# device under a registry named "ROCm" stands for a ROCm device
+llama_test(test-llama-archs NAME test-kqv-wmma-warn LABEL behavior ARGS -s 1 --kqv-wmma-warn)
+set_property(TEST test-kqv-wmma-warn APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+
 if (NOT WIN32 AND LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
     # llama-mtp-graft (tools/mtp-graft, configured after this directory) on generated files: the output, the links to the other
     # shards, the refusals; one case writes tensors of 64 MiB + 64 KiB in the build directory

@@ -79,3 +79,7 @@ struct llama_cparams {
     // model whose token embedding and output head the graphs use when this model has none (qwen4exp MTP draft with no_tok_embd_output)
     const llama_model * model_io = nullptr;
 };
+
+// attention without flash attention multiplies the masked +0 weights with an F16/BF16 V on AMD WMMA (MMF, hipBLAS):
+// a result can then depend on masked cells and on the cells of other sequences
+bool llama_kqv_wmma_risk(bool flash_attn, ggml_type type_v, bool offload_kqv, bool layer_on_rocm, bool rocm_wmma);

@@ -4,6 +4,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "ggml-backend.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-cpp.h"
@@ -206,6 +207,7 @@ static void usage(char ** argv) {
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --leaves                 Check that qwen4exp graphs read no leaf from a compute buffer (qwen4.fill_noleaf, CPU only)\n");
     LOG("  --target-io              Check the contexts of a qwen4exp MTP draft model without token embedding and output head (CPU only)\n");
+    LOG("  --kqv-wmma-warn          Check the warning of a context without flash attention on an F16/BF16 V cache on AMD WMMA (CPU only)\n");
     LOG("  --ple-mlock              Check the lock of the qwen4exp PLE table in RAM (qwen4.ple_mlock, CPU only, Linux)\n");
     LOG("  --mtp-reserve            Check that the compute buffers of an MTP draft and its target do not grow (CPU only)\n");
     LOG("  --qsa-window             Check that a qwen4exp request gives the same logits alone and next to another sequence (CPU only)\n");
@@ -2810,6 +2812,126 @@ static int test_target_io(const size_t seed, const float stdev) {
     return ok ? 0 : 1;
 }
 
+// the warning of the context constructor for attention without flash attention on an F16/BF16 V cache on AMD WMMA (CPU only, no
+// decode): a copy of the CPU device under a registry named "ROCm" stands for a ROCm device, ggml_kperf_set_device_ok for the gfx1103
+// device that the HIP backend finds
+struct kqv_wmma_log {
+    int         n_warn       = 0;
+    std::string warn;
+    bool        fa_probe_off = false;
+};
+
+static void kqv_wmma_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * wl = (kqv_wmma_log *) user_data;
+    if (level == GGML_LOG_LEVEL_WARN && strstr(text, "V cache on an AMD WMMA device") != nullptr) {
+        wl->n_warn++;
+        wl->warn = text;
+    }
+    if (strstr(text, "Flash Attention not supported, set to disabled") != nullptr) {
+        wl->fa_probe_off = true;
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+static const char * kqv_wmma_reg_name(ggml_backend_reg_t) {
+    return "ROCm";
+}
+
+static const char * kqv_wmma_dev_name(ggml_backend_dev_t) {
+    return "ROCm0";
+}
+
+static int test_kqv_wmma_warn(const size_t seed, const float stdev) {
+    bool ok = true;
+    auto check = [&](bool cond, const std::string & what) {
+        LOG("%s: %s\n", cond ? "OK  " : "FAIL", what.c_str());
+        ok = ok && cond;
+    };
+
+    // the functions and the context of the CPU device: CPU buffers and backends, so the flash attention probe sees another device
+    // than the one of the layers and turns flash_attn = auto off
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_reg rocm_reg = {};
+    rocm_reg.api_version    = GGML_BACKEND_API_VERSION;
+    rocm_reg.iface.get_name = kqv_wmma_reg_name;
+    ggml_backend_device rocm_dev = { cpu_dev->iface, &rocm_reg, cpu_dev->context };
+    rocm_dev.iface.get_name = kqv_wmma_dev_name;
+
+    std::vector<gguf_context_ptr> gguf_ctxs;
+    // n_gpu_layers counts the output layer: the last n_gpu_layers - 1 layers are on dev
+    auto load = [&](llm_arch arch, ggml_backend_dev_t dev, int32_t n_gpu_layers) {
+        gguf_ctxs.push_back(get_gguf_ctx(arch, moe_mandatory(arch)));
+        ggml_backend_dev_t devs[] = { dev, nullptr };
+        llama_model_params mp = llama_model_default_params();
+        mp.devices           = devs;
+        mp.n_gpu_layers      = n_gpu_layers;
+        mp.progress_callback = silent_model_load_progress;
+        tensor_data_params tp = { seed, stdev };
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctxs.back().get(), set_tensor_data, &tp, mp));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        return model;
+    };
+    const llama_model_ptr llama_rocm = load(LLM_ARCH_LLAMA, &rocm_dev, -1);
+    const llama_model_ptr llama_cpu  = load(LLM_ARCH_LLAMA, cpu_dev, -1);
+    const llama_model_ptr llama_out  = load(LLM_ARCH_LLAMA, &rocm_dev, 1);
+    const llama_model_ptr llama_last = load(LLM_ARCH_LLAMA, &rocm_dev, 2);
+    // gemma4: layers 5 to 9 read the KV cache of layer 3 or 4
+    const llama_model_ptr gemma4_shared = load(LLM_ARCH_GEMMA4, &rocm_dev, 6);
+    const llama_model_ptr llada_rocm    = load(LLM_ARCH_LLADA, &rocm_dev, -1);
+
+    kqv_wmma_log wl;
+    llama_log_set(kqv_wmma_log_cb, &wl);
+    const bool device_ok = ggml_kperf_device_ok();
+
+    // the number of warning lines of one context
+    auto warns = [&](const llama_model_ptr & model, llama_flash_attn_type fa, ggml_type type_v, bool offload_kqv = true, bool gfx1103 = true) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 256;
+        cp.n_batch         = 64;
+        cp.n_ubatch        = 64;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.flash_attn_type = fa;
+        cp.type_k          = type_v;
+        cp.type_v          = type_v;
+        cp.offload_kqv     = offload_kqv;
+        wl = {};
+        ggml_kperf_set_device_ok(gfx1103);
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        ggml_kperf_set_device_ok(device_ok);
+        if (!ctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        return wl.n_warn;
+    };
+    const auto fa_off  = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    const auto fa_auto = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    const auto fa_on   = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    auto warned = [&](const char * label) { return wl.warn.find(label) != std::string::npos; };
+
+    check(warns(llama_rocm, fa_off, GGML_TYPE_F16) == 1 && warned("flash_attn = off with a f16 V cache"), "flash_attn off, F16 V: one warning");
+    check(warns(llama_rocm, fa_off, GGML_TYPE_BF16) == 1 && warned("flash_attn = off with a bf16 V cache"), "flash_attn off, BF16 V: one warning");
+    check(warns(llama_rocm, fa_auto, GGML_TYPE_F16) == 1 && wl.fa_probe_off && warned("flash_attn = auto (resolved to off) with a f16 V cache"),
+            "flash_attn auto that the probe turns off, F16 V: one warning");
+    check(warns(llama_rocm, fa_on, GGML_TYPE_F16) == 0, "flash_attn on: no warning");
+    check(warns(llama_rocm, fa_off, GGML_TYPE_F32) == 0, "F32 V: no warning");
+    check(warns(llama_rocm, fa_off, GGML_TYPE_F16, false) == 0, "no offload_kqv: no warning");
+    check(warns(llama_rocm, fa_off, GGML_TYPE_F16, true, false) == 0, "no gfx1103 device: no warning");
+    check(warns(llama_cpu, fa_off, GGML_TYPE_F16) == 0, "the layers on the CPU device: no warning");
+    check(warns(llama_out, fa_off, GGML_TYPE_F16) == 0, "only the output layer on the ROCm device: no warning");
+    check(warns(llama_last, fa_off, GGML_TYPE_F16) == 1, "only the last layer on the ROCm device: one warning");
+    check(warns(gemma4_shared, fa_off, GGML_TYPE_F16) == 1, "gemma4, only the layers that read the KV cache of another layer on the ROCm device: one warning");
+    check(warns(llada_rocm, fa_off, GGML_TYPE_F16) == 0, "llada (no KV cache): no warning");
+
+    llama_log_set(nullptr, nullptr);
+    LOG("kqv wmma warning: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 #if defined(__linux__)
 // qwen4.ple_mlock: one process per setting (the kperf table reads the environment once, VmLck and RLIMIT_MEMLOCK belong to the
 // process). A child loads the qwen4exp model of the test on the CPU (its PLE table has 512 rows of 64 values, far below a memlock
@@ -4176,6 +4298,7 @@ int main(int argc, char ** argv) {
     bool mtp = false;
     bool leaves = false;
     bool target_io = false;
+    bool kqv_wmma_warn = false;
     int  leaves_child_fd = -1;
     bool leaves_child_fa = false;
     bool ple_mlock = false;
@@ -4268,6 +4391,8 @@ int main(int argc, char ** argv) {
             leaves = true;
         } else if (strcmp(argv[i], "--target-io") == 0) {
             target_io = true;
+        } else if (strcmp(argv[i], "--kqv-wmma-warn") == 0) {
+            kqv_wmma_warn = true;
         } else if (strcmp(argv[i], "--leaves-child") == 0) {
             if (i + 2 < argc) {
                 leaves_child_fd = std::stoi(argv[++i]);
@@ -4353,6 +4478,9 @@ int main(int argc, char ** argv) {
         }
         if (target_io) {
             return test_target_io(seed, stdev);
+        }
+        if (kqv_wmma_warn) {
+            return test_kqv_wmma_warn(seed, stdev);
         }
         if (ple_mlock_child_fd >= 0) {
             return test_ple_mlock_child(seed, stdev, ple_mlock_child_fd, ple_mlock_child_name, ple_mlock_child_path);

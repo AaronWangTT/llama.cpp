@@ -394,7 +394,23 @@ static void test_seq_pos_tok_le_sorted() {
     }
 }
 
+// llama_kqv_wmma_risk: only attention without flash attention and with an F16/BF16 V on an AMD WMMA device; each guard alone turns it off
+static void test_kqv_wmma_risk() {
+    for (ggml_type type_v : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        GGML_ASSERT( llama_kqv_wmma_risk(false, type_v, true,  true,  true));
+        GGML_ASSERT(!llama_kqv_wmma_risk(true,  type_v, true,  true,  true));
+        GGML_ASSERT(!llama_kqv_wmma_risk(false, type_v, false, true,  true));
+        GGML_ASSERT(!llama_kqv_wmma_risk(false, type_v, true,  false, true));
+        GGML_ASSERT(!llama_kqv_wmma_risk(false, type_v, true,  true,  false));
+    }
+    for (ggml_type type_v : { GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F8_E4M3 }) {
+        GGML_ASSERT(!llama_kqv_wmma_risk(false, type_v, true, true, true));
+    }
+}
+
 int main() {
+    test_kqv_wmma_risk();
+
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
         GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);
