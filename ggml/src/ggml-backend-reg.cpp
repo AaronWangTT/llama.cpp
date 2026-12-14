@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-dl.h"
 #include "ggml-impl.h"
+#include "ggml-kperf.h"
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -118,6 +119,11 @@ struct ggml_backend_registry {
 
     ggml_backend_registry() {
 #ifdef GGML_USE_CUDA
+#ifdef GGML_KPERF_REFUSE_HIP_OFF
+        // the gfx1103 HIP build: GGML_KPERF_OFF with every hip.* entry off is refused here, before the backend starts the GPU runtime,
+        // also when GGML_DISABLE_CUDA keeps the backend out (ggml-kperf.h)
+        ggml_kperf_refuse_hip_family_off();
+#endif
         // also the HIP and MUSA builds: without the backend the process does not start the GPU runtime
         if (getenv("GGML_DISABLE_CUDA") == nullptr) {
             register_backend(ggml_backend_cuda_reg());

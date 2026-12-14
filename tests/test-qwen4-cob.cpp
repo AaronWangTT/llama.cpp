@@ -675,7 +675,7 @@ static std::vector<std::string> g_log_witness;
 // spaces: "ubatch_one_seq=1 (forced: ...)", "cfg_u=an attention layer ...", "check=refused: ..."); a missing key, a key out of order or
 // text after the last field does not parse
 static const char * WIT_KEYS[] = { "arch", "ctx", "attn_devs", "sched_invariant", "ubatch_one_seq", "override", "flash_attn", "trace",
-    "test_flag", "class", "cfg_u", "qsa_tok", "qsa_tok_body", "mode_force", "test_arm", "check" };
+    "test_flag", "u25", "class", "cfg_u", "qsa_tok", "qsa_tok_body", "mode_force", "test_arm", "check" };
 static const size_t N_WIT_KEYS = sizeof(WIT_KEYS) / sizeof(WIT_KEYS[0]);
 
 static bool parse_witness(const std::string & line, std::map<std::string, std::string> & f, std::string & err) {
@@ -2275,8 +2275,8 @@ static int self_test() {
         // the verdicts of the witness lines, the creation and the refusal on built lines (one locked value set for both roles)
         std::map<std::string, std::string> lock = {
             { "arch", "qwen4exp" }, { "attn_devs", "CPU" }, { "sched_invariant", "1" }, { "ubatch_one_seq", "1 (sched_invariant)" },
-            { "override", "off" }, { "flash_attn", "1" }, { "trace", "none" }, { "test_flag", "1" }, { "class", "U (qsa_tok not built)" },
-            { "cfg_u", "none" }, { "qsa_tok", "absent" }, { "qsa_tok_body", "absent" }, { "mode_force", "absent" }, { "test_arm", "sched-only" },
+            { "override", "off" }, { "flash_attn", "1" }, { "trace", "none" }, { "test_flag", "1" }, { "u25", "idle" }, { "class", "U" },
+            { "cfg_u", "none" }, { "qsa_tok", "on" }, { "qsa_tok_body", "on" }, { "mode_force", "off" }, { "test_arm", "sched-only" },
             { "check", "passed" } };
         auto want_of = [&](const char * role) { auto w = lock; w["ctx"] = role; return w; };
         const std::map<std::string, std::map<std::string, std::string>> want = { { "target", want_of("target") }, { "mtp", want_of("mtp") } };
@@ -2658,8 +2658,10 @@ int main(int argc, char ** argv) {
         const int wv = witness_verdict(g_log_witness, { "target" }, { { "target", {
                 { "arch", "qwen4exp" }, { "ctx", "target" }, { "attn_devs", cpu ? "CPU" : expect_devs }, { "sched_invariant", "1" },
                 { "ubatch_one_seq", "1 (sched_invariant)" }, { "override", "off" }, { "flash_attn", "1" }, { "trace", tr && *tr ? tr : "none" },
-                { "test_flag", flag1 ? "1" : "0" }, { "class", "U (qsa_tok not built)" }, { "cfg_u", expected_cfg_u(cpu, n_stream) },
-                { "qsa_tok", "absent" }, { "qsa_tok_body", "absent" }, { "mode_force", "absent" }, { "test_arm", arm },
+                { "test_flag", flag1 ? "1" : "0" }, { "u25", "idle" },
+                { "class", expected_cfg_u(cpu, n_stream) == "none" && std::string(arm) != "sched-only" ? "F" : "U" },
+                { "cfg_u", expected_cfg_u(cpu, n_stream) },
+                { "qsa_tok", "on" }, { "qsa_tok_body", "on" }, { "mode_force", "off" }, { "test_arm", arm },
                 { "check", E.ctx ? "passed" : "refused: " + reasons } } } }, wwhy);
         std::string why;
         const int v = refusal_verdict(E.model != nullptr, E.ctx != nullptr, reasons, has_reason, wv, wwhy, why);
@@ -2721,8 +2723,10 @@ int main(int argc, char ** argv) {
             { "arch", "qwen4exp" }, { "attn_devs", cpu ? "CPU" : expect_devs }, { "sched_invariant", sched_inv ? "1" : "0" },
             { "ubatch_one_seq", std::string(expect_diff ? "0" : "1") + " (" + why_locked + ")" },
             { "override", expect_diff ? "on" : "off" }, { "flash_attn", "1" }, { "trace", tr && *tr ? tr : "none" },
-            { "test_flag", flag1 ? "1" : "0" }, { "class", "U (qsa_tok not built)" }, { "cfg_u", expected_cfg_u(cpu, n_stream) },
-            { "qsa_tok", "absent" }, { "qsa_tok_body", "absent" }, { "mode_force", "absent" }, { "test_arm", arm },
+            { "test_flag", flag1 ? "1" : "0" }, { "u25", "idle" },
+            { "class", expected_cfg_u(cpu, n_stream) == "none" && !(sched_inv && std::string(arm) == "sched-only") ? "F" : "U" },
+            { "cfg_u", expected_cfg_u(cpu, n_stream) },
+            { "qsa_tok", "on" }, { "qsa_tok_body", "on" }, { "mode_force", "off" }, { "test_arm", arm },
             { "check", sched_inv ? "passed" : "n/a" } };
         auto wv_target = wv_role, wv_mtp = wv_role;
         wv_target["ctx"] = "target";

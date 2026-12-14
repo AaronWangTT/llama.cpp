@@ -1,6 +1,8 @@
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-qsa-tok-route.h"
+#include "llama-qsa-tok-reserve.h"
 #include "llama-memory-recurrent.h"
 #include "ggml-kperf.h"
 #include "ggml-q35moe-ffn.h"
@@ -532,6 +534,41 @@ static bool qwen4exp_qsa_dense_shallow(
     return true;
 }
 
+// qwen4.qsa_tok: the class of a ubatch of the QSA layers [il_begin, il_end) of a target or (draft) an MTP draft graph with outputs, and
+// the calls of the op in class F, see below
+static llama_model_qwen4exp::graph::qsa_tok_route qwen4exp_tok_route(const llm_graph_params & params, const llama_model & model,
+        const llama_memory_hybrid_idx_context * mctx_hyb, const llama_hparams & hparams, int il_begin, int il_end, bool draft);
+
+// qwen4.qsa_tok: the reasons of class U of a target ubatch that need no probe of the op (llama_qsa_tok_miss without the shape); a reserve
+// state of a class-F topology gives one owner and no position instead of its dummy ubatch's (llama_qsa_tok_ub_of)
+static uint32_t qwen4exp_tok_miss_cfg(const llm_graph_params & params, const llama_memory_hybrid_idx_context * mctx_hyb) {
+    // the scheduler-only fixture arm (tests only): class U with that one reason, before any other reason or the probe
+    if (params.cparams.qwen4_sched_only) {
+        return LLAMA_QSA_TOK_MISS_SCHED_ONLY;
+    }
+    const auto & ubatch = params.ubatch;
+    llama_pos pos_max = 0;
+    for (uint32_t i = 0; ubatch.pos != nullptr && i < ubatch.n_tokens; ++i) {
+        pos_max = std::max(pos_max, ubatch.pos[i]);
+    }
+    const bool kv_f16 = mctx_hyb->get_attn()->type_k() == GGML_TYPE_F16;
+    const llama_qsa_tok_ub_in ub = llama_qsa_tok_ub_of(mctx_hyb->kpool_reserve_pin(), pos_max, mctx_hyb->kpool_one_owner());
+    // qwen4.qsa_tok / qwen4.qsa_tok_body off: the U25 switch, which acts only with the test flag
+    const auto & u25 = llama_qwen4_u25_get();
+    return llama_qsa_tok_miss(params.cparams.qwen4_cfg_u, !u25.qsa_tok_off, !u25.qsa_tok_body_off,
+            kv_f16, ubatch.n_tokens, ub.pos_max, ub.one_owner, /*shape_ok =*/ true);
+}
+
+// qwen4.qsa_tok: the list mode of a class-F ubatch, the k-pool mode rule (llama_kpool_mode_f): ROWS_ONLY when every row sees at most
+// n_top own pools, the lists need no score; a draft graph with outputs is SCORED at every T; the mode force of the U25 switch (test
+// flag only) makes it SCORED; a reserve state of a class-F topology gives its pinned mode (llama_qsa_tok_rows_only_of)
+static bool qwen4exp_tok_rows_only(const llm_graph_params & params, const llama_memory_hybrid_idx_context * mctx_hyb,
+        const llama_hparams & hparams, bool draft) {
+    return !llama_qwen4_u25_get().force_scored && llama_qsa_tok_rows_only_of(mctx_hyb->kpool_reserve_pin(), draft,
+            llama_kpool_mode_f(draft, false, params.ubatch.n_tokens, mctx_hyb->kpool_one_owner(), mctx_hyb->get_kpool_nv_max(),
+                    hparams.indexer_top_k / hparams.indexer_kpool) == LLAMA_KPOOL_ROWS_ONLY);
+}
+
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -564,9 +601,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // the QSA layers share one set of k-pool inputs
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
     llm_graph_input_kpool * inp_kpool = nullptr;
-    if (mctx_idx && hparams.indexer_kpool > 0) {
+    const qsa_tok_route route = mctx_idx && hparams.indexer_kpool > 0 ? qwen4exp_tok_route(params, model, mctx_hyb, hparams, 0, n_layer, false)
+                                                                      : qsa_tok_route{};
+    if (mctx_idx && hparams.indexer_kpool > 0 && route.miss == 0) {
+        // class F: every QSA layer runs qwen4.qsa_tok, on the picks of the selector or (ROWS_ONLY) on every visible own pool; no
+        // dense_shallow
+        inp_kpool = build_inp_kpool(mctx_hyb, route.rows_only ? LLAMA_KPOOL_ROWS_ONLY : LLAMA_KPOOL_SCORED, /*track_dense_shallow=*/ false,
+                0, n_layer, &route);
+    } else if (mctx_idx && hparams.indexer_kpool > 0) {
         const bool dense_shallow = qwen4exp_qsa_dense_shallow(params, mctx_hyb, hparams);
-        inp_kpool = build_inp_kpool(mctx_hyb, dense_shallow, /*track_dense_shallow=*/ true, 0, n_layer);
+        inp_kpool = build_inp_kpool(mctx_hyb, dense_shallow ? LLAMA_KPOOL_STORE_ONLY : LLAMA_KPOOL_SCORED,
+                /*track_dense_shallow=*/ true, 0, n_layer, &route);
         if (dense_shallow && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_DENSE_SHALLOW)) {
             LLAMA_LOG_INFO("QWEN4_QSA_DENSE_SHALLOW_HIT T=%u pools=%u budget=%u kv=%u\n",
                     ubatch.n_tokens, mctx_hyb->get_n_kpool_ub(),
@@ -725,7 +770,7 @@ bool llama_model_qwen4exp::graph_store_only(const llama_cparams & cparams) const
 // mul_mat_vec_q runs every row of a product of 2 to 8 columns as one warp with the same loop over K for each column, so every column
 // is the same sum as in a product of hc columns (hip-mmvq-cols checks the types of qwen4exp_eh_pairs_type at the Qwen4 shapes).
 #ifdef GGML_HIP_GFX1103_FAST
-static constexpr int64_t QWEN4EXP_EH_MAX_COLS = 8; // MMVQ_MAX_BATCH_SIZE of ggml-cuda/mmvq.cuh
+static constexpr int64_t QWEN4EXP_EH_MAX_COLS = LLAMA_QWEN4_EH_MAX_COLS; // MMVQ_MAX_BATCH_SIZE of ggml-cuda/mmvq.cuh
 
 // the weight types of the hip-mmvq-cols checks
 static bool qwen4exp_eh_pairs_type(const ggml_type type) {
@@ -753,6 +798,10 @@ static void qwen4exp_log_rows_off(const char * why, const int64_t n_out, const i
     LLAMA_LOG_WARN("qwen4exp: an MTP graph with %lld outputs computes the whole output head, the logits row list (%lld rows, --spec-draft-shortlist) is not used there: %s\n",
             (long long) n_out, (long long) n_rows, why);
 }
+
+// the STORE_ONLY witness of an MTP mirror graph gf: its stores and attention nodes into its k-pool input, which adds them to routes per
+// computed graph (defined after llm_graph_input_kpool)
+static void qwen4exp_store_only_witness(llama_model_qwen4exp::llm_graph_input_kpool * inp, ggml_cgraph * gf, llama_qsa_tok_routes * routes);
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
@@ -804,7 +853,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
-        inp_kpool = build_inp_kpool(mctx_hyb, store_only, /*track_dense_shallow=*/ false, il, il + 1);
+        if (store_only) {
+            // the zero-output mirror runs no attention: no class (STORE_ONLY)
+            inp_kpool = build_inp_kpool(mctx_hyb, LLAMA_KPOOL_STORE_ONLY, /*track_dense_shallow=*/ false, il, il + 1);
+        } else {
+            // a draft graph with outputs: class F runs qwen4.qsa_tok SCORED (never ROWS_ONLY), class U the route of before
+            const qsa_tok_route route = qwen4exp_tok_route(params, model, mctx_hyb, hparams, il, il + 1, true);
+            inp_kpool = build_inp_kpool(mctx_hyb, LLAMA_KPOOL_SCORED, /*track_dense_shallow=*/ false, il, il + 1, &route);
+        }
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
@@ -837,7 +893,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 #ifdef GGML_HIP_GFX1103_FAST
     if (ggml_kperf_on(GGML_KPERF_QWEN4_MTP_EH_PAIRS) && ggml_kperf_device_ok() && hc <= QWEN4EXP_EH_MAX_COLS &&
             qwen4exp_eh_pairs_type(layer.nextn.eh_proj->type) && qwen4exp_rocm_dev(cparams, model, loras, il) != nullptr) {
-        eh_group = QWEN4EXP_EH_MAX_COLS / hc;
+        eh_group = llama_qwen4_eh_group(hc); // QWEN4EXP_EH_MAX_COLS / hc
     }
 #endif
 
@@ -898,6 +954,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         // Match normal path: QSA attention (build_attn_qsa) does not apply FP8 KV scale; dense build_attn does.
         store_attn_kv(inp_hyb->get_attn(), q_none, Kcur, Vcur, /*apply_fp8_scale=*/ !qsa, il);
 
+        // the STORE_ONLY witness: the rows this mirror stores and its attention nodes (none), added per computed graph
+        if (inp_kpool != nullptr && cparams.qsa_tok_routes != nullptr) {
+            qwen4exp_store_only_witness(inp_kpool, gf, cparams.qsa_tok_routes);
+        }
         return;
     }
 
@@ -946,7 +1006,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         ggml_n_dims(head_w) != 2 || !ggml_is_contiguous(head_w) ? "the output head is not a plain matrix" :
         !all_sampled                                            ? "an output has no backend sampler" :
         !seq_ok                                                 ? "an output has no list of its sequence" :
-        n_out > 8                                               ? "more than 8 outputs" :
+        n_out > (int64_t) LLAMA_QWEN4_SHORTLIST_MAX_OUT          ? "more than 8 outputs" :
         n_out*logits_rows->ne[0] > head_w->ne[1]                ? "outputs x rows is above the vocabulary size" : nullptr;
     if (rows_off != nullptr) {
         qwen4exp_log_rows_off(rows_off, n_out, logits_rows->ne[0]);
@@ -1049,18 +1109,28 @@ public:
             const llama_memory_hybrid_idx_context * mctx,
             const llama_hparams & hparams,
             uint32_t kpool,
+            llama_kpool_mode mode,
             bool track_dense_shallow,
             bool dense_shallow,
-            bool pool_range)
-        : mctx(mctx), hparams(hparams), kpool(kpool),
+            bool pool_range,
+            const graph::qsa_tok_route * route)
+        : mctx(mctx), hparams(hparams), kpool(kpool), mode(mode),
           track_dense_shallow(track_dense_shallow), dense_shallow(dense_shallow),
-          pool_range(pool_range) {}
+          pool_range(pool_range), tok_routed(route != nullptr), tok(route ? *route : graph::qsa_tok_route{}) {}
     virtual ~llm_graph_input_kpool() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
+        mctx->set_input_kpool(mode, pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos, pool_slot, k_idxs, n_chunk, kv_c0, kv_window ? n_kv : 0);
+        // the route counters: each ubatch of a routed graph once, also when the graph is reused - staged here, counted when
+        // llama_context settles it after graph_compute (llama_qsa_tok_routes::commit / drop)
+        if (tok_routed && routes != nullptr) {
+            routes->stage(tok.miss, cfg_u, outputs);
+        }
+        if (so_routes != nullptr) {
+            so_routes->stage_store_only(so_stores, so_attn);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -1076,6 +1146,12 @@ public:
         if (track_dense_shallow) {
             res &= dense_shallow == qwen4exp_qsa_dense_shallow(params, mctx, hparams);
         }
+        // the class of a routed graph and the reasons it counts are part of its key (llama_qsa_tok_reuse_ok: the reasons equal bit for
+        // bit, never a graph its probe refused). The probe of a class-F graph and the form of its calls depend on the shapes compared
+        // below (T, the window, the pools), on its list mode (compared at the end) and on the configuration
+        if (tok_routed) {
+            res &= llama_qsa_tok_reuse_ok(tok.miss, qwen4exp_tok_miss_cfg(params, mctx));
+        }
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= n_new             == mctx->get_n_kpool_new();
         // both the scatter mask and the pooled-key cache views depend on n_kv, the K/V views also on the window
@@ -1088,13 +1164,21 @@ public:
             res &= n_kv  == n;
             res &= kv_c0 == c0;
         }
-        if (pool_cells != nullptr) {
-            res &= pool_cells->ne[0] == mctx->get_n_kpool();
+        // the pool lists of SCORED and ROWS_ONLY (own pools 63 -> 64 move the padded pool count at a fixed T and n_kv)
+        if (pool_idxs != nullptr) {
+            res &= pool_idxs->ne[1]  == mctx->get_n_kpool();
             res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
             res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
+        }
+        if (pool_cells != nullptr) {
+            res &= pool_cells->ne[0] == mctx->get_n_kpool();
             if (pool_range && params.ubatch.n_tokens >= 8 && !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA)) {
                 res &= params.cparams.fused_top_k_mask && params.cparams.cb_eval == nullptr;
             }
+        }
+        // the list mode of a class-F graph is part of its key (the k-pool mode rule of the new ubatch, with the mode force)
+        if (tok_routed && tok.miss == 0) {
+            res &= tok.rows_only == qwen4exp_tok_rows_only(params, mctx, hparams, tok.draft);
         }
 
         return res;
@@ -1120,9 +1204,18 @@ public:
     const llama_memory_hybrid_idx_context * mctx;
     const llama_hparams & hparams;
     const uint32_t kpool;
+    const llama_kpool_mode mode; // the inputs set_input_kpool fills
     const bool track_dense_shallow;
     const bool dense_shallow;
     const bool pool_range;
+    const bool tok_routed;              // a target graph that decided its class (llama_qsa_tok_miss)
+    const graph::qsa_tok_route tok;     // its class (tok.miss 0: class F) and the calls of qwen4.qsa_tok
+    llama_qsa_tok_routes * routes = nullptr; // the route counters of the context (routed graphs only)
+    uint32_t cfg_u = UINT32_MAX;             // the configuration reasons of the context, for the MISS ids
+    llama_qsa_tok_routes * so_routes = nullptr; // the STORE_ONLY witness of an MTP mirror graph: its stores and attention nodes
+    bool outputs = false; // the graph has outputs (n_outputs is part of the reuse key of a graph): an MTP graph without them is no draft
+    int64_t so_stores = 0;
+    int64_t so_attn   = 0;
     uint32_t n_new = 0; // padded to a stable bound with empty cells, 0 in a full cache with no new block (no list tensors)
     uint32_t n_chunk = 0; // new blocks per re-pool chunk, also the chunk of the new_pool_pos layout (set_input_kpool)
     uint32_t n_sel = 0;
@@ -1130,6 +1223,11 @@ public:
     uint32_t kv_c0 = 0; // first cell of the attention views
     bool kv_window = false; // qwen4.qsa_kv_window: n_kv and kv_c0 are the window of the ubatch's sequences
 };
+
+static void qwen4exp_store_only_witness(llama_model_qwen4exp::llm_graph_input_kpool * inp, ggml_cgraph * gf, llama_qsa_tok_routes * routes) {
+    llama_qsa_store_only_count(gf, inp->so_stores, inp->so_attn);
+    inp->so_routes = routes;
+}
 
 #ifdef GGML_HIP_GFX1103_FAST
 // qwen4.qsa_kcompact inputs of one QSA layer
@@ -1182,9 +1280,10 @@ static bool qwen4exp_try_qsa_custom(
     }
     // qwen4.qsa_indexer_topk (certified coarse-to-exact FP16 WMMA + exact F32 boundary-band):
     // requires fused_top_k_mask (TOP_K_MASK / qsa_pfattn consume score == nullptr with -1 invisible picks)
-    // and no eval callback. Respects explicit opt-in lossy qwen4.qsa_indexer_wmma when enabled.
+    // and no eval callback. Respects explicit opt-in lossy qwen4.qsa_indexer_wmma when enabled. The shape part is the one the class-F
+    // reserve reads (llama_qsa_sel_topk_shape: T >= 8, n_pool >= max(2048, 4 n_top)).
     if (cparams.fused_top_k_mask && cparams.cb_eval == nullptr &&
-            n_tokens >= 8 && n_pool >= std::max<int64_t>(2048, 4 * n_top_pool) &&
+            llama_qsa_sel_topk_shape(n_tokens, n_pool, n_top_pool) &&
             !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA) &&
             ggml_qwen4_qsa_indexer_topk_enabled()) {
         ggml_tensor * cand = ggml_qwen4_try_qsa_indexer_topk(
@@ -1315,13 +1414,129 @@ static bool qwen4exp_use_kcompact(
     }
     return any_qsa;
 }
+
+// qwen4.qsa_tok of a class-F target ubatch: the form, the builder and the list stride of its calls (ggml_qwen4_qsa_tok_choose), the I32
+// pool range of the selector, and the op of the descriptors the graph builds (build_attn_qsa_tok) on the device of every QSA layer of
+// [il_begin, il_end): q as the layer makes it (the roped Q, F32 [d, n_head, T] contiguous), the real K / V views of the attention cache
+// over the window (their types and strides) and the model's scale. A refusal sends the whole ubatch to class U: no graph mixes the two
+// classes.
+static bool qwen4exp_tok_probe(
+        const llama_cparams & cparams,
+        const llama_model & model,
+        const llama_adapter_loras * loras,
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        const llama_hparams & hparams,
+        const int64_t n_tokens,
+        const int il_begin,
+        const int il_end,
+        llama_model_qwen4exp::graph::qsa_tok_route & r) {
+    const auto * mctx_idx = mctx_hyb->get_idx();
+    const auto * attn     = mctx_hyb->get_attn();
+    const int64_t kpool   = hparams.indexer_kpool;
+    const int64_t n_pool  = mctx_hyb->get_n_kpool();
+    if (kpool < 1 || n_pool < 1 || hparams.indexer_top_k < kpool || attn->type_k() != attn->type_v()) {
+        return false;
+    }
+    const int64_t n_top  = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+    const int64_t n_tail = kpool - 1;
+    // the attention views of build_inp_kpool: with qwen4.qsa_kv_window the window of the ubatch's sequences
+    uint32_t c0   = 0;
+    uint32_t n_kv = mctx_idx->get_n_kv();
+    if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KV_WINDOW)) {
+        mctx_hyb->get_kv_window(c0, n_kv);
+    }
+    const int32_t mode = r.rows_only ? GGML_QWEN4_QSA_TOK_ROWS_ONLY : GGML_QWEN4_QSA_TOK_SCORED;
+    if (!ggml_qwen4_qsa_tok_choose(n_tokens, n_kv, n_pool, kpool, n_tail, n_top, attn->type_k() == GGML_TYPE_Q8_0, mode, &r.form, &r.builder,
+            &r.n_pack)) {
+        return false;
+    }
+    r.n_top = (int32_t) n_top;
+    // SCORED: the builder reads the I32 pool range, so the selector must take it; ROWS_ONLY fills the range always (set_input_kpool)
+    if (!r.rows_only && !qwen4exp_use_pool_range(cparams, model, loras, mctx_hyb, hparams, n_tokens, il_begin, il_end)) {
+        return false;
+    }
+    std::vector<uint8_t> scratch(ggml_tensor_overhead() * 32);
+    bool any_qsa = false;
+    for (int il = il_begin; il < il_end; ++il) {
+        if (hparams.is_recr(il) || hparams.dsv4_compress_ratios[il] == 0) {
+            continue;
+        }
+        any_qsa = true;
+        ggml_backend_dev_t dev = qwen4exp_rocm_dev(cparams, model, loras, il);
+        if (!dev) {
+            return false;
+        }
+        const int64_t d = hparams.n_embd_head_k(il);
+        const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(d)) : hparams.f_attention_scale;
+        ggml_context * pctx = ggml_init({ scratch.size(), scratch.data(), /*no_alloc=*/ true });
+        ggml_tensor * q          = ggml_new_tensor_3d(pctx, GGML_TYPE_F32, d, hparams.n_head(il), n_tokens);
+        ggml_tensor * k          = attn->get_k_window(pctx, il, n_kv, c0);
+        ggml_tensor * v          = attn->get_v_window(pctx, il, n_kv, c0);
+        ggml_tensor * pool_range = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, 2, n_tokens);
+        ggml_tensor * pool_idxs  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, kpool, n_pool);
+        ggml_tensor * tail_idxs  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_tail, n_tokens);
+        ggml_tensor * top_k      = r.rows_only ? nullptr : ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_top, n_tokens);
+        ggml_tensor * op = ggml_qwen4_try_qsa_tok(pctx, q, k, v, pool_range, pool_idxs, tail_idxs, top_k, mode, r.form, r.builder, r.n_top,
+                r.n_pack, kq_scale);
+        const bool ok = op != nullptr && ggml_backend_dev_supports_op(dev, op);
+        ggml_free(pctx);
+        if (!ok) {
+            return false;
+        }
+    }
+    return any_qsa;
+}
 #endif
 
+// a reserve state of a class-F topology (llama_qsa_tok_reserve_list): one line per reserved graph with the class it got, which T-RS1
+// reads (a topology the device refuses is reserved as class U and says so)
+static void qwen4exp_tok_reserve_log(const llm_graph_params & params, const llama_memory_hybrid_idx_context * mctx_hyb,
+        const llama_model_qwen4exp::graph::qsa_tok_route & r) {
+    const llama_qsa_tok_pin pin = mctx_hyb->kpool_reserve_pin();
+    if (pin == LLAMA_QSA_TOK_PIN_NONE) {
+        return;
+    }
+    LLAMA_LOG_INFO("%s\n", llama_qsa_tok_reserve_line(r.draft, params.ubatch.n_tokens, mctx_hyb->get_idx()->get_n_kv(),
+            mctx_hyb->get_n_kpool(), pin, r.miss, r.rows_only, r.form, r.builder, r.n_pack).c_str());
+}
+
+static llama_model_qwen4exp::graph::qsa_tok_route qwen4exp_tok_route(const llm_graph_params & params, const llama_model & model,
+        const llama_memory_hybrid_idx_context * mctx_hyb, const llama_hparams & hparams, int il_begin, int il_end, bool draft) {
+    llama_model_qwen4exp::graph::qsa_tok_route r;
+    r.draft = draft;
+    r.miss  = qwen4exp_tok_miss_cfg(params, mctx_hyb);
+    if (r.miss != 0) {
+        qwen4exp_tok_reserve_log(params, mctx_hyb, r);
+        return r;
+    }
+    r.rows_only = qwen4exp_tok_rows_only(params, mctx_hyb, hparams, draft);
+    bool shape_ok = false;
+#ifdef GGML_HIP_GFX1103_FAST
+    shape_ok = qwen4exp_tok_probe(params.cparams, model, params.loras, mctx_hyb, hparams, params.ubatch.n_tokens, il_begin, il_end, r);
+#else
+    GGML_UNUSED(model);
+    GGML_UNUSED(hparams);
+    GGML_UNUSED(il_begin);
+    GGML_UNUSED(il_end);
+#endif
+    if (!shape_ok) {
+        r = llama_model_qwen4exp::graph::qsa_tok_route{};
+        r.draft = draft;
+        r.miss  = LLAMA_QSA_TOK_MISS_SHAPE;
+    }
+    qwen4exp_tok_reserve_log(params, mctx_hyb, r);
+    return r;
+}
+
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(
-        const llama_memory_hybrid_idx_context * mctx_hyb, bool store_only, bool track_dense_shallow,
-        int il_begin, int il_end) {
+        const llama_memory_hybrid_idx_context * mctx_hyb, llama_kpool_mode mode, bool track_dense_shallow,
+        int il_begin, int il_end, const qsa_tok_route * route) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
+    // the lists of ROWS_ONLY are read only by the per-token attention: a class-F route of that mode only
+    const bool store_only = mode == LLAMA_KPOOL_STORE_ONLY;
+    const bool rows_only  = mode == LLAMA_KPOOL_ROWS_ONLY;
+    GGML_ASSERT(store_only || mode == LLAMA_KPOOL_SCORED || (rows_only && route != nullptr && route->miss == 0 && route->rows_only));
 
     const uint32_t kpool  = hparams.indexer_kpool;
     const uint32_t n_pool = mctx_hyb->get_n_kpool();
@@ -1329,9 +1544,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         il_end = n_layer;
     }
 
-    bool use_pool_range = false;
+    // ROWS_ONLY: the I32 pool range {p0, nv} of each token, no score
+    bool use_pool_range = rows_only;
 #ifdef GGML_HIP_GFX1103_FAST
-    if (!store_only) {
+    if (mode == LLAMA_KPOOL_SCORED) {
         use_pool_range = qwen4exp_use_pool_range(cparams, model, loras, mctx_hyb, hparams, n_tokens, il_begin, il_end);
         if (use_pool_range && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_POOL_RANGE)) {
             LLAMA_LOG_INFO("QWEN4_QSA_POOL_RANGE_HIT T=%ld pool=%u bytes=%zu (vs %zu)\n",
@@ -1345,7 +1561,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     bool use_kcmp = false;
 #ifdef GGML_HIP_GFX1103_FAST
-    if (!store_only && n_tokens < ggml_qwen4_qsa_vec_max_t && mctx_hyb->kcmp_on()) {
+    if (mode == LLAMA_KPOOL_SCORED && n_tokens < ggml_qwen4_qsa_vec_max_t && mctx_hyb->kcmp_on()) {
         use_kcmp = qwen4exp_use_kcompact(cparams, model, loras, mctx_hyb, hparams, n_tokens, il_begin, il_end, use_pool_range);
         if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
             LLAMA_LOG_INFO("QWEN4_QSA_KCMP_GRAPH T=%ld pool=%u use=%d\n", long(n_tokens), n_pool, int(use_kcmp));
@@ -1353,24 +1569,37 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     }
 #endif
 
+    // class F: the builder of qwen4.qsa_tok reads the I32 pool range that its probe asked for (ROWS_ONLY: always)
+    GGML_ASSERT((route == nullptr || route->miss != 0 || ((mode == LLAMA_KPOOL_SCORED || rows_only) && use_pool_range)) &&
+            "qwen4.qsa_tok without the pool range of its probe");
     auto inp = std::make_unique<llm_graph_input_kpool>(
-            mctx_hyb, hparams, kpool, track_dense_shallow, track_dense_shallow && store_only, use_pool_range);
+            mctx_hyb, hparams, kpool, mode, track_dense_shallow, track_dense_shallow && store_only, use_pool_range, route);
+    if (route != nullptr) {
+        inp->routes  = cparams.qsa_tok_routes;
+        inp->cfg_u   = cparams.qwen4_cfg_u;
+        inp->outputs = n_outputs > 0;
+    }
 
     inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     if (!store_only) {
-        inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+        // ROWS_ONLY: no pooled-key cell (no score, no qwen4.qsa_kcompact plan), see set_input_kpool
+        inp->pool_cells = rows_only ? nullptr : ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
         inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
         inp->pool_mask  = use_pool_range
             ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens)
             : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
         inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-        ggml_set_input(inp->pool_cells);
+        if (inp->pool_cells) {
+            ggml_set_input(inp->pool_cells);
+        }
         ggml_set_input(inp->pool_idxs);
         ggml_set_input(inp->pool_mask);
         ggml_set_input(inp->tail_idxs);
 
         // set_input fills them all, so keep them allocated even when no op reads them
-        ggml_build_forward_expand(gf, inp->pool_cells);
+        if (inp->pool_cells) {
+            ggml_build_forward_expand(gf, inp->pool_cells);
+        }
         ggml_build_forward_expand(gf, inp->pool_idxs);
         ggml_build_forward_expand(gf, inp->pool_mask);
         ggml_build_forward_expand(gf, inp->tail_idxs);
@@ -1843,6 +2072,49 @@ void llama_model_qwen4exp::graph::store_attn_kv(
     ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, inp->get_v_idxs(), il));
 }
 
+// Class F: the per-token attention qwen4.qsa_tok. It reads the post-rotation q against the rotated K window that store_attn_kv wrote, as
+// the other QSA routes; the rotation of V is undone on the output as there.
+ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_tok(
+        llm_graph_input_attn_kv * inp,
+        llm_graph_input_kpool *   inp_kpool,
+        ggml_tensor *             q_cur,
+        ggml_tensor *             k_cur,
+        ggml_tensor *             v_cur,
+        const qsa_sel &           sel_in,
+        float                     kq_scale,
+        int                       il) {
+    store_attn_kv(inp, q_cur, k_cur, v_cur, /*apply_fp8_scale=*/ false, il);
+
+    const auto * mctx_cur = inp->mctx;
+    ggml_tensor * k = mctx_cur->get_k_window(ctx0, il, inp_kpool->n_kv, inp_kpool->kv_c0);
+    ggml_tensor * v = mctx_cur->get_v_window(ctx0, il, inp_kpool->n_kv, inp_kpool->kv_c0);
+    ggml_tensor * cur = nullptr;
+#ifdef GGML_HIP_GFX1103_FAST
+    const auto & tok = inp_kpool->tok;
+    // one KV stream in class F: the views are [D, n_head_kv, n_kv, 1]; ROWS_ONLY has no picks
+    cur = ggml_qwen4_try_qsa_tok(ctx0, q_cur, k, v, inp_kpool->pool_mask, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+            tok.rows_only ? nullptr : sel_in.top_k, tok.rows_only ? GGML_QWEN4_QSA_TOK_ROWS_ONLY : GGML_QWEN4_QSA_TOK_SCORED, tok.form,
+            tok.builder, tok.n_top, tok.n_pack, kq_scale);
+    // the graph builds class F only after the probe of these shapes passed on this layer's device
+    GGML_ASSERT(cur != nullptr && "qwen4.qsa_tok refused after its probe passed");
+    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2]);
+#else
+    GGML_UNUSED(k);
+    GGML_UNUSED(v);
+    GGML_UNUSED(sel_in);
+    GGML_UNUSED(kq_scale);
+    GGML_ABORT("qwen4.qsa_tok needs the gfx1103 build");
+#endif
+    cb(cur, "kqv_out", il);
+
+    // the rotation is its own inverse, so undo it on the value side of the output
+    if (inp->self_v_rot[il]) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+    }
+
+    return cur;
+}
+
 // Dense GQA self-attention over the cells that the QSA selection keeps.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -1953,12 +2225,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     qsa_sel sel{};
+    // class F: qwen4.qsa_tok in every QSA layer (SCORED on the picks of the selector, ROWS_ONLY on every visible own pool)
+    const bool tok = qsa && inp_kpool->tok.miss == 0;
     if (qsa) {
-        if (inp_kpool->pool_cells != nullptr) {
+        GGML_ASSERT(inp_kpool->mode != LLAMA_KPOOL_ROWS_ONLY || tok);
+        if (inp_kpool->mode == LLAMA_KPOOL_SCORED) {
             sel = build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il);
         } else {
-            // qwen4.qsa_dense_shallow: all visible causal pools fit in top-k budget; store indexer keys only
-            // and fall through to dense causal build_attn() below.
+            // qwen4.qsa_dense_shallow (class U): all visible causal pools fit in top-k budget; store indexer keys only and fall through
+            // to dense causal build_attn() below. ROWS_ONLY (class F): the same stores, then qwen4.qsa_tok on the lists of the pools.
             build_qsa_store(mctx_hyb, inp_kpool, cur, il);
         }
     }
@@ -2017,7 +2292,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (sel.top_k) {
+    if (tok) {
+        cur = build_attn_qsa_tok(inp, inp_kpool, Qcur, Kcur, Vcur, sel, kq_scale, il);
+    } else if (sel.top_k) {
         cur = build_attn_qsa(inp, inp_kpool, Qcur, Kcur, Vcur, sel, kq_scale, il);
     } else {
         cur = build_attn(inp,

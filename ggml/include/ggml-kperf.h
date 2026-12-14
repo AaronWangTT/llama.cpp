@@ -164,6 +164,8 @@ extern "C" {
     X(QWEN4_QSA_POOL_RANGE,  "qwen4.qsa_pool_range",  true,  "",                    "",                         "qwen4exp",            "qwen4exp: encode k-pool visibility mask as compact I32 [2, T] {p0, nv} range (8 KB at T=1024 vs 102.8 MB F16 [n_pool, T] at 200k) when every QSA layer uses qwen4.qsa_indexer / qwen4.qsa_indexer_topk (0-ULP bit-exact)") \
     X(QWEN4_QSA_DENSE_SHALLOW,"qwen4.qsa_dense_shallow",true,"",                    "",                         "qwen4exp",            "qwen4exp: shallow causal prefill (T >= 5, n_pool_ub <= indexer_top_k / kpool, single-seq non-order tokens, no eval callback, an attention mask of at most the cells of that budget, which the reserve takes): keep indexer key store/pooling but skip QSA query scoring/top-k/mask and run dense causal attention directly (all causal cells are mathematically selected)") \
     X(QWEN4_QSA_KV_WINDOW,   "qwen4.qsa_kv_window",   true,  "",                    "",                         "qwen4exp",            "libllama: qwen4exp with a unified KV cache: the sparse QSA attention (the selection mask, the K/V views and the cell lists of the picks) of a ubatch spans the window from the first to the last cell of its sequences (padded to 256 cells as n_kv) instead of all the cells of the cache, so the kernel choice and launch (the floors of qwen4.qsa_pfattn, hip.sparse_wmma, hip.fasparse_dec and qwen4.qsa_dec_direct, the stock flash attention) and the result of a request do not depend on the cells of other sequences; a window that is not narrower than n_kv (one sequence from cell 0) keeps the graph as without the entry; the same cells are selected") \
+    X(QWEN4_QSA_TOK,         "qwen4.qsa_tok",         true,  "",                    "",                         "qwen4exp",            "gfx1103: the per-token QSA attention F (op qwen4.qsa_tok): each token attends over its own list only (the members of its own pools in pool order, then its live tail cells), so its output does not depend on the other tokens of the ubatch; the lists come from the picks of the selector (SCORED) or from every visible own pool (ROWS_ONLY), then one form of F runs on them; exact against the oracle Om of F, not 0-ULP to the attention of the off path by design") \
+    X(QWEN4_QSA_TOK_BODY,    "qwen4.qsa_tok_body",    true,  "qwen4.qsa_tok",       "",                         "qwen4exp",            "inside qwen4.qsa_tok: also the prompt bodies, pieces of more than 16 tokens of a sequence at positions from 4102 on (the forms w2qBm and pwBm); off: these pieces take the attention of the off path") \
     X(QWEN4_QSA_INDEXER_WMMA,"qwen4.qsa_indexer_wmma",false, "",                    "GGML_QWEN4_INDEXER_WMMA",  "qwen4exp",            "gfx1103: lossy RDNA3 FP16 WMMA token-x-key tiled direct k-pool lightning indexer (T >= 8; converts Q/K to FP16, top-512 selection can shift ~0.13/512 vs exact F32)") \
     X(QWEN4_HC_FUSE,         "qwen4.hc_fuse",         true,  "",                    "",                         "qwen4exp",            "gfx1103: vectorized Hyper-Connections fusion: hc_post (sigmoid+scale+hc_post+grouped rms_norm+mul+Q8_1) and hc_pre (float4 gated hc_pre+pfq8/actq8/decq8 Q8_1 copies)") \
     X(QWEN4_HC_UP_PRE,       "qwen4.hc_up_pre",       true,  "qwen4.hc_fuse",       "",                         "qwen4exp",            "gfx1103: prompt ubatches (>= 64 tokens): fuse hc_*_up Q8_0 MMQ [n_lo, hc*n_embd] into DSV4_HC_PRE(gated) + pfq8/actq8 Q8_1 copies without writing or reading the [hc*n_embd, T] F32 gate tensor (marked nodes: not with an eval callback)") \
@@ -227,6 +229,13 @@ GGML_API const char * ggml_kperf_set_thread_model(const char * arch);
 // at the end the device-validated entries that are off because the process has no gfx1103 HIP device, if any
 // returns the length as snprintf does
 GGML_API size_t ggml_kperf_describe(const char * arch, char * buf, size_t size);
+
+// true when GGML_KPERF_OFF turns off every entry of the hip family: GGML_KPERF_OFF=hip or all, every hip.* entry by name, or an entry
+// that the others need (the table's own rule); a list that leaves one hip.* entry on gives false
+GGML_API bool ggml_kperf_hip_family_off(void);
+// the gfx1103 HIP build calls this before the backend starts the GPU runtime: with every hip.* entry off it aborts with a named error
+// (an amdgpu sq_intr fault seen with GGML_KPERF_OFF=hip is not classified); the single entries stay available as kill switches
+GGML_API void ggml_kperf_refuse_hip_family_off(void);
 
 #ifdef __cplusplus
 }

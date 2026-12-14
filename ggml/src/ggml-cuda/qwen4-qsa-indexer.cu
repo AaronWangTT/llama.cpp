@@ -4121,17 +4121,13 @@ uint8_t * qwen4_qsa_ws_tail(const ggml_tensor * dst, const int slot_ws, const si
     } else if (dst->view_src != nullptr || dst->buffer == nullptr || dst->data == nullptr) {
         why = "the output is a view or has no buffer";
     } else {
-        // the buffer granted the size of the buffer type at the allocation (the same shapes and op params); this launch must fit in it
-        // (the layout of the launch and that of the allocation size are computed apart)
-        alloc = ggml_backend_buffer_get_alloc_size(dst->buffer, dst);
-        const uintptr_t data    = reinterpret_cast<uintptr_t>(dst->data);
-        const uintptr_t buf_end = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(dst->buffer)) + ggml_backend_buffer_get_size(dst->buffer);
-        ptr = GGML_PAD(data + ggml_nbytes(dst), QWEN4_QSA_WS_ALIGN);
-        if (ptr + ws > data + alloc) {
-            why = "the workspace of the launch is larger than the one in the allocation";
-        } else if (data + alloc > buf_end) {
-            why = "the allocation of the output ends after its buffer";
-        }
+        // the launch must fit in what the buffer granted at the allocation (its record), not in a size computed again from the
+        // descriptor now: the op params or shapes may have changed since (the layout of the launch and that of the allocation size are
+        // computed apart)
+        const qwen4_qsa_ws_record * rec = ggml_cuda_qsa_ws_record(dst);
+        alloc = rec != nullptr ? rec->alloc : 0;
+        why = qwen4_qsa_ws_tail_check(rec, reinterpret_cast<uintptr_t>(dst->data), ggml_nbytes(dst), ws,
+            reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(dst->buffer)), ggml_backend_buffer_get_size(dst->buffer), ptr);
     }
     if (why != nullptr) {
         static std::atomic<int> n_miss { 0 };
@@ -4149,12 +4145,15 @@ uint8_t * qwen4_qsa_ws_tail(const ggml_tensor * dst, const int slot_ws, const si
     return reinterpret_cast<uint8_t *>(ptr);
 }
 
-void qwen4_qsa_ws_grant(ggml_tensor * tensor) {
+bool qwen4_qsa_ws_grant(ggml_tensor * tensor) {
     const int slot = ggml_qwen4_is_qsa_indexer_topk(tensor) ? ggml_qwen4_qsa_indexer_topk_slot_ws :
-                     ggml_qwen4_is_qsa_pfattn(tensor)       ? ggml_qwen4_qsa_pfattn_slot_ws : -1;
+                     ggml_qwen4_is_qsa_pfattn(tensor)       ? ggml_qwen4_qsa_pfattn_slot_ws :
+                     ggml_qwen4_is_qsa_tok(tensor)          ? ggml_qwen4_qsa_tok_slot_ws : -1;
     if (slot >= 0 && ggml_get_op_params_i32(tensor, slot) != 0) {
         ggml_set_op_params_i32(tensor, slot, ggml_qwen4_qsa_ws_granted);
+        return true;
     }
+    return false;
 }
 
 size_t qwen4_qsa_indexer_topk_ws_size(const int device, const ggml_tensor * dst) {

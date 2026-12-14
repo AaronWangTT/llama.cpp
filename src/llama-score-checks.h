@@ -34,6 +34,17 @@ struct llama_fault_source {
 
 using llama_fault_counts = std::vector<std::vector<llama_fault_kind>>; // per source, its kinds
 
+// the kind that counts the own-list faults of the per-token attention qwen4.qsa_tok (a list fault, not a score); every other kind counts
+// visible non-finite indexer scores
+static constexpr const char * LLAMA_FAULT_KIND_QSA_TOK_LIST = "qsa_tok_list";
+
+// the faults of a failed call by what they are: the text of the score kinds is the one of before, the list kind is named
+static inline std::string llama_fault_call_text(int64_t n_score, int64_t n_list) {
+    const std::string s = std::to_string(n_score) + " visible non-finite indexer scores";
+    const std::string l = std::to_string(n_list) + " own-list faults of qwen4.qsa_tok (kind " + LLAMA_FAULT_KIND_QSA_TOK_LIST + ")";
+    return (n_list == 0 ? s : n_score == 0 ? l : s + " and " + l) + " in this call";
+}
+
 class llama_fault_checks {
 public:
     static constexpr int n_kinds_max = 16; // the kinds of one source a read holds
@@ -117,6 +128,22 @@ public:
         return n;
     }
 
+    // the faults of the kind named kind in c since the baseline (c first checked by new_faults), summed over the sources, saturated
+    int64_t new_faults_of(const llama_fault_counts & c, const std::string & kind) const {
+        int64_t n = 0;
+        for (size_t i = 0; i < base.size() && i < c.size(); ++i) {
+            for (const auto & b : base[i]) {
+                for (const auto & x : c[i]) {
+                    if (b.name == kind && x.name == b.name && x.n_fault >= b.n_fault) {
+                        const int64_t d = x.n_fault - b.n_fault;
+                        n = d > std::numeric_limits<int64_t>::max() - n ? std::numeric_limits<int64_t>::max() : n + d;
+                    }
+                }
+            }
+        }
+        return n;
+    }
+
     // a decode call: begin() before anything of the call runs, submitted() when a graph of the call is handed to the scheduler,
     // end() after every exit of the call once its work is done
 
@@ -157,6 +184,9 @@ public:
             llama_fault_counts c;
             std::string why;
             const int64_t n = read_all(c, why) ? new_faults(c, why) : -1;
+            // the list faults among them (before c becomes the baseline): a list fault is named, not counted as a score
+            const int64_t n_list_all = n > 0 ? new_faults_of(c, LLAMA_FAULT_KIND_QSA_TOK_LIST) : 0;
+            const int64_t n_list     = n_list_all < n ? n_list_all : (n > 0 ? n : 0);
             if (n >= 0) {
                 base = std::move(c);
             }
@@ -168,7 +198,7 @@ public:
                     " in a call that submitted no graph: its sequences are kept";
                 return ret;
             }
-            msg = (n < 0 ? "the fault counters are not valid (" + why + ")" : std::to_string(n) + " visible non-finite indexer scores in this call") +
+            msg = (n < 0 ? "the fault counters are not valid (" + why + ")" : llama_fault_call_text(n - n_list, n_list)) +
                 ": it fails, its sequences are removed from the memory";
         } catch (...) {
             // the counts or the message could not be made: without a submitted graph the call computed no score, with one it fails

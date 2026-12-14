@@ -9,6 +9,9 @@
 //     plane bytes of qwen4-qsa-tok-d0.h must be the workspace of the table's gf4n id, and the window cap must belong to that id only.
 // The passed ids are seen because the two functions of F are wrapped while the family headers are included, so a swapped or missing
 // id fails also between forms whose limits are the same (Yp1 / Yb2 / SW4, w2qBm / pwBm).
+// The op qwen4.qsa_tok keeps the global id and converts with the table of qwen4-qsa-tok-ws.h (QWEN4_QSA_TOK_FORM_LOCAL,
+// qwen4_qsa_tok_form_global, qwen4_qsa_tok_form_from_param): it is checked against the same rows, and every (family, local id) that the
+// table has not gives no form.
 #include "ggml-cuda/qwen4-qsa-tok-limits.h"
 
 #include <climits>
@@ -38,6 +41,7 @@ static int64_t seen_f_ws_bytes(const qwen4_qsa_tok_f_shape & s, int f) {
 #undef qwen4_qsa_tok_f_refusal
 #undef qwen4_qsa_tok_f_ws_bytes
 #include "ggml-cuda/qwen4-qsa-tok-d0.h"
+#include "ggml-cuda/qwen4-qsa-tok-ws.h"
 
 enum form_family { FAM_F, FAM_Y, FAM_BODY, FAM_GF };
 
@@ -258,6 +262,46 @@ int main() {
             only_gf = only_gf && r == (g == gf);
         }
         check(only_gf, "gf4n window cap is the limit of its global id only", "refused at 4103 cells:" + refused);
+    }
+
+    // the table of the op (qwen4-qsa-tok-ws.h): the same rows in both directions, no form for a (family, local id) outside the rows and
+    // for an op param outside the global ids
+    {
+        const auto ws_family = [](form_family fam) {
+            switch (fam) {
+                case FAM_F:    return (int) QWEN4_QSA_TOK_FAMILY_FS;
+                case FAM_Y:    return (int) QWEN4_QSA_TOK_FAMILY_Y;
+                case FAM_BODY: return (int) QWEN4_QSA_TOK_FAMILY_BODY;
+                case FAM_GF:   return (int) QWEN4_QSA_TOK_FAMILY_GF;
+            }
+            return -1;
+        };
+        for (const form_row & r : TABLE) {
+            const qwen4_qsa_tok_form_local & e = QWEN4_QSA_TOK_FORM_LOCAL[r.global];
+            check(e.family == ws_family(r.fam) && e.local == r.local, std::string("ws table row ") + r.name,
+                  "family " + std::to_string(e.family) + " local " + std::to_string(e.local));
+            const int g = qwen4_qsa_tok_form_global(ws_family(r.fam), r.local);
+            check(g == r.global, std::string("ws global of ") + r.name, "got " + std::to_string(g));
+        }
+        for (const form_family fam : { FAM_F, FAM_Y, FAM_BODY, FAM_GF }) {
+            for (const int l : { INT_MIN, -1, 0, 1, 2, 3, 7, 8, INT_MAX }) {
+                if (global_of(fam, l) >= 0) {
+                    continue;
+                }
+                const int g = qwen4_qsa_tok_form_global(ws_family(fam), l);
+                check(g == QWEN4_QSA_TOK_FORM_N, "ws no form of family " + std::to_string(ws_family(fam)) + " local " + std::to_string(l),
+                      "got " + std::to_string(g));
+            }
+        }
+        for (const int fam : { -1, 4, INT_MAX }) {
+            const int g = qwen4_qsa_tok_form_global(fam, 0);
+            check(g == QWEN4_QSA_TOK_FORM_N, "ws no form of family " + std::to_string(fam) + " local 0", "got " + std::to_string(g));
+        }
+        for (const int v : { INT_MIN, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, INT_MAX }) {
+            const int g = qwen4_qsa_tok_form_from_param(v);
+            const int want = v >= 0 && v < N_FORMS ? v : (int) QWEN4_QSA_TOK_FORM_N;
+            check(g == want, "ws param " + std::to_string(v), "got " + std::to_string(g));
+        }
     }
 
     printf("test-qwen4-qsa-tok-form-ids: %d checks, %d failed\n", n_pass + n_fail, n_fail);

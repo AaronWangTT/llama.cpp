@@ -318,7 +318,8 @@ struct runner {
                 ggml_backend_buffer_clear(buf.get(), 0x5a);
             }
 
-            ctx.set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_idxs, new_rep, &ub, new_pos);
+            ctx.set_input_kpool(variant < 2 ? LLAMA_KPOOL_SCORED : LLAMA_KPOOL_STORE_ONLY, pool_cells, pool_idxs, pool_mask, tail_idxs,
+                    sel_mask, new_idxs, new_rep, &ub, new_pos, nullptr, nullptr, 0, 0, 0);
             ++n_calls;
 
             // padded new entries re-pool one empty cell; past cell 0 they skipped the cells of sequences
@@ -401,7 +402,8 @@ struct runner {
             GGML_ASSERT(buf);
             ggml_backend_buffer_clear(buf.get(), 0x5a);
 
-            ctx.set_input_kpool(nullptr, nullptr, nullptr, nullptr, nullptr, new_idxs, new_rep, &ub, new_pos, nullptr, nullptr, chunk);
+            ctx.set_input_kpool(LLAMA_KPOOL_STORE_ONLY, nullptr, nullptr, nullptr, nullptr, nullptr, new_idxs, new_rep, &ub, new_pos,
+                    nullptr, nullptr, chunk, 0, 0);
             ++n_calls;
 
             const uint8_t * pi = (const uint8_t *) new_idxs->data;

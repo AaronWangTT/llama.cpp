@@ -145,6 +145,86 @@ struct llama_kpool_cmp_state {
     }
 };
 
+// The k-pool inputs of a QSA graph (qwen4exp) that set_input_kpool fills. The mode is always given, never read off null tensors.
+enum llama_kpool_mode : int {
+    LLAMA_KPOOL_STORE_ONLY, // the idx cache rows the graph writes and the re-pool of the new pools: no pool list, no selection
+    LLAMA_KPOOL_ROWS_ONLY,  // also the members of the pools (pool_idxs), the tails and the pool range {p0, nv} of every token: the list
+                            // of all visible pools of a token, without scores (no pooled-key cells, no qwen4.qsa_kcompact plan)
+    LLAMA_KPOOL_SCORED,     // also the pooled-key cell of every pool for the indexer, and the qwen4.qsa_kcompact plan when asked
+};
+
+// the fewest tokens of a ROWS_ONLY ubatch: 1 to 4 tokens (decode and verify) take the scored path at any depth
+static constexpr uint32_t LLAMA_KPOOL_ROWS_MIN_T = 5;
+
+// The k-pool mode of a qwen4exp ubatch of the per-token attention (class F). An MTP draft graph never takes ROWS_ONLY: STORE_ONLY when
+// it only stores K, V and indexer K (draft_store_only, qwen35moe.mtpstore), else SCORED. A target ubatch is ROWS_ONLY when it has at
+// least LLAMA_KPOOL_ROWS_MIN_T tokens of one sequence and none of its rows sees more than n_top complete own pools after the ubatch's own
+// cells (nv_max, see get_kpool_nv_max): the list of each row is then all of its visible own pools and its tail, which no score can
+// change. Else SCORED; also for nv_max UINT32_MAX (not known), whatever n_top is.
+llama_kpool_mode llama_kpool_mode_f(bool draft, bool draft_store_only, uint32_t n_tokens, bool one_owner, uint32_t nv_max, uint32_t n_top);
+
+// qwen4exp: why a ubatch runs the attention of the off path (class U) instead of the per-token attention qwen4.qsa_tok (class F), one bit
+// per reason, 0 for class F. Host data only, decided before the graph is built.
+enum llama_qsa_tok_miss : uint32_t {
+    LLAMA_QSA_TOK_MISS_CONFIG   = 1u << 0, // a configuration reason of the context, or none computed (llama_cparams::qwen4_cfg_u != 0)
+    LLAMA_QSA_TOK_MISS_OFF      = 1u << 1, // qwen4.qsa_tok off
+    LLAMA_QSA_TOK_MISS_BODY_OFF = 1u << 2, // qwen4.qsa_tok_body off and a prompt body (LLAMA_QSA_TOK_BODY_T tokens or more reaching
+                                           // position LLAMA_QSA_TOK_BODY_POS)
+    LLAMA_QSA_TOK_MISS_F16_RUNS = 1u << 3, // F16 K and V and more than 16 tokens
+    LLAMA_QSA_TOK_MISS_MULTI    = 1u << 4, // the tokens are not all of one sequence
+    LLAMA_QSA_TOK_MISS_SHAPE    = 1u << 5, // no form for the shape of the ubatch, or a device of a QSA layer refused the op
+    LLAMA_QSA_TOK_MISS_SCHED_ONLY = 1u << 6, // the scheduler-only fixture arm of the context (tests only, llama_cparams::qwen4_sched_only):
+                                             // every ubatch class U with this one reason
+};
+static constexpr uint32_t  LLAMA_QSA_TOK_BODY_T   = 17;
+static constexpr llama_pos LLAMA_QSA_TOK_BODY_POS = 4102;
+
+// the reasons of class U of a ubatch of n_tokens tokens up to position pos_max; shape_ok: a form was chosen and every QSA layer took the
+// op (only asked when no other reason holds)
+uint32_t llama_qsa_tok_miss(uint32_t cfg_u, bool tok_on, bool body_on, bool kv_f16, uint32_t n_tokens, llama_pos pos_max, bool one_owner,
+        bool shape_ok);
+
+// qwen4.qsa_tok, the reserve of class F (init_full_alt): a reserve state of a class-F topology pins the class and the list mode of its
+// graph. The dummy ubatch of a reserve has positions 0 and no single owner, so a class read off it would size every reserve graph as
+// class U; a pinned state gives the class rule one owner and no position instead (the configuration reasons, F16 runs and the probe of
+// the op still apply, see llama-qsa-tok-reserve.h).
+enum llama_qsa_tok_pin : uint8_t {
+    LLAMA_QSA_TOK_PIN_NONE      = 0, // the state of a ubatch, or a reserve state of class U: the class from the ubatch
+    LLAMA_QSA_TOK_PIN_SCORED    = 1, // class F, SCORED lists
+    LLAMA_QSA_TOK_PIN_ROWS_ONLY = 2, // class F, ROWS_ONLY lists (a target graph only)
+};
+
+// one class-F topology of the reserve: a graph of n_tokens tokens of one sequence over n_kv cells, with n_pool complete pools of its
+// sequence (n_pool_ub of the state) and every token an output (outputs: an MTP draft graph with outputs) or the outputs of a pp graph
+struct llama_qsa_tok_reserve_alt {
+    uint32_t          n_tokens = 0;
+    uint32_t          n_kv     = 0;
+    uint32_t          n_pool   = 0;
+    llama_qsa_tok_pin pin      = LLAMA_QSA_TOK_PIN_NONE;
+    bool              outputs  = false;
+};
+
+// what the class-F topologies of a context depend on (llama_qsa_tok_reserve_list)
+struct llama_qsa_tok_reserve_shape {
+    bool     mtp        = false; // an MTP draft context: its graphs with outputs, SCORED only
+    uint32_t n_tokens   = 0;     // the largest ubatch of a graph that can be class F: the ubatch of the reserve (a limit; also of an MTP
+                                 // draft graph with outputs)
+    uint32_t n_outputs_max = UINT32_MAX; // the most outputs of a graph (cparams.n_outputs_max), see llama_qsa_tok_reserve_outputs
+    uint32_t eh_group   = 0;     // MTP: the token group of qwen4.mtp_eh_pairs its graphs can take (llama_qwen4_eh_group), < 2: none
+    uint32_t n_kv       = 0;     // the cells of the cache, the n_kv of the reserve
+    uint32_t n_kv_gf    = 0;     // the largest window a ubatch can have at or below the gf4n window cap, 0 when it is not below n_kv
+    uint32_t n_pool     = 0;     // the complete pools the cells of the cache can hold
+    uint32_t kpool      = 0;
+    uint32_t top_k      = 0;
+    bool     q8         = false; // Q8_0 K and V, else F16
+    uint32_t rows_min_t = LLAMA_KPOOL_ROWS_MIN_T;
+};
+
+// the padded pool count of a graph with n_pool complete pools (get_n_kpool): the last padded pool is always unused
+inline uint32_t llama_kpool_pad(uint32_t n_pool) {
+    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+}
+
 //
 // llama_memory_hybrid_idx
 //
@@ -200,8 +280,17 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
-    // also the state of a shallow prompt: the dense attention of qwen4.qsa_dense_shallow, its mask at get_kpool_dense_n_kv() cells
+    // also the state of a shallow prompt: the dense attention of qwen4.qsa_dense_shallow, its mask at get_kpool_dense_n_kv() cells, and
+    // after set_qsa_tok_reserve a pinned state of every class-F topology of llama_qsa_tok_reserve_list, one sequence each
     std::vector<llama_memory_reserve> init_full_alt() override;
+
+    // qwen4.qsa_tok: the context admits class F (no configuration reason): from now on init_full_alt also gives the reserve
+    // states of the class-F topologies; mtp: an MTP draft context, n_tokens: the largest ubatch of its graphs that can be class F (the
+    // ubatch of the reserve, for an MTP draft context too), n_outputs_max: the most outputs of a graph (an MTP draft graph with outputs)
+    void set_qsa_tok_reserve(bool mtp, uint32_t n_tokens, uint32_t n_outputs_max);
+
+    // the shape of the class-F reserve of this memory (after set_qsa_tok_reserve)
+    llama_qsa_tok_reserve_shape get_qsa_tok_reserve_shape() const;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -279,10 +368,15 @@ public:
         ggml_tensor * d  = nullptr; // F16 [indexer_head_size/QK8_0, n_slot]
     };
 
-    bool kcmp_on() const { return kcmp_st != nullptr; }
+    // the tables exist (a host record without tables is only the test hook below)
+    bool kcmp_on() const { return kcmp_st != nullptr && !kcmp.empty(); }
     kcmp_layer get_kcmp(int32_t il) const;
     llama_kpool_cmp_state * kcmp_state() const { return kcmp_st.get(); }
     void kcmp_invalidate();
+
+    // test hook: the host records of qwen4.qsa_kcompact without tables (kcmp_on() stays false, so no graph reads them), when there are
+    // none, so that a CPU test sees the stamps and plans of set_input_kpool
+    void kcmp_host_records_for_test();
 
     // test hook, call after llama_synchronize: compares the trusted slots of every layer with the pooled half of their idx cache rows
     // returns the number of mismatching slots; n_checked gets the number of trusted slots
@@ -359,6 +453,12 @@ private:
 
     // qwen4.qsa_kv_window: 16 bytes, the alignment that the attention kernels check on K and V
     uint32_t kv_win_align = 1;
+
+    // qwen4.qsa_tok: the class-F reserve, see set_qsa_tok_reserve
+    bool     qsa_tok_rsv     = false;
+    bool     qsa_tok_rsv_mtp = false;
+    uint32_t qsa_tok_rsv_t   = 0;
+    uint32_t qsa_tok_rsv_out = UINT32_MAX;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -388,6 +488,10 @@ public:
     // used to create a full-cache context
     // shallow: the ubatch's sequences hold the pools of the top-k budget and get_kpool_dense_n_kv() cells (see init_full_alt)
     explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool shallow = false);
+
+    // used to create the full-cache context of a class-F topology of the reserve: alt.n_kv cells, alt.n_pool pools of the ubatch's
+    // sequence and the pin of the class and the list mode of its graph (see init_full_alt)
+    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, const llama_qsa_tok_reserve_alt & alt);
 
     // used to create an update context
     llama_memory_hybrid_idx_context(
@@ -426,6 +530,13 @@ public:
     uint32_t get_n_kpool_ub () const; // Unpadded total complete pools across sequences present in the current ubatch.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded with empty cells to a stable bound; less in a full cache, 0 with no new pool there.
     bool     kpool_ub_strict_pos() const; // True when every sequence in the current ubatch has strictly increasing 1D positions.
+    // The most complete own pools a row of the current ubatch sees once the ubatch's own cells are in the layout: max over the rows of
+    // min(pools of its sequence, (rank + 1) / kpool), by the retained rank of the row. UINT32_MAX when the pools are not by order or
+    // the state is not of a ubatch (a reserve).
+    uint32_t get_kpool_nv_max() const;
+    bool     kpool_one_owner() const; // True when every token of the current ubatch is of the same single sequence.
+    // qwen4.qsa_tok: the class pin of a reserve state of a class-F topology, LLAMA_QSA_TOK_PIN_NONE for every other state
+    llama_qsa_tok_pin kpool_reserve_pin() const;
     uint32_t get_kpool_dense_n_kv() const; // see llama_memory_hybrid_idx::get_kpool_dense_n_kv
     // qwen4.qsa_kv_window: the cells from c0 to c0 + n_kv hold every cell of the sequences of the current ubatch (a unified
     // cache, padded as n_kv); n_kv is that of the cache and c0 is 0 when the window would not be narrower
@@ -439,11 +550,26 @@ public:
     // pool_slot (I32 [n_pool], can be null): qwen4.qsa_kcompact code of each pool; k_idxs: the idx cache rows this ubatch writes
     // kv_c0, kv_n (qwen4.qsa_kv_window): pool_idxs and tail_idxs give the cells relative to cell kv_c0 of the attention views of
     //   kv_n cells, kv_n for the absent ones; kv_n 0: all the n_kv cells of the cache
+    // mode, see llama_kpool_mode: STORE_ONLY takes none of pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask and pool_slot;
+    //   ROWS_ONLY takes pool_idxs, tail_idxs and pool_mask as the I32 [2, n_tokens] range, for a ubatch of one sequence, and none of
+    //   pool_cells, sel_mask and pool_slot (it plans no qwen4.qsa_kcompact copy, but stamps the rows the graph writes as the other
+    //   modes do); SCORED takes pool_cells, pool_idxs, pool_mask and tail_idxs
+    void set_input_kpool(llama_kpool_mode mode,
+                         ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos,
+                         ggml_tensor * pool_slot, const ggml_tensor * k_idxs,
+                         uint32_t new_pool_chunk, uint32_t kv_c0, uint32_t kv_n) const;
+
+    // the SCORED inputs, see above
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
                          ggml_tensor * pool_slot = nullptr, const ggml_tensor * k_idxs = nullptr,
-                         uint32_t new_pool_chunk = 0, uint32_t kv_c0 = 0, uint32_t kv_n = 0) const;
+                         uint32_t new_pool_chunk = 0, uint32_t kv_c0 = 0, uint32_t kv_n = 0) const {
+        set_input_kpool(LLAMA_KPOOL_SCORED, pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep,
+                        ubatch, new_pool_pos, pool_slot, k_idxs, new_pool_chunk, kv_c0, kv_n);
+    }
 
     // qwen4.qsa_kcompact tables, see llama_memory_hybrid_idx::kcmp_layer
     bool kcmp_on() const;
@@ -469,6 +595,9 @@ private:
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;
+
+    // the full-cache contexts above: n_kv_max cells (0: all), a shallow prompt, the class-F topology alt (nullptr: none)
+    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t n_kv_max, bool shallow, const llama_qsa_tok_reserve_alt * alt);
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;

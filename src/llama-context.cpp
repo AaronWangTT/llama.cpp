@@ -8,6 +8,8 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-qsa-tok-reserve.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
@@ -304,6 +306,12 @@ llama_context::llama_context(
 
     cparams.ctx_type          = params.ctx_type;
     cparams.mtp_hnorm_type    = params.mtp_hnorm_type;
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        // the role and the HIT kind of the route lines: the target, or the MTP draft by the type of its K cache
+        qsa_tok_routes.mtp      = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+        qsa_tok_routes.hit_kind = qsa_tok_routes.mtp ? std::string("draft_") + ggml_type_name(params.type_k) : "target";
+        cparams.qsa_tok_routes  = &qsa_tok_routes;
+    }
     if (cparams.mtp_hnorm_type == LLAMA_MTP_HNORM_TYPE_AUTO) {
         cparams.mtp_hnorm_type = hparams.nextn_hnorm_per_stream ? LLAMA_MTP_HNORM_TYPE_STREAM : LLAMA_MTP_HNORM_TYPE_GLOBAL;
     }
@@ -698,6 +706,11 @@ llama_context::llama_context(
             } else if (score_check_on) {
                 score_check_none.push_back(backend.get());
             }
+            // the information counters of the qwen4.qsa_tok lists (never a fault), for the lines at the end of the context
+            auto * fn_info = reg ? (ggml_backend_get_qsa_tok_info_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_qsa_tok_info") : nullptr;
+            if (fn_info) {
+                qsa_tok_info_fns.emplace_back(backend.get(), fn_info);
+            }
         }
         std::string score_why;
         if (!score_checks.init(std::move(score_sources), score_why)) {
@@ -845,6 +858,11 @@ llama_context::llama_context(
         // the device reason only for a device that is not gfx1103 (or none); a build without the specialization has its own reason
         const uint32_t cfg_u = llama_qwen4_cfg_u(attn_gfx1103, cparams.flash_attn, cparams.cb_eval != nullptr, n_stream,
                 params.type_k, params.type_v, hparams.indexer_kpool) | (attn_no_spec ? LLAMA_QWEN4_CFG_U_BUILD : 0u);
+        // the configuration part of the class of every qwen4exp graph of this context (0: class F unless a reason of the ubatch holds);
+        // the graphs reserved above saw "not computed" (class U)
+        if (model.arch == LLM_ARCH_QWEN4EXP) {
+            cparams.qwen4_cfg_u = cfg_u;
+        }
         if (model.arch == LLM_ARCH_QWEN4EXP && !cparams.ubatch_one_seq) {
             cparams.ubatch_one_seq     = cfg_u == 0;
             cparams.ubatch_one_seq_why = cfg_u == 0 ? "forced: qwen4exp on gfx1103" : "not forced: qwen4exp with " + llama_qwen4_cfg_u_str(cfg_u);
@@ -868,6 +886,22 @@ llama_context::llama_context(
         }
         LLAMA_LOG_INFO("%s: ubatch_one_seq        = %s (%s)\n", __func__, cparams.ubatch_one_seq ? "true" : "false", cparams.ubatch_one_seq_why.c_str());
         log_witness(cfg_u);
+
+        // qwen4.qsa_tok: with no configuration reason a qwen4exp graph can be class F. The reserve above ran before the
+        // configuration was known (it resolves flash attention, which the configuration reads) and so reserved class U only: reserve
+        // again, now with every class-F topology too (llama_qsa_tok_reserve_list; each reserve state pins its class, never through the
+        // dummy ubatch). The second reserve also takes every graph of the first one.
+        if (model.arch == LLM_ARCH_QWEN4EXP && cfg_u == 0 && !cparams.training) {
+            if (auto * mem_hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+                // the largest graph that can be class F: the ubatch of the reserve (no ubatch is larger), for an MTP draft context too -
+                // its draft graphs with outputs have at most n_outputs_max outputs, but their tokens are limited by the ubatch only (the
+                // reserve's n_tokens_tg is the size of its tg graph, not a limit), see llama_qsa_tok_reserve_list
+                const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+                mem_hyb_idx->set_qsa_tok_reserve(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, n_tokens, cparams.n_outputs_max);
+                sched_need_reserve = true;
+                sched_reserve();
+            }
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -907,6 +941,9 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    // qwen4exp: the route lines of qwen4.qsa_tok, unless a caller printed them already (host counters, no device work to wait for)
+    print_qsa_tok_routes();
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -919,13 +956,16 @@ llama_context::~llama_context() {
             } catch (...) {
             }
         };
+        // the counts of the final read, also for the list lines below: only a read (or its fallback) that returned gives them
+        llama_fault_counts c;
+        bool c_read = false;
         try {
-            llama_fault_counts c;
             std::string why;
             if (!score_checks.read_all(c, why) || score_checks.new_faults(c, why) < 0) {
                 LLAMA_LOG_ERROR("QWEN4_QSA_SCORE_CHECKS incomplete (%s): the counts of the last valid read follow ctx=%" PRIu64 "\n", why.c_str(), score_check_ctx);
                 c = score_checks.get_base();
             }
+            c_read = true;
             const auto & srcs = score_checks.get_sources();
             for (size_t i = 0; i < srcs.size(); ++i) {
                 for (const auto & k : c[i]) {
@@ -944,6 +984,36 @@ llama_context::~llama_context() {
             incomplete(e.what());
         } catch (...) {
             incomplete("an exception that is not a std::exception");
+        }
+
+        // the own lists of qwen4.qsa_tok: the kind qsa_tok_list of the read above, then the information counters of the backends; best
+        // effort in the destructor: a getter, an allocation or the log that throws drops the rest of these lines (named when it can be)
+        try {
+            if (!c_read) {
+                throw std::runtime_error("the final read of the score checks did not return");
+            }
+            llama_qsa_tok_info info;
+            for (const auto & [be, fn] : qsa_tok_info_fns) {
+                const char * names[8] = {};
+                int64_t      values[8] = {};
+                ggml_backend_synchronize(be);
+                info.add(ggml_backend_name(be), names, values, fn(be, names, values, 8));
+            }
+            if (!info.valid && info.n_src == 0) {
+                // no backend has the getter (f.ex. a CPU context): the counters are not known, named instead of 0 / 0
+                LLAMA_LOG_INFO("QWEN4_QSA_TOK_LIST incomplete (%s): no information lines ctx=%" PRIu64 "\n", info.why.c_str(), score_check_ctx);
+            } else if (!info.valid) {
+                LLAMA_LOG_ERROR("QWEN4_QSA_TOK_LIST incomplete (%s): no information lines ctx=%" PRIu64 "\n", info.why.c_str(), score_check_ctx);
+            }
+            for (const auto & line : llama_qsa_tok_list_lines(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, c, info, score_check_ctx)) {
+                LLAMA_LOG_INFO("%s\n", line.c_str());
+            }
+        } catch (...) {
+            try {
+                LLAMA_LOG_ERROR("QWEN4_QSA_TOK_LIST incomplete (an exception at the end of the context): lines dropped ctx=%" PRIu64 "\n",
+                        score_check_ctx);
+            } catch (...) {
+            }
         }
     }
 
@@ -968,18 +1038,25 @@ llama_context::~llama_context() {
 }
 
 // one line per context with the settings a gate reads from the process that gives the result; the Qwen4-only fields are n/a for other
-// models; the per-token attention (qsa_tok), its test switch and the mode force are not in this build (absent)
+// models. override= is the split override as applied to this context. test_flag is the flag of the process (every model); u25 the
+// effective state of the U25 switch on this context (llama_qwen4_u25_state: acts / body / ignored / idle); class whether a graph of it
+// can be class F (llama_qwen4_witness_class; the reasons of a ubatch - a prompt body with qwen4.qsa_tok_body off, F16 runs, several
+// sequences, a shape refusal - are in the route lines); qsa_tok / qsa_tok_body the effective entries, mode_force the mode force
 void llama_context::log_witness(uint32_t cfg_u) const {
     const bool q4 = model.arch == LLM_ARCH_QWEN4EXP;
+    const auto & u25 = llama_qwen4_u25_get();
+    const bool sched_only = cparams.sched_invariant && sched_arm == "sched-only";
     const char * trace = getenv("GGML_KPERF_TRACE");
     const std::string cfg = cfg_u == 0 ? "none" : llama_qwen4_cfg_u_str(cfg_u);
     LLAMA_LOG_INFO("LLAMA_CTX_WITNESS arch=%s ctx=%s attn_devs=%s sched_invariant=%d ubatch_one_seq=%d (%s) override=%s flash_attn=%d trace=%s "
-            "test_flag=%d class=%s cfg_u=%s qsa_tok=%s qsa_tok_body=%s mode_force=%s test_arm=%s check=%s\n",
+            "test_flag=%d u25=%s class=%s cfg_u=%s qsa_tok=%s qsa_tok_body=%s mode_force=%s test_arm=%s check=%s\n",
             llm_arch_name(model.arch), cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "mtp" : "target", attn_devs.empty() ? "none" : attn_devs.c_str(),
             (int) cparams.sched_invariant,
             (int) cparams.ubatch_one_seq, cparams.ubatch_one_seq_why.c_str(), q4 ? (split_override ? "on" : "off") : "n/a",
-            (int) cparams.flash_attn, trace && *trace ? trace : "none", (int) llama_test_flag(), q4 ? "U (qsa_tok not built)" : "n/a",
-            q4 ? cfg.c_str() : "n/a", q4 ? "absent" : "n/a", q4 ? "absent" : "n/a", q4 ? "absent" : "n/a",
+            (int) cparams.flash_attn, trace && *trace ? trace : "none", (int) llama_test_flag(), q4 ? llama_qwen4_u25_state(u25) : "n/a",
+            q4 ? llama_qwen4_witness_class(cfg_u, u25, sched_only) : "n/a",
+            q4 ? cfg.c_str() : "n/a", q4 ? (u25.qsa_tok_off ? "off" : "on") : "n/a", q4 ? (u25.qsa_tok_body_off ? "off" : "on") : "n/a",
+            q4 ? (u25.force_scored ? "scored" : "off") : "n/a",
             q4 && cparams.sched_invariant ? sched_arm.c_str() : "n/a", q4 && cparams.sched_invariant ? sched_check.c_str() : "n/a");
 }
 
@@ -1047,6 +1124,10 @@ void llama_context::check_sched_invariant(const llama_context_params & params, u
     }
     sched_arm   = arm;
     sched_check = refused.empty() ? "passed" : "refused: " + refused;
+    // the scheduler-only fixture arm also decides the class of the graphs and the reason the route counters report (class U
+    // with the one reason sched_only), not only the witness
+    cparams.qwen4_sched_only = arm == "sched-only";
+    qsa_tok_routes.sched_only = cparams.qwen4_sched_only;
     if (!refused.empty()) {
         LLAMA_LOG_ERROR("%s: sched_invariant check = refused (test arm %s): %s\n", __func__, arm.c_str(), refused.c_str());
         log_witness(cfg_u);
@@ -1326,13 +1407,36 @@ void llama_context::sched_reserve() {
         std::vector<size_t> sizes(backend_buf_exp_size.size(), 0);
         for (const auto & alt : memory->init_full_alt()) {
             const uint32_t n_seqs_alt    = alt.n_seqs > 0 ? std::min(alt.n_seqs, n_seqs) : n_seqs;
-            const uint32_t n_outputs_alt = n_seqs_alt < n_seqs ? std::min(n_outputs_pp, n_seqs_alt*cparams.n_outputs_max_per_seq) : n_outputs_pp;
-            if (!graph_reserve(n_tokens, n_seqs_alt, n_outputs_alt, alt.mctx.get(), model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr)) {
-                throw std::runtime_error("failed to allocate compute pp buffers");
+            const uint32_t n_tokens_alt  = alt.n_tokens > 0 ? std::min(alt.n_tokens, n_tokens) : n_tokens;
+            const uint32_t n_outputs_alt = std::min(n_tokens_alt, alt.n_outputs >= 0 ? (uint32_t) alt.n_outputs :
+                    n_seqs_alt < n_seqs ? std::min(n_outputs_pp, n_seqs_alt*cparams.n_outputs_max_per_seq) : n_outputs_pp);
+            // the graphs of this state: (outputs, sequence of a one-sequence ubatch). A one-sequence state with its own outputs (an MTP
+            // draft graph of the class-F reserve) is reserved once per kind of sequence the context has, with the outputs such a
+            // sequence can have and ubatch_prepare_reserve marks: a sequence with a backend sampler at most n_outputs_max_per_seq (decode
+            // refuses more), one without up to the state's outputs - the two take other output heads (the shortlist needs a sampler)
+            // the shortlist head (a sampled sequence, the rows of llama_set_logits_rows) takes at most this many outputs: 8, and not more
+            // rows than the vocabulary
+            const uint32_t rows       = logits_rows != nullptr && logits_rows->ne[0] > 0 ? (uint32_t) logits_rows->ne[0] : 0;
+            const uint32_t n_vocab    = (uint32_t) std::max<int32_t>(model.vocab.n_tokens(), 0);
+            const uint32_t n_out_rows = rows > 0 ? std::min<uint32_t>(LLAMA_QWEN4_SHORTLIST_MAX_OUT, n_vocab / rows) :
+                                                   (uint32_t) LLAMA_QWEN4_SHORTLIST_MAX_OUT;
+            std::vector<std::pair<uint32_t, llama_seq_id>> graphs;
+            if (alt.n_outputs >= 0 && n_seqs_alt == 1) {
+                graphs = llama_qsa_tok_reserve_out_graphs(n_outputs_alt, cparams.n_outputs_max_per_seq, cparams.n_seq_max, n_out_rows,
+                        [this](llama_seq_id s) { return sampling.samplers.count(s) > 0; });
+            } else {
+                graphs.emplace_back(n_outputs_alt, -1);
             }
-            if (model.no_alloc()) {
-                for (size_t i = 0; i < sizes.size(); ++i) {
-                    backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes[i]);
+            for (const auto & g : graphs) {
+                if (!graph_reserve(n_tokens_alt, n_seqs_alt, g.first, alt.mctx.get(), model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr,
+                        g.second)) {
+                    throw std::runtime_error("failed to allocate compute pp buffers");
+                }
+                // no_alloc: graph_reserve sets the sizes of this graph (not a maximum), so every graph is folded in at once
+                if (model.no_alloc()) {
+                    for (size_t i = 0; i < sizes.size(); ++i) {
+                        backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes[i]);
+                    }
                 }
             }
         }
@@ -2669,7 +2773,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        sched_set_eval_cb();
 
         //const auto t_start_us = ggml_time_us();
 
@@ -2741,8 +2845,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
     dispatch_witness_end witness_end(wid);
 
+    eval_cb_cancelled = false;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     witness_end.close(status);
+    // qwen4exp: the ubatch that set_inputs staged in the route counters counts only now, as computed or as failed: graph_compute
+    // returned the status of the whole graph (async: its submission; a device fault found later, at a synchronization, is not seen
+    // here), and an eval callback that cancelled the compute leaves it SUCCESS
+    qsa_tok_routes_settle(status == GGML_STATUS_SUCCESS && !eval_cb_cancelled);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3979,6 +4088,69 @@ void llama_context::output_reorder() {
 // graph
 //
 
+void llama_context::print_qsa_tok_routes() noexcept {
+    if (cparams.qsa_tok_routes == nullptr || qsa_tok_routes.printed) {
+        return;
+    }
+    qsa_tok_routes.printed = true;
+    qsa_tok_routes.drop(); // a staged ubatch that never settled
+    // the lines are formed in strings and logged: a failure drops the rest with a line that says so (this runs in the destructor too)
+    const char * role = qsa_tok_routes.mtp ? "mtp" : "target";
+    try {
+        for (const auto & line : qsa_tok_routes.lines()) {
+            LLAMA_LOG_INFO("%s\n", line.c_str());
+        }
+        LLAMA_LOG_INFO("%s\n", qsa_tok_routes.attempt_line().c_str());
+        if (qsa_tok_routes.warn_dropped) {
+            LLAMA_LOG_WARN("QWEN4_QSA_TOK_DROP ctx=%s what=warn\n", role);
+        }
+    } catch (...) {
+        try {
+            LLAMA_LOG_WARN("QWEN4_QSA_TOK_DROP ctx=%s what=lines\n", role);
+        } catch (...) {
+        }
+    }
+}
+
+void llama_context::qsa_tok_routes_settle(bool computed) noexcept {
+    if (cparams.qsa_tok_routes == nullptr) {
+        return;
+    }
+    if (!computed) {
+        qsa_tok_routes.drop();
+        return;
+    }
+    // the counts are whole before anything that can throw; the warning is formed without allocation, a failed log of it is named at
+    // the end of the context
+    if (qsa_tok_routes.commit()) {
+        char warn[256];
+        qsa_tok_routes.warn_line(qsa_tok_routes.p_miss, qsa_tok_routes.p_cfg_u, warn, sizeof(warn));
+        try {
+            LLAMA_LOG_WARN("%s\n", warn);
+        } catch (...) {
+            qsa_tok_routes.warn_dropped = true;
+        }
+    }
+}
+
+bool llama_context::eval_cb_seen(ggml_tensor * t, bool ask, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    const bool res = lctx->cparams.cb_eval(t, ask, lctx->cparams.cb_eval_user_data);
+    if (!ask && !res) {
+        lctx->eval_cb_cancelled = true;
+    }
+    return res;
+}
+
+void llama_context::sched_set_eval_cb() {
+    // qwen4exp (route counters): the callback of the user through eval_cb_seen, which sees a cancel; else the callback as given
+    if (cparams.cb_eval != nullptr && cparams.qsa_tok_routes != nullptr) {
+        ggml_backend_sched_set_eval_callback(sched.get(), eval_cb_seen, this);
+    } else {
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+    }
+}
+
 uint32_t llama_context::graph_max_nodes() const {
     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
     res += model.graph_nodes_ctx(cparams);
@@ -4116,7 +4288,7 @@ bool llama_context::gf_cache_realloc(size_t i) {
 
     gf_res_prev_active = nullptr;
     ggml_backend_sched_reset(sched.get());
-    ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+    sched_set_eval_cb();
 
     // the compute tensors of the first allocation lose their addresses, the scheduler places them again: another graph may
     // have moved or freed these buffers since (a larger reserve, a buffer that grew), so their buffer is not read here
@@ -4184,17 +4356,14 @@ static void ubatch_prepare_reserve(
         }
     }
 
-    // sequences with a sampler that fit in this ubatch
+    // sequences of this ubatch with a sampler (by their ids: 0 .. n_seqs - 1, or the one sequence of graph_reserve's seq_one)
     std::vector<uint32_t> sampler_seqs;
     std::vector<bool> has_sampler(n_seqs, false);
-    for (const auto & entry : samplers) {
-        const llama_seq_id seq_id = entry.first;
-        if (seq_id < 0 || (uint32_t) seq_id >= n_seqs) {
-            continue;
+    for (uint32_t s = 0; s < n_seqs; ++s) {
+        if (samplers.count(ubatch.seq_id_unq[s]) > 0) {
+            sampler_seqs.push_back(s);
+            has_sampler[s] = true;
         }
-
-        sampler_seqs.push_back(seq_id);
-        has_sampler[seq_id] = true;
     }
 
     uint32_t n_outputs_set = 0;
@@ -4225,7 +4394,8 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
+        llama_seq_id seq_one) {
     kperf_model_scope kperf_scope(llm_arch_name(model.arch));
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1 || model.graph_store_only(cparams));
@@ -4252,6 +4422,13 @@ ggml_cgraph * llama_context::graph_reserve(
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
+
+    // a one-sequence ubatch of the sequence seq_one (a sequence with or without a backend sampler)
+    if (seq_one >= 0 && n_seqs == 1 && (uint32_t) seq_one < cparams.n_seq_max) {
+        ubatch.seq_idx[ubatch.seq_id_unq[0]] = -1;
+        ubatch.seq_id_unq[0] = seq_one;
+        ubatch.seq_idx[seq_one] = 0;
+    }
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
@@ -5907,7 +6084,9 @@ void llama_context::opt_epoch_iter(
 
             auto * res = get_gf_res_prev();
 
-            const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
+            auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
+            // qwen4exp: ggml_opt_eval returns no status of its compute, so the graphs of the optimizer do not stage in the route counters
+            gparams.cparams.qsa_tok_routes = nullptr;
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;

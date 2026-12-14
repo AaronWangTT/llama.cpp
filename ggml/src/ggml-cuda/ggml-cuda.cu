@@ -101,6 +101,7 @@
 #include "ggml-cuda/wmma-facts.cuh"
 #include "ggml-cuda/qwen4-qsa-tok-fy.cuh"
 #include "ggml-cuda/qwen4-qsa-tok-body.cuh"
+#include "ggml-cuda/qwen4-qsa-tok-op.cuh"
 #include "ggml-cuda/qwen4-hc-ple.cuh"
 #endif
 #include "ggml.h"
@@ -292,6 +293,10 @@ static int ggml_cuda_parse_id(const char * devName) {
 #endif // defined(GGML_USE_HIP)
 
 static ggml_cuda_device_info ggml_cuda_init() {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // before the first call of the runtime: GGML_KPERF_OFF with every hip.* entry off is refused (ggml-kperf.h)
+    ggml_kperf_refuse_hip_family_off();
+#endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
     ggml_cuda_device_info info = {};
 
     cudaError_t err = cudaGetDeviceCount(&info.physical_device_count);
@@ -905,9 +910,11 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {
-    const size_t size = 2*GGML_CUDA_SCORE_CHECK_SLOTS*GGML_CUDA_SCORE_CHECK_N*sizeof(unsigned long long);
+    const size_t n_score = 2*GGML_CUDA_SCORE_CHECK_SLOTS*GGML_CUDA_SCORE_CHECK_N;
+    const size_t size    = (n_score + GGML_CUDA_QSA_TOK_INFO_N)*sizeof(unsigned long long);
     ggml_cuda_set_device(device);
     CUDA_CHECK(cudaMalloc((void **) &score_checks, size));
+    qsa_tok_info = score_checks + n_score;
     // the streams of the context are non-blocking and do not wait for work on the default stream: clear on the main stream and
     // wait for it here, before any stream of the context can use the counters
     CUDA_CHECK(cudaMemsetAsync(score_checks, 0, size, stream()));
@@ -1102,6 +1109,11 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // qwen4.qsa_ws_alloc: the grant of each QSA op allocated with its workspace in the current allocation epoch of the buffer, taken at
+    // its allocation (init_tensor), retired by a reset of the buffer or a new allocation of the same tensor
+    qwen4_qsa_ws_grants qsa_ws;
+#endif
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1122,6 +1134,23 @@ static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
     return buffer->iface.free_buffer == ggml_backend_cuda_buffer_free_buffer;
 }
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+const qwen4_qsa_ws_record * ggml_cuda_qsa_ws_record(const ggml_tensor * tensor) {
+    if (tensor->buffer == nullptr || !ggml_backend_buffer_is_cuda(tensor->buffer)) {
+        return nullptr;
+    }
+    const auto * ctx = (const ggml_backend_cuda_buffer_context *) tensor->buffer->context;
+    return ctx->qsa_ws.find(tensor);
+}
+
+// a reset of the buffer (the graph allocator resets each buffer before it allocates a graph) retires every workspace grant: the tensors
+// allocated before may be placed elsewhere now
+static void ggml_backend_cuda_buffer_reset(ggml_backend_buffer_t buffer) {
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ctx->qsa_ws.reset();
+}
+#endif
+
 static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     return ctx->dev_ptr;
@@ -1130,18 +1159,28 @@ static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
 static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // qwen4.qsa_ws_alloc: the allocator took ggml_backend_cuda_buffer_type_get_alloc_size for this tensor now (ggml_backend_tensor_alloc
+    // checked it against the buffer), with the workspace of the op if it has the flag: the buffer records what it granted (the address
+    // and the bytes), and the launch uses the tail only within that record (qwen4_qsa_ws_tail). Any tensor or view allocated here loses
+    // the record of its descriptor from before (a rebind); a record that cannot be stored is no grant (the launch takes the pool)
+    {
+        const bool granted = tensor->view_src == NULL && tensor->op == GGML_OP_CUSTOM && qwen4_qsa_ws_grant(tensor);
+        const char * why = ctx->qsa_ws.bind(tensor, granted, reinterpret_cast<uintptr_t>(tensor->data),
+            granted ? ggml_backend_buft_get_alloc_size(buffer->buft, tensor) : 0);
+        if (why != nullptr) {
+            static std::atomic<bool> warned { false };
+            if (!warned.exchange(true)) {
+                GGML_LOG_WARN("%s: qwen4.qsa_ws_alloc: %s (%s), its launches take the workspace from the pool\n", __func__, why, tensor->name);
+            }
+        }
+    }
+#endif
+
     if (tensor->view_src != NULL) {
         assert(tensor->view_src->buffer->buft == buffer->buft);
         return GGML_STATUS_SUCCESS;
     }
-
-#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
-    // qwen4.qsa_ws_alloc: the allocator took ggml_backend_cuda_buffer_type_get_alloc_size for this tensor now (ggml_backend_tensor_alloc
-    // checked it against the buffer), with the workspace of the op if it has the flag: the launch uses that tail only after this mark
-    if (tensor->op == GGML_OP_CUSTOM) {
-        qwen4_qsa_ws_grant(tensor);
-    }
-#endif
 
     if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         // initialize padding to 0 to avoid possible NaN values
@@ -1343,7 +1382,11 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .get_tensor_2d   = */ ggml_backend_cuda_buffer_get_tensor_2d,
     /* .cpy_tensor      = */ ggml_backend_cuda_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_cuda_buffer_clear,
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    /* .reset           = */ ggml_backend_cuda_buffer_reset,
+#else
     /* .reset           = */ NULL,
+#endif
     /* .set_tensor_n    = */ ggml_backend_cuda_buffer_set_tensor_n,
     /* .get_tensor_n    = */ ggml_backend_cuda_buffer_get_tensor_n,
     /* .cpy_tensor_n    = */ ggml_backend_cuda_buffer_cpy_tensor_n,
@@ -1399,10 +1442,9 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
     // qwen4.qsa_ws_alloc: the workspace of the op behind its output, from the shapes and op params only (see qwen4_qsa_ws_tail)
     if (tensor->op == GGML_OP_CUSTOM) {
-        const size_t ws = qwen4_qsa_indexer_topk_ws_size(buft_ctx->device, tensor) + qwen4_qsa_pfattn_ws_size(buft_ctx->device, tensor);
-        if (ws > 0) {
-            size += QWEN4_QSA_WS_ALIGN + ws;
-        }
+        const size_t ws = qwen4_qsa_indexer_topk_ws_size(buft_ctx->device, tensor) + qwen4_qsa_pfattn_ws_size(buft_ctx->device, tensor) +
+            qwen4_qsa_tok_ws_size(buft_ctx->device, tensor);
+        size += qwen4_qsa_ws_alloc_extra(ws);
     }
 #endif
     int64_t ne0 = tensor->ne[0];
@@ -3274,6 +3316,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 qwen4_qsa_indexer_topk_launch(ctx, dst);
             } else if (qwen4_ple_conv_supported(ctx.device, dst)) {
                 qwen4_ple_conv_launch(ctx, dst);
+            } else if (qwen4_qsa_tok_supported(ctx.device, dst)) {
+                qwen4_qsa_tok_launch(ctx, dst);
             } else {
                 return false;
             }
@@ -7469,7 +7513,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 qwen4_qsa_dec_supported(dev_ctx->device, op) ||
                 qwen4_qsa_indexer_supported(dev_ctx->device, op) || qwen4_qsa_indexer_kcmp_supported(dev_ctx->device, op) ||
                 qwen4_qsa_indexer_topk_supported(dev_ctx->device, op) ||
-                qwen4_ple_conv_supported(dev_ctx->device, op);
+                qwen4_ple_conv_supported(dev_ctx->device, op) || qwen4_qsa_tok_supported(dev_ctx->device, op);
 #endif
         case GGML_OP_CONCAT:
             {
@@ -8533,15 +8577,9 @@ static int ggml_backend_cuda_dev_gfx1103(ggml_backend_dev_t dev) {
     return id >= 0 && id < n_answer ? answer[id] : 0;
 }
 
-// see ggml_backend_get_score_checks_t; every stream of the context is synchronized before the copy, so the read also covers work that a
+// copies n device counters of the context to c after every stream of the context is synchronized, so the read also covers work that a
 // graph left on a forked stream; use of the backend from another thread during the read is not supported
-static int ggml_backend_cuda_get_score_checks(ggml_backend_t backend, const char ** names, int64_t * n_visible, int64_t * n_nonfinite, int n) {
-    static const char * kind_names[GGML_CUDA_SCORE_CHECK_N] = { "lightning", "vec", "kcmp_cold", "kcmp_warm", "wmma", "cert" };
-    if (!ggml_backend_is_cuda(backend)) {
-        return 0;
-    }
-    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    std::vector<unsigned long long> c(2*GGML_CUDA_SCORE_CHECK_SLOTS*GGML_CUDA_SCORE_CHECK_N);
+static void ggml_backend_cuda_read_counters(ggml_backend_cuda_context * cuda_ctx, const unsigned long long * src, unsigned long long * c, size_t n) {
     ggml_cuda_set_device(cuda_ctx->device);
     // graph_compute ends on the main stream; a read in the middle of a concurrent region is a misuse
     GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
@@ -8550,14 +8588,41 @@ static int ggml_backend_cuda_get_score_checks(ggml_backend_t backend, const char
             CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->streams[cuda_ctx->device][i]));
         }
     }
-    CUDA_CHECK(cudaMemcpyAsync(c.data(), cuda_ctx->score_checks, c.size()*sizeof(c[0]), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+    CUDA_CHECK(cudaMemcpyAsync(c, src, n*sizeof(c[0]), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+}
+
+// see ggml_backend_get_score_checks_t
+static int ggml_backend_cuda_get_score_checks(ggml_backend_t backend, const char ** names, int64_t * n_visible, int64_t * n_nonfinite, int n) {
+    static const char * kind_names[GGML_CUDA_SCORE_CHECK_N] = { "lightning", "vec", "kcmp_cold", "kcmp_warm", "wmma", "cert", "qsa_tok_list" };
+    if (!ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    std::vector<unsigned long long> c(2*GGML_CUDA_SCORE_CHECK_SLOTS*GGML_CUDA_SCORE_CHECK_N);
+    ggml_backend_cuda_read_counters(cuda_ctx, cuda_ctx->score_checks, c.data(), c.size());
     for (int k = 0; k < GGML_CUDA_SCORE_CHECK_N && k < n; ++k) {
         names[k]       = kind_names[k];
         n_visible[k]   = ggml_cuda_score_check_sum(c.data() + 2*GGML_CUDA_SCORE_CHECK_SLOTS*k,     GGML_CUDA_SCORE_CHECK_SLOTS, 2);
         n_nonfinite[k] = ggml_cuda_score_check_sum(c.data() + 2*GGML_CUDA_SCORE_CHECK_SLOTS*k + 1, GGML_CUDA_SCORE_CHECK_SLOTS, 2);
     }
     return GGML_CUDA_SCORE_CHECK_N;
+}
+
+// see ggml_backend_get_qsa_tok_info_t
+static int ggml_backend_cuda_get_qsa_tok_info(ggml_backend_t backend, const char ** names, int64_t * values, int n) {
+    static const char * info_names[GGML_CUDA_QSA_TOK_INFO_N] = { "checked", "dup", "overlap", "nonrise" };
+    if (!ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    unsigned long long c[GGML_CUDA_QSA_TOK_INFO_N];
+    ggml_backend_cuda_read_counters(cuda_ctx, cuda_ctx->qsa_tok_info, c, GGML_CUDA_QSA_TOK_INFO_N);
+    for (int i = 0; i < GGML_CUDA_QSA_TOK_INFO_N && i < n; ++i) {
+        names[i]  = info_names[i];
+        values[i] = ggml_cuda_score_check_sum(c + i, 1, 1);
+    }
+    return GGML_CUDA_QSA_TOK_INFO_N;
 }
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -8567,6 +8632,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_score_checks") == 0) {
         return (void *)ggml_backend_cuda_get_score_checks;
+    }
+    if (strcmp(name, "ggml_backend_get_qsa_tok_info") == 0) {
+        return (void *)ggml_backend_cuda_get_qsa_tok_info;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

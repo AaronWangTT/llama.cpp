@@ -164,6 +164,37 @@ std::string parse_list(const char * var, const char * value, bool * mark) {
     return names_read;
 }
 
+// the entries that GGML_KPERF_OFF turns off, also through the entry they need (the table's rule; aborts at an unknown name). Returns the
+// names of the list as parse_list. Reads the environment only: the table's init and ggml_kperf_hip_family_off (which must not set up the
+// table) share it
+std::string read_off(bool * off) {
+    const std::string names = parse_list("GGML_KPERF_OFF", std::getenv("GGML_KPERF_OFF"), off);
+    for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
+        const int need = entries[k].needs[0] ? find_entry(entries[k].needs) : -1;
+        if (need >= 0 && off[need]) {
+            off[k] = true;
+        }
+    }
+    return names;
+}
+
+// true when the GGML_KPERF_OFF list turns off every hip.* entry; names: the names of the list
+bool hip_family_off(std::string & names) {
+    bool off[GGML_KPERF_COUNT] = {};
+    names = read_off(off);
+    int n_hip = 0;
+    for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
+        if (family_of(entries[k].name) != "hip") {
+            continue;
+        }
+        if (!off[k]) {
+            return false;
+        }
+        n_hip++;
+    }
+    return n_hip > 0;
+}
+
 // a device-validated entry waits for the gfx1103 HIP device (the backend may register it after the first query)
 bool on_device(const state & s, int k) {
     return !s.need_device[k] || g_device_ok.load(std::memory_order_relaxed);
@@ -188,10 +219,9 @@ void init() {
         }
     }
 
-    const char * off   = std::getenv("GGML_KPERF_OFF");
     const char * on    = std::getenv("GGML_KPERF_ON");
     const char * trace = std::getenv("GGML_KPERF_TRACE");
-    s.off_list = parse_list("GGML_KPERF_OFF", off, s.off);
+    s.off_list = read_off(s.off);
     s.on_list  = parse_list("GGML_KPERF_ON", on, s.force);
     parse_list("GGML_KPERF_TRACE", trace, s.trace);
     if (s.off_list.empty()) {
@@ -229,9 +259,6 @@ void init() {
 
     for (int k = 0; k < GGML_KPERF_COUNT; ++k) {
         const entry & e = entries[k];
-        if (s.needs[k] >= 0 && s.off[s.needs[k]]) {
-            s.off[k] = true;
-        }
         if (s.needs[k] >= 0 && s.need_device[s.needs[k]]) {
             s.need_device[k] = true;
         }
@@ -364,6 +391,21 @@ const char * ggml_kperf_set_thread_model(const char * arch) {
     tl_model_ptr    = arch;
     tl_model_active = true;
     return prev;
+}
+
+// both read GGML_KPERF_OFF on their own and do not set up the table: the registry asks before the backend knows the device, and the
+// table's start-up line counts the entries that wait for it
+bool ggml_kperf_hip_family_off(void) {
+    std::string names;
+    return hip_family_off(names);
+}
+
+void ggml_kperf_refuse_hip_family_off(void) {
+    std::string names;
+    if (hip_family_off(names)) {
+        GGML_ABORT("GGML_KPERF_OFF (%s) turns off every hip.* entry, which this build refuses: an amdgpu sq_intr fault seen with "
+            "GGML_KPERF_OFF=hip is not classified; turn off single entries instead", names.c_str());
+    }
 }
 
 size_t ggml_kperf_describe(const char * arch, char * buf, size_t size) {

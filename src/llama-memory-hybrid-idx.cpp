@@ -1,4 +1,5 @@
 #include "llama-memory-hybrid-idx.h"
+#include "llama-qsa-tok-reserve.h"
 
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -211,6 +212,15 @@ void llama_memory_hybrid_idx::kcmp_invalidate() {
     }
 }
 
+void llama_memory_hybrid_idx::kcmp_host_records_for_test() {
+    const uint32_t kpool = get_kpool();
+    if (kcmp_st || !mem_idx || kpool == 0) {
+        return;
+    }
+    kcmp_st = std::make_unique<llama_kpool_cmp_state>();
+    kcmp_st->init(mem_idx->get_size() / kpool, mem_idx->get_n_seq_max(), (size_t) mem_idx->get_size()*mem_idx->get_n_stream());
+}
+
 size_t llama_memory_hybrid_idx::kcmp_check(size_t * n_checked) const {
     size_t n_bad = 0;
     size_t n_ok  = 0;
@@ -338,8 +348,23 @@ std::vector<llama_memory_reserve> llama_memory_hybrid_idx::init_full_alt() {
         if (one) {
             res.push_back({ std::make_unique<llama_memory_hybrid_idx_context>(this, true), 1 });
         }
+        // qwen4.qsa_tok: the class-F topologies, one sequence each, their class and list mode pinned by the state
+        if (qsa_tok_rsv) {
+            const llama_qsa_tok_reserve_shape s = get_qsa_tok_reserve_shape();
+            for (const auto & alt : llama_qsa_tok_reserve_list(s)) {
+                res.push_back({ std::make_unique<llama_memory_hybrid_idx_context>(this, alt), 1, alt.n_tokens,
+                        llama_qsa_tok_reserve_outputs(s, alt) });
+            }
+        }
     }
     return res;
+}
+
+void llama_memory_hybrid_idx::set_qsa_tok_reserve(bool mtp, uint32_t n_tokens, uint32_t n_outputs_max) {
+    qsa_tok_rsv     = n_tokens > 0;
+    qsa_tok_rsv_mtp = mtp;
+    qsa_tok_rsv_t   = n_tokens;
+    qsa_tok_rsv_out = n_outputs_max;
 }
 
 uint32_t llama_memory_hybrid_idx::get_kpool_dense_n_kv() const {
@@ -920,13 +945,20 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     // qwen4.qsa_kv_window: the window of the cells of the ubatch's sequences, win_n 0 when it is not narrower than n_kv
     uint32_t win_c0 = 0;
     uint32_t win_n  = 0;
+
+    // see get_kpool_nv_max and kpool_one_owner; a reserve state keeps these values
+    uint32_t nv_max    = UINT32_MAX;
+    bool     one_owner = false;
+
+    // qwen4.qsa_tok: the class pin of a reserve state of a class-F topology, see kpool_reserve_pin
+    llama_qsa_tok_pin pin = LLAMA_QSA_TOK_PIN_NONE;
 };
 
 namespace {
 
 // The last padded pool is always unused.
 uint32_t kpool_pad(uint32_t n_pool) {
-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+    return llama_kpool_pad(n_pool);
 }
 
 // The pools the cells of the cache can hold: a pool is kpool cells of one stream, and the pools of one sequence do not
@@ -1189,18 +1221,50 @@ std::vector<uint8_t> llama_memory_hybrid_idx::kpool_pooled_rows(llama_seq_id seq
     return res;
 }
 
+llama_qsa_tok_reserve_shape llama_memory_hybrid_idx::get_qsa_tok_reserve_shape() const {
+    llama_qsa_tok_reserve_shape s;
+    if (!qsa_tok_rsv || !mem_idx || get_kpool() == 0) {
+        return s;
+    }
+    s.mtp      = qsa_tok_rsv_mtp;
+    s.n_tokens = qsa_tok_rsv_t;
+    s.n_outputs_max = qsa_tok_rsv_out;
+    // the group of qwen4.mtp_eh_pairs by the model's hc: an upper bound of the graphs (where the pairing is off, extra graphs only)
+    s.eh_group = qsa_tok_rsv_mtp ? llama_qwen4_eh_group(hparams_idx.dsv4_hc_mult) : 0;
+    s.n_kv     = mem_idx->get_size();
+    // a window of a ubatch is padded as n_kv (llama_kv_cache::get_n_kv_pad); the cap is the gf4n window cap of the selector
+    const uint32_t cap = (uint32_t) std::min<int64_t>(std::max<int64_t>(ggml_qwen4_qsa_tok_gf_max_kv(), 0), UINT32_MAX);
+    s.n_kv_gf  = llama_qsa_tok_kv_below(cap, [this](uint32_t n) { return mem_idx->get_n_kv_pad(n); });
+    if (s.n_kv_gf >= s.n_kv) {
+        s.n_kv_gf = 0;
+    }
+    // the pools the cells of the cache can hold, as the reserve states size the lists
+    s.n_pool   = kpool_n_pool_cells(mem_idx.get(), get_kpool());
+    s.kpool    = get_kpool();
+    s.top_k    = hparams_idx.indexer_top_k;
+    s.q8       = get_mem_attn()->type_k() == GGML_TYPE_Q8_0 && get_mem_attn()->type_v() == GGML_TYPE_Q8_0;
+    return s;
+}
+
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_status status) :
     llama_memory_hybrid_context(status) {}
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool shallow) :
-    llama_memory_hybrid_context(mem, shallow ? mem->get_kpool_dense_n_kv() : 0),
+    llama_memory_hybrid_idx_context(mem, shallow ? mem->get_kpool_dense_n_kv() : 0, shallow, nullptr) {}
+
+llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, const llama_qsa_tok_reserve_alt & alt) :
+    llama_memory_hybrid_idx_context(mem, alt.n_kv, false, &alt) {}
+
+llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
+        llama_memory_hybrid_idx * mem, uint32_t n_kv_max, bool shallow, const llama_qsa_tok_reserve_alt * alt) :
+    llama_memory_hybrid_context(mem, n_kv_max),
     mem(mem),
     // graph reservation walks a full context, and qwen4exp builds the sparse attention only when this is set
     // without it the reserved worst case is the dense graph, so ggml-alloc must grow the buffer on the first decode
     ns_ubatch(mem->get_mem_idx() == nullptr ?
         std::vector<uint32_t>() : std::vector<uint32_t>{ mem->get_mem_idx()->get_n_stream() }),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
-        new llama_kv_cache_context(mem->get_mem_idx(), shallow ? mem->get_kpool_dense_n_kv() : 0)) {
+        new llama_kv_cache_context(mem->get_mem_idx(), n_kv_max)) {
     if (kpool_track()) {
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
@@ -1215,6 +1279,11 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         if (shallow) {
             st.n_pool_ub     = std::min(st.n_pool_ub, mem->get_kpool_budget());
             st.strict_pos_ub = true;
+        }
+        // a class-F topology: the pools of its one sequence, and the pin of the class and the list mode of its graph
+        if (alt != nullptr) {
+            st.n_pool_ub = std::min(st.n_pool_ub, std::max<uint32_t>(alt->n_pool, 1u));
+            st.pin       = alt->pin;
         }
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
@@ -1463,14 +1532,20 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const auto *   sinfo = by_order ? &sinfos_kpool[i_cur] : nullptr;
     const uint32_t n_tps = by_order ? (uint32_t) sinfo->size() : 0;
 
+    // the visible complete own pools of each row after the ubatch's cells (the layout has them now), as set_input_kpool gives them
+    st.nv_max    = by_order ? 0 : UINT32_MAX;
+    st.one_owner = ubatch.n_seqs_unq == 1;
+
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         const llama_pos p = ubatch.pos[i];
+        st.one_owner = st.one_owner && ubatch.n_seq_id[i] == 1;
         for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
             const llama_seq_id s = ubatch.seq_id[i][k];
             const auto & sq = lay.seqs[s];
             if (by_order) {
                 const int64_t r = kpool_rank(sq.cells, p, sinfo->idxs[i / n_tps][i % n_tps]);
                 GGML_ASSERT(r >= 0);
+                st.nv_max = std::max(st.nv_max, (uint32_t) std::min<uint64_t>(sq.pools.size(), (uint64_t) (r + 1) / kpool));
                 if ((size_t) r / kpool < sq.pools.size()) {
                     mark(s, (size_t) r / kpool);
                 }
@@ -1587,6 +1662,51 @@ bool llama_memory_hybrid_idx_context::kpool_ub_strict_pos() const {
     return kpool_cur().strict_pos_ub;
 }
 
+uint32_t llama_memory_hybrid_idx_context::get_kpool_nv_max() const {
+    return kpool_cur().nv_max;
+}
+
+bool llama_memory_hybrid_idx_context::kpool_one_owner() const {
+    return kpool_cur().one_owner;
+}
+
+llama_qsa_tok_pin llama_memory_hybrid_idx_context::kpool_reserve_pin() const {
+    return kpool_cur().pin;
+}
+
+llama_kpool_mode llama_kpool_mode_f(bool draft, bool draft_store_only, uint32_t n_tokens, bool one_owner, uint32_t nv_max, uint32_t n_top) {
+    if (draft) {
+        return draft_store_only ? LLAMA_KPOOL_STORE_ONLY : LLAMA_KPOOL_SCORED;
+    }
+    // nv_max UINT32_MAX: not known (pools not by order, a reserve state), whatever n_top is
+    const bool known = nv_max != UINT32_MAX;
+    return n_tokens >= LLAMA_KPOOL_ROWS_MIN_T && one_owner && known && nv_max <= n_top ? LLAMA_KPOOL_ROWS_ONLY : LLAMA_KPOOL_SCORED;
+}
+
+uint32_t llama_qsa_tok_miss(uint32_t cfg_u, bool tok_on, bool body_on, bool kv_f16, uint32_t n_tokens, llama_pos pos_max, bool one_owner,
+        bool shape_ok) {
+    uint32_t res = 0;
+    if (cfg_u != 0) {
+        res |= LLAMA_QSA_TOK_MISS_CONFIG;
+    }
+    if (!tok_on) {
+        res |= LLAMA_QSA_TOK_MISS_OFF;
+    }
+    if (!body_on && n_tokens >= LLAMA_QSA_TOK_BODY_T && pos_max >= LLAMA_QSA_TOK_BODY_POS) {
+        res |= LLAMA_QSA_TOK_MISS_BODY_OFF;
+    }
+    if (kv_f16 && n_tokens > 16) {
+        res |= LLAMA_QSA_TOK_MISS_F16_RUNS;
+    }
+    if (!one_owner) {
+        res |= LLAMA_QSA_TOK_MISS_MULTI;
+    }
+    if (res == 0 && !shape_ok) {
+        res |= LLAMA_QSA_TOK_MISS_SHAPE;
+    }
+    return res;
+}
+
 uint32_t llama_memory_hybrid_idx_context::get_kpool_dense_n_kv() const {
     return mem != nullptr ? mem->get_kpool_dense_n_kv() : 0;
 }
@@ -1605,17 +1725,26 @@ llama_memory_hybrid_idx::kcmp_layer llama_memory_hybrid_idx_context::get_kcmp(in
     return mem != nullptr ? mem->get_kcmp(il) : llama_memory_hybrid_idx::kcmp_layer{};
 }
 
-void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+void llama_memory_hybrid_idx_context::set_input_kpool(llama_kpool_mode mode,
+        ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_slot, const ggml_tensor * k_idxs,
         uint32_t new_pool_chunk, uint32_t kv_c0, uint32_t kv_n) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
-    const bool store_only = pool_cells == nullptr;
-    if (!store_only) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
+    GGML_ASSERT(mode == LLAMA_KPOOL_STORE_ONLY || mode == LLAMA_KPOOL_ROWS_ONLY || mode == LLAMA_KPOOL_SCORED);
+    const bool store_only = mode == LLAMA_KPOOL_STORE_ONLY;
+    const bool rows_only  = mode == LLAMA_KPOOL_ROWS_ONLY;
+    if (store_only) {
+        GGML_ASSERT(!pool_cells && !pool_idxs && !pool_mask && !tail_idxs && !sel_mask && !pool_slot && "STORE_ONLY takes no pool list");
+    } else {
+        // ROWS_ONLY: no pooled-key cell and no qwen4.qsa_kcompact plan, so a later step never trusts a slot this graph did not copy
+        GGML_ASSERT(!rows_only || (!pool_cells && !sel_mask && !pool_slot));
+        GGML_ASSERT(pool_idxs && pool_mask && tail_idxs && (rows_only || pool_cells));
+        GGML_ASSERT(rows_only || ggml_backend_buffer_is_host(pool_cells->buffer));
         GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
         GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
         GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
+        GGML_ASSERT(!rows_only || pool_mask->type == GGML_TYPE_I32);
     }
 
     const uint32_t kpool = mem->get_kpool();
@@ -1628,16 +1757,25 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const auto & lay = mem->kpool_layout_get();
 
     const uint32_t n_tokens = ubatch->n_tokens;
-    const uint32_t n_pool   = store_only ? 0 : (uint32_t) pool_cells->ne[0];
+    const uint32_t n_pool   = store_only ? 0 : (uint32_t) pool_idxs->ne[1];
     const uint32_t n_new    = st.n_new;
     // the graph always pools at least one entry, padded to a stable bound, see kpool_build_state
     const uint32_t n_new_g  = st.n_new_g;
 
     const bool by_order = mem->get_kpool_by_order();
 
+    // ROWS_ONLY: the lists of one sequence (a ubatch of several sequences takes the scored path)
+    if (rows_only) {
+        GGML_ASSERT(ubatch->n_seqs_unq == 1);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            GGML_ASSERT(ubatch->n_seq_id[i] == 1);
+        }
+    }
+
     GGML_ASSERT(st.inc || st.is_new.size() == st.n_pool_real);
     const bool range_mask = !store_only && pool_mask->type == GGML_TYPE_I32;
     if (!store_only) {
+        GGML_ASSERT(rows_only || pool_cells->ne[0] == (int64_t) n_pool);
         GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
         if (range_mask) {
             GGML_ASSERT(pool_mask->ne[0] == 2 && pool_mask->ne[1] == (int64_t) n_tokens);
@@ -1730,7 +1868,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
     uint32_t n_pool_seen = 0;
 
-    int32_t * pcell = store_only ? nullptr : (int32_t *) pool_cells->data;
+    int32_t * pcell = mode == LLAMA_KPOOL_SCORED ? (int32_t *) pool_cells->data : nullptr;
     int32_t * pidx  = store_only ? nullptr : (int32_t *) pool_idxs->data;
     int32_t * nidx  = n_new_g > 0 ? (int32_t *) new_pool_idxs->data : nullptr;
     int64_t * nrep  = n_new_g > 0 ? (int64_t *) new_pool_rep->data  : nullptr;
@@ -1740,7 +1878,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     llama_kpool_cmp_state * kst = mem->kcmp_state();
     int32_t * pslot = nullptr;
     if (pool_slot != nullptr) {
-        GGML_ASSERT(kst != nullptr && !store_only);
+        GGML_ASSERT(kst != nullptr && mode == LLAMA_KPOOL_SCORED);
         GGML_ASSERT(ggml_backend_buffer_is_host(pool_slot->buffer));
         GGML_ASSERT(pool_slot->type == GGML_TYPE_I32 && pool_slot->ne[0] == (int64_t) n_pool);
         pslot = (int32_t *) pool_slot->data;
@@ -1797,7 +1935,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 continue;
             }
             GGML_ASSERT(n_pool_seen + np < n_pool);
-            std::copy(sq.tab_cell.begin(), sq.tab_cell.end(), pcell + n_pool_seen);
+            if (pcell != nullptr) {
+                std::copy(sq.tab_cell.begin(), sq.tab_cell.end(), pcell + n_pool_seen);
+            }
             // the window holds every cell of the sequence (kpool_build_state)
             std::transform(sq.tab_idx.begin(), sq.tab_idx.end(), pidx + (size_t) n_pool_seen*kpool,
                     [c0, n_kv](int32_t c) {
@@ -1846,7 +1986,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             const uint32_t ip = n_pool_seen++;
             GGML_ASSERT(ip + 1 < n_pool);
 
-            pcell[ip] = (int32_t) gcell(sq, rep);
+            if (pcell != nullptr) {
+                pcell[ip] = (int32_t) gcell(sq, rep);
+            }
             for (uint32_t k = 0; k < kpool; ++k) {
                 const uint32_t c = sq.cells[j + k].second;
                 GGML_ASSERT(c >= c0 && c < c0 + n_kv);
@@ -1899,7 +2041,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const uint32_t n_pool_real = n_pool_seen;
     for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
-        pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+        if (pcell != nullptr) {
+            pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+        }
         for (uint32_t k = 0; k < kpool; ++k) {
             pidx[(size_t) ip*kpool + k] = sentinel;
         }

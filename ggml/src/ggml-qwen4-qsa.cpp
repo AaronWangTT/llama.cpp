@@ -2,6 +2,8 @@
 #include "ggml-kperf.h"
 #include "ggml-impl.h"
 #include "ggml-quants.h"
+#include "ggml-cuda/qwen4-qsa-tok-d0.h"
+#include "ggml-cuda/qwen4-qsa-tok-limits.h"
 
 #include <algorithm>
 #include <cmath>
@@ -884,4 +886,203 @@ bool ggml_qwen4_is_ple_conv(const ggml_tensor * op) {
     const ggml_tensor * w     = has_state ? op->src[2] : op->src[1];
     const int32_t       dil   = ggml_get_op_params_i32(op, ggml_qwen4_ple_conv_slot_dil);
     return ple_conv_layout_ok(op->src[0], state, w, dil);
+}
+
+namespace {
+
+bool qsa_tok_i32_2d(const ggml_tensor * t, int64_t ne1) {
+    return t->type == GGML_TYPE_I32 && ggml_is_contiguous(t) && t->ne[1] == ne1 && t->ne[2] == 1 && t->ne[3] == 1;
+}
+
+bool qsa_tok_layout_ok(
+        const ggml_tensor * q,
+        const ggml_tensor * k,
+        const ggml_tensor * v,
+        const ggml_tensor * pool_range,
+        const ggml_tensor * pool_idxs,
+        const ggml_tensor * tail_idxs,
+        const ggml_tensor * top_k,
+        int32_t mode, int32_t form, int32_t builder, int32_t n_top, int32_t n_pack, float scale) {
+    if (!q || !k || !v || !pool_range || !pool_idxs || !tail_idxs) {
+        return false;
+    }
+    if (mode == GGML_QWEN4_QSA_TOK_SCORED) {
+        if (!top_k || builder < 0) {
+            return false;
+        }
+    } else if (mode == GGML_QWEN4_QSA_TOK_ROWS_ONLY) {
+        if (top_k || builder != -1) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if (form < 0 || n_top < 1 || !std::isfinite(scale)) {
+        return false;
+    }
+    const int64_t n_tok = q->ne[2];
+    if (q->type != GGML_TYPE_F32 || !ggml_is_contiguous(q) || q->ne[3] != 1 || n_tok < 1) {
+        return false;
+    }
+    // k and v: rows of D values, one per KV head of a cell, the cells nb[2] apart; the same type, shape and strides
+    if ((k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_F16) || k->ne[0] != q->ne[0] || k->ne[1] < 1 || q->ne[1] % k->ne[1] != 0 ||
+            k->ne[2] < 1 || k->ne[3] != 1 || k->nb[0] != ggml_type_size(k->type) || k->nb[1] != ggml_row_size(k->type, k->ne[0])) {
+        return false;
+    }
+    if (v->type != k->type || v->ne[0] != k->ne[0] || v->ne[1] != k->ne[1] || v->ne[2] != k->ne[2] || v->ne[3] != 1 ||
+            v->nb[0] != k->nb[0] || v->nb[1] != k->nb[1] || v->nb[2] != k->nb[2]) {
+        return false;
+    }
+    if (!qsa_tok_i32_2d(pool_range, n_tok) || pool_range->ne[0] != 2) {
+        return false;
+    }
+    if (pool_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(pool_idxs) || pool_idxs->ne[0] < 1 || pool_idxs->ne[1] < 1 ||
+            pool_idxs->ne[2] != 1 || pool_idxs->ne[3] != 1) {
+        return false;
+    }
+    if (!qsa_tok_i32_2d(tail_idxs, n_tok)) {
+        return false;
+    }
+    if (top_k && (!qsa_tok_i32_2d(top_k, n_tok) || top_k->ne[0] != n_top)) {
+        return false;
+    }
+    // the own list of a token holds at most kpool members of each of n_top pools and its tails; kpool and n_tail (int64 shapes) are
+    // bounded by n_pack (an int32) first, so kpool*n_top + n_tail stays far inside int64
+    const int64_t kpool  = pool_idxs->ne[0];
+    const int64_t n_tail = tail_idxs->ne[0];
+    if (kpool > n_pack || n_tail > n_pack) {
+        return false;
+    }
+    return kpool*int64_t(n_top) + n_tail <= int64_t(n_pack);
+}
+
+[[noreturn]] void qsa_tok_cpu(ggml_tensor * dst, int, int, void *) {
+    GGML_ABORT("%s: qwen4.qsa_tok has no CPU implementation (a graph builds it only for a device that takes it)", dst->name);
+}
+
+} // namespace
+
+bool ggml_qwen4_qsa_tok_enabled(void) {
+    return ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOK);
+}
+
+ggml_tensor * ggml_qwen4_try_qsa_tok(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+        ggml_tensor  * k,
+        ggml_tensor  * v,
+        ggml_tensor  * pool_range,
+        ggml_tensor  * pool_idxs,
+        ggml_tensor  * tail_idxs,
+        ggml_tensor  * top_k,
+        int32_t        mode,
+        int32_t        form,
+        int32_t        builder,
+        int32_t        n_top,
+        int32_t        n_pack,
+        float          scale) {
+    // the entry qwen4.qsa_tok is the U25 switch of the graph (test flag only), not read here
+    if (!qsa_tok_layout_ok(q, k, v, pool_range, pool_idxs, tail_idxs, top_k, mode, form, builder, n_top, n_pack, scale)) {
+        return nullptr;
+    }
+
+    ggml_tensor * args[7] = { q, k, v, pool_range, pool_idxs, tail_idxs, top_k };
+    const int n_args = top_k != nullptr ? 7 : 6;
+    ggml_tensor * dst = ggml_custom_4d(ctx, GGML_TYPE_F32, q->ne[0], q->ne[1], q->ne[2], 1, args, n_args, qsa_tok_cpu, 1, nullptr);
+
+    static_assert(sizeof(ggml_custom_op_params) <= ggml_qwen4_qsa_tok_slot_mode * sizeof(int32_t),
+                  "op_params collides with ggml_custom_op_params");
+    static_assert((ggml_qwen4_qsa_tok_slot_ws + 1) * sizeof(int32_t) <= GGML_MAX_OP_PARAMS,
+                  "op_params overflows GGML_MAX_OP_PARAMS");
+
+    ggml_set_op_params_i32(dst, ggml_qwen4_qsa_tok_slot_mode,    mode);
+    ggml_set_op_params_i32(dst, ggml_qwen4_qsa_tok_slot_form,    form);
+    ggml_set_op_params_i32(dst, ggml_qwen4_qsa_tok_slot_builder, builder);
+    ggml_set_op_params_i32(dst, ggml_qwen4_qsa_tok_slot_n_top,   n_top);
+    ggml_set_op_params_i32(dst, ggml_qwen4_qsa_tok_slot_n_pack,  n_pack);
+    ggml_set_op_params_f32(dst, ggml_qwen4_qsa_tok_slot_scale,   scale);
+    ggml_set_op_params_i32(dst, ggml_qwen4_qsa_tok_slot_ws,      ggml_kperf_on(GGML_KPERF_QWEN4_QSA_WS_ALLOC) ? ggml_qwen4_qsa_ws_flag : 0);
+    return dst;
+}
+
+bool ggml_qwen4_is_qsa_tok(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    ggml_custom_op_params p;
+    std::memcpy(&p, op->op_params, sizeof(p));
+    return p.fun == qsa_tok_cpu;
+}
+
+bool ggml_qwen4_qsa_tok_choose(
+        int64_t   n_tok,
+        int64_t   n_kv,
+        int64_t   n_pool,
+        int64_t   kpool,
+        int64_t   n_tail,
+        int64_t   n_top,
+        bool      q8,
+        int32_t   mode,
+        int32_t * form,
+        int32_t * builder,
+        int32_t * n_pack) {
+    if (n_tok < 1 || n_kv < 1 || n_pool < 1 || kpool < 1 || kpool > 4 || n_tail < 0 || n_tail > 32 || n_top < 1 || n_top > 1024 ||
+            (mode != GGML_QWEN4_QSA_TOK_SCORED && mode != GGML_QWEN4_QSA_TOK_ROWS_ONLY) || !form || !builder || !n_pack) {
+        return false;
+    }
+    // the own list: at most kpool members of n_top pools and the tails, in steps of 16 (the Y forms read whole steps)
+    const int64_t n_list = kpool*n_top + n_tail;
+    const int64_t np     = (n_list + 15)/16*16;
+    int32_t f;
+    if (q8 && n_tok >= 5 && n_kv <= QWEN4_QSA_TOK_F_GF_MAX_KV) {
+        f = QWEN4_QSA_TOK_FORM_GF;
+    } else if (n_tok == 1) {
+        f = q8 && kpool*std::min(n_pool, n_top) + n_tail >= ggml_qwen4_qsa_tok_yb_cells ? QWEN4_QSA_TOK_FORM_YB2 : QWEN4_QSA_TOK_FORM_YP1;
+    } else if (n_tok == 2) {
+        f = QWEN4_QSA_TOK_FORM_YP1;
+    } else if (n_tok == 4) {
+        f = QWEN4_QSA_TOK_FORM_SW4;
+    } else if (n_tok <= 16) {
+        f = QWEN4_QSA_TOK_FORM_SM;
+    } else if (!q8) {
+        return false;
+    } else {
+        f = n_tok < ggml_qwen4_qsa_tok_t_w ? QWEN4_QSA_TOK_FORM_W2 : QWEN4_QSA_TOK_FORM_PW;
+    }
+    int32_t b = -1;
+    if (mode == GGML_QWEN4_QSA_TOK_SCORED) {
+        const qwen4_qsa_tok_shape s = { n_tok, n_kv, n_pool, kpool, n_tail, n_top, np };
+        b = qwen4_qsa_tok_build_choose(s);
+    }
+    *form    = f;
+    *builder = b;
+    *n_pack  = (int32_t) np;
+    return true;
+}
+
+int64_t ggml_qwen4_qsa_tok_gf_max_kv(void) {
+    return QWEN4_QSA_TOK_F_GF_MAX_KV;
+}
+
+bool ggml_qwen4_qsa_tok_admits(
+        int64_t n_tok,
+        int64_t n_kv,
+        int64_t n_pool,
+        int64_t kpool,
+        int64_t n_tail,
+        int64_t n_top,
+        bool    q8,
+        int32_t mode) {
+    int32_t form    = -1;
+    int32_t builder = -1;
+    int32_t n_pack  = 0;
+    if (!ggml_qwen4_qsa_tok_choose(n_tok, n_kv, n_pool, kpool, n_tail, n_top, q8, mode, &form, &builder, &n_pack)) {
+        return false;
+    }
+    // the list part and the form part of the plan (qwen4_qsa_tok_op_refusal): the builder with its counters, or the dz list, then the
+    // form on the extents; the part limits of the workspace (2^50 bytes) cannot bind for a chosen shape (n_tok <= INT_MAX, n_pack <=
+    // 4 * 1024 + 32 rounded to 16)
+    const qwen4_qsa_tok_shape s = { n_tok, n_kv, n_pool, kpool, n_tail, n_top, n_pack };
+    const char * why = mode == GGML_QWEN4_QSA_TOK_SCORED ? qwen4_qsa_tok_build_refusal(s, builder, true, true) : qwen4_qsa_tok_dz_refusal(s);
+    return why == nullptr && qwen4_qsa_tok_f_extent_refusal(form, n_tok, n_kv, n_pack, q8) == nullptr;
 }

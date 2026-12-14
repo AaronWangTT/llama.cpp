@@ -253,6 +253,10 @@ extern "C" {
     // backend, its name, the visible scores (mask entry not -inf) it examined and the non-finite ones among them, summed since the backend
     // was created. The caller synchronizes the backend first. Returns the number of scorer kinds of the backend.
     typedef int                          (*ggml_backend_get_score_checks_t)(ggml_backend_t backend, const char ** names, int64_t * n_visible, int64_t * n_nonfinite, int n);
+    // Information counters of the own lists of qwen4.qsa_tok that the backend built ("ggml_backend_get_qsa_tok_info"), never faults: for
+    // each counter i < n, its name and its value summed since the backend was created (-1 past INT64_MAX). The caller synchronizes the
+    // backend first. Returns the number of counters of the backend.
+    typedef int                          (*ggml_backend_get_qsa_tok_info_t)(ggml_backend_t backend, const char ** names, int64_t * values, int n);
 
     //
     // Backend registry

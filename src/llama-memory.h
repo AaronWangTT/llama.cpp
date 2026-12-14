@@ -99,10 +99,13 @@ struct llama_memory_context_i {
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
 
-// a state of the memory for a reserve graph, and the sequences of its ubatch (0: n_seq_max)
+// a state of the memory for a reserve graph, the sequences of its ubatch (0: n_seq_max), its tokens (0: those of the reserve) and its
+// outputs (-1: as the pp graph of the reserve for that many sequences; never more than its tokens)
 struct llama_memory_reserve {
     llama_memory_context_ptr mctx;
-    uint32_t n_seqs = 0;
+    uint32_t n_seqs    = 0;
+    uint32_t n_tokens  = 0;
+    int32_t  n_outputs = -1;
 };
 
 // general concept of LLM memory

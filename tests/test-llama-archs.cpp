@@ -224,6 +224,7 @@ static void usage(char ** argv) {
     LOG("  --ple-mlock              Check the lock of the qwen4exp PLE table in RAM (qwen4.ple_mlock, CPU only, Linux)\n");
     LOG("  --mtp-reserve            Check that the compute buffers of an MTP draft and its target do not grow (CPU only)\n");
     LOG("  --qsa-window             Check that a qwen4exp request gives the same logits alone and next to another sequence (CPU only)\n");
+    LOG("  --qsa-tok-settle         Check that a qwen4exp ubatch whose eval callback cancels the compute counts as failed (CPU only)\n");
     LOG("  --ple-order              Check that qwen4exp marks the SUM_ROWS of its PLE query for one summation order (CPU only)\n");
     LOG("  --poolshare              Check that qwen4exp seq_rm takes only a suffix or all of a sequence, seq_cp only an empty one (CPU only)\n");
     LOG("  --qsa-checks             Check that a visible non-finite qwen4exp indexer score fails its decode call (CPU only)\n");
@@ -239,6 +240,8 @@ static void usage(char ** argv) {
     LOG("  --one-seq-rows           Check the output rows of a qwen4exp call split per sequence (ubatch_one_seq) by batch index (CPU only)\n");
     LOG("  --one-seq-split          Check when a qwen4exp context splits its calls per sequence: forced, requested, the test override (CPU only)\n");
     LOG("  --sched-check            Check the creation check of a qwen4exp context under sched_invariant and its test arms (CPU only)\n");
+    LOG("  --qsa-tok-sched-only     Check that the scheduler-only fixture arm makes every qwen4exp ubatch class U with that one reason (CPU only)\n");
+    LOG("  --qsa-store-only-count   Check the STORE_ONLY witness of the qwen4exp MTP mirror graphs against the stores of their graphs (CPU only)\n");
     LOG("  --kpool-h13              Check a qwen4exp request after a prior occupant of its cells against the request on fresh cells (CPU only)\n");
     LOG("  --kpool-pad1             Check that the padded new pools of a qwen4exp call take empty cells only and that no non-rep pooled slot feeds a request (CPU only)\n");
     LOG("  --one-owner              Check that a qwen4exp context under sched_invariant refuses a token of two sequences and a repeated position (CPU only)\n");
@@ -2715,6 +2718,91 @@ static int test_qsa_window(const size_t seed, const float stdev) {
     return ok ? 0 : 1;
 }
 
+// --qsa-tok-settle: the route counters of qwen4.qsa_tok count a ubatch as computed only when its whole graph ran. An eval callback that
+// returns false when it observes a node cancels the compute, while the scheduler still returns success: that ubatch settles as failed.
+// A qwen4exp target context decodes one ubatch of 8 tokens with an eval callback that observes the first node it is asked about and
+// returns true (control) or false (cancel); the ATTEMPT line printed at the end of the context is compared exactly.
+struct qsa_settle_log {
+    std::vector<std::string> attempt; // QWEN4_QSA_TOK_ATTEMPT lines
+};
+
+static void qsa_settle_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * sl = (qsa_settle_log *) user_data;
+    if (strstr(text, "QWEN4_QSA_TOK_ATTEMPT ") != nullptr) {
+        sl->attempt.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+struct qsa_settle_cb {
+    bool keep_going; // the answer of the observe call
+    int  n_ask = 0;  // nodes asked about
+    int  n_obs = 0;  // observe calls
+};
+
+static bool qsa_settle_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
+    GGML_UNUSED(t);
+    auto * cb = (qsa_settle_cb *) user_data;
+    if (ask) {
+        return cb->n_ask++ == 0; // observe the first node only
+    }
+    cb->n_obs++;
+    return cb->keep_going;
+}
+
+static int test_qsa_tok_settle(const size_t seed, const float stdev) {
+    qsa_settle_log sl;
+    llama_log_set(qsa_settle_log_cb, &sl);
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(8, n_vocab, seed);
+
+    bool ok = true;
+    for (const bool keep_going : { true, false }) {
+        qsa_settle_cb cb { keep_going };
+        int rc = -1;
+        sl.attempt.clear();
+        {
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx             = 256;
+            cparams.n_batch           = 64;
+            cparams.n_ubatch          = 64;
+            cparams.n_threads         = 4;
+            cparams.n_threads_batch   = 4;
+            cparams.cb_eval           = qsa_settle_eval_cb;
+            cparams.cb_eval_user_data = &cb;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            if (!ctx) {
+                throw std::runtime_error("failed to create the llama context");
+            }
+            cb.n_ask = 0;
+            cb.n_obs = 0;
+            common_batch batch(ctx.get());
+            for (uint32_t i = 0; i < tokens.size(); i++) {
+                batch.add(tokens[i], (llama_pos) i, 0, i + 1 == tokens.size());
+            }
+            rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        }
+        // the decode returns 0 in both: the scheduler reports success also for a cancelled compute
+        const std::string want = keep_going ?
+            "QWEN4_QSA_TOK_ATTEMPT ctx=target staged=1 computed=1 failed=0 zero_output=0 zero_output_f=0" :
+            "QWEN4_QSA_TOK_ATTEMPT ctx=target staged=1 computed=0 failed=1 zero_output=0 zero_output_f=0";
+        const bool ok_case = rc == 0 && cb.n_obs == 1 && sl.attempt.size() == 1 && sl.attempt[0] == want;
+        LOG("qwen4exp: qsa_tok settle, eval callback %s: decode rc %d, observe calls %d, attempt line '%s' (want '%s'): %s\n",
+            keep_going ? "keeps going" : "cancels", rc, cb.n_obs, sl.attempt.empty() ? "none" : sl.attempt[0].c_str(), want.c_str(),
+            ok_case ? "OK" : "FAIL");
+        ok = ok && ok_case;
+    }
+    LOG("qwen4exp: qsa_tok settle: %s\n", ok ? "OK" : "FAIL");
+
+    llama_log_set(nullptr, nullptr);
+    return ok ? 0 : 1;
+}
+
 // --one-seq-rows: with ubatch_one_seq the call [A0, B0, A1] (A = seq 0, B = seq 1) is computed as the ubatches [A0 A1] and [B0], so its rows
 // come in the order [0, 2, 1]. The logits (by batch index, also negative, with sparse outputs) and the unmasked h_nextn rows (every row)
 // must be those of the same rows decoded in a call of A and then a call of B, which take the same cells.
@@ -3289,7 +3377,7 @@ static int test_sched_check(const size_t seed, const float stdev) {
     {
         const std::string w = run("target, the configuration of the switch",  q4_rocm, cfg_t{}, "passed (test arm none)");
         check(has(w, { "arch=qwen4exp ctx=target attn_devs=ROCm0(gfx1103) sched_invariant=1 ubatch_one_seq=1 (sched_invariant) override=off flash_attn=1", " test_flag=0 ",
-                "class=U (qsa_tok not built) cfg_u=none qsa_tok=absent qsa_tok_body=absent mode_force=absent test_arm=none check=passed" }),
+                "u25=idle class=F cfg_u=none qsa_tok=on qsa_tok_body=on mode_force=off test_arm=none check=passed" }),
                 "witness line of that target: " + w);
     }
     run("MTP draft, the configuration of the switch", q4_rocm, C([](cfg_t & c) { c.mtp = true; }), "passed (test arm none)");
@@ -3374,7 +3462,279 @@ static int test_sched_check(const size_t seed, const float stdev) {
     LOG("qwen4exp: sched_invariant check: %s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }
+
+// --qsa-tok-sched-only: under sched_invariant with the scheduler-only CPU fixture arm (LLAMA_TEST_FLAG=1, LLAMA_TEST_SCHED_ARM=sched-only)
+// every qwen4exp ubatch runs class U with the one reason sched_only, also on a configuration that could run class F: the
+// witness line and the route lines of the context say the same. A target on the "ROCm" copy of the CPU device that answers as gfx1103
+// (Q8_0 K / V, flash attention, one stream) and a target in the CPU fixture configuration (F16 K / V, as test-server-sched) each decode
+// one ubatch of 8 tokens under the arm; the control is the gfx1103 configuration without the arm (made: it trips no reason), whose
+// ubatch is not counted as sched_only. The lines are read when the context ends (the route lines are printed then).
+struct sched_only_log {
+    std::string witness;
+    std::vector<std::string> route; // QWEN4_QSA_TOK_HIT / QWEN4_QSA_TOK_MISS lines
+};
+
+static void sched_only_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * sl = (sched_only_log *) user_data;
+    for (const char * tag : { "LLAMA_CTX_WITNESS ", "QWEN4_QSA_TOK_HIT ", "QWEN4_QSA_TOK_MISS " }) {
+        const char * at = strstr(text, tag);
+        if (at != nullptr) {
+            const std::string line(at, strcspn(at, "\n"));
+            if (tag[0] == 'L') {
+                sl->witness = line;
+            } else {
+                sl->route.push_back(line);
+            }
+        }
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+static int test_qsa_tok_sched_only(const size_t seed, const float stdev) {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_reg rocm_reg = {};
+    rocm_reg.api_version    = GGML_BACKEND_API_VERSION;
+    rocm_reg.iface.get_name = one_seq_reg_name;
+    rocm_reg.iface.get_proc_address = one_seq_reg_proc;
+    ggml_backend_device rocm_dev = { cpu_dev->iface, &rocm_reg, cpu_dev->context };
+    rocm_dev.iface.get_name = one_seq_dev_name;
+
+    tensor_data_params tensor_params = { seed, stdev };
+    std::vector<gguf_context_ptr> ggufs;
+    auto load = [&](ggml_backend_dev_t dev) {
+        ggufs.push_back(get_gguf_ctx(LLM_ARCH_QWEN4EXP, moe_mandatory(LLM_ARCH_QWEN4EXP), 0, 1));
+        ggml_backend_dev_t devs[] = { dev, nullptr };
+        llama_model_params mp = llama_model_default_params();
+        mp.devices           = devs;
+        mp.n_gpu_layers      = -1;
+        mp.progress_callback = silent_model_load_progress;
+        mp.load_mtp          = true; // the file has the MTP layer
+        llama_model_ptr m(llama_model_init_from_user(ggufs.back().get(), set_tensor_data, &tensor_params, mp));
+        if (!m) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        return m;
+    };
+    const llama_model_ptr q4_rocm = load(&rocm_dev);
+    const llama_model_ptr q4_cpu  = load(cpu_dev);
+    const bool device_ok = ggml_kperf_device_ok();
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(q4_rocm.get()));
+    const std::vector<llama_token> tokens = get_tokens(8, n_vocab, seed);
+    static const char * const ids[] = { "device", "no_fa", "eval_cb", "n_stream", "kv_type", "kpool", "build", "f16_runs", "multi_seq",
+                                        "shape_guard", "sched_only" };
+
+    struct case_t { const char * name; const llama_model_ptr * model; bool arm; ggml_type kv; };
+    const case_t cases[] = {
+        { "gfx1103 configuration, sched-only arm",            &q4_rocm, true,  GGML_TYPE_Q8_0 },
+        { "CPU fixture configuration (F16), sched-only arm",  &q4_cpu,  true,  GGML_TYPE_F16  },
+        { "gfx1103 configuration without the arm (control)", &q4_rocm, false, GGML_TYPE_Q8_0 },
+    };
+    bool ok = true;
+    for (const case_t & c : cases) {
+        sched_only_log sl;
+        setenv("LLAMA_TEST_FLAG", "1", 1);
+        if (c.arm) {
+            setenv("LLAMA_TEST_SCHED_ARM", "sched-only", 1);
+        } else {
+            unsetenv("LLAMA_TEST_SCHED_ARM");
+        }
+        ggml_kperf_set_device_ok(true);
+        g_fake_gfx1103 = true;
+        llama_log_set(sched_only_log_cb, &sl);
+        int rc = -1;
+        bool made = false;
+        {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 256;
+            cp.n_batch         = 64;
+            cp.n_ubatch        = 64;
+            cp.n_seq_max       = 1;
+            cp.kv_unified      = true;
+            cp.n_threads       = 4;
+            cp.n_threads_batch = 4;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.type_k          = c.kv;
+            cp.type_v          = c.kv;
+            cp.sched_invariant = true;
+            llama_context_ptr ctx(llama_init_from_model(c.model->get(), cp));
+            made = ctx != nullptr;
+            if (made) {
+                common_batch batch(ctx.get());
+                for (uint32_t i = 0; i < tokens.size(); i++) {
+                    batch.add(tokens[i], (llama_pos) i, 0, i + 1 == tokens.size());
+                }
+                rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            }
+        }
+        llama_log_set(nullptr, nullptr);
+        ggml_kperf_set_device_ok(device_ok);
+        unsetenv("LLAMA_TEST_FLAG");
+        unsetenv("LLAMA_TEST_SCHED_ARM");
+
+        auto has = [&](const std::string & line) {
+            return std::count(sl.route.begin(), sl.route.end(), line) == 1;
+        };
+        auto miss = [](const char * reason, int n) {
+            return std::string("QWEN4_QSA_TOK_MISS ctx=target reason=") + reason + " count=" + std::to_string(n) + " inspected=1";
+        };
+        std::string bad;
+        if (!made || rc != 0) {
+            bad = std::string(made ? "decode rc " + std::to_string(rc) : "not made");
+        } else if (c.arm) {
+            if (sl.witness.find(" class=U ") == std::string::npos || sl.witness.find(" test_arm=sched-only ") == std::string::npos ||
+                    sl.witness.find(" check=passed") == std::string::npos) {
+                bad = "witness: " + sl.witness;
+            }
+            std::vector<std::string> want = { "QWEN4_QSA_TOK_HIT ctx=target kind=target count=0 inspected=1", miss("all", 1), miss("u25", 0),
+                                              miss("other", 1) };
+            for (const char * id : ids) {
+                want.push_back(miss(id, strcmp(id, "sched_only") == 0 ? 1 : 0));
+            }
+            for (const std::string & w : want) {
+                if (!has(w)) {
+                    bad += (bad.empty() ? "" : "; ") + std::string("no line '") + w + "'";
+                }
+            }
+            if (sl.route.size() != want.size()) {
+                bad += (bad.empty() ? "" : "; ") + std::to_string(sl.route.size()) + " route lines, want " + std::to_string(want.size());
+            }
+        } else {
+            if (sl.witness.find(" test_arm=none ") == std::string::npos) {
+                bad = "witness: " + sl.witness;
+            }
+            if (!has(miss("sched_only", 0))) {
+                bad += (bad.empty() ? "" : "; ") + std::string("no line '") + miss("sched_only", 0) + "'";
+            }
+        }
+        LOG("qwen4exp: qsa_tok sched-only, %s: %s%s\n", c.name, bad.empty() ? "OK" : "FAIL: ", bad.c_str());
+        for (const std::string & l : sl.route) {
+            LOG("    %s\n", l.c_str());
+        }
+        ok = ok && bad.empty();
+    }
+    LOG("qwen4exp: qsa_tok sched-only: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
 #endif
+
+// --qsa-store-only-count: the STORE_ONLY witness of the MTP mirror graphs of qwen4exp, exact on the CPU. A target and an MTP draft context
+// (flash attention, F16 K / V, one sequence, no eval callback, so qwen35moe.mtpstore is used) take three prompt chunks of 8, 5 and 1
+// tokens: the target decodes each, the draft catches it up (common_speculative_process: one ubatch of the same tokens without outputs,
+// a mirror graph). The count is predicted from the graph a mirror builds (qwen4exp.cpp, the store-only branch): one stored row per
+// token for K and V (store_attn_kv; with flash attention V is not transposed) and for the indexer K (build_qsa_store), and the rows of
+// the pooled-K scatter, n_new_g of llama-memory-hybrid-idx.cpp: the pools the ubatch completes (kpool 4), padded to min(T / 4 + 1,
+// kpool_pad - 1, cells / 4). T 8 at positions 0..7 completes 2 pools, n_new_g 3: 27 rows; T 5 at 8..12 completes 1, n_new_g 2: 17
+// rows; T 1 at 13 completes none, n_new_g 1: 4 rows. So the draft context prints stores 48 and attention nodes 0 in 3 mirror graphs,
+// and its 3 staged ubatches all computed.
+struct store_only_count_log {
+    std::vector<std::string> lines; // QWEN4_QSA_STORE_ONLY and QWEN4_QSA_TOK_ATTEMPT lines
+};
+
+static void store_only_count_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * sl = (store_only_count_log *) user_data;
+    for (const char * tag : { "QWEN4_QSA_STORE_ONLY ", "QWEN4_QSA_TOK_ATTEMPT " }) {
+        const char * at = strstr(text, tag);
+        if (at != nullptr) {
+            sl->lines.emplace_back(at, strcspn(at, "\n"));
+        }
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+static int test_qsa_store_only_count(const size_t seed, const float stdev) {
+    store_only_count_log sl;
+    llama_log_set(store_only_count_log_cb, &sl);
+    std::string bad;
+    {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 0, 1);
+        llama_model_params mparams = llama_model_default_params();
+        ggml_backend_dev_t no_devs[] = { nullptr };
+        mparams.devices           = no_devs;
+        mparams.progress_callback = silent_model_load_progress;
+        mparams.load_mtp          = true;
+        tensor_data_params tensor_params = { seed, stdev };
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, mparams));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 256;
+        cparams.n_batch         = 64;
+        cparams.n_ubatch        = 64;
+        cparams.n_seq_max       = 1;
+        cparams.kv_unified      = true;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cparams.type_k          = GGML_TYPE_F16;
+        cparams.type_v          = GGML_TYPE_F16;
+        llama_context_ptr ctx_tgt(llama_init_from_model(model.get(), cparams));
+
+        llama_context_params cparams_dft = cparams;
+        cparams_dft.ctx_type              = LLAMA_CONTEXT_TYPE_MTP;
+        cparams_dft.ctx_other             = ctx_tgt.get();
+        cparams_dft.n_rs_seq              = 0;
+        cparams_dft.n_outputs_max         = 1;
+        cparams_dft.n_outputs_max_per_seq = 1;
+        llama_context_ptr ctx_dft(llama_init_from_model(model.get(), cparams_dft));
+        if (!ctx_tgt || !ctx_dft) {
+            throw std::runtime_error("failed to create the llama contexts");
+        }
+
+        common_params_speculative sparams;
+        sparams.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        sparams.draft.n_max   = 3;
+        sparams.draft.ctx_tgt = ctx_tgt.get();
+        sparams.draft.ctx_dft = ctx_dft.get();
+        common_speculative_ptr spec(common_speculative_init(sparams, 1));
+
+        const std::vector<llama_token> tokens = get_tokens(14, n_vocab, seed);
+        common_batch batch(ctx_tgt.get());
+        uint32_t i_tok = 0;
+        for (const uint32_t n : { 8u, 5u, 1u }) {
+            batch.clear();
+            for (uint32_t i = 0; i < n; i++, i_tok++) {
+                batch.add(tokens[i_tok], (llama_pos) i_tok, 0, i + 1 == n);
+            }
+            if (llama_process(ctx_tgt.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || !common_speculative_process(spec.get(), batch)) {
+                bad = "the chunk of " + std::to_string(n) + " tokens was not decoded";
+                break;
+            }
+        }
+    } // the contexts end here and print their lines
+    llama_log_set(nullptr, nullptr);
+
+    const std::vector<std::string> want = {
+        "QWEN4_QSA_STORE_ONLY ctx=mtp what=stores count=48 inspected=3",
+        "QWEN4_QSA_STORE_ONLY ctx=mtp what=attention_nodes count=0 inspected=3",
+        "QWEN4_QSA_TOK_ATTEMPT ctx=mtp staged=3 computed=3 failed=0 zero_output=0 zero_output_f=0",
+    };
+    if (bad.empty()) {
+        for (const std::string & w : want) {
+            if (std::count(sl.lines.begin(), sl.lines.end(), w) != 1) {
+                bad += (bad.empty() ? "" : "; ") + std::string("not exactly once: '") + w + "'";
+            }
+        }
+        size_t n_so = 0;
+        for (const std::string & l : sl.lines) {
+            n_so += l.rfind("QWEN4_QSA_STORE_ONLY ", 0) == 0;
+        }
+        if (n_so != 2) {
+            bad += (bad.empty() ? "" : "; ") + std::to_string(n_so) + " STORE_ONLY lines, want 2 (the draft context only)";
+        }
+    }
+    for (const std::string & l : sl.lines) {
+        LOG("    %s\n", l.c_str());
+    }
+    LOG("qwen4exp: qsa store-only count: %s%s\n", bad.empty() ? "OK" : "FAIL: ", bad.c_str());
+    return bad.empty() ? 0 : 1;
+}
 
 // setenv / unsetenv in the parts of the tests that are compiled on Windows too (MSVC: _putenv_s, an empty value removes the variable)
 static void test_set_env(const char * name, const char * value) {
@@ -9589,6 +9949,7 @@ int main(int argc, char ** argv) {
     bool ple_mlock = false;
     bool mtp_reserve = false;
     bool qsa_window = false;
+    bool qsa_tok_settle = false;
     bool ple_order = false;
     bool poolshare = false;
     int  poolshare_cp_child_fd  = -1;
@@ -9602,6 +9963,8 @@ int main(int argc, char ** argv) {
     bool one_seq_split = false;
     bool one_owner = false;
     bool sched_chk = false;
+    bool qsa_tok_sched_only = false;
+    bool qsa_store_only_count = false;
     bool kpool_h13 = false;
     bool kpool_pad1 = false;
     bool qsa_checks = false;
@@ -9711,6 +10074,8 @@ int main(int argc, char ** argv) {
             mtp_reserve = true;
         } else if (strcmp(argv[i], "--qsa-window") == 0) {
             qsa_window = true;
+        } else if (strcmp(argv[i], "--qsa-tok-settle") == 0) {
+            qsa_tok_settle = true;
         } else if (strcmp(argv[i], "--ple-order") == 0) {
             ple_order = true;
         } else if (strcmp(argv[i], "--poolshare") == 0) {
@@ -9748,6 +10113,10 @@ int main(int argc, char ** argv) {
             one_owner = true;
         } else if (strcmp(argv[i], "--sched-check") == 0) {
             sched_chk = true;
+        } else if (strcmp(argv[i], "--qsa-tok-sched-only") == 0) {
+            qsa_tok_sched_only = true;
+        } else if (strcmp(argv[i], "--qsa-store-only-count") == 0) {
+            qsa_store_only_count = true;
         } else if (strcmp(argv[i], "--kpool-h13") == 0) {
             kpool_h13 = true;
         } else if (strcmp(argv[i], "--kpool-pad1") == 0) {
@@ -9849,6 +10218,9 @@ int main(int argc, char ** argv) {
         if (qsa_window) {
             return test_qsa_window(seed, stdev);
         }
+        if (qsa_tok_settle) {
+            return test_qsa_tok_settle(seed, stdev);
+        }
         if (ple_order) {
             return test_ple_order(seed, stdev);
         }
@@ -9870,6 +10242,9 @@ int main(int argc, char ** argv) {
         if (one_owner) {
             return test_one_owner(seed, stdev);
         }
+        if (qsa_store_only_count) {
+            return test_qsa_store_only_count(seed, stdev);
+        }
         if (kpool_h13) {
             return test_kpool_h13(seed, stdev);
         }
@@ -9879,6 +10254,9 @@ int main(int argc, char ** argv) {
 #ifndef _WIN32
         if (sched_chk) {
             return test_sched_check(seed, stdev);
+        }
+        if (qsa_tok_sched_only) {
+            return test_qsa_tok_sched_only(seed, stdev);
         }
         if (one_seq_split) {
             return test_one_seq_split(seed, stdev);

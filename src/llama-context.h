@@ -4,11 +4,13 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-graph.h"
+#include "llama-qsa-tok-route.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
 #include "llama-score-checks.h"
+#include "llama-qsa-tok-list.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -325,6 +327,20 @@ private:
 public:
     uint32_t graph_max_nodes() const;
 
+    // qwen4exp: the route lines of qwen4.qsa_tok of this context, once (outside any timed region: at the end of the context, or earlier
+    // by a caller that times; later calls print nothing)
+    void print_qsa_tok_routes() noexcept;
+
+    // qwen4exp: the ubatch that set_inputs staged in the route counters settles after its compute: computed (it counts) or not (failed)
+    void qsa_tok_routes_settle(bool computed) noexcept;
+
+    // qwen4exp: the eval callback of the user as seen by the scheduler of a context with route counters; an observe call that returns
+    // false cancels the rest of the compute while the scheduler returns success, so it sets eval_cb_cancelled
+    static bool eval_cb_seen(ggml_tensor * t, bool ask, void * user_data);
+
+    // the eval callback of the scheduler: eval_cb_seen with route counters, else cparams.cb_eval
+    void sched_set_eval_cb();
+
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
 
@@ -334,9 +350,11 @@ public:
     // GGML_DISPATCH_WITNESS=1: one log line for the ubatch before its graph is computed (a failure gives a line that marks it lost)
     void dispatch_witness(uint64_t id, const llama_ubatch & ubatch, ggml_cgraph * gf, const char * event, int32_t n_replan) const noexcept;
 
-    // reserve a graph with a dummy ubatch of the specified size
+    // reserve a graph with a dummy ubatch of the specified size; seq_one >= 0: a one-sequence ubatch of that sequence (with or without
+    // a backend sampler), else the sequences 0 .. n_seqs - 1
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
+        llama_seq_id seq_one = -1);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -397,6 +415,12 @@ private:
     std::string sched_check = "n/a";   // its result
 
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+
+    // qwen4exp: the route counters of qwen4.qsa_tok (cparams.qsa_tok_routes points here)
+    llama_qsa_tok_routes qsa_tok_routes;
+
+    // an eval callback cancelled the last graph_compute (eval_cb_seen)
+    bool eval_cb_cancelled = false;
 
     // the graphs that a reserve of n_tokens tokens takes (sched_reserve, memory_update)
     struct reserve_shape {
@@ -548,6 +572,8 @@ private:
     uint64_t score_check_ctx = 0; // the context's instance id in the counter lines, unique in the process
     llama_fault_checks          score_checks;     // one source per backend with the proc
     std::vector<ggml_backend_t> score_check_none; // backends of the context without score checks (named in the final lines)
+    // backends with the information counters of the qwen4.qsa_tok lists (the QWEN4_QSA_TOK_LIST lines)
+    std::vector<std::pair<ggml_backend_t, ggml_backend_get_qsa_tok_info_t>> qsa_tok_info_fns;
 
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;

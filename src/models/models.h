@@ -9,6 +9,7 @@
 #include <map>
 
 class llama_memory_hybrid_idx_context;
+enum llama_kpool_mode : int;
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/28068
 static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
@@ -3186,6 +3187,19 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
+
+        // the class of a target ubatch (llama_qsa_tok_miss, 0: class F) and, in class F, the list mode (ROWS_ONLY by the k-pool mode
+        // rule, else SCORED), the form, the builder, the list stride and the pools of a list of its qwen4.qsa_tok calls
+        struct qsa_tok_route {
+            uint32_t miss      = UINT32_MAX; // not decided: class U
+            bool     draft     = false;      // an MTP draft graph: never ROWS_ONLY
+            bool     rows_only = false;
+            int32_t  form    = -1;
+            int32_t  builder = -1;
+            int32_t  n_pack  = 0;
+            int32_t  n_top   = 0;
+        };
+
     protected:
         // the helpers alone, graph_mtp builds its own body
         struct no_build {};
@@ -3242,6 +3256,17 @@ struct llama_model_qwen4exp : public llama_model_base {
                            bool     apply_fp8_scale,
                             int     il);
 
+        // class F: the per-token attention qwen4.qsa_tok on the picks of the selector (each token attends over its own list only)
+        ggml_tensor * build_attn_qsa_tok(
+        llm_graph_input_attn_kv * inp,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                const qsa_sel &   sel,
+                          float   kq_scale,
+                            int   il);
+
         // dense self-attention over the cells the QSA selection keeps
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -3256,10 +3281,11 @@ struct llama_model_qwen4exp : public llama_model_base {
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(
                 const llama_memory_hybrid_idx_context * mctx_hyb,
-                bool store_only = false,
+                llama_kpool_mode mode,
                 bool track_dense_shallow = false,
                 int  il_begin = 0,
-                int  il_end   = -1);
+                int  il_end   = -1,
+                const qsa_tok_route * route = nullptr);
 
         // QSA: store raw indexer keys and scatter newly pooled keys; returns the set_rows view of pooled keys
         ggml_tensor * build_qsa_store(

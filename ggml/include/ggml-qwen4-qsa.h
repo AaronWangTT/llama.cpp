@@ -129,7 +129,83 @@ GGML_API ggml_tensor * ggml_qwen4_try_ple_conv(
         ggml_tensor  * w,
         int32_t        dil);
 GGML_API bool ggml_qwen4_is_ple_conv(const ggml_tensor * op);
+
+// qwen4.qsa_tok: the per-token QSA attention F. Each token attends over its own list only (the members of its own pools in pool
+// order, then its live tail cells), so its output does not depend on the other tokens of the ubatch. The HIP backend builds the own
+// lists in its workspace (SCORED: from the picks of the selector with builder `builder`; ROWS_ONLY: every pool of the token's range,
+// no picks), then runs form `form` of F on them (the form ids of ggml-cuda/qwen4-qsa-tok-limits.h). There is no CPU implementation: a
+// graph builds the op only where a gfx1103 device took it. ggml_qwen4_qsa_tok_enabled() reports the entry qwen4.qsa_tok; the op does
+// not read it: the entry is the U25 switch of the graph (llama, test flag only).
+// Inputs (no NULL holes in src[]):
+//   src[0] q          : F32 [D, n_head, n_tok] contiguous
+//   src[1] k          : Q8_0 or F16 [D, n_head_kv, n_kv], the K window: rows of D values, heads nb[1] and cells nb[2] apart
+//   src[2] v          : the type, shape and strides of k
+//   src[3] pool_range : I32 [2, n_tok] contiguous, {p0, nv} of each token
+//   src[4] pool_idxs  : I32 [kpool, n_pool] contiguous, the member cells of each pool (n_kv in a padded pool)
+//   src[5] tail_idxs  : I32 [n_tail, n_tok] contiguous, the live tail cells of each token, then the n_kv sentinel
+//   src[6] top_k      : I32 [n_top, n_tok] contiguous, SCORED only: the picks (a pick outside [p0, p0 + nv) is fill)
+// n_top: the most pools of an own list (SCORED: top_k->ne[0]); n_pack: the stride of an own list, at least kpool*n_top + n_tail.
+// Output:
+//   dst               : F32 [D, n_head, n_tok] (the layout of q)
+enum ggml_qwen4_qsa_tok_mode {
+    GGML_QWEN4_QSA_TOK_ROWS_ONLY = 1,
+    GGML_QWEN4_QSA_TOK_SCORED    = 2,
+};
+GGML_API bool ggml_qwen4_qsa_tok_enabled(void);
+GGML_API ggml_tensor * ggml_qwen4_try_qsa_tok(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+        ggml_tensor  * k,
+        ggml_tensor  * v,
+        ggml_tensor  * pool_range,
+        ggml_tensor  * pool_idxs,
+        ggml_tensor  * tail_idxs,
+        ggml_tensor  * top_k,
+        int32_t        mode,
+        int32_t        form,
+        int32_t        builder,
+        int32_t        n_top,
+        int32_t        n_pack,
+        float          scale);
+GGML_API bool ggml_qwen4_is_qsa_tok(const ggml_tensor * op);
+// The form, the builder and the list stride n_pack of a qwen4.qsa_tok call. Every form of F gives the same bits, so the choice is speed
+// only: a window of at most W_gf = 4102 cells (Q8_0, T >= 5) gf4n; T 1 Yp1 (Q8_0 with an own list of 384 cells or more: Yb2); T 2
+// Yp1; T 3 Form S; T 4 SW4; T 5..16 Form S; Q8_0 T 17..T_W - 1 w2qBm, T >= T_W pwBm. builder: -1 in ROWS_ONLY, else the builder
+// choice of ggml-cuda/qwen4-qsa-tok-limits.h. Returns false when no form is chosen (F16 K/V for more than 16 tokens, a bad shape); the
+// device still checks the op (supports_op).
+GGML_API bool ggml_qwen4_qsa_tok_choose(
+        int64_t   n_tok,
+        int64_t   n_kv,
+        int64_t   n_pool,
+        int64_t   kpool,
+        int64_t   n_tail,
+        int64_t   n_top,
+        bool      q8,
+        int32_t   mode,
+        int32_t * form,
+        int32_t * builder,
+        int32_t * n_pack);
+// the gf4n window cap of ggml_qwen4_qsa_tok_choose (W_gf): the most cells of a window for which it chooses gf4n
+GGML_API int64_t ggml_qwen4_qsa_tok_gf_max_kv(void);
+// Whether the host plan of a qwen4.qsa_tok launch takes a call of this shape with the form, the builder and the list stride that
+// ggml_qwen4_qsa_tok_choose gives it: false when the chooser chooses no form, or when the builder (SCORED) or the dz list (ROWS_ONLY) or
+// the form refuses the extents (ggml-cuda/qwen4-qsa-tok-limits.h, -d0.h; f.ex. the Y forms hold the own list of a token in LDS, a list
+// stride of at most 2304). The head layout of q / k / v and the device are not checked here: the probe of the graph asks the device
+// for the op itself. The class-F reserve of qwen4exp sizes its graphs by this.
+GGML_API bool ggml_qwen4_qsa_tok_admits(
+        int64_t n_tok,
+        int64_t n_kv,
+        int64_t n_pool,
+        int64_t kpool,
+        int64_t n_tail,
+        int64_t n_top,
+        bool    q8,
+        int32_t mode);
 }
+// the thresholds of ggml_qwen4_qsa_tok_choose: T_W and the own-list cells of Yb2 are estimates until their scans; the gf4n window cap
+// is QWEN4_QSA_TOK_F_GF_MAX_KV of the forms
+constexpr int64_t ggml_qwen4_qsa_tok_t_w      = 32;
+constexpr int64_t ggml_qwen4_qsa_tok_yb_cells = 384;
 
 // op_params slots after ggml_custom_op_params (24 bytes on 64-bit -> slots 0..5, reserve 0..7)
 constexpr int ggml_qwen4_qsa_pfattn_slot_n_sel   = 8;
@@ -145,3 +221,11 @@ constexpr int32_t ggml_qwen4_qsa_ws_flag    = 1;
 constexpr int32_t ggml_qwen4_qsa_ws_granted = 2;
 // token count from which the qwen4.qsa_indexer vec kernel (and qwen4.qsa_kcompact) is not used
 constexpr int ggml_qwen4_qsa_vec_max_t = 8;
+// qwen4.qsa_tok: the list mode, the form id, the builder (-1 in ROWS_ONLY), n_top, n_pack, the scale, the workspace (qwen4.qsa_ws_alloc)
+constexpr int ggml_qwen4_qsa_tok_slot_mode    = 8;
+constexpr int ggml_qwen4_qsa_tok_slot_form    = 9;
+constexpr int ggml_qwen4_qsa_tok_slot_builder = 10;
+constexpr int ggml_qwen4_qsa_tok_slot_n_top   = 11;
+constexpr int ggml_qwen4_qsa_tok_slot_n_pack  = 12;
+constexpr int ggml_qwen4_qsa_tok_slot_scale   = 13;
+constexpr int ggml_qwen4_qsa_tok_slot_ws      = 14;

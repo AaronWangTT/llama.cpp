@@ -202,6 +202,51 @@ static constexpr int64_t QWEN4_QSA_TOK_F_BODY_MAX_TOK = int64_t(1) << 24;
 // gf4n converts every cell of the window (2 KiB per cell): at most W_gf cells, the scanned window cap; a longer window takes another form
 static constexpr int64_t QWEN4_QSA_TOK_F_GF_MAX_KV = 4102;
 
+// nullptr when form f (QWEN4_QSA_TOK_FORM_*; any other value is refused) takes a call of n_tok tokens over n_kv cells with own lists of
+// stride n_pack, K and V Q8_0 (q8) or F16, else why it does not: the limits of the forms on the extents of a call, apart from the head
+// layout (qwen4_qsa_tok_f_refusal checks both). The limits on these extents of every form come first, then the limits of form f.
+static inline const char * qwen4_qsa_tok_f_extent_refusal(int f, int64_t n_tok, int64_t n_kv, int64_t n_pack, bool q8) {
+    if (f < 0 || f >= QWEN4_QSA_TOK_FORM_N) {
+        return "unknown form";
+    }
+    if (n_tok < 0 || n_kv < 0 || n_pack < 0) {
+        return "a negative extent";
+    }
+    if (n_tok > INT_MAX || n_kv > INT_MAX) {
+        return "an extent past INT_MAX (int kernel arguments)";
+    }
+    if (n_pack > INT_MAX - 15) {
+        return "n_pack > INT_MAX - 15 (steps of 16 own rows)";
+    }
+    if (f == QWEN4_QSA_TOK_FORM_SM && n_tok > QWEN4_QSA_TOK_F_SM_MAX_TOK) {
+        return "n_tok > 65535 (Form S: one grid row per token)";
+    }
+    const bool y = f == QWEN4_QSA_TOK_FORM_YP1 || f == QWEN4_QSA_TOK_FORM_YB2 || f == QWEN4_QSA_TOK_FORM_SW4;
+    if (y && n_tok > QWEN4_QSA_TOK_F_Y_MAX_TOK) {
+        return "n_tok > 256 (Y forms)";
+    }
+    if (y && (n_pack < 16 || n_pack % 16 != 0)) {
+        return "n_pack not a positive multiple of 16 (Y forms: an S buffer of whole steps)";
+    }
+    if (y && n_pack > QWEN4_QSA_TOK_F_Y_MAX_PACK) {
+        return "n_pack > 2304 (Y forms: the own list in LDS)";
+    }
+    if (y && n_kv < 1) {
+        return "n_kv < 1 (Y forms: no cell to read)";
+    }
+    const bool body = f == QWEN4_QSA_TOK_FORM_W2 || f == QWEN4_QSA_TOK_FORM_PW;
+    if ((body || f == QWEN4_QSA_TOK_FORM_GF) && !q8) {
+        return "K / V not Q8_0 (the body forms and gf4n read Q8_0 blocks)";
+    }
+    if (body && n_tok > QWEN4_QSA_TOK_F_BODY_MAX_TOK) {
+        return "n_tok > 2^24 (body forms: one grid row, an int token index)";
+    }
+    if (f == QWEN4_QSA_TOK_FORM_GF && n_kv > QWEN4_QSA_TOK_F_GF_MAX_KV) {
+        return "n_kv > 4102 (gf4n: the window cap W_gf)";
+    }
+    return nullptr;
+}
+
 // nullptr when form f (QWEN4_QSA_TOK_FORM_*; any other value is refused) takes the shape, else why it does not. The limits of every
 // form come first, then the limits of form f. Every limit is one of the kernels' memory or address limits, so there is no unchecked
 // mode.
@@ -233,33 +278,8 @@ static inline const char * qwen4_qsa_tok_f_refusal(const qwen4_qsa_tok_f_shape &
     if (s.cell_bytes % (s.q8 ? 4 : 16) != 0) {
         return "K / V cell bytes not a multiple of 4 (Q8_0) / 16 (F16)";
     }
-    if (f == QWEN4_QSA_TOK_FORM_SM && s.n_tok > QWEN4_QSA_TOK_F_SM_MAX_TOK) {
-        return "n_tok > 65535 (Form S: one grid row per token)";
-    }
-    const bool y = f == QWEN4_QSA_TOK_FORM_YP1 || f == QWEN4_QSA_TOK_FORM_YB2 || f == QWEN4_QSA_TOK_FORM_SW4;
-    if (y && s.n_tok > QWEN4_QSA_TOK_F_Y_MAX_TOK) {
-        return "n_tok > 256 (Y forms)";
-    }
-    if (y && (s.n_pack < 16 || s.n_pack % 16 != 0)) {
-        return "n_pack not a positive multiple of 16 (Y forms: an S buffer of whole steps)";
-    }
-    if (y && s.n_pack > QWEN4_QSA_TOK_F_Y_MAX_PACK) {
-        return "n_pack > 2304 (Y forms: the own list in LDS)";
-    }
-    if (y && s.n_kv < 1) {
-        return "n_kv < 1 (Y forms: no cell to read)";
-    }
-    const bool body = f == QWEN4_QSA_TOK_FORM_W2 || f == QWEN4_QSA_TOK_FORM_PW;
-    if ((body || f == QWEN4_QSA_TOK_FORM_GF) && !s.q8) {
-        return "K / V not Q8_0 (the body forms and gf4n read Q8_0 blocks)";
-    }
-    if (body && s.n_tok > QWEN4_QSA_TOK_F_BODY_MAX_TOK) {
-        return "n_tok > 2^24 (body forms: one grid row, an int token index)";
-    }
-    if (f == QWEN4_QSA_TOK_FORM_GF && s.n_kv > QWEN4_QSA_TOK_F_GF_MAX_KV) {
-        return "n_kv > 4102 (gf4n: the window cap W_gf)";
-    }
-    return nullptr;
+    // the limits of form f on the extents (the checks above that come again there pass: same values)
+    return qwen4_qsa_tok_f_extent_refusal(f, s.n_tok, s.n_kv, s.n_pack, s.q8);
 }
 
 // The bytes of workspace that form f needs beyond the own lists and their n_t / fault words, for a shape it takes; -1 when

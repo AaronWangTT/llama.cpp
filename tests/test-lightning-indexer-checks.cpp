@@ -13,7 +13,7 @@
 //              token 5 is a NaN (that one score is NaN): 65 counted
 //   two        two backends of the same device: the faults of one are not counted by the other; a second run adds up
 // The counts are those of the scorer kind named by --kind (default "cpu"); a backend without the proc, with another kind set than its
-// own (CPU: cpu; HIP: lightning, vec, kcmp_cold, kcmp_warm, wmma, cert), a name twice or a non-finite count above the visible count
+// own (CPU: cpu; HIP: lightning, vec, kcmp_cold, kcmp_warm, wmma, cert, qsa_tok_list), a name twice or a non-finite count above the visible count
 // fails. The program prints its check count; rc 1 if a check fails.
 //
 // Device arms (--arm NAME, for the gfx1103 HIP backend; each graph holds only the indexer ops, the TOP_K and views):
@@ -105,13 +105,13 @@ std::string g_kind = "cpu";
 struct counts {
     int64_t visible   = 0;
     int64_t nonfinite = 0;
-    bool    ok        = false; // the backend gives exactly its kind set (CPU: cpu; HIP: the 6 kinds), each read completely
+    bool    ok        = false; // the backend gives exactly its kind set (CPU: cpu; HIP: the 7 kinds), each read completely
 };
 
-// the kinds a backend gives: the CPU backend one, the HIP backend six
+// the kinds a backend gives: the CPU backend one, the HIP backend seven (the six scorer kinds and the list faults of qwen4.qsa_tok)
 const std::set<std::string> & kinds_of(const std::string & kind) {
     static const std::set<std::string> cpu = { "cpu" };
-    static const std::set<std::string> hip = { "lightning", "vec", "kcmp_cold", "kcmp_warm", "wmma", "cert" };
+    static const std::set<std::string> hip = { "lightning", "vec", "kcmp_cold", "kcmp_warm", "wmma", "cert", "qsa_tok_list" };
     return kind == "cpu" ? cpu : hip;
 }
 
@@ -347,7 +347,7 @@ std::string fmt_counts(int64_t vis, int64_t bad, int64_t exp_vis, int64_t exp_ba
     return buf;
 }
 
-// all kinds of a backend: exactly the 6 kinds of the HIP backend, names not null and unique, 0 <= non-finite <= visible per kind
+// all kinds of a backend: exactly the 7 kinds of the HIP backend, names not null and unique, 0 <= non-finite <= visible per kind
 struct kind_counts {
     bool ok = false;
     std::map<std::string, std::pair<int64_t, int64_t>> c;

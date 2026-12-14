@@ -199,6 +199,10 @@ add_library(ggml-base
             ggml-backend-meta.cpp
             ggml-kperf.cpp
             ggml-opt.cpp
+            ggml-q35moe-ffn.cpp
+            ggml-qwen35-convpf.cpp
+            ggml-qwen35-decode.cpp
+            ggml-qwen4-qsa.cpp
             ggml-threading.cpp
             ggml-threading.h
             ggml-quants.c

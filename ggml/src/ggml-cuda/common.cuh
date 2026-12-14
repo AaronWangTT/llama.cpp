@@ -536,9 +536,20 @@ enum ggml_cuda_score_check_kind {
     GGML_CUDA_SCORE_CHECK_QSA_KCMP_WARM, // qwen4.qsa_kcompact, a key read from its compact copy
     GGML_CUDA_SCORE_CHECK_QSA_WMMA,      // qwen4.qsa_indexer_wmma, T >= 8
     GGML_CUDA_SCORE_CHECK_QSA_CERT,      // qwen4.qsa_indexer_topk, the scores it computes exactly
+    GGML_CUDA_SCORE_CHECK_QSA_TOK_LIST,  // qwen4.qsa_tok: the own lists of the tokens, a token with a non-zero list-fault word
     GGML_CUDA_SCORE_CHECK_N,
 };
 #define GGML_CUDA_SCORE_CHECK_SLOTS 64
+
+// information counters of the qwen4.qsa_tok lists, never a fault kind: the lists the builder checked (SCORED), and the cells twice in
+// a list, the tail cells also in the pool part and the entries not above the one before (legal) that it counted in them
+enum ggml_cuda_qsa_tok_info {
+    GGML_CUDA_QSA_TOK_INFO_CHECKED,
+    GGML_CUDA_QSA_TOK_INFO_DUP,
+    GGML_CUDA_QSA_TOK_INFO_OVERLAP,
+    GGML_CUDA_QSA_TOK_INFO_NONRISE,
+    GGML_CUDA_QSA_TOK_INFO_N,
+};
 
 static __device__ __forceinline__ bool ggml_cuda_nonfinite(const float x) {
     return (__float_as_uint(x) & 0x7f800000u) == 0x7f800000u;
@@ -1589,8 +1600,10 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
-    // device, the counters of the score checks: [GGML_CUDA_SCORE_CHECK_N][GGML_CUDA_SCORE_CHECK_SLOTS][2]
+    // device, the counters of the score checks: [GGML_CUDA_SCORE_CHECK_N][GGML_CUDA_SCORE_CHECK_SLOTS][2], then the information
+    // counters of the qwen4.qsa_tok lists [GGML_CUDA_QSA_TOK_INFO_N] (qsa_tok_info, in the same allocation)
     unsigned long long * score_checks = nullptr;
+    unsigned long long * qsa_tok_info = nullptr;
 
     unsigned long long * score_check_kind(ggml_cuda_score_check_kind kind) const {
         return score_checks + 2*GGML_CUDA_SCORE_CHECK_SLOTS*kind;
