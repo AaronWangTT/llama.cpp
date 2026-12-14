@@ -490,6 +490,16 @@ if (NOT WIN32)
     llama_test(test-llama-archs NAME test-qwen4-sched-check LABEL behavior ARGS -s 1 --sched-check)
     set_property(TEST test-qwen4-sched-check APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
+# a visible non-finite indexer score fails its decode call and leaves no state of it (CPU)
+llama_test(test-llama-archs NAME test-qwen4-qsa-checks LABEL behavior ARGS -s 1 --qsa-checks)
+set_property(TEST test-qwen4-qsa-checks APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+# a failed score check whose removal fails or throws leaves the context unusable with the latch of a failed decode (CPU)
+llama_test(test-llama-archs NAME test-qwen4-qsa-checks-poison LABEL behavior ARGS -s 1 --qsa-checks-poison)
+set_property(TEST test-qwen4-qsa-checks-poison APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+# a visible NaN in the scores the selection reads fails its decode call too (CPU; the CPU TOP_K sorts one integer key per column, a NaN
+# has a place by its bits)
+llama_test(test-llama-archs NAME test-qwen4-qsa-checks-nan LABEL behavior ARGS -s 1 --qsa-checks-nan)
+set_property(TEST test-qwen4-qsa-checks-nan APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
 if (NOT WIN32)
     # host.ckpt_staged: context checkpoints in pageable memory are copied with LLAMA_STATE_SEQ_FLAGS_STAGED, pinned ones without it; the
@@ -929,6 +939,27 @@ llama_build_and_test(test-backend-sched.cpp LINK ggml)
 # ggml_lightning_indexer: a masked key scores -inf whatever its product; the CPU here, the GPU (ROCm0, required) under the label hip-gfx1103
 llama_build_and_test(test-lightning-indexer-mask.cpp  LABEL "main backend"  LINK ggml)
 set_property(TEST test-lightning-indexer-mask APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+# the fault counters of a qwen4exp decode call (src/llama-score-checks.h) with fake getters
+llama_build_and_test(test-llama-score-checks.cpp LABEL behavior LINK ggml-base)
+# the sum of the score-check counters of the CUDA / HIP backend (a host header), on the CPU
+llama_build_and_test(test-score-check-sum.cpp LABEL behavior LINK ggml-base)
+target_include_directories(test-score-check-sum PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+# the concurrent regions of the CUDA / HIP backend against the graphs an eval callback submits (a host header), on the CPU
+llama_build_and_test(test-cuda-region-filter.cpp LABEL behavior LINK ggml)
+target_include_directories(test-cuda-region-filter PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+set_property(TEST test-cuda-region-filter APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+# the score checks of the lightning indexer op, on the CPU backend
+llama_build_and_test(test-lightning-indexer-checks.cpp LABEL behavior LINK ggml)
+# the locked counts of its device arms against a host model of the scores (no backend computes; the device arms run on gfx1103 only)
+llama_test(test-lightning-indexer-checks NAME test-lightning-indexer-checks-selfcheck LABEL behavior ARGS --arm selfcheck)
+set_property(TEST test-lightning-indexer-checks test-lightning-indexer-checks-selfcheck APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+# its qwen4.qsa_* arms (e2, e3, e5, e4) build the ops, which the library has only in a gfx1103 HIP build (ggml/src/ggml-hip/CMakeLists.txt)
+if (TARGET ggml-hip)
+    get_target_property(LLAMA_TEST_LIC_GFX1103_FAST ggml-hip GGML_HIP_GFX1103_FAST)
+    if (LLAMA_TEST_LIC_GFX1103_FAST)
+        target_compile_definitions(test-lightning-indexer-checks PRIVATE GGML_HIP_GFX1103_FAST)
+    endif()
+endif()
 
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)

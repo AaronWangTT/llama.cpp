@@ -6,6 +6,8 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/gfx1103-id.h"
 #include "ggml-cuda/graph.cuh"
+#include "ggml-cuda/concurrent-region.h"
+#include "ggml-cuda/score-checks.h"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -122,6 +124,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -902,6 +905,13 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {
+    const size_t size = 2*GGML_CUDA_SCORE_CHECK_SLOTS*GGML_CUDA_SCORE_CHECK_N*sizeof(unsigned long long);
+    ggml_cuda_set_device(device);
+    CUDA_CHECK(cudaMalloc((void **) &score_checks, size));
+    // the streams of the context are non-blocking and do not wait for work on the default stream: clear on the main stream and
+    // wait for it here, before any stream of the context can use the counters
+    CUDA_CHECK(cudaMemsetAsync(score_checks, 0, size, stream()));
+    CUDA_CHECK(cudaStreamSynchronize(stream()));
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -1029,6 +1039,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
+    }
+    if (score_checks != nullptr) {
+        CUDA_CHECK(cudaFree(score_checks));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -6075,9 +6088,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
 
+    // a region runs on its streams only when this graph holds all of it (ggml-cuda/concurrent-region.h); the node set is made at the
+    // first fork of the graph
+    std::unordered_set<const ggml_tensor *> graph_nodes;
+    const auto region_in_graph = [&](const ggml_cuda_concurrent_event & ev) {
+        if (graph_nodes.empty()) {
+            graph_nodes.insert(cgraph->nodes, cgraph->nodes + cgraph->n_nodes);
+        }
+        return ggml_cuda_region_in_graph(graph_nodes, ev.join_node, ev.stream_mapping);
+    };
+
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
-        if (stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
-            concurrent_event = &stream_ctx.concurrent_events[node];
+        auto it = stream_ctx.concurrent_events.find(node);
+        if (it != stream_ctx.concurrent_events.end() && region_in_graph(it->second)) {
+            concurrent_event = &it->second;
 
             is_concurrent_event_active = true;
 
@@ -6282,6 +6306,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
         }
+        // a concurrent region joins back into the main stream within the graph (the score checks read the counters there)
+        GGML_ASSERT(!is_concurrent_event_active);
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
@@ -8507,10 +8533,40 @@ static int ggml_backend_cuda_dev_gfx1103(ggml_backend_dev_t dev) {
     return id >= 0 && id < n_answer ? answer[id] : 0;
 }
 
+// see ggml_backend_get_score_checks_t; every stream of the context is synchronized before the copy, so the read also covers work that a
+// graph left on a forked stream; use of the backend from another thread during the read is not supported
+static int ggml_backend_cuda_get_score_checks(ggml_backend_t backend, const char ** names, int64_t * n_visible, int64_t * n_nonfinite, int n) {
+    static const char * kind_names[GGML_CUDA_SCORE_CHECK_N] = { "lightning", "vec", "kcmp_cold", "kcmp_warm", "wmma", "cert" };
+    if (!ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    std::vector<unsigned long long> c(2*GGML_CUDA_SCORE_CHECK_SLOTS*GGML_CUDA_SCORE_CHECK_N);
+    ggml_cuda_set_device(cuda_ctx->device);
+    // graph_compute ends on the main stream; a read in the middle of a concurrent region is a misuse
+    GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
+    for (int i = 1; i < GGML_CUDA_MAX_STREAMS; ++i) {
+        if (cuda_ctx->streams[cuda_ctx->device][i] != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->streams[cuda_ctx->device][i]));
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(c.data(), cuda_ctx->score_checks, c.size()*sizeof(c[0]), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    for (int k = 0; k < GGML_CUDA_SCORE_CHECK_N && k < n; ++k) {
+        names[k]       = kind_names[k];
+        n_visible[k]   = ggml_cuda_score_check_sum(c.data() + 2*GGML_CUDA_SCORE_CHECK_SLOTS*k,     GGML_CUDA_SCORE_CHECK_SLOTS, 2);
+        n_nonfinite[k] = ggml_cuda_score_check_sum(c.data() + 2*GGML_CUDA_SCORE_CHECK_SLOTS*k + 1, GGML_CUDA_SCORE_CHECK_SLOTS, 2);
+    }
+    return GGML_CUDA_SCORE_CHECK_N;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_dev_gfx1103") == 0) {
         return (void *)ggml_backend_cuda_dev_gfx1103;
+    }
+    if (strcmp(name, "ggml_backend_get_score_checks") == 0) {
+        return (void *)ggml_backend_cuda_get_score_checks;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

@@ -107,6 +107,9 @@ struct ggml_backend_cpu_context {
     void *              abort_callback_data;
 
     bool                use_ref;  // use reference implementation
+
+    // the visible scores of the lightning indexer ops and the non-finite ones among them, see ggml_graph_compute_checked
+    int64_t             score_checks[2];
 };
 
 static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
@@ -160,11 +163,10 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
 }
 
 static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
+    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
 
-    return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
-
-    GGML_UNUSED(backend);
+    return ggml_graph_compute_checked(&cpu_plan->cgraph, &cpu_plan->cplan, cpu_ctx->score_checks);
 }
 
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -187,7 +189,7 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cplan.use_ref             = cpu_ctx->use_ref;
 
-    return ggml_graph_compute(cgraph, &cplan);
+    return ggml_graph_compute_checked(cgraph, &cplan, cpu_ctx->score_checks);
 }
 
 static const struct ggml_backend_i ggml_backend_cpu_i = {
@@ -230,6 +232,8 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     ctx->abort_callback      = NULL;
     ctx->abort_callback_data = NULL;
     ctx->use_ref             = false;
+    ctx->score_checks[0]     = 0;
+    ctx->score_checks[1]     = 0;
 
     ggml_backend_t cpu_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cpu_guid(),
@@ -282,6 +286,20 @@ void ggml_backend_cpu_set_use_ref(ggml_backend_t backend_cpu, bool use_ref) {
 
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
     ctx->use_ref = use_ref;
+}
+
+// the CPU backend computes a graph to its end before graph_compute returns, so the counts are complete when the caller of a backend
+// reads them (a backend is not used from two threads at once)
+static int ggml_backend_cpu_get_score_checks(ggml_backend_t backend_cpu, const char ** names, int64_t * n_visible, int64_t * n_nonfinite, int n) {
+    GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
+
+    const struct ggml_backend_cpu_context * ctx = (const struct ggml_backend_cpu_context *)backend_cpu->context;
+    if (n > 0) {
+        names[0]       = "cpu";
+        n_visible[0]   = ctx->score_checks[0];
+        n_nonfinite[0] = ctx->score_checks[1];
+    }
+    return 1;
 }
 
 // CPU backend - device
@@ -680,6 +698,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
         return (void *)ggml_backend_cpu_set_use_ref;
+    }
+    if (strcmp(name, "ggml_backend_get_score_checks") == 0) {
+        return (void *)ggml_backend_cpu_get_score_checks;
     }
 
     // threadpool - TODO:  move to ggml-base

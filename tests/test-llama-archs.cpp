@@ -226,6 +226,9 @@ static void usage(char ** argv) {
     LOG("  --qsa-window             Check that a qwen4exp request gives the same logits alone and next to another sequence (CPU only)\n");
     LOG("  --ple-order              Check that qwen4exp marks the SUM_ROWS of its PLE query for one summation order (CPU only)\n");
     LOG("  --poolshare              Check that qwen4exp seq_rm takes only a suffix or all of a sequence, seq_cp only an empty one (CPU only)\n");
+    LOG("  --qsa-checks             Check that a visible non-finite qwen4exp indexer score fails its decode call (CPU only)\n");
+    LOG("  --qsa-checks-nan         Same, with a NaN in the scores that the unfused selection reads (CPU only)\n");
+    LOG("  --qsa-checks-poison      Check that a failed qwen4exp score check whose removal fails leaves the context unusable (CPU only)\n");
     LOG("  --ckpt-staged            Check the copies of context checkpoints with host.ckpt_staged (CPU only)\n");
     LOG("  --prewarm                Check the full-ubatch warm-up of host.prewarm against the default one (CPU only)\n");
     LOG("  --eh-pairs               Check that the guards of qwen4.mtp_eh_pairs keep the MTP eh_proj per token (CPU)\n");
@@ -3585,6 +3588,942 @@ static int test_one_owner(const size_t seed, const float stdev) {
     test_set_env("LLAMA_TEST_SCHED_ARM", nullptr);
     LOG("qwen4exp: one owner per token: %s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
+}
+
+// qwen4exp score checks: a visible non-finite indexer score fails the decode call (rc -3, no logits) and removes the sequences of
+// that call from the memory; a later call does not fail because of it, and another sequence then gives the logits of the same
+// history without the fault, bit for bit (CPU). The fault: after a first prompt piece of sequence 0, one element of the pooled key of
+// each row it wrote in the indexer cache is set to +inf, so the next piece (above the top-k budget of 16 pools of 4 cells: scored)
+// sees +inf scores for the old pools wherever a head of its query is positive there; the cache rows are then restored.
+// The owners and counts of a call are its own: two calls refused before they run (an empty batch, a token at a position its sequence
+// already holds) after a failed call return their own -1 and change no sequence and no count, against the same run without them; a
+// call whose first ubatch scores the fault and whose second ubatch is aborted fails as a whole (-3, not the 2 of the abort) and
+// removes its sequence; a call with the fault in its first ubatch and an exception in its second removes its sequence before the
+// exception goes on to the caller, and a sequence outside the call keeps its state.
+struct qsa_checks_log {
+    std::vector<std::string> all;   // every QWEN4_QSA_SCORE_CHECKS line of the run
+    std::vector<std::string> lines; // QWEN4_QSA_SCORE_CHECKS lines
+    std::vector<std::string> fails; // the decode error lines of a failed call
+    std::vector<std::string> other; // the other error lines of the score checks (none expected)
+};
+
+static void qsa_checks_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * cl = (qsa_checks_log *) user_data;
+    if (strstr(text, "QWEN4_QSA_SCORE_CHECKS ") != nullptr) {
+        cl->lines.emplace_back(text, strcspn(text, "\n"));
+        cl->all.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (strstr(text, "visible non-finite indexer scores in this call") != nullptr) {
+        cl->fails.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (strstr(text, "outside a decode call") != nullptr || strstr(text, "submitted no graph") != nullptr ||
+            strstr(text, "fault counters") != nullptr || strstr(text, "could not be removed from the memory") != nullptr ||
+            strstr(text, "the context is unusable") != nullptr) {
+        cl->other.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+// the eval callback of the arms 3 to 5: it counts the NaN scores of every indexer node (the selection that reads them has no order for
+// a NaN before Stage S), and in the abort arm, while armed, the second indexer node of the call (the one of its second ubatch) sets
+// stop: the abort callback then stops that ubatch before its indexer runs. With sel (throw2) it also reads every indexer output in the
+// domain of the CPU op: a masked score (mask entry -inf) must have the bits of -inf; the visible ones are counted as the score checks do
+struct qsa_checks_eval {
+    int  stop_at   = 0; // 0: no abort
+    int  throw_at  = 0; // 0: no exception
+    bool armed     = false;
+    int  n_indexer = 0; // indexer nodes of the armed call
+    bool stop      = false;
+    int  n_stopped = 0; // times the abort callback returned true
+    int64_t n_nan  = 0;
+    bool    sel              = false;
+    int64_t sel_nodes        = 0;
+    int64_t sel_shape        = 0; // outputs not read (not in host memory, other types)
+    int64_t sel_masked       = 0;
+    int64_t sel_masked_inf_k = 0; // masked scores at a pooled key that holds an inf
+    int64_t sel_bad_bits     = 0; // masked scores whose bits are not those of -inf
+    int64_t sel_vis          = 0;
+    int64_t sel_vis_bad      = 0; // visible scores with all exponent bits set
+};
+
+static void qsa_checks_sel_read(const ggml_tensor * t, qsa_checks_eval & ev) {
+    const ggml_tensor * q = t->src[0];
+    const ggml_tensor * k = t->src[1];
+    const ggml_tensor * m = t->src[3];
+    ev.sel_nodes++;
+    if (t->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16 || (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32) ||
+            !ggml_backend_buffer_is_host(t->buffer) || !ggml_backend_buffer_is_host(k->buffer) || !ggml_backend_buffer_is_host(m->buffer)) {
+        ev.sel_shape++;
+        return;
+    }
+    const int64_t n_embd = q->ne[0];
+    const int64_t n_tok  = q->ne[2];
+    const int64_t n_kv   = k->ne[2];
+    for (int64_t s = 0; s < q->ne[3]; s++) {
+        std::vector<bool> inf_k(n_kv, false);
+        for (int64_t ik = 0; ik < n_kv; ik++) {
+            const char * row = (const char *) k->data + ik*k->nb[2] + s*k->nb[3];
+            for (int64_t e = 0; e < n_embd && !inf_k[ik]; e++) {
+                const float v = k->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(((const ggml_fp16_t *) row)[e]) : ((const float *) row)[e];
+                inf_k[ik] = std::isinf(v);
+            }
+        }
+        for (int64_t i = 0; i < n_tok; i++) {
+            const auto * m_row = (const ggml_fp16_t *) ((const char *) m->data + i*m->nb[1] + (s % m->ne[3])*m->nb[3]);
+            const auto * d_row = (const float *) ((const char *) t->data + i*t->nb[1] + s*t->nb[3]);
+            for (int64_t ik = 0; ik < n_kv; ik++) {
+                uint32_t bits;
+                memcpy(&bits, &d_row[ik], sizeof(bits));
+                if (ggml_fp16_to_fp32(m_row[ik]) == -INFINITY) {
+                    ev.sel_masked++;
+                    ev.sel_masked_inf_k += inf_k[ik];
+                    ev.sel_bad_bits += bits != 0xff800000u;
+                } else {
+                    ev.sel_vis++;
+                    ev.sel_vis_bad += (bits & 0x7f800000u) == 0x7f800000u;
+                }
+            }
+        }
+    }
+}
+
+static bool qsa_checks_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
+    auto * ev = (qsa_checks_eval *) user_data;
+    if (t->op != GGML_OP_LIGHTNING_INDEXER) {
+        return !ask;
+    }
+    if (ask) {
+        if (ev->armed) {
+            ev->n_indexer++;
+            ev->stop = ev->stop || ev->n_indexer == ev->stop_at;
+            if (ev->n_indexer == ev->throw_at) {
+                throw std::runtime_error("qsa-checks: an exception before the indexer of the second ubatch");
+            }
+        }
+        return true;
+    }
+    for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+        uint32_t bits;
+        memcpy(&bits, (const float *) t->data + i, sizeof(bits));
+        ev->n_nan += (bits & 0x7fffffffu) > 0x7f800000u;
+    }
+    if (ev->sel) {
+        qsa_checks_sel_read(t, *ev);
+    }
+    return true;
+}
+
+static bool qsa_checks_abort_cb(void * user_data) {
+    auto * ev = (qsa_checks_eval *) user_data;
+    if (!ev->stop) {
+        return false;
+    }
+    ev->stop = false;
+    ev->n_stopped++;
+    return true;
+}
+
+static int test_qsa_checks(const size_t seed, const float stdev) {
+    qsa_checks_log cl;
+    llama_log_set(qsa_checks_log_cb, &cl);
+
+    int n_checks = 0;
+    int n_failed = 0;
+    auto check = [&](bool ok, const std::string & what) {
+        n_checks++;
+        n_failed += ok ? 0 : 1;
+        LOG("%s %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    };
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(1024, n_vocab, seed);
+
+    const uint32_t n_ub  = 64;
+    const uint32_t n_one = 4;
+
+    // the counts of the QWEN4_QSA_SCORE_CHECKS lines a context printed when it was freed
+    auto sum_lines = [&](int64_t & vis, int64_t & bad) {
+        vis = 0;
+        bad = 0;
+        for (const auto & l : cl.lines) {
+            const char * v = strstr(l.c_str(), " visible=");
+            const char * b = strstr(l.c_str(), " nonfinite=");
+            if (v && b) {
+                vis += strtoll(v + 9, nullptr, 10);
+                bad += strtoll(b + 11, nullptr, 10);
+            }
+        }
+        return !cl.lines.empty();
+    };
+
+    // arm: 0 reference (piece 1 of sequence 0, which is then removed, then sequence 1), 1 fault (piece 2 of sequence 0 on the poisoned
+    // cache, then the same sequence 1), 2 clean (pieces 1 and 2 of sequence 0), 3 refused (as 1, with the two refused calls after the
+    // first piece of sequence 1), 4 as 3 without the refused calls, 5 abort (pieces 2 and 3 of sequence 0 in one call on the poisoned
+    // cache, its second ubatch aborted, then a first piece of sequence 1); returns the logits of sequence 1
+    struct arm_out {
+        std::vector<int>   rc;
+        std::vector<float> logits;
+        bool  no_logits_after_fail = false;
+        llama_pos pos_max_0 = -2;
+        llama_pos pos_max_1 = -2; // arms 3, 4: sequence 1 before its second piece
+        int64_t n_poisoned = 0; // rows
+        qsa_checks_eval ev;
+    };
+    auto run = [&](int arm) {
+        arm_out out;
+        qsa_checks_eval ev;
+        ev.stop_at = arm == 5 ? 2 : 0;
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 1024;
+        cparams.n_batch         = arm == 5 ? 2*n_ub : n_ub;
+        cparams.n_ubatch        = n_ub;
+        if (arm >= 3) {
+            cparams.cb_eval             = qsa_checks_eval_cb;
+            cparams.cb_eval_user_data   = &ev;
+            cparams.abort_callback      = qsa_checks_abort_cb;
+            cparams.abort_callback_data = &ev;
+        }
+        cparams.n_seq_max       = 2;
+        cparams.kv_unified      = true;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.type_k          = GGML_TYPE_F16;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create the llama context");
+        }
+        common_batch batch(ctx.get());
+        auto decode = [&](llama_seq_id s, size_t i_tok, uint32_t n, llama_pos pos0) {
+            batch.clear();
+            for (uint32_t i = 0; i < n; i++) {
+                batch.add(tokens[i_tok + i], pos0 + (llama_pos) i, s, i + 1 == n);
+            }
+            const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            out.rc.push_back(rc);
+            return rc;
+        };
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        decode(0, 0, n_ub, 0);
+        if (arm == 0) {
+            llama_memory_seq_rm(mem, 0, -1, -1);
+        } else {
+            // the pooled half of the rows the first piece wrote (the cache starts as zeros: their key half is not all zero): the saved
+            // bytes, then +inf in element 0. Only those rows: a pooled half of another row read as a masked column (the padded columns
+            // read a cell of the ubatch) would give +inf + -inf = NaN
+            std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> saved;
+            if (arm != 2) {
+                for (ggml_tensor * t : llama_memory_get_tensors(mem)) {
+                    if (strncmp(t->name, "cache_idx_k_l", 13) != 0) {
+                        continue;
+                    }
+                    if (t->type != GGML_TYPE_F16 || t->ne[0] % 2 != 0) {
+                        LOG("qwen4exp: score checks: %s is %s with rows of %" PRId64 ", not F16 key | pooled key\n", t->name, ggml_type_name(t->type), t->ne[0]);
+                        saved.clear();
+                        break;
+                    }
+                    saved.emplace_back(t, std::vector<uint8_t>(ggml_nbytes(t)));
+                    ggml_backend_tensor_get(t, saved.back().second.data(), 0, ggml_nbytes(t));
+                    std::vector<uint8_t> bad = saved.back().second;
+                    const ggml_fp16_t inf = ggml_fp32_to_fp16(INFINITY);
+                    const size_t      n_k = (t->ne[0]/2)*sizeof(ggml_fp16_t);
+                    for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                        const uint8_t * row = bad.data() + r*t->nb[1];
+                        if (std::any_of(row, row + n_k, [](uint8_t b) { return b != 0; })) {
+                            memcpy(bad.data() + r*t->nb[1] + n_k, &inf, sizeof(inf));
+                            out.n_poisoned++;
+                        }
+                    }
+                    ggml_backend_tensor_set(t, bad.data(), 0, bad.size());
+                }
+            }
+            ev.armed = arm == 5;
+            const int rc = decode(0, n_ub, arm == 5 ? 2*n_ub : n_ub, (llama_pos) n_ub);
+            ev.armed = false;
+            if (arm != 2) {
+                out.no_logits_after_fail = rc != 0 && ctx->get_n_outputs() == 0;
+                out.pos_max_0 = llama_memory_seq_pos_max(mem, 0);
+                for (auto & [t, data] : saved) {
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size());
+                }
+            }
+        }
+        if (arm == 5) {
+            decode(1, 512, n_ub, 0);
+        } else if (arm != 2) {
+            // sequence 1: two prompt pieces (the second one scored), then single tokens; the logits of the last token of each call
+            const size_t t0 = 512;
+            for (uint32_t i = 0; i < 2*n_ub; i += n_ub) {
+                if (i > 0 && arm == 3) {
+                    // refused before they run: an empty batch, and a token of sequence 1 at a position it already holds
+                    batch.clear();
+                    out.rc.push_back(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()));
+                    batch.clear();
+                    batch.add(tokens[t0 + i], 10, 1, true);
+                    out.rc.push_back(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()));
+                }
+                if (i > 0) {
+                    out.pos_max_1 = llama_memory_seq_pos_max(mem, 1);
+                }
+                decode(1, t0 + i, n_ub, (llama_pos) i);
+                const float * lg = llama_get_logits_ith(ctx.get(), -1);
+                out.logits.insert(out.logits.end(), lg ? lg : nullptr, lg ? lg + n_vocab : nullptr);
+            }
+            for (uint32_t i = 0; i < n_one; i++) {
+                decode(1, t0 + 2*n_ub + i, 1, (llama_pos) (2*n_ub + i));
+                const float * lg = llama_get_logits_ith(ctx.get(), -1);
+                out.logits.insert(out.logits.end(), lg ? lg : nullptr, lg ? lg + n_vocab : nullptr);
+            }
+        }
+        cl.lines.clear();
+        ctx.reset();
+        out.ev = ev;
+        return out;
+    };
+
+    int64_t vis = 0;
+    int64_t bad = 0;
+
+    cl.fails.clear();
+    const arm_out ref = run(0);
+    bool have = sum_lines(vis, bad);
+    check(std::all_of(ref.rc.begin(), ref.rc.end(), [](int rc) { return rc == 0; }), "reference: every call returns 0");
+    check(have && vis > 0 && bad == 0 && cl.fails.empty(), "reference: score check lines, visible " + std::to_string(vis) + " > 0, non-finite " +
+        std::to_string(bad) + " = 0");
+    check(ref.logits.size() == (size_t) (2 + n_one)*n_vocab, "reference: logits of sequence 1 (" + std::to_string(ref.logits.size()) + ")");
+
+    cl.fails.clear();
+    const arm_out clean = run(2);
+    have = sum_lines(vis, bad);
+    check(clean.rc.size() == 2 && clean.rc[0] == 0 && clean.rc[1] == 0, "clean: both pieces of sequence 0 return 0");
+    check(have && vis > 0 && bad == 0 && cl.fails.empty(), "clean: visible " + std::to_string(vis) + " > 0, non-finite " + std::to_string(bad) + " = 0");
+
+    cl.fails.clear();
+    const arm_out fault = run(1);
+    const std::vector<std::string> fails = cl.fails;
+    have = sum_lines(vis, bad);
+    check(fault.n_poisoned == n_ub, "fault: the pooled keys of the " + std::to_string(fault.n_poisoned) +
+        " rows the first piece wrote in the F16 indexer caches are set to +inf");
+    check(fault.rc.size() == 2 + 2 + n_one && fault.rc[0] == 0 && fault.rc[1] == -3, "fault: piece 1 returns 0, the scored piece 2 returns -3 (" +
+        std::to_string(fault.rc.size() > 1 ? fault.rc[1] : 99) + ")");
+    int64_t n_line = -1;
+    if (fails.size() == 1) {
+        const char * p = strstr(fails[0].c_str(), "decode: ");
+        n_line = p ? strtoll(p + 8, nullptr, 10) : -1;
+    }
+    check(fails.size() == 1 && n_line > 0 && n_line == bad, "fault: one error line for the failed call, its " + std::to_string(n_line) +
+        " non-finite scores are all the context counted (" + std::to_string(bad) + "), visible " + std::to_string(vis));
+    check(fault.no_logits_after_fail, "fault: the failed call has no output rows (n_outputs 0)");
+    check(fault.pos_max_0 == -1, "fault: sequence 0 is removed from the memory (pos max " + std::to_string(fault.pos_max_0) + ")");
+    check(std::all_of(fault.rc.begin() + 2, fault.rc.end(), [](int rc) { return rc == 0; }), "fault: the later calls of sequence 1 return 0");
+    size_t n_diff = 0;
+    for (size_t i = 0; i < ref.logits.size() && i < fault.logits.size(); i++) {
+        n_diff += memcmp(&ref.logits[i], &fault.logits[i], sizeof(float)) != 0;
+    }
+    check(fault.logits.size() == ref.logits.size() && n_diff == 0, "fault: sequence 1 gives the logits of the reference bit for bit (" +
+        std::to_string(n_diff) + " of " + std::to_string(ref.logits.size()) + " differ)");
+
+    auto rc_str = [](const std::vector<int> & rc) {
+        std::string s;
+        for (int r : rc) {
+            s += (s.empty() ? "" : " ") + std::to_string(r);
+        }
+        return s;
+    };
+    auto fail_n = [](const std::vector<std::string> & f) -> int64_t {
+        const char * p = f.size() == 1 ? strstr(f[0].c_str(), "decode: ") : nullptr;
+        return p ? strtoll(p + 8, nullptr, 10) : -1;
+    };
+
+    // the refused calls: the run with them against the same run without them
+    cl.fails.clear();
+    cl.other.clear();
+    const arm_out twin = run(4);
+    const std::vector<std::string> lines_twin = cl.lines;
+    check(twin.rc == std::vector<int>({ 0, -3, 0, 0, 0, 0, 0, 0 }) && cl.fails.size() == 1 && cl.other.empty(),
+        "twin: the faulty piece of sequence 0 returns -3 with one error line, the other calls 0 (" + rc_str(twin.rc) + ")");
+    check(twin.ev.n_nan == 0, "twin: no indexer score is NaN (" + std::to_string(twin.ev.n_nan) + ")");
+
+    cl.fails.clear();
+    cl.other.clear();
+    const arm_out refused = run(3);
+    const std::vector<std::string> fails_r = cl.fails;
+    have = sum_lines(vis, bad);
+    check(refused.rc == std::vector<int>({ 0, -3, 0, -1, -1, 0, 0, 0, 0, 0 }),
+        "refused: the faulty piece returns -3, the two refused calls -1 and -1, the other calls 0 (" + rc_str(refused.rc) + ")");
+    n_line = fail_n(fails_r);
+    check(fails_r.size() == 1 && n_line > 0 && n_line == bad && cl.other.empty(), "refused: one error line, the faulty piece's, its " +
+        std::to_string(n_line) + " non-finite scores are all the context counted (" + std::to_string(bad) + "), no other score check error");
+    check(refused.pos_max_1 == (llama_pos) n_ub - 1, "refused: sequence 1 keeps its first piece through the refused calls (pos max " +
+        std::to_string(refused.pos_max_1) + ")");
+    n_diff = 0;
+    for (size_t i = 0; i < refused.logits.size() && i < twin.logits.size(); i++) {
+        n_diff += memcmp(&refused.logits[i], &twin.logits[i], sizeof(float)) != 0;
+    }
+    check(refused.logits.size() == (size_t) (2 + n_one)*n_vocab && twin.logits.size() == refused.logits.size() && n_diff == 0,
+        "refused: sequence 1 gives the logits of the run without the refused calls bit for bit (" + std::to_string(n_diff) + " of " +
+        std::to_string(refused.logits.size()) + " differ)");
+    // the lines of two contexts differ in their ctx field only
+    auto no_ctx = [](std::vector<std::string> v) {
+        for (auto & l : v) {
+            const size_t p = l.rfind(" ctx=");
+            l = l.substr(0, p);
+        }
+        return v;
+    };
+    check(have && no_ctx(cl.lines) == no_ctx(lines_twin), "refused: the score check lines equal those of the run without the refused calls (" +
+        std::to_string(cl.lines.size()) + " and " + std::to_string(lines_twin.size()) + " lines)");
+    check(refused.ev.n_nan == 0, "refused: no indexer score is NaN (" + std::to_string(refused.ev.n_nan) + ")");
+
+    // the fault in the first ubatch of a call, the abort in its second
+    cl.fails.clear();
+    cl.other.clear();
+    const arm_out abrt = run(5);
+    const std::vector<std::string> fails_a = cl.fails;
+    have = sum_lines(vis, bad);
+    check(abrt.rc.size() == 3 && abrt.rc[1] == -3, "abort: the call with the fault in its first ubatch and the abort in its second returns -3 (" +
+        rc_str(abrt.rc) + ")");
+    n_line = fail_n(fails_a);
+    check(have && fails_a.size() == 1 && n_line > 0 && n_line == bad && cl.other.empty(), "abort: one error line for that call, its " +
+        std::to_string(n_line) + " non-finite scores are all the context counted (" + std::to_string(bad) + "), no other score check error");
+    check(abrt.pos_max_0 == -1, "abort: sequence 0 is removed from the memory (pos max " + std::to_string(abrt.pos_max_0) + ")");
+    check(abrt.no_logits_after_fail, "abort: the failed call has no output rows (n_outputs 0)");
+    check(abrt.ev.n_indexer == 2 && abrt.ev.n_stopped == 1, "abort: the abort stopped the second ubatch (indexer nodes of the call " +
+        std::to_string(abrt.ev.n_indexer) + ", aborts " + std::to_string(abrt.ev.n_stopped) + ")");
+    check(abrt.rc.size() == 3 && abrt.rc[2] == 0, "abort: a later call of sequence 1 returns 0");
+    check(abrt.ev.n_nan == 0, "abort: no indexer score is NaN (" + std::to_string(abrt.ev.n_nan) + ")");
+
+    // one call with the fault in its first ubatch and an exception in its second; sequence 1 is not in it. throw: 128 tokens of
+    // sequence 0. throw2: 64 tokens of sequence 0 and 64 of sequence 2, both poisoned: each sees the poisoned pools of the other one
+    // masked, and the select join must give those scores exactly -inf (an add join gives +inf + -inf = NaN), while the score checks
+    // count the visible scores (mask entry not -inf) as the eval callback does
+    for (const bool two : { false, true }) {
+        const std::string name = two ? "throw2" : "throw";
+        cl.fails.clear();
+        cl.other.clear();
+        qsa_checks_eval ev;
+        ev.throw_at = 2;
+        ev.sel      = two;
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx             = 1024;
+        cparams.n_batch           = 2*n_ub;
+        cparams.n_ubatch          = n_ub;
+        cparams.n_seq_max         = two ? 3 : 2;
+        cparams.kv_unified        = true;
+        cparams.n_threads         = 4;
+        cparams.n_threads_batch   = 4;
+        cparams.type_k            = GGML_TYPE_F16;
+        cparams.cb_eval           = qsa_checks_eval_cb;
+        cparams.cb_eval_user_data = &ev;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create the llama context");
+        }
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        common_batch batch(ctx.get());
+        std::vector<int> rc;
+        auto piece = [&](llama_seq_id s, size_t i_tok, llama_pos pos0) {
+            batch.clear();
+            for (uint32_t i = 0; i < n_ub; i++) {
+                batch.add(tokens[i_tok + i], pos0 + (llama_pos) i, s, i + 1 == n_ub);
+            }
+            rc.push_back(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()));
+        };
+        // the rows of the indexer cache that sequence 1 wrote stay clean
+        auto idx_rows = [&]() {
+            std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> rows;
+            for (ggml_tensor * t : llama_memory_get_tensors(mem)) {
+                if (strncmp(t->name, "cache_idx_k_l", 13) == 0 && t->type == GGML_TYPE_F16 && t->ne[0] % 2 == 0) {
+                    rows.emplace_back(t, std::vector<uint8_t>(ggml_nbytes(t)));
+                    ggml_backend_tensor_get(t, rows.back().second.data(), 0, ggml_nbytes(t));
+                }
+            }
+            return rows;
+        };
+        piece(1, 512, 0);
+        const auto rows_1 = idx_rows();
+        piece(0, 0, 0);
+        if (two) {
+            piece(2, 256, 0);
+        }
+        const auto saved = idx_rows();
+        int64_t n_poisoned = 0;
+        for (size_t i = 0; i < saved.size() && i < rows_1.size(); i++) {
+            ggml_tensor * t = saved[i].first;
+            std::vector<uint8_t> bad = saved[i].second;
+            const size_t n_k = (t->ne[0]/2)*sizeof(ggml_fp16_t);
+            const ggml_fp16_t inf = ggml_fp32_to_fp16(INFINITY);
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                const uint8_t * now = bad.data() + r*t->nb[1];
+                const uint8_t * was = rows_1[i].second.data() + r*t->nb[1];
+                const auto nz = [](uint8_t b) { return b != 0; };
+                if (std::any_of(now, now + n_k, nz) && !std::any_of(was, was + n_k, nz)) {
+                    memcpy(bad.data() + r*t->nb[1] + n_k, &inf, sizeof(inf));
+                    n_poisoned++;
+                }
+            }
+            ggml_backend_tensor_set(t, bad.data(), 0, bad.size());
+        }
+        batch.clear();
+        if (two) {
+            for (const llama_seq_id s : { 0, 2 }) {
+                for (uint32_t i = 0; i < n_ub; i++) {
+                    batch.add(tokens[(s == 0 ? 0 : 256) + n_ub + i], (llama_pos) (n_ub + i), s, i + 1 == n_ub);
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < 2*n_ub; i++) {
+                batch.add(tokens[n_ub + i], (llama_pos) (n_ub + i), 0, i + 1 == 2*n_ub);
+            }
+        }
+        // the state of sequence 1 before the call and after it, both read before any repair of the cache
+        auto seq1_state = [&]() {
+            std::vector<uint8_t> st(llama_state_seq_get_size(ctx.get(), 1));
+            st.resize(llama_state_seq_get_data(ctx.get(), st.data(), st.size(), 1));
+            return st;
+        };
+        const std::vector<uint8_t> st1_before = seq1_state();
+        std::string what;
+        bool what_runtime = false;
+        ev.armed = true;
+        try {
+            llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        } catch (const std::runtime_error & e) {
+            what = e.what();
+            what_runtime = true;
+        } catch (const std::exception & e) {
+            what = e.what();
+        }
+        ev.armed = false;
+        const llama_pos pm0 = llama_memory_seq_pos_max(mem, 0);
+        const llama_pos pm1 = llama_memory_seq_pos_max(mem, 1);
+        const llama_pos pm2 = two ? llama_memory_seq_pos_max(mem, 2) : -1;
+        const std::vector<uint8_t> st1_after = seq1_state();
+        for (const auto & [t, data] : saved) {
+            ggml_backend_tensor_set(t, data.data(), 0, data.size());
+        }
+        piece(1, 512 + n_ub, (llama_pos) n_ub);
+        const bool lg1 = rc.back() == 0 && llama_get_logits_ith(ctx.get(), -1) != nullptr;
+        // control of the state compare: the next piece of sequence 1 changes its state
+        const std::vector<uint8_t> st1_next = seq1_state();
+        const std::vector<std::string> fails_t = cl.fails;
+        const std::vector<std::string> other_t = cl.other;
+        cl.lines.clear();
+        ctx.reset();
+        have = sum_lines(vis, bad);
+        n_line = fail_n(fails_t);
+        const int64_t n_owner_rows = (two ? 2 : 1)*(int64_t) n_ub;
+        check(what_runtime && what == "qsa-checks: an exception before the indexer of the second ubatch" && ev.n_indexer == 2 &&
+            n_poisoned == n_owner_rows, name + ": the runtime_error of the second ubatch reaches the caller unchanged (\"" + what +
+            "\", indexer nodes " + std::to_string(ev.n_indexer) + ", " + std::to_string(n_poisoned) + " rows of the call's sequences poisoned)");
+        // the first ubatch scores 64 tokens, each against the 16 poisoned pools of the first piece of its sequence
+        check(have && fails_t.size() == 1 && n_line == 1024 && bad == 1024 && other_t.empty(), name + ": one error line for that call, its " +
+            std::to_string(n_line) + " non-finite scores = 1024 = all the context counted (" + std::to_string(bad) + "), no other score check error");
+        check(!st1_before.empty() && st1_after == st1_before, name + ": the state of sequence 1 is the same bytes before and after the failed call (" +
+            std::to_string(st1_before.size()) + " and " + std::to_string(st1_after.size()) + " bytes, read before the cache is restored)");
+        check(!st1_next.empty() && st1_next != st1_before, name + ": the state of sequence 1 changes with its next piece (" +
+            std::to_string(st1_next.size()) + " bytes): the compare above sees a change");
+        check(pm0 == -1 && pm2 == -1, name + ": the sequences of the call are removed from the memory (pos max of 0 " + std::to_string(pm0) +
+            (two ? ", of 2 " + std::to_string(pm2) : std::string()) + ")");
+        check(pm1 == (llama_pos) n_ub - 1 && rc.size() == (two ? 4u : 3u) && std::all_of(rc.begin(), rc.end(), [](int r) { return r == 0; }) && lg1,
+            name + ": sequence 1, not in the call, keeps its piece (pos max " + std::to_string(pm1) + ") and its next call returns 0 with logits");
+        check(ev.n_nan == 0, name + ": no indexer score is NaN (" + std::to_string(ev.n_nan) + ")");
+        if (two) {
+            // the masked scores at the poisoned pools of the other sequence: 64 tokens x 16 pools
+            check(ev.sel_nodes > 0 && ev.sel_shape == 0 && ev.sel_masked_inf_k == 1024 && ev.sel_bad_bits == 0, name + ": in the " +
+                std::to_string(ev.sel_nodes) + " indexer outputs of the context every masked score is exactly -inf (" + std::to_string(ev.sel_masked) +
+                " masked, " + std::to_string(ev.sel_masked_inf_k) + " of them at a pooled key with an inf, " + std::to_string(ev.sel_bad_bits) +
+                " with other bits, " + std::to_string(ev.sel_shape) + " outputs not read)");
+            check(have && vis > 0 && ev.sel_vis == vis && ev.sel_vis_bad == bad, name + ": the score checks count the visible scores of those outputs (" +
+                std::to_string(vis) + " visible, " + std::to_string(bad) + " non-finite; the outputs give " + std::to_string(ev.sel_vis) + " and " +
+                std::to_string(ev.sel_vis_bad) + ")");
+        }
+    }
+
+    // the counter lines name their context: 8 contexts above (6 arms and the two exception arms), each frees after the one before, each
+    // with one CPU kind: 8 lines "CPU/cpu ... ctx=<id>" with 8 increasing ids
+    {
+        std::vector<unsigned long long> ids;
+        bool fmt = true;
+        for (const auto & l : cl.all) {
+            unsigned long long v = 0, b = 0, id = 0;
+            char tail = 0;
+            fmt = fmt && sscanf(l.c_str(), "QWEN4_QSA_SCORE_CHECKS CPU/cpu visible=%llu nonfinite=%llu ctx=%llu%c", &v, &b, &id, &tail) == 3;
+            ids.push_back(id);
+        }
+        const bool inc = std::is_sorted(ids.begin(), ids.end()) && std::adjacent_find(ids.begin(), ids.end()) == ids.end();
+        check(fmt && ids.size() == 8 && inc && ids.front() > 0, "lines: " + std::to_string(cl.all.size()) +
+            " counter lines \"CPU/cpu visible=<v> nonfinite=<f> ctx=<id>\", the ids increase, one per context");
+    }
+
+    LOG("qwen4exp: score checks: checks: %d executed, %d failed\n", n_checks, n_failed);
+    llama_log_set(nullptr, nullptr);
+    return n_failed == 0 && n_checks > 0 ? 0 : 1;
+}
+
+// --qsa-checks-poison: the score checks fail their call through the context's cleanup (fail_owners), so a removal that fails leaves the
+// context unusable with the same latch as any failed decode. Sequence 1 writes a first piece, sequence 0 a first piece whose pooled
+// keys are then set to +inf (as in --qsa-checks), and the next piece of sequence 0 scores them in a call of its own while the memory
+// refuses every seq_rm (refuse: it returns false; throw: it throws), or not at all (control). A refused or throwing removal: the call
+// returns -3 (no exception), its outputs are dropped, the context is unusable - a later decode and encode return -3, the state functions
+// refuse - and the two lines say so. Control: the call returns -3, sequence 0 is removed and sequence 1 decodes on.
+struct qsa_poison_log {
+    std::vector<std::string> fails;  // the decode error line of a failed call
+    std::vector<std::string> owners; // fail_owners' line of a removal that failed
+    std::vector<std::string> incomplete; // "QWEN4_QSA_SCORE_CHECKS incomplete (" lines
+    bool throw_score = false; // the next counter line of the score checks throws, once
+    int  n_thrown    = 0;
+};
+
+static void qsa_poison_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * pl = (qsa_poison_log *) user_data;
+    if (strstr(text, "visible non-finite indexer scores in this call") != nullptr) {
+        pl->fails.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (strstr(text, "fail_owners: seq_id ") != nullptr) {
+        pl->owners.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (strstr(text, "QWEN4_QSA_SCORE_CHECKS incomplete (") != nullptr) {
+        pl->incomplete.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (pl->throw_score && strstr(text, "QWEN4_QSA_SCORE_CHECKS CPU/") != nullptr) {
+        pl->throw_score = false;
+        pl->n_thrown++;
+        throw std::runtime_error("qsa-checks-poison: a log callback that throws");
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+static int test_qsa_checks_poison(const size_t seed, const float stdev) {
+    qsa_poison_log pl;
+    llama_log_set(qsa_poison_log_cb, &pl);
+
+    int n_checks = 0;
+    int n_failed = 0;
+    auto check = [&](bool ok, const std::string & what) {
+        n_checks++;
+        n_failed += ok ? 0 : 1;
+        LOG("%s %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    };
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(1024, n_vocab, seed);
+    const uint32_t n_ub = 64;
+
+    // mode: 0 control, 1 refuse, 2 throw (llama_memory_hybrid_idx::test_refuse_seq_rm)
+    for (const int mode : { 1, 2, 0 }) {
+        const std::string name = mode == 1 ? "refuse" : mode == 2 ? "throw" : "control";
+        pl.fails.clear();
+        pl.owners.clear();
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 1024;
+        cparams.n_batch         = n_ub;
+        cparams.n_ubatch        = n_ub;
+        cparams.n_seq_max       = 2;
+        cparams.kv_unified      = true;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.type_k          = GGML_TYPE_F16;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create the llama context");
+        }
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        auto * hm = dynamic_cast<llama_memory_hybrid_idx *>(mem);
+        if (hm == nullptr) {
+            throw std::runtime_error("the memory of qwen4exp is not a hybrid-idx memory");
+        }
+        common_batch batch(ctx.get());
+        auto piece = [&](llama_seq_id s, size_t i_tok, llama_pos pos0) {
+            batch.clear();
+            for (uint32_t i = 0; i < n_ub; i++) {
+                batch.add(tokens[i_tok + i], pos0 + (llama_pos) i, s, i + 1 == n_ub);
+            }
+            return llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        };
+        auto idx_rows = [&]() {
+            std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> rows;
+            for (ggml_tensor * t : llama_memory_get_tensors(mem)) {
+                if (strncmp(t->name, "cache_idx_k_l", 13) == 0 && t->type == GGML_TYPE_F16 && t->ne[0] % 2 == 0) {
+                    rows.emplace_back(t, std::vector<uint8_t>(ggml_nbytes(t)));
+                    ggml_backend_tensor_get(t, rows.back().second.data(), 0, ggml_nbytes(t));
+                }
+            }
+            return rows;
+        };
+        if (piece(1, 512, 0) != 0) {
+            throw std::runtime_error("failed to decode the first piece of sequence 1");
+        }
+        const auto rows_1 = idx_rows();
+        if (piece(0, 0, 0) != 0) {
+            throw std::runtime_error("failed to decode the first piece of sequence 0");
+        }
+        // +inf in the pooled half of the rows sequence 0 wrote (not those of sequence 1)
+        const auto saved = idx_rows();
+        int64_t n_poisoned = 0;
+        for (size_t i = 0; i < saved.size() && i < rows_1.size(); i++) {
+            ggml_tensor * t = saved[i].first;
+            std::vector<uint8_t> bad = saved[i].second;
+            const size_t n_k = (t->ne[0]/2)*sizeof(ggml_fp16_t);
+            const ggml_fp16_t inf = ggml_fp32_to_fp16(INFINITY);
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                const uint8_t * now = bad.data() + r*t->nb[1];
+                const uint8_t * was = rows_1[i].second.data() + r*t->nb[1];
+                const auto nz = [](uint8_t b) { return b != 0; };
+                if (std::any_of(now, now + n_k, nz) && !std::any_of(was, was + n_k, nz)) {
+                    memcpy(bad.data() + r*t->nb[1] + n_k, &inf, sizeof(inf));
+                    n_poisoned++;
+                }
+            }
+            ggml_backend_tensor_set(t, bad.data(), 0, bad.size());
+        }
+
+        // the scored piece of sequence 0, in a call of its own
+        hm->test_refuse_seq_rm(mode);
+        int rc = 99;
+        std::string thrown;
+        try {
+            rc = piece(0, n_ub, (llama_pos) n_ub);
+        } catch (const std::exception & e) {
+            thrown = e.what();
+        }
+        const int n_rm = hm->test_seq_rm_calls();
+        hm->test_refuse_seq_rm(0);
+        const bool no_logits = ctx->get_n_outputs() == 0;
+        const llama_pos pm0 = llama_memory_seq_pos_max(mem, 0);
+        const llama_pos pm1 = llama_memory_seq_pos_max(mem, 1);
+        const bool usable = llama_context_usable(ctx.get());
+        for (const auto & [t, data] : saved) {
+            ggml_backend_tensor_set(t, data.data(), 0, data.size());
+        }
+        int64_t n_line = -1;
+        if (pl.fails.size() == 1) {
+            const char * p = strstr(pl.fails[0].c_str(), "decode: ");
+            n_line = p ? strtoll(p + 8, nullptr, 10) : -1;
+        }
+
+        check(rc == -3 && thrown.empty() && n_poisoned == n_ub, name + ": the scored call returns " + std::to_string(rc) +
+            (thrown.empty() ? std::string(", no exception") : ", exception \"" + thrown + "\"") + " (" + std::to_string(n_poisoned) +
+            " rows of sequence 0 poisoned)");
+        check(no_logits, name + ": the failed call has no output rows (n_outputs 0)");
+        if (mode == 0) {
+            check(n_rm == 0 && pm0 == -1 && pm1 == (llama_pos) n_ub - 1 && usable && pl.owners.empty() && pl.fails.size() == 1 && n_line > 0 &&
+                pl.fails[0].find("the context is unusable") == std::string::npos,
+                name + ": sequence 0 is removed (pos max " + std::to_string(pm0) + "), sequence 1 keeps its piece (" + std::to_string(pm1) +
+                "), the context is usable, one error line (" + std::to_string(pl.fails.size()) + ") and no fail_owners line (" +
+                std::to_string(pl.owners.size()) + ")");
+            const int rc1 = piece(1, 512 + n_ub, (llama_pos) n_ub);
+            check(rc1 == 0 && llama_get_logits_ith(ctx.get(), -1) != nullptr, name + ": a later decode of sequence 1 returns " +
+                std::to_string(rc1) + " with logits");
+            ctx.reset();
+            continue;
+        }
+        check(n_rm == 1 && pm0 == 2*(llama_pos) n_ub - 1 && pm1 == (llama_pos) n_ub - 1, name + ": one removal was tried (seq_rm calls " +
+            std::to_string(n_rm) + "), the memory kept its cells (pos max 0 " + std::to_string(pm0) + ", 1 " + std::to_string(pm1) + ")");
+        check(!usable, name + ": the context is unusable (llama_context_usable " + std::to_string(usable) + ")");
+        const std::string suffix = "; a sequence of the call could not be removed from the memory: the context is unusable";
+        const bool line_ok = pl.fails.size() == 1 && n_line > 0 && pl.fails[0].size() >= suffix.size() &&
+            pl.fails[0].compare(pl.fails[0].size() - suffix.size(), suffix.size(), suffix) == 0;
+        const bool own_ok = pl.owners.size() == 1 &&
+            pl.owners[0].find("fail_owners: seq_id 0 of a failed call could not be removed from the memory: the context is unusable") != std::string::npos;
+        check(line_ok && own_ok, name + ": the call's line ends with \"" + suffix + "\" (" + (pl.fails.empty() ? std::string("none") : pl.fails[0]) +
+            "), and fail_owners names seq_id 0 (" + std::to_string(pl.owners.size()) + " lines)");
+        const int rc1 = piece(1, 512 + n_ub, (llama_pos) n_ub);
+        const llama_pos pm1_after = llama_memory_seq_pos_max(mem, 1);
+        check(rc1 == -3 && pm1_after == (llama_pos) n_ub - 1, name + ": a later decode of sequence 1 returns " + std::to_string(rc1) +
+            ", its pos max stays " + std::to_string(pm1_after));
+        // encode only on a context that refuses decode (this decoder graph has no encoder input)
+        if (mode == 1) {
+            int rc_enc = 0;
+            if (!usable) {
+                common_batch be(ctx.get());
+                be.add(tokens[600], 600, 1, true);
+                rc_enc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, be.get());
+            }
+            check(rc_enc == -3, !usable ? name + ": a later encode returns " + std::to_string(rc_enc) : name + ": a later encode: not run, the context is usable");
+            const size_t n_state = llama_state_get_size(ctx.get());
+            const size_t n_seq   = llama_state_seq_get_size(ctx.get(), 1);
+            check(n_state == 0 && n_seq == 0, name + ": the state functions refuse (state size " + std::to_string(n_state) +
+                ", size of sequence 1 " + std::to_string(n_seq) + ")");
+        }
+        ctx.reset();
+    }
+
+    // the final counter lines of a context are best effort: a log callback that throws on the first one ends the report with one
+    // "incomplete" line, and the context is freed (no std::terminate)
+    {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 1024;
+        cparams.n_batch         = n_ub;
+        cparams.n_ubatch        = n_ub;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create the llama context");
+        }
+        pl.incomplete.clear();
+        pl.n_thrown    = 0;
+        pl.throw_score = true;
+        ctx.reset();
+        pl.throw_score = false;
+        const bool line_ok = pl.incomplete.size() == 1 &&
+            pl.incomplete[0].find("qsa-checks-poison: a log callback that throws") != std::string::npos;
+        check(pl.n_thrown == 1 && line_ok, "free: a log callback that throws on the first counter line (" + std::to_string(pl.n_thrown) +
+            " throw) ends the report with one incomplete line (" + (pl.incomplete.empty() ? std::string("none") : pl.incomplete[0]) +
+            "), the context is freed");
+    }
+
+    LOG("qwen4exp: score checks poison: checks: %d executed, %d failed\n", n_checks, n_failed);
+    llama_log_set(nullptr, nullptr);
+    return n_failed == 0 && n_checks > 0 ? 0 : 1;
+}
+
+// --qsa-checks-nan: a NaN in the scores that the unfused selection (lightning indexer + TOP_K) of qwen4exp reads. The arithmetic of
+// the model gives no NaN on a visible pool (ReLU flushes a NaN dot product, the head weights are a constant), so the test writes it: in
+// the scored piece of sequence 0 the eval callback sets the mask entries of two visible pools of the last token to NaN before the
+// indexer runs. The indexer counts them as visible non-finite scores, the row the selection reads holds NaN and finite values, and the
+// call fails as any visible fault: -3, no logits, sequence 0 removed, sequence 1 kept and still usable. Which pools TOP_K picks from
+// such a row is not checked (that order is the sort's: Stage S gives NaN a place by its bits). CPU only.
+struct qsa_nan_eval {
+    bool armed     = false;
+    int  n_indexer = 0; // indexer nodes while armed
+    int  n_vis     = 0; // visible pools of the row
+    std::vector<int64_t> cols; // the pools set to NaN
+    int  n_out_nan = 0; // in the indexer output row: NaN at those pools
+    int  n_out_fin = 0; // and finite at the other visible pools
+};
+
+static bool qsa_nan_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
+    auto * ev = (qsa_nan_eval *) user_data;
+    if (!ev->armed || t->op != GGML_OP_LIGHTNING_INDEXER) {
+        return !ask;
+    }
+    ggml_tensor * m = t->src[3];
+    if (ask) {
+        if (++ev->n_indexer == 1 && m->type == GGML_TYPE_F16 && ggml_backend_buffer_is_host(m->buffer)) {
+            auto * row = (ggml_fp16_t *) ((char *) m->data + (m->ne[1] - 1)*m->nb[1]);
+            for (int64_t p = 0; p < m->ne[0]; p++) {
+                if (ggml_fp16_to_fp32(row[p]) == -INFINITY) {
+                    continue;
+                }
+                ev->n_vis++;
+                if (ev->cols.size() < 2) {
+                    ev->cols.push_back(p);
+                }
+            }
+            for (int64_t p : ev->cols) {
+                row[p] = ggml_fp32_to_fp16(NAN);
+            }
+        }
+        return true;
+    }
+    if (ev->n_indexer == 1) {
+        const auto * mrow = (const ggml_fp16_t *) ((const char *) m->data + (m->ne[1] - 1)*m->nb[1]);
+        const auto * srow = (const float *) ((const char *) t->data + (t->ne[1] - 1)*t->nb[1]);
+        for (int64_t p = 0; p < t->ne[0]; p++) {
+            const bool is_nan = std::isnan(srow[p]);
+            if (std::find(ev->cols.begin(), ev->cols.end(), p) != ev->cols.end()) {
+                ev->n_out_nan += is_nan;
+            } else if (ggml_fp16_to_fp32(mrow[p]) != -INFINITY) {
+                ev->n_out_fin += std::isfinite(srow[p]);
+            }
+        }
+    }
+    return true;
+}
+
+static int test_qsa_checks_nan(const size_t seed, const float stdev) {
+    qsa_checks_log cl;
+    llama_log_set(qsa_checks_log_cb, &cl);
+
+    int n_checks = 0;
+    int n_failed = 0;
+    auto check = [&](bool ok, const std::string & what) {
+        n_checks++;
+        n_failed += ok ? 0 : 1;
+        LOG("%s %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    };
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(1024, n_vocab, seed);
+    const uint32_t n_ub = 64;
+
+    qsa_nan_eval ev;
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx             = 1024;
+    cparams.n_batch           = n_ub;
+    cparams.n_ubatch          = n_ub;
+    cparams.n_seq_max         = 2;
+    cparams.kv_unified        = true;
+    cparams.n_threads         = 4;
+    cparams.n_threads_batch   = 4;
+    cparams.type_k            = GGML_TYPE_F16;
+    cparams.cb_eval           = qsa_nan_eval_cb;
+    cparams.cb_eval_user_data = &ev;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    if (!ctx) {
+        throw std::runtime_error("failed to create the llama context");
+    }
+    common_batch batch(ctx.get());
+    std::vector<int> rc;
+    auto decode = [&](llama_seq_id s, size_t i_tok, uint32_t n, llama_pos pos0) {
+        batch.clear();
+        for (uint32_t i = 0; i < n; i++) {
+            batch.add(tokens[i_tok + i], pos0 + (llama_pos) i, s, i + 1 == n);
+        }
+        rc.push_back(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()));
+        return rc.back();
+    };
+    llama_memory_t mem = llama_get_memory(ctx.get());
+    decode(1, 512, n_ub, 0);
+    decode(0, 0, n_ub, 0);
+    ev.armed = true;
+    const int rc_nan = decode(0, n_ub, n_ub, (llama_pos) n_ub);
+    ev.armed = false;
+    const bool no_logits = rc_nan != 0 && ctx->get_n_outputs() == 0;
+    const llama_pos pos_max_0 = llama_memory_seq_pos_max(mem, 0);
+    const llama_pos pos_max_1 = llama_memory_seq_pos_max(mem, 1);
+    decode(1, 512 + n_ub, n_ub, (llama_pos) n_ub);
+    const std::vector<std::string> fails = cl.fails;
+    cl.lines.clear();
+    ctx.reset();
+    int64_t bad = 0;
+    for (const auto & l : cl.lines) {
+        const char * b = strstr(l.c_str(), " nonfinite=");
+        bad += b ? strtoll(b + 11, nullptr, 10) : 0;
+    }
+
+    check(ev.n_indexer == 1 && ev.cols.size() == 2, "nan row: the mask of the last token of the scored piece gets NaN in " +
+        std::to_string(ev.cols.size()) + " of its " + std::to_string(ev.n_vis) + " visible pools (indexer nodes of the call " +
+        std::to_string(ev.n_indexer) + ")");
+    check(ev.n_out_nan == 2 && ev.n_out_fin == ev.n_vis - 2 && ev.n_out_fin > 0, "nan row: the indexer row the selection reads holds " +
+        std::to_string(ev.n_out_nan) + " NaN and " + std::to_string(ev.n_out_fin) + " finite visible scores");
+    check(rc.size() == 4 && rc[0] == 0 && rc[1] == 0 && rc_nan == -3, "nan row: the scored piece returns -3 (" + std::to_string(rc_nan) + ")");
+    const char * pl = fails.size() == 1 ? strstr(fails[0].c_str(), "decode: ") : nullptr;
+    const int64_t n_line = pl ? strtoll(pl + 8, nullptr, 10) : -1;
+    check(n_line == 2 && n_line == bad && cl.other.empty(), "nan row: one error line, its " + std::to_string(n_line) +
+        " non-finite scores are all the context counted (" + std::to_string(bad) + ")");
+    check(no_logits, "nan row: the failed call has no output rows (n_outputs 0)");
+    check(pos_max_0 == -1 && pos_max_1 == (llama_pos) n_ub - 1, "nan row: sequence 0 is removed (pos max " + std::to_string(pos_max_0) +
+        "), sequence 1 keeps its piece (pos max " + std::to_string(pos_max_1) + ")");
+    check(rc.size() == 4 && rc[3] == 0, "nan row: a later call of sequence 1 returns 0");
+
+    LOG("qwen4exp: score checks, nan row: checks: %d executed, %d failed\n", n_checks, n_failed);
+    llama_log_set(nullptr, nullptr);
+    return n_failed == 0 && n_checks > 0 ? 0 : 1;
 }
 
 // --spec-draft-target-io: a qwen4exp MTP draft model loaded with no_tok_embd_output has no token embedding and no output head and
@@ -7744,6 +8683,9 @@ int main(int argc, char ** argv) {
     bool one_seq_split = false;
     bool one_owner = false;
     bool sched_chk = false;
+    bool qsa_checks = false;
+    bool qsa_checks_nan = false;
+    bool qsa_checks_poison = false;
     bool ckpt_staged = false;
     int  ckpt_staged_child_fd = -1;
     bool prewarm = false;
@@ -7883,6 +8825,12 @@ int main(int argc, char ** argv) {
             one_owner = true;
         } else if (strcmp(argv[i], "--sched-check") == 0) {
             sched_chk = true;
+        } else if (strcmp(argv[i], "--qsa-checks") == 0) {
+            qsa_checks = true;
+        } else if (strcmp(argv[i], "--qsa-checks-nan") == 0) {
+            qsa_checks_nan = true;
+        } else if (strcmp(argv[i], "--qsa-checks-poison") == 0) {
+            qsa_checks_poison = true;
         } else if (strcmp(argv[i], "--ckpt-staged") == 0) {
             ckpt_staged = true;
         } else if (strcmp(argv[i], "--ckpt-staged-child") == 0) {
@@ -7997,6 +8945,15 @@ int main(int argc, char ** argv) {
             return test_one_seq_split(seed, stdev);
         }
 #endif
+        if (qsa_checks) {
+            return test_qsa_checks(seed, stdev);
+        }
+        if (qsa_checks_nan) {
+            return test_qsa_checks_nan(seed, stdev);
+        }
+        if (qsa_checks_poison) {
+            return test_qsa_checks_poison(seed, stdev);
+        }
         if (ckpt_staged_child_fd >= 0) {
             return test_ckpt_staged_child(seed, stdev, ckpt_staged_child_fd);
         }

@@ -494,6 +494,8 @@ struct ggml_threadpool {
     struct ggml_cgraph * cgraph;
     struct ggml_cplan  * cplan;
 
+    int64_t * score_checks; // of the running graph, see ggml_graph_compute_checked
+
     // synchronization primitives
     atomic_int n_graph;       // updated when there is work to be done (i.e each graph) holds graph and active thread counts.
     atomic_int GGML_CACHE_ALIGN n_barrier;
@@ -3367,6 +3369,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     {
         threadpool->cgraph           = cgraph;
         threadpool->cplan            = cplan;
+        threadpool->score_checks     = NULL;
         threadpool->n_graph          = 0;
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
@@ -3434,7 +3437,25 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
+void ggml_cpu_score_checks_add(const struct ggml_compute_params * params, int64_t n_visible, int64_t n_nonfinite) {
+    int64_t * c = params->threadpool->score_checks;
+    if (c == NULL) {
+        return;
+    }
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchangeAdd64(&c[0], n_visible);
+    _InterlockedExchangeAdd64(&c[1], n_nonfinite);
+#else
+    __atomic_fetch_add(&c[0], n_visible,   __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c[1], n_nonfinite, __ATOMIC_RELAXED);
+#endif
+}
+
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+    return ggml_graph_compute_checked(cgraph, cplan, NULL);
+}
+
+enum ggml_status ggml_graph_compute_checked(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan, int64_t * score_checks) {
     ggml_cpu_init();
 
     GGML_ASSERT(cplan);
@@ -3452,6 +3473,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
         struct ggml_threadpool_params ttp = ggml_threadpool_params_default(n_threads);
         threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan);
+        threadpool->score_checks = score_checks;
     } else {
         // Reset some of the parameters that need resetting
         // No worker threads should be accessing the parameters below at this stage
@@ -3460,6 +3482,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         threadpool->current_chunk    = 0;
         threadpool->abort            = -1;
         threadpool->ec               = GGML_STATUS_SUCCESS;
+        threadpool->score_checks     = score_checks;
     }
 
 #ifdef GGML_USE_OPENMP

@@ -217,7 +217,8 @@ static __global__ void qwen4_qsa_indexer_vec(
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
         const size_t nbw1, const size_t nbw3,
-        const size_t nbm1, const size_t nbm3) {
+        const size_t nbm1, const size_t nbm3,
+        unsigned long long * checks) {
     constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * K_VECS_PER_WARP;
 
     const int i_stream       = blockIdx.z;
@@ -242,6 +243,9 @@ static __global__ void qwen4_qsa_indexer_vec(
     char       * dst_stream = reinterpret_cast<char *>(dst)       + i_stream * nb3;
 
     __shared__ float dst_shared[K_VECS_PER_BLOCK];
+
+    int n_visible   = 0;
+    int n_nonfinite = 0;
 
     // Phase 2: score all n_batch tokens reusing register-resident keys.
     for (int i_batch = 0; i_batch < n_batch; ++i_batch) {
@@ -281,13 +285,20 @@ static __global__ void qwen4_qsa_indexer_vec(
             if (i_kv < n_pool) {
                 const char * m_row   = m_stream + i_batch * nbm1;
                 float      * dst_row = reinterpret_cast<float *>(dst_stream + i_batch * nb1);
-                dst_row[i_kv] = qsa_mask_join(dst_shared[tid], qsa_mask_val(m_row, range_mask, i_kv));
+                const float  m_val   = qsa_mask_val(m_row, range_mask, i_kv);
+                const float  s       = qsa_mask_join(dst_shared[tid], m_val);
+                dst_row[i_kv] = s;
+                if (m_val != -INFINITY) {
+                    n_visible++;
+                    n_nonfinite += ggml_cuda_nonfinite(s);
+                }
             }
         }
         if (i_batch + 1 < n_batch) {
             __syncthreads();
         }
     }
+    ggml_cuda_score_check_add(checks, n_visible, n_nonfinite);
 }
 
 // Same lane pairs as warp_reduce_sum (xor 16, 8, 4, 2, 1), so the same bits; copy of mmvq_dpp_reduce_sum32 (mmvq.cu).
@@ -473,7 +484,9 @@ static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_
         const size_t nbq1, const size_t nbq2,
         const size_t nbk1,
         const size_t nbw1,
-        const size_t nbm1) {
+        const size_t nbm1,
+        unsigned long long * checks_cold,
+        unsigned long long * checks_warm) {
     const int     i_warp   = __builtin_amdgcn_readfirstlane(threadIdx.y);
     const int     i_lane   = threadIdx.x;
     const int64_t n_chunk  = (int64_t(n_pool) + 3) / 4;
@@ -500,6 +513,10 @@ static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_
     if (range_mask) {
         r_first = *reinterpret_cast<const int2 *>(M);
     }
+
+    // score checks by the key source: [0] the indexer cache (code < 0), [1] the compact copy (code >= 0)
+    int n_visible[2]   = { 0, 0 };
+    int n_nonfinite[2] = { 0, 0 };
 
     int32_t code[4], code_nxt[4];
     bool grp     = kcmp_codes(code,     pool_slot, 4 * c,            n_pool, slot_vec);
@@ -594,7 +611,15 @@ static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_
                         } else {
                             m_val = qsa_mask_val(m_row, range_mask, p);
                         }
-                        dst_row[p] = qsa_mask_join(score, m_val);
+                        const float s = qsa_mask_join(score, m_val);
+                        dst_row[p] = s;
+                        if (m_val != -INFINITY) {
+                            const int     j    = i_lane >> 3;
+                            const int32_t cj   = j == 0 ? code[0] : j == 1 ? code[1] : j == 2 ? code[2] : code[3];
+                            const int     warm = cj >= 0;
+                            n_visible[warm]++;
+                            n_nonfinite[warm] += ggml_cuda_nonfinite(s);
+                        }
                     }
                 }
             } else {
@@ -621,7 +646,14 @@ static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_
                     for (int j = 0; j < 4; ++j) {
                         const int64_t i_kv = i0 + j;
                         if (i_kv < n_pool) {
-                            dst_row[i_kv] = qsa_mask_join(score_k[j], qsa_mask_val(m_row, range_mask, int(i_kv)));
+                            const float m_val = qsa_mask_val(m_row, range_mask, int(i_kv));
+                            const float s     = qsa_mask_join(score_k[j], m_val);
+                            dst_row[i_kv] = s;
+                            if (m_val != -INFINITY) {
+                                const int warm = code[j] >= 0;
+                                n_visible[warm]++;
+                                n_nonfinite[warm] += ggml_cuda_nonfinite(s);
+                            }
                         }
                     }
                 }
@@ -638,6 +670,8 @@ static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_
         qs_cur = qs_nxt;
         d_cur  = d_nxt;
     }
+    ggml_cuda_score_check_add(checks_cold, n_visible[0], n_nonfinite[0]);
+    ggml_cuda_score_check_add(checks_warm, n_visible[1], n_nonfinite[1]);
 }
 
 // Lossy RDNA3 WMMA token-x-key tiled direct indexer for prefill (T >= 8, opt-in via GGML_QWEN4_INDEXER_WMMA=1).
@@ -664,7 +698,8 @@ static __global__ void qwen4_qsa_indexer_wmma(
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
         const size_t nbw1, const size_t nbw3,
-        const size_t nbm1, const size_t nbm3) {
+        const size_t nbm1, const size_t nbm3,
+        unsigned long long * checks) {
     constexpr int MMA_DIM           = 16;
     constexpr int WARPS_PER_BLOCK   = WARPS_M * WARPS_N;
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
@@ -860,6 +895,8 @@ static __global__ void qwen4_qsa_indexer_wmma(
     }
 
     // Phase 3: direct coalesced epilogue from WMMA registers (get_j(l) = lane % 16 -> 16 consecutive keys per half-warp).
+    int n_visible   = 0;
+    int n_nonfinite = 0;
 #pragma unroll
     for (int tm = 0; tm < TM; ++tm) {
         const int t_base = start_batch + (warp_m * TM + tm) * MMA_DIM;
@@ -876,11 +913,18 @@ static __global__ void qwen4_qsa_indexer_wmma(
             for (int tn = 0; tn < TN; ++tn) {
                 const int i_kv = start_kv + (warp_n * TN + tn) * MMA_DIM + k_lane;
                 if (i_kv < n_pool) {
-                    dst_row[i_kv] = qsa_mask_join(score[tn][tm].x[l], qsa_mask_val(m_row, range_mask, i_kv));
+                    const float m_val = qsa_mask_val(m_row, range_mask, i_kv);
+                    const float s     = qsa_mask_join(score[tn][tm].x[l], m_val);
+                    dst_row[i_kv] = s;
+                    if (m_val != -INFINITY) {
+                        n_visible++;
+                        n_nonfinite += ggml_cuda_nonfinite(s);
+                    }
                 }
             }
         }
     }
+    ggml_cuda_score_check_add(checks, n_visible, n_nonfinite);
 }
 
 template <ggml_type TYPE_K>
@@ -893,7 +937,8 @@ void launch_typed(
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
         const size_t nbw1, const size_t nbw3,
-        const size_t nbm1, const size_t nbm3) {
+        const size_t nbm1, const size_t nbm3,
+        unsigned long long * checks_vec, unsigned long long * checks_wmma) {
     if (n_batch < 8) {
         constexpr int WARPS = 8;
         constexpr int KV_W  = 4;
@@ -904,7 +949,7 @@ void launch_typed(
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, dst_d,
             n_head, n_batch, n_pool, n_cells, nem3, range_mask,
-            nb1, nb3, nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
+            nb1, nb3, nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3, checks_vec);
     } else if (n_batch < 48) {
         constexpr int BM = 32, BN = 64, WM = 2, WN = 2;
         const dim3 block(32, WM * WN);
@@ -913,7 +958,7 @@ void launch_typed(
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, dst_d,
             n_head, n_batch, n_pool, n_cells, nem3, range_mask,
-            nb1, nb3, nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
+            nb1, nb3, nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3, checks_wmma);
     } else {
         constexpr int BM = 64, BN = 128, WM = 2, WN = 4;
         const dim3 block(32, WM * WN);
@@ -922,7 +967,7 @@ void launch_typed(
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, dst_d,
             n_head, n_batch, n_pool, n_cells, nem3, range_mask,
-            nb1, nb3, nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
+            nb1, nb3, nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3, checks_wmma);
     }
 }
 
@@ -1024,25 +1069,29 @@ void qwen4_qsa_indexer_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             launch_typed<GGML_TYPE_Q8_0>(stream, q_d, k_d, cells_d, w_d, m_d, dst_d,
                 n_head, n_batch, n_pool, n_cells, n_stream, nem3, range_mask,
                 dst->nb[1], dst->nb[3], q->nb[1], q->nb[2], q->nb[3],
-                k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
+                k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3],
+                ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_VEC), ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_WMMA));
             break;
         case GGML_TYPE_F16:
             launch_typed<GGML_TYPE_F16>(stream, q_d, k_d, cells_d, w_d, m_d, dst_d,
                 n_head, n_batch, n_pool, n_cells, n_stream, nem3, range_mask,
                 dst->nb[1], dst->nb[3], q->nb[1], q->nb[2], q->nb[3],
-                k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
+                k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3],
+                ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_VEC), ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_WMMA));
             break;
         case GGML_TYPE_BF16:
             launch_typed<GGML_TYPE_BF16>(stream, q_d, k_d, cells_d, w_d, m_d, dst_d,
                 n_head, n_batch, n_pool, n_cells, n_stream, nem3, range_mask,
                 dst->nb[1], dst->nb[3], q->nb[1], q->nb[2], q->nb[3],
-                k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
+                k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3],
+                ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_VEC), ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_WMMA));
             break;
         case GGML_TYPE_F32:
             launch_typed<GGML_TYPE_F32>(stream, q_d, k_d, cells_d, w_d, m_d, dst_d,
                 n_head, n_batch, n_pool, n_cells, n_stream, nem3, range_mask,
                 dst->nb[1], dst->nb[3], q->nb[1], q->nb[2], q->nb[3],
-                k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3]);
+                k_table->nb[1], weights->nb[1], weights->nb[3], pool_mask->nb[1], pool_mask->nb[3],
+                ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_VEC), ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_WMMA));
             break;
         default:
             GGML_ABORT("unsupported k_table type in qwen4_qsa_indexer_launch");
@@ -1129,7 +1178,8 @@ void qwen4_qsa_indexer_kcmp_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
         reinterpret_cast<const float *>(weights->data), reinterpret_cast<const char *>(pool_mask->data),
         reinterpret_cast<float *>(dst->data),
         n_head, n_batch, n_pool, n_cells, range_mask,
-        dst->nb[1], q->nb[1], q->nb[2], k_table->nb[1], weights->nb[1], pool_mask->nb[1]);
+        dst->nb[1], q->nb[1], q->nb[2], k_table->nb[1], weights->nb[1], pool_mask->nb[1],
+        ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_KCMP_COLD), ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_KCMP_WARM));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1401,7 +1451,7 @@ static __global__ void qwen4_qsa_pack_q_f16_bound(
         tok_bound[row] = make_float2(sh_A[0] + sh_A[1] + sh_A[2] + sh_A[3],
                                      sh_B[0] + sh_B[1] + sh_B[2] + sh_B[3]);
         if (any_bad) {
-            fallback_tok[row] = 1;
+            atomicOr(&fallback_tok[row], 1);
         }
     }
 }
@@ -1516,7 +1566,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v2(
                 local_max_e  = ek;
             }
             if (local_bad) {
-                *global_k_overflow = 1;
+                atomicOr(global_k_overflow, 1);
             }
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
@@ -1553,7 +1603,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v2(
                     const int64_t p0 = pr.x;
                     const int64_t p1 = int64_t(pr.x) + (pr.y > 0 ? int64_t(pr.y) : 0);
                     if (p1 > start_kv && p0 < start_kv + BN) {
-                        sh_tile_active = 1;
+                        atomicOr(&sh_tile_active, 1);
                     }
                 } else {
                     pr_shared[tid] = make_int2(0, 0);
@@ -1665,11 +1715,11 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v2(
                             ? ((i_kv >= pr.x && i_kv < pr.x + pr.y) ? 0.0f : -INFINITY)
                             : __half2float(reinterpret_cast<const half *>(m_row)[i_kv]);
                         if (!range_mask && !(mv == -INFINITY) && !isfinite(mv)) {
-                            fallback_tok[row] = 1;
+                            atomicOr(&fallback_tok[row], 1);
                         }
                         const float sf = qsa_mask_join(score[tn][tm].x[l], mv);
                         if (sf != -INFINITY && !(fabsf(sf) <= 65504.0f)) {
-                            fallback_tok[row] = 1;
+                            atomicOr(&fallback_tok[row], 1);
                             sh = __float2half(0.0f);
                         } else {
                             sh = __float2half(sf);
@@ -1942,7 +1992,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
         }
         if (i_stream == 0) {
             if (local_bad) {
-                *global_k_overflow = 1;
+                atomicOr(global_k_overflow, 1);
             }
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
@@ -2212,7 +2262,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
 #pragma unroll
                     for (int l = 0; l < tile_qk::ne; ++l) {
                         if (fb_bits & (1u << l)) {
-                            fallback_tok[i_stream * n_batch + t0 + tile_qk::get_i(l)] = 1;
+                            atomicOr(&fallback_tok[i_stream * n_batch + t0 + tile_qk::get_i(l)], 1);
                         }
                     }
                 }
@@ -2262,7 +2312,8 @@ static __global__ void qwen4_qsa_stream_topk_refine(
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
         const size_t nbw1, const size_t nbw3,
-        const size_t nbm1, const size_t nbm3) {
+        const size_t nbm1, const size_t nbm3,
+        unsigned long long * checks) {
     constexpr int NWARPS = 8;
     const int row    = blockIdx.x;
     const int i_lane = threadIdx.x;
@@ -2274,7 +2325,7 @@ static __global__ void qwen4_qsa_stream_topk_refine(
     }
     if (*global_k_overflow != 0 || fallback_tok[row] != 0) {
         if (tid == 0) {
-            *any_fallback = 1;
+            atomicOr(any_fallback, 1);
             if (trace_stats != nullptr) {
                 atomicAdd(&trace_stats[3], 1u);
             }
@@ -2415,7 +2466,7 @@ static __global__ void qwen4_qsa_stream_topk_refine(
                     if (pos < QSA_CERT_B_CAP) {
                         u.s.cand_out[pos] = int32_t(~uint32_t(kv & 0xFFFFFFFFu));
                     } else {
-                        sh_cand_overflow = 1;
+                        atomicOr(&sh_cand_overflow, 1);
                     }
                 }
             }
@@ -2445,7 +2496,7 @@ static __global__ void qwen4_qsa_stream_topk_refine(
             if (pos < QSA_CERT_B_CAP) {
                 u.s.cand_out[pos] = p;
             } else {
-                sh_cand_overflow = 1;
+                atomicOr(&sh_cand_overflow, 1);
             }
         }
     };
@@ -2498,7 +2549,7 @@ static __global__ void qwen4_qsa_stream_topk_refine(
                             if (pos < QSA_CERT_B_CAP) {
                                 u.s.cand_out[pos] = p8 + j;
                             } else {
-                                sh_cand_overflow = 1;
+                                atomicOr(&sh_cand_overflow, 1);
                             }
                         }
                     }
@@ -2650,7 +2701,7 @@ static __global__ void qwen4_qsa_stream_topk_refine(
                     if (pos < QSA_CERT_B_CAP) {
                         sh_band_pool[pos] = p;
                     } else {
-                        sh_band_overflow = 1;
+                        atomicOr(&sh_band_overflow, 1);
                     }
                 }
             }
@@ -2672,7 +2723,7 @@ static __global__ void qwen4_qsa_stream_topk_refine(
                         if (pos < QSA_CERT_B_CAP) {
                             sh_band_pool[pos] = p;
                         } else {
-                            sh_band_overflow = 1;
+                            atomicOr(&sh_band_overflow, 1);
                         }
                     }
                 }
@@ -2700,7 +2751,9 @@ static __global__ void qwen4_qsa_stream_topk_refine(
     const int   n_bout = sh_n_bout;
     const float M_out  = sh_M_out;
 
-    if (sh_band_overflow == 0 && (n_bout == 0 || m_in > M_out)) {
+    // phase B2 below sets the flag while slower threads may still read it here: read it once, atomically
+    const bool band_ovf = atomicOr(&sh_band_overflow, 0) != 0;
+    if (!band_ovf && (n_bout == 0 || m_in > M_out)) {
         if (tid == 0 && trace_stats != nullptr) {
             atomicAdd(&trace_stats[2], 1u);
         }
@@ -2708,7 +2761,7 @@ static __global__ void qwen4_qsa_stream_topk_refine(
     }
 
     // Phase B2: Collect B_in = { slot in S_in : L_p <= M_out } into sh_band_pool[n_bout .. n_bout+n_bin-1].
-    if (sh_band_overflow == 0) {
+    if (!band_ovf) {
         for (int slot = tid; slot < k_top; slot += 256) {
             const uint64_t kv = u.s.merge[slot];
             const float    sf = qsa_unpack_coarse_f16(kv);
@@ -2722,7 +2775,7 @@ static __global__ void qwen4_qsa_stream_topk_refine(
                 if (pos < QSA_CERT_B_CAP) {
                     sh_band_pool[pos] = p;
                 } else {
-                    sh_band_overflow = 1;
+                    atomicOr(&sh_band_overflow, 1);
                 }
             }
         }
@@ -2733,8 +2786,8 @@ static __global__ void qwen4_qsa_stream_topk_refine(
     const int n_band = n_bout + n_bin;
     if (sh_band_overflow != 0 || n_band > QSA_CERT_B_CAP) {
         if (tid == 0) {
-            fallback_tok[row] = 1;
-            *any_fallback     = 1;
+            atomicOr(&fallback_tok[row], 1);
+            atomicOr(any_fallback, 1);
             if (trace_stats != nullptr) {
                 atomicAdd(&trace_stats[3], 1u);
             }
@@ -2777,6 +2830,8 @@ static __global__ void qwen4_qsa_stream_topk_refine(
     // weighting so score += r_h * w_h contracts to the exact same FMA chain as lightning_indexer_kernel_tile.
     const int head_h     = tid & 3;
     const int pool_slot  = tid >> 2; // 0..63
+    int n_visible   = 0;
+    int n_nonfinite = 0;
     const int n_band_pad = (n_band + 63) & ~63; // keep all 4 lanes of every 4-lane group active for __shfl
     for (int base = 0; base < n_band_pad; base += 64) {
         const int bi = base + pool_slot;
@@ -2801,9 +2856,15 @@ static __global__ void qwen4_qsa_stream_topk_refine(
             score += r3 * sh_w_lds[3];
             const float    s_exact = qsa_mask_join(score, m_val);
             const uint32_t ord     = qsa_float_to_ordered(s_exact);
+            if (m_val != -INFINITY) {
+                n_visible++;
+                n_nonfinite += ggml_cuda_nonfinite(s_exact);
+            }
             u.sort_keys[bi] = (uint64_t(ord) << 32) | uint64_t(~uint32_t(p));
         }
     }
+
+    ggml_cuda_score_check_add(checks, n_visible, n_nonfinite);
 
     int sort_n = 1;
     while (sort_n < n_band) {
@@ -3123,7 +3184,8 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
         const size_t nbw1, const size_t nbw3,
-        const size_t nbm1, const size_t nbm3) {
+        const size_t nbm1, const size_t nbm3,
+        unsigned long long * checks) {
     constexpr int NWARPS = 8;
     const int  row    = blockIdx.x;
     const int  i_lane = threadIdx.x;
@@ -3133,7 +3195,7 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
 
     if (*global_k_overflow != 0 || fallback_tok[row] != 0) {
         if (tid == 0) {
-            *any_fallback = 1;
+            atomicOr(any_fallback, 1);
             if (trace) {
                 atomicAdd(&trace_stats[3], 1u);
             }
@@ -3463,7 +3525,7 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
             if (pos < QSA_CERT_B_CAP) {
                 sh_band_pool[pos] = p;
             } else {
-                sh_band_overflow = 1;
+                atomicOr(&sh_band_overflow, 1);
             }
         }
     }
@@ -3488,7 +3550,9 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
     const int   n_bout = sh_n_bout;
     const float M_out  = sh_M_out;
 
-    if (sh_band_overflow == 0 && (n_bout == 0 || m_in > M_out)) {
+    // phase B2 below sets the flag while slower threads may still read it here: read it once, atomically
+    const bool band_ovf = atomicOr(&sh_band_overflow, 0) != 0;
+    if (!band_ovf && (n_bout == 0 || m_in > M_out)) {
         if (tid == 0 && trace) {
             atomicAdd(&trace_stats[2], 1u);
         }
@@ -3496,7 +3560,7 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
     }
 
     // Phase B2: Collect B_in = { slot in S_in : L_p <= M_out } into sh_band_pool[n_bout .. n_bout+n_bin-1].
-    if (sh_band_overflow == 0) {
+    if (!band_ovf) {
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
             const int slot = tid + q * 256;
@@ -3507,7 +3571,7 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
                 if (pos < QSA_CERT_B_CAP) {
                     sh_band_pool[pos] = p_slot[q];
                 } else {
-                    sh_band_overflow = 1;
+                    atomicOr(&sh_band_overflow, 1);
                 }
             }
         }
@@ -3518,8 +3582,8 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
     const int n_band = n_bout + n_bin;
     if (sh_band_overflow != 0 || n_band > QSA_CERT_B_CAP) {
         if (tid == 0) {
-            fallback_tok[row] = 1;
-            *any_fallback     = 1;
+            atomicOr(&fallback_tok[row], 1);
+            atomicOr(any_fallback, 1);
             if (trace) {
                 atomicAdd(&trace_stats[3], 1u);
             }
@@ -3541,6 +3605,8 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
     // Phase C: 4 threads per pool (1 thread per head), Q / W staged at the start; sh_keys is free after B1.
     const int head_h     = tid & 3;
     const int pool_slot  = tid >> 2; // 0..63
+    int n_visible   = 0;
+    int n_nonfinite = 0;
     const int n_band_pad = (n_band + 63) & ~63; // keep all 4 lanes of every 4-lane group active for __shfl
     for (int base = 0; base < n_band_pad; base += 64) {
         const int bi = base + pool_slot;
@@ -3569,9 +3635,15 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
             score += r3 * sh_w_lds[3];
             const float    s_exact = qsa_mask_join(score, m_val);
             const uint32_t ord     = qsa_float_to_ordered(s_exact);
+            if (m_val != -INFINITY) {
+                n_visible++;
+                n_nonfinite += ggml_cuda_nonfinite(s_exact);
+            }
             sh_keys[bi] = (uint64_t(ord) << 32) | uint64_t(~uint32_t(p));
         }
     }
+
+    ggml_cuda_score_check_add(checks, n_visible, n_nonfinite);
 
     int sort_n = 1;
     while (sort_n < n_band) {
@@ -3619,7 +3691,8 @@ static __global__ void qwen4_qsa_exact_fallback_row(
         const size_t nbq1, const size_t nbq2, const size_t nbq3,
         const size_t nbk1,
         const size_t nbw1, const size_t nbw3,
-        const size_t nbm1, const size_t nbm3) {
+        const size_t nbm1, const size_t nbm3,
+        unsigned long long * checks) {
     if (*global_k_overflow == 0 && *any_fallback == 0) {
         return;
     }
@@ -3682,12 +3755,18 @@ static __global__ void qwen4_qsa_exact_fallback_row(
         __syncthreads();
     };
 
+    int n_visible   = 0;
+    int n_nonfinite = 0;
     for (int base = p_lo; base < p_hi; base += 256) {
         const int p = base + tid;
         if (p < p_hi) {
             const float m_val   = qsa_mask_val(m_row, range_mask, p);
             const float s_exact = qsa_score_tile_exact_lds<TYPE_K>(
                 sh_q_lds, K_table, pool_cells[p], sh_w_lds, m_val, n_cells, nbk1);
+            if (m_val != -INFINITY) {
+                n_visible++;
+                n_nonfinite += ggml_cuda_nonfinite(s_exact);
+            }
             if (s_exact > -INFINITY) {
                 const uint64_t key = (uint64_t(qsa_float_to_ordered(s_exact)) << 32) | uint64_t(~uint32_t(p));
                 if (key > sh_top_min_key) {
@@ -3714,6 +3793,7 @@ static __global__ void qwen4_qsa_exact_fallback_row(
         const uint64_t kv = sh_merge[slot];
         top_k_row[slot] = (kv != 0ULL) ? int32_t(~uint32_t(kv & 0xFFFFFFFFu)) : -1;
     }
+    ggml_cuda_score_check_add(checks, n_visible, n_nonfinite);
 }
 
 // qwen4.qsa_coarse_v3 takes the shapes of the 64x128 cert_v2 instance
@@ -3816,6 +3896,10 @@ void launch_cert_v2_typed(
     int32_t  * any_fallback      = reinterpret_cast<int32_t *>(ctrl + 3);
     uint32_t * trace_stats       = do_trace ? (ctrl + 4) : nullptr;
 
+    unsigned long long * checks_cert = ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_CERT);
+
+    // fb_tok, global_k_overflow and any_fallback are only set to 1, with atomicOr (lanes and blocks of one kernel set the same flag),
+    // and read by the later kernels of the stream
     CUDA_CHECK(cudaMemsetAsync(fb_tok, 0, sz_fb_tok + sz_todo + sz_ctrl, stream));
 
     // Stage 1: Pack Q once into 1 MiB L2-hot Q_packed_f16 + per-token error bounds.
@@ -3938,7 +4022,7 @@ void launch_cert_v2_typed(
                 q_d, k_d, cells_d, w_d, m_d, s_coarse, gmax, k_norm, k_max_norms, tok_bound,
                 global_k_overflow, fb_tok, any_fallback, row_todo, top_k_d, trace_stats,
                 n_batch, n_pool, s_stride, g_stride, n_cells, nem3, k_top, range_mask,
-                nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
+                nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3, checks_cert);
             CUDA_CHECK(cudaGetLastError());
         }
         ggml_cuda_kernel_launch(do_trace ? qwen4_qsa_stream_topk_refine<TYPE_K, true> : qwen4_qsa_stream_topk_refine<TYPE_K, false>,
@@ -3946,7 +4030,7 @@ void launch_cert_v2_typed(
             q_d, k_d, cells_d, w_d, m_d, s_coarse, k_norm, k_max_norms, tok_bound,
             global_k_overflow, fb_tok, any_fallback, top_k_d, trace_stats, row_todo,
             n_batch, n_pool, s_stride, n_cells, nem3, k_top, range_mask,
-            nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
+            nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3, checks_cert);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -3958,7 +4042,7 @@ void launch_cert_v2_typed(
             ggml_cuda_kernel_launch_params(grid, block, 0, stream),
             q_d, k_d, cells_d, w_d, m_d, global_k_overflow, fb_tok, any_fallback, top_k_d,
             n_batch, n_pool, n_cells, nem3, k_top, range_mask,
-            nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3);
+            nbq1, nbq2, nbq3, nbk1, nbw1, nbw3, nbm1, nbm3, checks_cert);
         CUDA_CHECK(cudaGetLastError());
     }
 

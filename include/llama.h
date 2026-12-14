@@ -1073,6 +1073,12 @@ extern "C" {
     //   callback) takes the same cleanup, a refused removal makes the context unusable the same way, and the original exception goes on
     //   to the caller. An exception while the memory places the batch, before any ubatch is computed, leaves the memory as it was
     //   (also the cells an SWA cache would purge); if putting the cells back runs out of memory again, the process aborts.
+    //   qwen4exp checks the scores of its indexer: a call that handed a graph to the scheduler and counted a visible non-finite score
+    //   (or whose counters cannot be read at its end) returns -3, also in place of an abort status; an exception goes on to the caller
+    //   after the same cleanup. Every sequence of its batch is removed from the memory as a whole: all of its history, not only the
+    //   positions of this call, so compute it again from the start. The call has no valid output; do not consume it: a getter can
+    //   still return null, data of an earlier call or data that the failed call wrote (logits, embeddings, sampled tokens and
+    //   candidates, nextn rows, layer inputs). A removal that fails makes the context unusable as above.
     //   Cache positions (the first M-RoPE section) are below INT32_MAX: a batch with the position INT32_MAX is invalid (-1), also when
     //   the automatic positions of a llama_batch without pos would reach it
     //   A memory can refuse a batch that it cannot hold exactly (-1 with an error line, before any state change). A qwen4exp memory with

@@ -526,6 +526,41 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 }
 
+// score checks of the lightning indexer kernels (see ggml_backend_get_score_checks_t): per scorer kind, GGML_CUDA_SCORE_CHECK_SLOTS
+// pairs of counters (visible scores, non-finite ones among them); a warp adds to the pair of its index, so the atomics of a launch
+// spread over the slots
+enum ggml_cuda_score_check_kind {
+    GGML_CUDA_SCORE_CHECK_LIGHTNING,     // lightning-indexer.cu
+    GGML_CUDA_SCORE_CHECK_QSA_VEC,       // qwen4.qsa_indexer, T < 8
+    GGML_CUDA_SCORE_CHECK_QSA_KCMP_COLD, // qwen4.qsa_kcompact, a key read from the indexer cache
+    GGML_CUDA_SCORE_CHECK_QSA_KCMP_WARM, // qwen4.qsa_kcompact, a key read from its compact copy
+    GGML_CUDA_SCORE_CHECK_QSA_WMMA,      // qwen4.qsa_indexer_wmma, T >= 8
+    GGML_CUDA_SCORE_CHECK_QSA_CERT,      // qwen4.qsa_indexer_topk, the scores it computes exactly
+    GGML_CUDA_SCORE_CHECK_N,
+};
+#define GGML_CUDA_SCORE_CHECK_SLOTS 64
+
+static __device__ __forceinline__ bool ggml_cuda_nonfinite(const float x) {
+    return (__float_as_uint(x) & 0x7f800000u) == 0x7f800000u;
+}
+
+// adds the counts of the threads of a warp to the counters of a kind (2*GGML_CUDA_SCORE_CHECK_SLOTS values); all threads of the
+// warp call it
+static __device__ __forceinline__ void ggml_cuda_score_check_add(unsigned long long * kind, int n_visible, int n_nonfinite) {
+    n_visible   = warp_reduce_sum(n_visible);
+    n_nonfinite = warp_reduce_sum(n_nonfinite);
+    const unsigned tid = threadIdx.x + blockDim.x*(threadIdx.y + blockDim.y*threadIdx.z);
+    if (tid % WARP_SIZE == 0 && n_visible > 0) {
+        const unsigned block = blockIdx.x + gridDim.x*(blockIdx.y + gridDim.y*blockIdx.z);
+        const unsigned warp  = block*((blockDim.x*blockDim.y*blockDim.z + WARP_SIZE - 1)/WARP_SIZE) + tid/WARP_SIZE;
+        unsigned long long * slot = kind + 2*(warp % GGML_CUDA_SCORE_CHECK_SLOTS);
+        atomicAdd(slot, (unsigned long long) n_visible);
+        if (n_nonfinite > 0) {
+            atomicAdd(slot + 1, (unsigned long long) n_nonfinite);
+        }
+    }
+}
+
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_sum(float x) {
 #pragma unroll
@@ -1553,6 +1588,13 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    // device, the counters of the score checks: [GGML_CUDA_SCORE_CHECK_N][GGML_CUDA_SCORE_CHECK_SLOTS][2]
+    unsigned long long * score_checks = nullptr;
+
+    unsigned long long * score_check_kind(ggml_cuda_score_check_kind kind) const {
+        return score_checks + 2*GGML_CUDA_SCORE_CHECK_SLOTS*kind;
+    }
 
 #ifdef GGML_USE_HIP
     ggml_cuda_qshare qshare;

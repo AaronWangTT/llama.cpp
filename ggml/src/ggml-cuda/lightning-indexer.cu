@@ -31,7 +31,7 @@ static __global__ void lightning_indexer_kernel_mma(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3, unsigned long long * checks
     ) {
     constexpr int MMA_DIM = 16;
     constexpr int WAVE_SIZE = ggml_cuda_get_physical_warp_size();
@@ -178,14 +178,23 @@ static __global__ void lightning_indexer_kernel_mma(
         __syncthreads();
     }
 
+    int n_visible   = 0;
+    int n_nonfinite = 0;
     for (int i_kv_local = tid; i_kv_local < K_VECS_PER_BLOCK; i_kv_local += THREADS_PER_BLOCK) {
         const int i_kv = start_kv + i_kv_local;
         if (i_kv < n_kv) {
             const half  * m_base   = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
             float       * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = lightning_indexer_mask(score_shared[i_kv_local], m_base[i_kv]);
+            const float m_val = __half2float(m_base[i_kv]);
+            const float s     = lightning_indexer_mask(score_shared[i_kv_local], m_base[i_kv]);
+            dst_base[i_kv] = s;
+            if (m_val != -INFINITY) {
+                n_visible++;
+                n_nonfinite += ggml_cuda_nonfinite(s);
+            }
         }
     }
+    ggml_cuda_score_check_add(checks, n_visible, n_nonfinite);
 }
 
 // TODO there is one ugly assumption used in this kernel - that WARP_SIZE is equal to 32
@@ -201,7 +210,7 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3, unsigned long long * checks
     ) {
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
@@ -324,14 +333,23 @@ static __global__ void lightning_indexer_kernel_vec(
 
     // phase 5 - write from shared memory to VRAM in coalesced manner
 
+    int n_visible   = 0;
+    int n_nonfinite = 0;
     if (tid < K_VECS_PER_BLOCK) {
         int i_kv = start_kv_block + tid;
         if (i_kv < n_kv) {
             const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = lightning_indexer_mask(dst_shared[tid], m_base[i_kv]);
+            const float m_val = __half2float(m_base[i_kv]);
+            const float s     = lightning_indexer_mask(dst_shared[tid], m_base[i_kv]);
+            dst_base[i_kv] = s;
+            if (m_val != -INFINITY) {
+                n_visible++;
+                n_nonfinite += ggml_cuda_nonfinite(s);
+            }
         }
     }
+    ggml_cuda_score_check_add(checks, n_visible, n_nonfinite);
 }
 
 // one block scores a tile of K_VECS_PER_BLOCK keys against TOKENS_PER_BLOCK tokens: the keys are
@@ -351,7 +369,7 @@ static __global__ void lightning_indexer_kernel_tile(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3, unsigned long long * checks
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
@@ -487,13 +505,22 @@ static __global__ void lightning_indexer_kernel_tile(
     const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
     float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
 
+    int n_visible   = 0;
+    int n_nonfinite = 0;
 #pragma unroll
     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
         const int i_kv = start_kv + kl + j*KEY_LANES;
         if (i_kv < n_kv) {
-            dst_base[i_kv] = lightning_indexer_mask(score[j], m_base[i_kv]);
+            const float m_val = __half2float(m_base[i_kv]);
+            const float s     = lightning_indexer_mask(score[j], m_base[i_kv]);
+            dst_base[i_kv] = s;
+            if (m_val != -INFINITY) {
+                n_visible++;
+                n_nonfinite += ggml_cuda_nonfinite(s);
+            }
         }
     }
+    ggml_cuda_score_check_add(checks, n_visible, n_nonfinite);
 }
 
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
@@ -507,7 +534,7 @@ static __global__ void lightning_indexer_kernel_tile(
             nbk1, nbk2, nbk3,                                                               \
             nbw1, nbw2, nbw3,                                                               \
             nbm1, nbm2, nbm3,                                                               \
-            nem3                                                                            \
+            nem3, checks                                                                    \
         );                                                                                  \
     } else
 
@@ -556,6 +583,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const float *   w_d = (const float *)   w->data;
     const half  *   m_d = (const half  *)   m->data;
     float       * dst_d = (      float *) dst->data;
+
+    unsigned long long * checks = ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_LIGHTNING);
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;

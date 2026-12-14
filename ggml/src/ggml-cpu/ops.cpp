@@ -12685,6 +12685,10 @@ void ggml_compute_forward_lightning_indexer(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    // score checks: the visible scores (mask entry not -inf) and the non-finite ones among them (exponent bits all set)
+    int64_t n_visible   = 0;
+    int64_t n_nonfinite = 0;
+
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
@@ -12706,10 +12710,19 @@ void ggml_compute_forward_lightning_indexer(
                     // ReLU and weights (prescaled)
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
-                // apply mask: a masked key scores -inf, also when its product is infinite or NaN
+                // apply mask: a masked key scores -inf, also when its product is infinite or NaN; the visible scores are counted
                 const float mv = GGML_CPU_FP16_TO_FP32(m_row[ik]);
-                dst_row[ik] = mv == -INFINITY ? -INFINITY : score + mv;
+                const float sv = mv == -INFINITY ? -INFINITY : score + mv;
+                dst_row[ik] = sv;
+                if (mv != -INFINITY) {
+                    uint32_t bits;
+                    memcpy(&bits, &sv, sizeof(bits));
+                    n_visible++;
+                    n_nonfinite += (bits & 0x7f800000u) == 0x7f800000u;
+                }
             }
         }
     }
+
+    ggml_cpu_score_checks_add(params, n_visible, n_nonfinite);
 }

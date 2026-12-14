@@ -8,11 +8,13 @@
 // kpool) and tail slot k holds the cell of rank r - k for k < (r + 1) % kpool, the n_kv sentinel after.
 // The cells of a sequence come from the cells of the cache (seq_has, pos_get), not from the k-pool layout of the memory.
 // The paths that change the layout: retained positions {0, 3} and {0, 2, 3} and a jump onto a pool boundary in one ubatch (nv and
-// the slots also pinned by hand), appends, MTP rollbacks inside a pool, a hole in the middle, seq_rm + seq_add, the removal of the
-// first position (a full regroup), a whole-sequence seq_cp and then divergence, ubatches of several sequences, a state write and
+// the slots also pinned by hand), appends, MTP rollbacks inside a pool, a hole in the middle (a suffix goes, the sequence goes on past
+// the hole), a hole closed by seq_add, a whole-sequence seq_cp and then divergence, ubatches of several sequences, a state write and
 // read, a reserve (init_full) between ubatches, cells that do not rise with the position, and M-RoPE images (cells that share a
-// position) in the model of an MTP draft file. Each path runs with qwen4.kpool_inc, qwen4.kpool_persist and qwen4.qsa_kv_window
-// on and off in all 8 sets, every set in a child process (the kperf table reads the environment once per process).
+// position) in the model of an MTP draft file. qwen4exp removes only a suffix or a whole sequence: a middle range and the first
+// position are refused before any change (the lists stay as they were), so no edit moves the rank of a kept cell. Each path runs
+// with qwen4.kpool_inc, qwen4.kpool_persist and qwen4.qsa_kv_window on and off in all 8 sets, every set in a child process (the kperf
+// table reads the environment once per process).
 // Placement: sequence 0 gets the same edits alone and between the tokens of other sequences (other cells, cells that do not rise):
 // every token of it must get the same list of positions in both runs, and some of them other cells.
 
@@ -597,22 +599,26 @@ struct runner {
         reserve();
         decode0(3, 2);
 
-        // a hole in the middle: the pools after it regroup
-        GGML_ASSERT(mem->seq_rm(0, 40, 47));
-        decode0(9, 2);
+        // qwen4exp refuses a middle range and a prefix (position 0, which every path keeps), before any change: the next tokens see
+        // the same lists. (seq_pos_min of this memory is the recurrent cell's position, the last one.)
+        GGML_ASSERT(!mem->seq_rm(0, 40, 47));
+        GGML_ASSERT(!mem->seq_rm(0, 0, 1));
+        decode0(2, 2);
 
-        // a hole closed by a shift (M-RoPE caches take no seq_add)
+        // a hole in the middle with the edits qwen4exp takes: the suffix from 40 goes and the sequence goes on at 47, so the pools
+        // after the hole regroup
+        GGML_ASSERT(mem->seq_rm(0, 40, -1));
+        run0_at({ 47 });
+        decode0(8, 2);
+
+        // a hole closed by a shift (M-RoPE caches take no seq_add): the last 2 positions go, 2 tokens come 3 positions later, the
+        // shift moves them back
         if (!cfg.draft) {
-            GGML_ASSERT(mem->seq_rm(0, 60, 63));
-            mem->seq_add(0, 63, -1, -3);
+            const llama_pos p = next_pos(0) - 2;
+            GGML_ASSERT(mem->seq_rm(0, p, -1));
+            run0_at({ p + 3, p + 4 });
+            mem->seq_add(0, p + 3, -1, -3);
             decode0(5, 2);
-        }
-
-        // the first position goes: the whole sequence regroups
-        for (int r = 0; r < 3; ++r) {
-            const llama_pos p = mem->seq_pos_min(0);
-            GGML_ASSERT(mem->seq_rm(0, p, p + 1));
-            decode0(2, 2);
         }
 
         if (cfg.draft) {
@@ -641,8 +647,8 @@ struct runner {
         }
         decode0(4, 1);
 
-        // a state write and read of sequence 0, with an edit pending
-        GGML_ASSERT(mem->seq_rm(0, next_pos(0) - 9, next_pos(0) - 6));
+        // a state write and read of sequence 0, with an edit pending (a rollback of its last 3 positions)
+        GGML_ASSERT(mem->seq_rm(0, next_pos(0) - 3, -1));
         state_roundtrip(0);
         decode0(7, 1);
         reserve();

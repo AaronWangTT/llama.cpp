@@ -29,6 +29,15 @@ struct ggml_compute_params {
     bool use_ref;
 };
 
+struct ggml_cplan;
+
+// ggml_graph_compute that also counts the scores of the lightning indexer ops: score_checks[0] += the visible scores (mask entry not
+// -inf), score_checks[1] += the non-finite ones among them (atomic adds; NULL: not counted)
+enum ggml_status ggml_graph_compute_checked(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan, int64_t * score_checks);
+
+// adds the score checks of one worker of a lightning indexer op to the counts of the running graph, if it has them
+void ggml_cpu_score_checks_add(const struct ggml_compute_params * params, int64_t n_visible, int64_t n_nonfinite);
+
 
 #if defined(_MSC_VER) && !defined(__clang__)
 

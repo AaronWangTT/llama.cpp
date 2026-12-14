@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-score-checks.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -84,6 +85,9 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+
+    // the output rows of the last call (0 after a failed call); tests read it, the row getters abort on an invalid id without NDEBUG
+    uint32_t get_n_outputs() const { return n_outputs; }
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -166,6 +170,7 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int decode_impl(const llama_batch_ext & batch_inp);
 
     // the owners of a failed call leave the memory: each (sequence, position) of owners is trimmed from that position,
     // and a sequence whose memory refuses the trim, or with a position < 0, is removed as a whole. Every owner is tried, also after one
@@ -537,6 +542,12 @@ private:
     void *              abort_callback_data = nullptr;
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
+
+    // score checks of the indexer (qwen4exp): a visible non-finite score fails the decode call that computed it
+    bool     score_check_on  = false;
+    uint64_t score_check_ctx = 0; // the context's instance id in the counter lines, unique in the process
+    llama_fault_checks          score_checks;     // one source per backend with the proc
+    std::vector<ggml_backend_t> score_check_none; // backends of the context without score checks (named in the final lines)
 
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;

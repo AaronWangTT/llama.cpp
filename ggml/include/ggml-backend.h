@@ -249,6 +249,10 @@ extern "C" {
     // Copy the host tensors src[i] to the tensors dst[i] of the backend in as few calls as it can, asynchronously as set_tensor_async ("ggml_backend_set_inputs_n_async")
     // returns false if it did nothing, then the caller copies each tensor
     typedef bool                         (*ggml_backend_set_inputs_n_async_t)(ggml_backend_t backend, const struct ggml_tensor * const * src, struct ggml_tensor * const * dst, int n);
+    // Score checks of the lightning indexer ops that the backend ran ("ggml_backend_get_score_checks"): for each scorer kind i < n of the
+    // backend, its name, the visible scores (mask entry not -inf) it examined and the non-finite ones among them, summed since the backend
+    // was created. The caller synchronizes the backend first. Returns the number of scorer kinds of the backend.
+    typedef int                          (*ggml_backend_get_score_checks_t)(ggml_backend_t backend, const char ** names, int64_t * n_visible, int64_t * n_nonfinite, int n);
 
     //
     // Backend registry

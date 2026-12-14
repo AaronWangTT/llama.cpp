@@ -679,6 +679,31 @@ llama_context::llama_context(
             }
         }
 
+        // qwen4exp: the backends that check the scores of the indexer, and their kinds; a backend whose kinds a read cannot hold is
+        // refused here, not at a decode call; a backend with the proc and no kind stays a source (its kinds are checked at every read)
+        score_check_on = model.arch == LLM_ARCH_QWEN4EXP;
+        static std::atomic<uint64_t> score_check_n_ctx { 0 };
+        score_check_ctx = ++score_check_n_ctx;
+        std::vector<llama_fault_source> score_sources;
+        for (auto & backend : backends) {
+            ggml_backend_dev_t dev = score_check_on ? ggml_backend_get_device(backend.get()) : nullptr;
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto * fn = reg ? (ggml_backend_get_score_checks_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_score_checks") : nullptr;
+            if (fn) {
+                ggml_backend_t be = backend.get();
+                score_sources.push_back({ ggml_backend_name(be), [be, fn](const char ** names, int64_t * n_vis, int64_t * n_bad, int cap) {
+                    ggml_backend_synchronize(be);
+                    return fn(be, names, n_vis, n_bad, cap);
+                } });
+            } else if (score_check_on) {
+                score_check_none.push_back(backend.get());
+            }
+        }
+        std::string score_why;
+        if (!score_checks.init(std::move(score_sources), score_why)) {
+            throw std::runtime_error("the indexer score checks: " + score_why);
+        }
+
         llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
 
         // graph outputs buffer
@@ -884,6 +909,43 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    // best effort: a getter, an allocation or a log callback that throws ends the report with one "incomplete" line instead of std::terminate
+    if (score_check_on) {
+        auto incomplete = [this](const char * what) noexcept {
+            try {
+                LLAMA_LOG_ERROR("QWEN4_QSA_SCORE_CHECKS incomplete (the final report threw: %s): the counter lines of this context are not complete ctx=%" PRIu64 "\n",
+                        what, score_check_ctx);
+            } catch (...) {
+            }
+        };
+        try {
+            llama_fault_counts c;
+            std::string why;
+            if (!score_checks.read_all(c, why) || score_checks.new_faults(c, why) < 0) {
+                LLAMA_LOG_ERROR("QWEN4_QSA_SCORE_CHECKS incomplete (%s): the counts of the last valid read follow ctx=%" PRIu64 "\n", why.c_str(), score_check_ctx);
+                c = score_checks.get_base();
+            }
+            const auto & srcs = score_checks.get_sources();
+            for (size_t i = 0; i < srcs.size(); ++i) {
+                for (const auto & k : c[i]) {
+                    LLAMA_LOG_INFO("QWEN4_QSA_SCORE_CHECKS %s/%s visible=%" PRId64 " nonfinite=%" PRId64 " ctx=%" PRIu64 "\n", srcs[i].label.c_str(),
+                            k.name.c_str(), k.n_seen, k.n_fault, score_check_ctx);
+                }
+                if (c[i].empty()) {
+                    LLAMA_LOG_INFO("QWEN4_QSA_SCORE_CHECKS %s/none: this backend gives no scorer kind ctx=%" PRIu64 "\n", srcs[i].label.c_str(), score_check_ctx);
+                }
+            }
+            for (ggml_backend_t backend : score_check_none) {
+                LLAMA_LOG_INFO("QWEN4_QSA_SCORE_CHECKS %s/none: this backend does not check indexer scores ctx=%" PRIu64 "\n", ggml_backend_name(backend),
+                        score_check_ctx);
+            }
+        } catch (const std::exception & e) {
+            incomplete(e.what());
+        } catch (...) {
+            incomplete("an exception that is not a std::exception");
+        }
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -3085,12 +3147,46 @@ void llama_context::log_unusable(const char * func) const noexcept {
     }
 }
 
+// qwen4exp: the owners of a call (the sequences of its batch) and the counts of the score checks are taken before anything of the call
+// runs. After every exit of the call (the end, an error return or an abort after some ubatches computed, an exception) the counts are
+// read again once the call's work is done; a visible non-finite indexer score fails a call that handed a graph to the scheduler: none
+// of its results are used, and its sequences leave the memory as a whole, since any ubatch of the call may have written state from that
+// score (src/llama-score-checks.h). They leave through fail_owners, the cleanup of every failed decode: a removal that fails or throws
+// makes the context unusable with its latch, and the context then refuses decode, encode and the state functions.
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!usable()) {
         log_unusable(__func__);
         return -3;
     }
 
+    if (!score_check_on || score_checks.empty()) {
+        return decode_impl(batch_inp);
+    }
+
+    const char * func = __func__;
+
+    // the owners of the call, each as a whole sequence (s, -1); made before the call, so its cleanup allocates nothing
+    std::array<bool, LLAMA_MAX_SEQ> seen = {};
+    std::vector<std::pair<llama_seq_id, llama_pos>> owners;
+    for (const auto & tok : batch_inp.tokens) {
+        for (const llama_seq_id s : tok.seq_ids) {
+            if (s >= 0 && s < LLAMA_MAX_SEQ && !seen[s]) {
+                seen[s] = true;
+                owners.emplace_back(s, -1);
+            }
+        }
+    }
+
+    // a failed call removes its owners (also when an exception goes on to the caller) and has no valid output; do not consume it.
+    // n_outputs is set to 0, but a getter can still return null, data of an earlier call or data that the failed call wrote
+    return llama_fault_checked_call(score_checks,
+        [&]() { return decode_impl(batch_inp); },
+        [&]() { synchronize(); },
+        [&]() noexcept { n_outputs = 0; return fail_owners(owners); },
+        [&](const std::string & msg) { LLAMA_LOG_ERROR("%s: %s\n", func, msg.c_str()); });
+}
+
+int llama_context::decode_impl(const llama_batch_ext & batch_inp) {
     kperf_model_scope kperf_scope(llm_arch_name(model.arch));
 
     if (!memory) {
@@ -4275,6 +4371,8 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    // a decode call counts as computed from here on, also when the scheduler fails part way
+    score_checks.submitted();
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
