@@ -4348,7 +4348,9 @@ static common_params reuse_params(const common_params & params_in, bool unified)
     common_params params = base_params(params_in);
     params.n_parallel             = 2;
     params.n_ctx                  = 512;
-    params.cache_ram_mib          = 64;
+    // the prompt cache must hold the states these cases save: on a GPU model one state of ~80 tokens with its
+    // checkpoints is ~190 MiB (64 MiB made the cache skip it, and nothing was restored); on the CPU it is < 1 MiB
+    params.cache_ram_mib          = 1024;
     params.slot_select_reuse      = true;
     params.checkpoint_keep_system = true;
     params.checkpoint_system_end  = true;
