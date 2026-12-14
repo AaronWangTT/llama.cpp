@@ -330,7 +330,10 @@ if (TARGET test-graph-cache)
     set_tests_properties(test-graph-cache PROPERTIES FIXTURES_REQUIRED recurrent-rollback-model)
     llama_test(test-graph-cache NAME test-graph-cache-qwen4 LABEL behavior ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf")
     set_tests_properties(test-graph-cache-qwen4 PROPERTIES FIXTURES_REQUIRED generate-models)
-    set_property(TEST test-graph-cache test-graph-cache-qwen4 APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+    # with the entry off no context keeps graphs: the outputs and the graph reuse of cache off
+    llama_test(test-graph-cache NAME test-graph-cache-off LABEL behavior ARGS -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf")
+    set_tests_properties(test-graph-cache-off PROPERTIES FIXTURES_REQUIRED recurrent-rollback-model ENVIRONMENT "GGML_KPERF_OFF=host.graph_cache")
+    set_property(TEST test-graph-cache test-graph-cache-qwen4 test-graph-cache-off APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
 # the MTP draft of generated qwen35moe and qwen4exp models with one MTP layer

@@ -491,6 +491,16 @@ llama_context::llama_context(
         // tests only (test-graph-cache): reorder the nodes of a cached graph before each allocation, as a backend graph_optimize may
         const char * LLAMA_GRAPH_CACHE_PERMUTE = getenv("LLAMA_GRAPH_CACHE_PERMUTE");
         gf_cache_permute = n_gf_cache > 0 && LLAMA_GRAPH_CACHE_PERMUTE && atoi(LLAMA_GRAPH_CACHE_PERMUTE) != 0;
+        // tests only (test-graph-cache, test-speculative-mtp): make allocations of graphs fail on purpose, see gf_cache_test_fail()
+        const char * LLAMA_GRAPH_CACHE_FAIL = getenv("LLAMA_GRAPH_CACHE_FAIL");
+        if (n_gf_cache > 0 && LLAMA_GRAPH_CACHE_FAIL) {
+            char * end = nullptr;
+            gf_cache_fail.on = true;
+            gf_cache_fail.n  = (uint32_t) strtoul(LLAMA_GRAPH_CACHE_FAIL, &end, 10);
+            gf_cache_fail.m  = *end == ',' ? (uint32_t) strtoul(end + 1, nullptr, 10) : 0;
+            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE_FAIL=%s (tests only): allocations of graphs fail on purpose (cached graphs: every %u-th, new graphs: the %u-th; 0: none)\n",
+                    __func__, LLAMA_GRAPH_CACHE_FAIL, gf_cache_fail.n, gf_cache_fail.m);
+        }
     }
 
     {
@@ -2399,7 +2409,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        if (gf_cache_test_fail(res, false) != 0 || !ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
@@ -3580,6 +3590,31 @@ void llama_context::gf_cache_test_permute(ggml_cgraph * gf) {
     }
 }
 
+// LLAMA_GRAPH_CACHE_FAIL=<n>[,<m>] (tests only, see test-graph-cache and test-speculative-mtp; 0: none): every n-th allocation of a
+// cached graph fails, by turns as an allocation that fails (1) and as a graph that splits otherwise (2), so it is built again; the
+// m-th allocation of a new graph fails (1), so the decode fails. Each counted allocation logs a line, from which a test finds m
+int llama_context::gf_cache_test_fail(const llm_graph_result * res, bool cached) {
+    if (!gf_cache_fail.on) {
+        return 0;
+    }
+    int fail = 0;
+    uint32_t k = 0;
+    if (cached) {
+        k = ++gf_cache_fail.n_cached;
+        if (gf_cache_fail.n > 0 && k % gf_cache_fail.n == 0) {
+            fail = ++gf_cache_fail.n_failed % 2 == 1 ? 1 : 2;
+        }
+    } else {
+        k = ++gf_cache_fail.n_new;
+        fail = k == gf_cache_fail.m ? 1 : 0;
+    }
+    // "samplers": a cached graph that the samplers point into (gf_res_sampling), a new graph that the samplers were applied to
+    static const char * what[3] = { "", ": fails, not allocated", ": fails, allocated, splits otherwise" };
+    const bool smpl = cached ? res == gf_res_sampling : res->sampling_has_inputs;
+    LLAMA_LOG_DEBUG("%s: LLAMA_GRAPH_CACHE_FAIL: %s graph %u%s%s\n", __func__, cached ? "cached" : "new", k, smpl ? " (samplers)" : "", what[fail]);
+    return fail;
+}
+
 bool llama_context::gf_cache_realloc(size_t i) {
     llm_graph_result * res = gf_res_prev[i].get();
     auto & e = gf_cache[i];
@@ -3612,9 +3647,11 @@ bool llama_context::gf_cache_realloc(size_t i) {
         gf_cache_test_permute(gf);
     }
 
-    bool same = ggml_backend_sched_alloc_graph(sched.get(), gf);
+    // tests only (LLAMA_GRAPH_CACHE_FAIL): 1 - as if the scheduler could not allocate the graph, 2 - as if it split otherwise
+    const int fail = gf_cache_test_fail(res, true);
+    bool same = fail != 1 && ggml_backend_sched_alloc_graph(sched.get(), gf);
     if (same) {
-        same = ggml_backend_sched_get_n_splits(sched.get()) == e.n_splits;
+        same = fail == 0 && ggml_backend_sched_get_n_splits(sched.get()) == e.n_splits;
         for (size_t k = 0; same && k < n_nodes; ++k) {
             same = ggml_backend_sched_get_tensor_backend(sched.get(), e.nodes[k]) == e.backend[k];
         }

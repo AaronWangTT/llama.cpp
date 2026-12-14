@@ -4,7 +4,8 @@
 //   test-graph-cache -m MODEL [-ngl N]
 //
 // MODEL must keep recurrent-state snapshots for rollback (n_rs_seq > 0: qwen35, qwen35moe, qwen4exp, ...), otherwise the cache is
-// off in every context and the test only checks that. Every scenario runs one fixed script of decodes in fresh contexts:
+// off in every context and the test only checks that. The scenarios plain, samplers and growth run one fixed script of decodes in
+// fresh contexts:
 //   off  LLAMA_GRAPH_CACHE=0 (the reference: one graph per arena, built again for each new shape)
 //   on   the default number of cached graphs (n_rs_seq + 5)
 //   one  LLAMA_GRAPH_CACHE=1: one cached graph, so the shapes of the script evict each other and other shapes are built again
@@ -13,22 +14,38 @@
 //        in front of an earlier one that reads the same input, as the graph_optimize of a backend reorders the nodes of the
 //        split graphs (views of the nodes of the graph; the CPU backend does not); a cached graph allocated again must get back
 //        the node order and the sources as built
+//   fail on with LLAMA_GRAPH_CACHE_FAIL=2 (a hook for tests): every 2nd allocation of a cached graph fails, by turns as an
+//        allocation that fails (the graph gets no addresses) and as a graph that splits otherwise (allocated, then dropped); the
+//        context must drop the graph and build it again in the same ubatch (the hook logs each allocation: each failure must be
+//        followed by the allocation of a new graph)
 // and compares every output of every step bit for bit with off: the logits rows of the sequences without a backend sampler, the
 // token and the probabilities of the sequences with one. Scenarios:
 //   plain    no backend sampler: 3 sequences, ubatches of 1 to 3 sequences with 1 to 4 tokens each (the verify and catch-up
 //            shapes of speculative decoding), also ubatches without outputs (their input leafs are set but read by no
 //            output, as the store-only MTP graphs); on must reuse more graphs than off
-//   samplers seq 0 and 1 with backend chains that write graph inputs (penalties, logit_bias, top_k, temp, dist), seq 2 without:
-//            the samplers keep pointers into the graph they were applied to last, so a cached graph with them must not be taken
-//            after another one was built (llm_graph_result::sampling_has_inputs)
+//   samplers seq 0 and 1 with chains of penalties, logit_bias, top_k, temp and dist, seq 2 without. The penalties sampler goes to
+//            the backend only with one output per sequence (n_outputs_max_per_seq is 4 here), and only the leading backend
+//            samplers of a chain run there, so these chains sample on the CPU and the graphs have no sampler inputs
 //   growth   plain, and in the middle a long prompt of an empty fourth sequence grows the KV view and with it the compute buffers
 //            of the scheduler (the old buffers are freed), then llama_memory_seq_rm removes the whole sequence (recurrent models
 //            roll back only n_rs_seq tokens, a whole sequence always), so the KV view and the shapes of before come back: the
 //            graphs cached before the growth are allocated again in the new buffers; on must reuse more graphs than off
-// Not covered: a cached graph that the scheduler cannot allocate as before (the allocation fails, or the graph splits otherwise).
-// llama_context::gf_cache_realloc then drops it and the graph is built again, the path of a graph that is not cached. With one
-// backend the splits cannot change, and no test makes the allocation of a cached graph fail.
+// With GGML_KPERF_OFF=host.graph_cache no context keeps graphs: on, one and perm must give the outputs and the graph reuse of off, and
+// the permutation hook must move nothing.
+// allocfail: seq 0 and 1 with backend chains that write graph inputs (logit_bias, temp, dist; no top_k, the top-k of a device
+// gives its candidates in any order), seq 2 without. Every graph applies the samplers, so the cache takes no graph but the active
+// one (the samplers point into the graph built last, llm_graph_result::sampling_has_inputs). After the cycles: one more step with
+// the shape of the last step of the cycle, then a prompt of 7 tokens of an empty fourth sequence (a shape of its own), which is
+// removed again. Runs: off, on, count (LLAMA_GRAPH_CACHE_FAIL=0: the hook fails nothing and counts the k new graphs before the
+// prompt of seq 3) and fail (LLAMA_GRAPH_CACHE_FAIL=0,<k+1>): the prompt of seq 3 is first tried once before that step, and the
+// allocation of its graph (the samplers applied to it) fails. That decode must fail with an allocation error (it removes seq 3,
+// which held no cell before), and the step must not take the graph built last before it (the samplers point into the graph without
+// addresses): it must build its graph again. The outputs (also the logits of seq 3) must be the outputs of off.
+// With GGML_KPERF_OFF=host.graph_cache no context keeps graphs and the fault hook is never armed: the fail runs and the runs of
+// allocfail must give the outputs and the graph reuse of off, and the hook must log nothing. allocfail then does not try the prompt
+// of seq 3 before the step (the decode would not fail, and the prompt would be decoded twice at the same positions).
 #include "common.h"
+#include "ggml-kperf.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -62,18 +79,30 @@ struct step {
     bool out = true;
 };
 
+// one line of the fault hook of the context (LLAMA_GRAPH_CACHE_FAIL): one allocation of a graph
+struct fail_event {
+    bool cached = false; // a cached graph allocated again, else a new graph
+    bool smpl   = false; // the samplers point into the cached graph, or were applied to the new graph
+    int  fail   = 0;     // 0 - allocated, 1 - fails, not allocated, 2 - fails, allocated, splits otherwise
+};
+
 struct run_result {
     std::vector<uint64_t> outputs; // per output of every step: hash of the logits row, or of the token and the probabilities
     std::vector<llama_token> tokens;
     int32_t n_reused = 0;
     uint32_t n_cache = 0;
     bool ok = false;
+    std::vector<fail_event> events; // LLAMA_GRAPH_CACHE_FAIL
+    int     n_new_attempt = -1;     // allocfail: the allocations of new graphs before the decode of seq 3 is tried
+    int32_t attempt_rc    = 0;      // allocfail: the result of that decode
+    size_t  i_attempt     = 0;      // allocfail: the number of events after that decode
 };
 
-enum scenario { SC_PLAIN, SC_SAMPLERS, SC_GROWTH };
+enum scenario { SC_PLAIN, SC_SAMPLERS, SC_GROWTH, SC_ALLOCFAIL };
 
-// the lines of the permutation hook of the context (LLAMA_GRAPH_CACHE_PERMUTE) are counted, the others go to stderr
+// the lines of the hooks of the context (LLAMA_GRAPH_CACHE_PERMUTE, LLAMA_GRAPH_CACHE_FAIL) are counted, the others go to stderr
 static int n_permuted = 0;
+static std::vector<fail_event> fail_events;
 
 static void log_cb(ggml_log_level level, const char * text, void * user_data) {
     GGML_UNUSED(level);
@@ -82,34 +111,70 @@ static void log_cb(ggml_log_level level, const char * text, void * user_data) {
         n_permuted++;
         return;
     }
+    if (const char * p = strstr(text, "LLAMA_GRAPH_CACHE_FAIL: ")) {
+        fail_event ev;
+        ev.cached = strstr(p, ": cached graph ") != nullptr;
+        ev.smpl   = strstr(p, " (samplers)") != nullptr;
+        ev.fail   = strstr(p, "fails, not allocated") ? 1 : strstr(p, "fails, allocated, splits otherwise") ? 2 : 0;
+        fail_events.push_back(ev);
+        return;
+    }
     fputs(text, stderr);
 }
 
-static run_result run(llama_model * model, scenario sc, const char * cache_env, bool permute = false) {
+// the failures of a run by kind; rebuilt: every failure of a cached graph is followed by the allocation of a new graph (the graph
+// built again in the same ubatch)
+struct fail_stats {
+    int  n_cached[3] = { 0, 0, 0 }; // the allocations of cached graphs by result (fail_event::fail)
+    bool rebuilt     = true;
+};
+
+static fail_stats get_fail_stats(const std::vector<fail_event> & ev) {
+    fail_stats st;
+    for (size_t i = 0; i < ev.size(); ++i) {
+        if (!ev[i].cached) {
+            continue;
+        }
+        st.n_cached[ev[i].fail]++;
+        if (ev[i].fail != 0) {
+            st.rebuilt = st.rebuilt && i + 1 < ev.size() && !ev[i + 1].cached && ev[i + 1].fail == 0;
+        }
+    }
+    return st;
+}
+
+static void set_env(const char * name, const char * val) {
+    if (val) {
+        setenv(name, val, 1);
+    } else {
+        unsetenv(name);
+    }
+}
+
+// fail_env: LLAMA_GRAPH_CACHE_FAIL; attempt (allocfail): the prompt of seq 3 is tried once before the step after the cycles
+static run_result run(llama_model * model, scenario sc, const char * cache_env, bool permute = false, const char * fail_env = nullptr, bool attempt = false) {
     run_result r;
-    if (cache_env) {
-        setenv("LLAMA_GRAPH_CACHE", cache_env, 1);
-    } else {
-        unsetenv("LLAMA_GRAPH_CACHE");
-    }
-    if (permute) {
-        setenv("LLAMA_GRAPH_CACHE_PERMUTE", "1", 1);
-    } else {
-        unsetenv("LLAMA_GRAPH_CACHE_PERMUTE");
-    }
+    set_env("LLAMA_GRAPH_CACHE", cache_env);
+    set_env("LLAMA_GRAPH_CACHE_PERMUTE", permute ? "1" : nullptr);
+    set_env("LLAMA_GRAPH_CACHE_FAIL", fail_env);
+    fail_events.clear();
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
 
     std::vector<llama_sampler *> chains;
     std::vector<llama_sampler_seq_config> configs;
-    if (sc == SC_SAMPLERS) {
+    if (sc == SC_SAMPLERS || sc == SC_ALLOCFAIL) {
         const llama_logit_bias bias[2] = { { 1, -0.5f }, { 2, 0.25f } };
         for (llama_seq_id s = 0; s < 2; ++s) {
             llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-            llama_sampler_chain_add(chain, llama_sampler_init_penalties(n_vocab, 64, 1.1f, 0.0f, 0.0f));
+            if (sc == SC_SAMPLERS) {
+                llama_sampler_chain_add(chain, llama_sampler_init_penalties(n_vocab, 64, 1.1f, 0.0f, 0.0f));
+            }
             llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(n_vocab, 2, bias));
-            llama_sampler_chain_add(chain, llama_sampler_init_top_k(40));
+            if (sc == SC_SAMPLERS) {
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(40));
+            }
             llama_sampler_chain_add(chain, llama_sampler_init_temp(0.8f));
             llama_sampler_chain_add(chain, llama_sampler_init_dist(1234 + s));
             chains.push_back(chain);
@@ -141,8 +206,8 @@ static run_result run(llama_model * model, scenario sc, const char * cache_env, 
     const int32_t id0 = std::min(100, n_vocab / 4);
     auto next_id = [&]() { lcg = lcg*1103515245u + 12345u; return (llama_token) (id0 + (lcg >> 8) % (uint32_t) (n_vocab - 2*id0)); };
 
-    llama_pos pos[3] = { 0, 0, 0 };
-    llama_token last[3] = { 0, 0, 0 };
+    llama_pos pos[4] = { 0, 0, 0, 0 };
+    llama_token last[4] = { 0, 0, 0, 0 };
     bool ok = true;
 
     auto decode = [&](common_batch & b) {
@@ -208,20 +273,26 @@ static run_result run(llama_model * model, scenario sc, const char * cache_env, 
         { { 0, 0, 1 } }, { { 2, 0, 2 } }, { { 2, 0, 0 }, false }, { { 1, 0, 0 } }, { { 3, 3, 0 } }, { { 1, 1, 0 }, false },
         { { 1, 1, 0 } }, { { 4, 0, 0 } },
     };
+    auto run_step = [&](const step & st) {
+        common_batch b(ctx);
+        for (llama_seq_id s = 0; s < 3; ++s) {
+            for (int k = 0; k < st.n[s]; ++k) {
+                // the first token of a sequence is its last output, the others continue the stream (a draft)
+                b.add(k == 0 ? last[s] : next_id(), pos[s]++, s, st.out);
+            }
+        }
+        if (!decode(b)) {
+            return false;
+        }
+        collect(b);
+        return true;
+    };
     auto run_cycle = [&](int n_rounds) {
         for (int round = 0; round < n_rounds && ok; ++round) {
             for (const step & st : cycle) {
-                common_batch b(ctx);
-                for (llama_seq_id s = 0; s < 3; ++s) {
-                    for (int k = 0; k < st.n[s]; ++k) {
-                        // the first token of a sequence is its last output, the others continue the stream (a draft)
-                        b.add(k == 0 ? last[s] : next_id(), pos[s]++, s, st.out);
-                    }
-                }
-                if (!decode(b)) {
+                if (!run_step(st)) {
                     return;
                 }
-                collect(b);
             }
         }
     };
@@ -240,10 +311,49 @@ static run_result run(llama_model * model, scenario sc, const char * cache_env, 
             ok = false;
         }
     }
+    if (ok && sc == SC_ALLOCFAIL) {
+        // the prompt of the empty seq 3, its last token an output
+        std::vector<llama_token> p3(7);
+        for (auto & t : p3) {
+            t = next_id();
+        }
+        auto batch3 = [&]() {
+            common_batch b(ctx);
+            for (int i = 0; i < (int) p3.size(); ++i) {
+                b.add(p3[i], i, 3, i + 1 == (int) p3.size());
+            }
+            return b;
+        };
+        r.n_new_attempt = (int) std::count_if(fail_events.begin(), fail_events.end(), [](const fail_event & e) { return !e.cached; });
+        if (attempt) {
+            common_batch b = batch3();
+            r.attempt_rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
+            r.i_attempt  = fail_events.size();
+            // the decode did not fail (a check of the caller fails then): seq 3 is removed again, so that its prompt below is not
+            // decoded twice at the same positions
+            if (r.attempt_rc == 0 && !llama_memory_seq_rm(llama_get_memory(ctx), 3, -1, -1)) {
+                fprintf(stderr, "llama_memory_seq_rm of seq 3 failed\n");
+                ok = false;
+            }
+        }
+        // the shape of the last step of the cycle: its graph is the one built last (before a failed try of seq 3)
+        run_step(cycle.back());
+        if (ok) {
+            common_batch b = batch3();
+            if (decode(b)) {
+                collect(b);
+            }
+        }
+        if (ok && !llama_memory_seq_rm(llama_get_memory(ctx), 3, -1, -1)) {
+            fprintf(stderr, "llama_memory_seq_rm of seq 3 failed\n");
+            ok = false;
+        }
+    }
     run_cycle(2);
 
     r.n_reused = llama_perf_context(ctx).n_reused;
     r.ok = ok;
+    r.events = fail_events;
     llama_free(ctx);
     for (auto * c : chains) {
         llama_sampler_free(c);
@@ -279,7 +389,17 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
-    const char * names[] = { "plain", "samplers", "growth" };
+    const bool entry_on = ggml_kperf_on(GGML_KPERF_HOST_GRAPH_CACHE);
+    printf("host.graph_cache %s\n", entry_on ? "on" : "off (GGML_KPERF_OFF)");
+
+    const char * names[] = { "plain", "samplers", "growth", "allocfail" };
+    auto print_hash = [&](const std::string & n, const run_result & off) {
+        uint64_t h = 1469598103934665603ULL;
+        for (uint64_t x : off.outputs) {
+            h = fnv1a(&x, sizeof(x), h);
+        }
+        printf("HASH %s %016" PRIx64 "\n", n.c_str(), h);
+    };
     for (scenario sc : { SC_PLAIN, SC_SAMPLERS, SC_GROWTH }) {
         const run_result off = run(model, sc, "0");
         const run_result on  = run(model, sc, nullptr);
@@ -292,17 +412,73 @@ int main(int argc, char ** argv) {
               std::to_string(on.outputs.size()) + " outputs)");
         check(one.outputs == off.outputs, n + ": one cached graph (evictions, other shapes built in the same arena) gives the outputs of cache off");
         check(perm.outputs == off.outputs, n + ": cache on with nodes reordered at each allocation gives the outputs of cache off");
-        check(n_permuted > n_permuted0 && (perm.n_reused > off.n_reused || sc == SC_SAMPLERS),
-              n + ": the reordered run moved nodes (" + std::to_string(n_permuted - n_permuted0) + " allocations) and reused cached graphs");
-        printf("     %s: graphs reused: off %d, on %d, one %d, perm %d\n", n.c_str(), off.n_reused, on.n_reused, one.n_reused, perm.n_reused);
-        uint64_t h = 1469598103934665603ULL;
-        for (uint64_t x : off.outputs) {
-            h = fnv1a(&x, sizeof(x), h);
+        if (entry_on) {
+            check(n_permuted > n_permuted0 && (perm.n_reused > off.n_reused || sc == SC_SAMPLERS),
+                  n + ": the reordered run moved nodes (" + std::to_string(n_permuted - n_permuted0) + " allocations) and reused cached graphs");
+        } else {
+            check(n_permuted == n_permuted0 && on.n_reused == off.n_reused && one.n_reused == off.n_reused && perm.n_reused == off.n_reused,
+                  n + ": host.graph_cache is off: no run kept graphs (" + std::to_string(n_permuted - n_permuted0) +
+                  " reordered allocations, the graph reuse of cache off)");
         }
-        printf("HASH %s %016" PRIx64 "\n", n.c_str(), h);
-        if (sc != SC_SAMPLERS) {
+        printf("     %s: graphs reused: off %d, on %d, one %d, perm %d\n", n.c_str(), off.n_reused, on.n_reused, one.n_reused, perm.n_reused);
+        print_hash(n, off);
+        if (sc != SC_SAMPLERS && entry_on) {
             check(on.n_reused > off.n_reused, n + ": the cache reuses more graphs than one graph per arena (else it was not used: n_rs_seq 0?)");
         }
+
+        // every 2nd allocation of a cached graph fails (with the entry off the hook is not armed: nothing fails)
+        const run_result fail = run(model, sc, nullptr, false, "2");
+        const fail_stats fs = get_fail_stats(fail.events);
+        if (entry_on) {
+            check(fail.ok && fail.outputs == off.outputs, n + ": every 2nd allocation of a cached graph fails, the outputs of cache off");
+            check(fs.n_cached[1] > 0 && fs.n_cached[2] > 0 && fs.rebuilt,
+                  n + ": failed allocations of cached graphs (" + std::to_string(fs.n_cached[1]) + " not allocated, " + std::to_string(fs.n_cached[2]) +
+                  " split otherwise, " + std::to_string(fs.n_cached[0]) + " allocated), each followed by the allocation of the graph built again");
+        } else {
+            check(fail.ok && fail.outputs == off.outputs, n + ": host.graph_cache is off: LLAMA_GRAPH_CACHE_FAIL=2 gives the outputs of cache off");
+            check(fail.events.empty() && fail.n_reused == off.n_reused,
+                  n + ": host.graph_cache is off: the hook logged nothing (" + std::to_string(fail.events.size()) +
+                  " allocations) and the run kept no graphs (the graph reuse of cache off)");
+        }
+        printf("     %s: graphs reused: fail %d\n", n.c_str(), fail.n_reused);
+    }
+
+    // allocfail: the allocation of a new graph that the backend samplers were applied to fails
+    {
+        const std::string n = names[SC_ALLOCFAIL];
+        const run_result off = run(model, SC_ALLOCFAIL, "0");
+        const run_result on  = run(model, SC_ALLOCFAIL, nullptr);
+        const run_result cnt = run(model, SC_ALLOCFAIL, nullptr, false, "0");
+        const std::string fail_env = "0," + std::to_string(cnt.n_new_attempt + 1);
+        // the prompt of seq 3 is tried only where the hook counts: else that decode does not fail
+        const bool attempt = entry_on && cnt.n_new_attempt > 0;
+        const run_result fail = run(model, SC_ALLOCFAIL, nullptr, false, fail_env.c_str(), attempt);
+        const fail_stats fs = get_fail_stats(cnt.events);
+        const int n_new_smpl = (int) std::count_if(cnt.events.begin(), cnt.events.end(), [](const fail_event & e) { return !e.cached && e.smpl; });
+        const auto & ev = fail.events;
+        const size_t ia = fail.i_attempt;
+        check(off.ok && on.ok && cnt.ok && fail.ok, n + ": every decode succeeded" + (entry_on ? " (but the one that has to fail)" : ""));
+        check(!off.outputs.empty() && on.outputs == off.outputs && cnt.outputs == off.outputs,
+              n + ": cache on (also with the hook counting only) gives the outputs of cache off (" + std::to_string(on.outputs.size()) + " outputs)");
+        if (entry_on) {
+            check(cnt.n_new_attempt > 0 && n_new_smpl > 0 && fs.n_cached[1] + fs.n_cached[2] == 0,
+                  n + ": LLAMA_GRAPH_CACHE_FAIL=0 fails no allocation; " + std::to_string(cnt.n_new_attempt) + " new graphs before seq 3, " +
+                  std::to_string(n_new_smpl) + " new graphs with the samplers (they write graph inputs)");
+            check(fail.attempt_rc == -2, n + ": with LLAMA_GRAPH_CACHE_FAIL=" + fail_env + " the first decode of seq 3 fails with an allocation error (" +
+                  std::to_string(fail.attempt_rc) + ")");
+            check(ia > 0 && ia <= ev.size() && !ev[ia - 1].cached && ev[ia - 1].fail == 1 && ev[ia - 1].smpl,
+                  n + ": the failed allocation is the one of the new graph of seq 3, the samplers applied to it");
+            check(ia < ev.size() && !ev[ia].cached && ev[ia].fail == 0, n + ": the next step does not take the cached graph of the samplers, its graph is built again");
+            check(fail.outputs == off.outputs, n + ": after the failed decode the outputs of cache off (also the logits of seq 3)");
+        } else {
+            check(cnt.events.empty() && ev.empty() && on.n_reused == off.n_reused && cnt.n_reused == off.n_reused && fail.n_reused == off.n_reused,
+                  n + ": host.graph_cache is off: the hook logged nothing (" + std::to_string(cnt.events.size() + ev.size()) +
+                  " allocations) and no run kept graphs (the graph reuse of cache off)");
+            check(fail.ok && fail.outputs == off.outputs, n + ": host.graph_cache is off: LLAMA_GRAPH_CACHE_FAIL=" + fail_env +
+                  " fails no decode, the outputs of cache off (also the logits of seq 3)");
+        }
+        printf("     %s: graphs reused: off %d, on %d, fail %d\n", n.c_str(), off.n_reused, on.n_reused, fail.n_reused);
+        print_hash(n, off);
     }
 
     llama_model_free(model);

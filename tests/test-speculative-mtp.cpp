@@ -32,6 +32,11 @@
 //           So on a GPU the case checks that the decodes and the rollbacks succeed and that a second run with drafts gives the same bits; the differences to the reference are notes.
 //           LLAMA_TEST_MTP_CASES=rollback runs only this case (a CPU run of a large model with GGML_DISABLE_CUDA=1); another non-empty value exits with 2.
 //   smpl:   a draft context with a sampler chain that keeps an input tensor of its graph (dist) samples the same tokens as with every graph built again
+//   fail:   steps and smpl in a new target and draft context in which every 2nd allocation of a cached graph fails (LLAMA_GRAPH_CACHE_FAIL=2, a
+//           hook for tests: by turns not allocated and allocated but split otherwise) give the results of a new pair with the cache off
+//           (LLAMA_GRAPH_CACHE=0): each such graph is built again. smpl runs a store-only batch before each decode here, whose graph the
+//           samplers are not applied to, so the graph of the samplers is allocated again, and some of these allocations fail too. The
+//           failures are checked only where the hook logged allocations (host.graph_cache on and a context that keeps graphs)
 //   hnorm:  the MTP head norms its h input (a row of n_embd_out, hc models carry several streams of n_embd in it) as one vector, not
 //           one stream at a time: with the weight w, hnorm(h)_i * sqrt(mean(h^2) + eps) / h_i = w_i for every row h (the tensor
 //           "mtp_hnorm"; rows with other stream sizes, 4 times larger, and with a mean square near eps);
@@ -40,6 +45,7 @@
 // The lines "HASH steps" and "HASH smpl" are for a comparison of two runs, for example of two builds.
 #include "arg.h"
 #include "common.h"
+#include "ggml-kperf.h"
 #include "llama.h"
 #include "log.h"
 #include "speculative.h"
@@ -989,7 +995,9 @@ static void run_rollback(common_params & params, llama_context * ctx_tgt, llama_
 // no top_k in the chain: the top-k of a device gives its candidates in any order, and the token of dist depends on that order
 // rebuild: a new reserve before every decode, every graph is built again (the reference)
 // returns false when the context does not take the chain
-static bool run_smpl(llama_context * ctx_dft, int n_vocab, int n_embd, bool rebuild, std::vector<uint8_t> & rec, int & n_reused) {
+// catchup: a store-only batch of one token (no output, as the catch-up of the server) before each decode; the samplers are not applied
+// to its graph, so they still point into the graph of the decode before, which a decode of its shape then allocates again
+static bool run_smpl(llama_context * ctx_dft, int n_vocab, int n_embd, bool rebuild, std::vector<uint8_t> & rec, int & n_reused, bool catchup = false) {
     static const int n_long[12] = { 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0 };
 
     rec.clear();
@@ -1022,6 +1030,16 @@ static bool run_smpl(llama_context * ctx_dft, int n_vocab, int n_embd, bool rebu
 
         for (int j = 0; j < n_embd; j++) {
             h[j] = 0.02f * (float) ((j * 31 + i * 17) % 97 - 48);
+        }
+
+        if (catchup) {
+            common_batch batch(ctx_dft);
+            const int32_t idx = batch.add((llama_token) (tok_lo(n_vocab) + (i * 71 + 5) % tok_span(n_vocab)), pos++, SEQ, false);
+            batch.set_embd_state(idx, { h.data(), 1, (size_t) n_embd });
+            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                rec.clear();
+                break;
+            }
         }
 
         common_batch batch(ctx_dft);
@@ -1208,6 +1226,75 @@ static void run_hnorm(const common_params & params, llama_model * model_tgt, lla
     }
 }
 
+// a target context and its MTP draft context, made as run() makes them while the environment variable env is val (a context reads it
+// when it is made)
+struct ctx_pair {
+    llama_context_ptr                  tgt;
+    common_speculative_init_result_ptr spec_init;
+
+    llama_context * dft() const { return spec_init ? spec_init->context() : nullptr; }
+};
+
+static ctx_pair make_pair(const common_params & params, llama_model * model, const char * env, const char * val) {
+    setenv(env, val, 1);
+    ctx_pair res;
+    res.tgt.reset(llama_init_from_model(model, common_context_params_to_llama(params)));
+    if (res.tgt) {
+        common_params params_dft = common_base_params_to_speculative(params);
+        res.spec_init = common_speculative_init_from_params(params_dft, model, res.tgt.get());
+    }
+    unsetenv(env);
+    return res;
+}
+
+// the lines of the fault hook of a context (LLAMA_GRAPH_CACHE_FAIL) are counted, the others go to the logger of before
+struct fail_count {
+    int n_cached[3] = { 0, 0, 0 }; // allocations of cached graphs: allocated, failed (not allocated), failed (split otherwise)
+    int n_smpl      = 0;           // failed allocations of the cached graph that the samplers point into
+    int n_new       = 0;           // allocations of new graphs
+
+    ggml_log_callback log_cb = nullptr;
+    void *            log_ud = nullptr;
+};
+
+static void fail_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * fc = (fail_count *) user_data;
+    if (const char * p = strstr(text, "LLAMA_GRAPH_CACHE_FAIL: ")) {
+        if (strstr(p, ": cached graph ") != nullptr) {
+            const int k = strstr(p, "fails, not allocated") ? 1 : strstr(p, "fails, allocated, splits otherwise") ? 2 : 0;
+            fc->n_cached[k]++;
+            fc->n_smpl += k != 0 && strstr(p, " (samplers)") != nullptr;
+        } else {
+            fc->n_new++;
+        }
+        return;
+    }
+    fc->log_cb(level, text, fc->log_ud);
+}
+
+// steps and smpl in a new pair made while env is val
+static void run_steps_smpl(common_params & params, llama_model * model, int n_vocab, const char * env, const char * val,
+        std::vector<uint8_t> & rec_steps, std::vector<uint8_t> & rec_smpl, bool & smpl_ok) {
+    ctx_pair pair = make_pair(params, model, env, val);
+    rec_steps.clear();
+    rec_smpl.clear();
+    smpl_ok = false;
+    if (!pair.tgt || pair.dft() == nullptr) {
+        printf("FAIL: fail: a target and draft context with %s=%s\n", env, val);
+        n_fail++;
+        return;
+    }
+    common_params params_pair = params;
+    params_pair.speculative.draft.ctx_tgt = pair.tgt.get();
+    params_pair.speculative.draft.ctx_dft = pair.dft();
+
+    int n_reused = 0;
+    rec_steps = run_steps(params_pair, pair.tgt.get(), pair.dft(), n_vocab, n_reused);
+
+    llama_set_embeddings_nextn(pair.dft(), true, true);
+    smpl_ok = run_smpl(pair.dft(), n_vocab, llama_model_n_embd_out(model), false, rec_smpl, n_reused, true);
+}
+
 // which parts of two fingerprints differ (n_dft, n_spec: the sizes of the first two parts, see mtp_run::fingerprint)
 static std::string fingerprint_diff(const std::vector<uint8_t> & a, const std::vector<uint8_t> & b, size_t n_dft, size_t n_spec) {
     if (a.size() != b.size() || n_dft + n_spec > a.size()) {
@@ -1389,6 +1476,7 @@ static void run(common_params & params, bool only_rollback) {
     run_rollback(params, ctx_tgt, ctx_dft, n_vocab);
 
     // smpl
+    bool smpl_repeats = false; // the reference of smpl gave the same tokens twice
     {
         const int n_embd = llama_model_n_embd_out(model);
 
@@ -1409,11 +1497,52 @@ static void run(common_params & params, bool only_rollback) {
             // nothing to compare with when the reference itself does not repeat
             printf("note: smpl: two runs that build every graph again sample other tokens, the case is skipped\n");
         } else {
+            smpl_repeats = true;
             check(!rec_run.empty() && rec_run == rec_ref, "smpl: the decodes sample the same tokens as with every graph built again");
             check(n_reused_ref == 0, "smpl: the reference reused no graph");
 
             printf("smpl: the draft context reused %d of 12 graphs\n", n_reused_run);
             printf("HASH smpl %016" PRIx64 " (%zu bytes)\n", fnv1a(rec_run), rec_run.size());
+        }
+    }
+
+    // fail
+    {
+        std::vector<uint8_t> steps_off;
+        std::vector<uint8_t> steps_fail;
+        std::vector<uint8_t> smpl_off;
+        std::vector<uint8_t> smpl_fail;
+        bool smpl_ok_off  = false;
+        bool smpl_ok_fail = false;
+
+        fail_count fc;
+        llama_log_get(&fc.log_cb, &fc.log_ud);
+        llama_log_set(fail_log_cb, &fc);
+        run_steps_smpl(params, model, n_vocab, "LLAMA_GRAPH_CACHE", "0", steps_off, smpl_off, smpl_ok_off);
+        run_steps_smpl(params, model, n_vocab, "LLAMA_GRAPH_CACHE_FAIL", "2", steps_fail, smpl_fail, smpl_ok_fail);
+        llama_log_set(fc.log_cb, fc.log_ud);
+
+        // the hook works only where the cache is on (host.graph_cache) and a context keeps graphs (n_rs_seq > 0); where it works it
+        // logs the allocation of each new graph, so no such line means no context of the pair keeps graphs
+        const bool cache_on = ggml_kperf_on(GGML_KPERF_HOST_GRAPH_CACHE);
+        const bool hook_on  = cache_on && fc.n_new > 0;
+        printf("fail: allocations of cached graphs: %d allocated, %d failed (not allocated), %d failed (split otherwise), %d failed of the graph of the samplers; %d new graphs\n",
+                fc.n_cached[0], fc.n_cached[1], fc.n_cached[2], fc.n_smpl, fc.n_new);
+        if (hook_on) {
+            check(fc.n_cached[1] > 0 && fc.n_cached[2] > 0, "fail: allocations of cached graphs failed, not allocated and split otherwise");
+        } else if (cache_on) {
+            printf("note: fail: the hook logged no allocation (no context of the pair keeps graphs: n_rs_seq 0?), no allocation can fail\n");
+        } else {
+            printf("note: fail: host.graph_cache is off, no allocation can fail\n");
+        }
+        check(!steps_off.empty() && steps_fail == steps_off, "fail: the steps give the logits, drafts and states of the cache off");
+        if (!smpl_ok_off || !smpl_ok_fail || !smpl_repeats) {
+            printf("note: fail: the draft context does not take the sampler chain on the backend, or smpl does not repeat: smpl is not compared\n");
+        } else {
+            check(!smpl_off.empty() && smpl_fail == smpl_off, "fail: smpl (a store-only batch before each decode) samples the tokens of the cache off");
+            if (hook_on) {
+                check(fc.n_smpl > 0, "fail: allocations of the cached graph that the samplers point into failed");
+            }
         }
     }
 

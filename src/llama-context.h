@@ -325,6 +325,7 @@ private:
     // graph is active) if the allocation fails or the split differs, then the graph has to be built again
     bool gf_cache_realloc(size_t i);
     void gf_cache_test_permute(ggml_cgraph * gf);
+    int  gf_cache_test_fail(const llm_graph_result * res, bool cached);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -525,6 +526,15 @@ private:
     uint64_t gf_res_clock = 0;
     uint32_t n_gf_cache   = 0;
     bool     gf_cache_permute = false; // LLAMA_GRAPH_CACHE_PERMUTE=1, tests only: see gf_cache_test_permute()
+    // LLAMA_GRAPH_CACHE_FAIL=<n>[,<m>], tests only: see gf_cache_test_fail()
+    struct {
+        bool     on       = false;
+        uint32_t n        = 0; // every n-th allocation of a cached graph fails
+        uint32_t m        = 0; // the m-th allocation of a new graph fails
+        uint32_t n_cached = 0; // the allocations of cached graphs so far
+        uint32_t n_new    = 0; // the allocations of new graphs so far
+        uint32_t n_failed = 0; // the failed allocations of cached graphs so far
+    } gf_cache_fail;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
