@@ -346,7 +346,7 @@ if (TARGET test-speculative-mtp)
 endif()
 
 # a qwen4exp MTP draft model without token embedding and output head (--spec-draft-target-io): the contexts that cannot take those of
-# ctx_other are refused with an error, the one that can is made
+# ctx_other are refused with an error, the one that can is made; --fit measures the draft next to a context of the target
 llama_test(test-llama-archs NAME test-qwen4-target-io LABEL behavior ARGS -s 1 --target-io)
 set_property(TEST test-qwen4-target-io APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
@@ -391,7 +391,11 @@ if (NOT WIN32)
     # host.prewarm: the warm-up of one full ubatch (at most the context of a sequence) leaves no state behind: the same logits, sampled
     # tokens and warm-up state size as the default warm-up (each setting in a child process of its own)
     llama_test(test-llama-archs NAME test-prewarm LABEL behavior ARGS -s 1 --prewarm)
-    set_property(TEST test-ckpt-staged test-prewarm APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+    # qwen4.mtp_eh_pairs: a qwen4exp MTP model with hc 16, an F16 eh_proj, an eval callback or a LoRA adapter keeps the eh_proj product
+    # per token (no trace line) and gives the draft logits of GGML_KPERF_OFF=qwen4.mtp_eh_pairs; on the CPU no case takes the products of
+    # 2 tokens, the hip-gfx1103 run below checks the guards on the device (each setting in a child process of its own)
+    llama_test(test-llama-archs NAME test-qwen4-eh-pairs LABEL behavior ARGS -s 1 --eh-pairs)
+    set_property(TEST test-ckpt-staged test-prewarm test-qwen4-eh-pairs APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
 # Test context state handling across all architectures, using the generated dummy models
@@ -542,6 +546,9 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 # the column sums of mul_mat_vec_q (qwen4.mtp_eh_pairs) also with the launch shapes of stock mmvq (hip.mmvq_rdna3 off)
                 llama_test(hip-mmvq-cols NAME hip-mmvq-cols-kperf-off LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 set_tests_properties(hip-mmvq-cols-kperf-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=all")
+                # the guards of qwen4.mtp_eh_pairs on the device (test-qwen4-eh-pairs): the Q8_0 reference case takes the products of
+                # 2 tokens, the others do not, every case gives the draft logits of GGML_KPERF_OFF=qwen4.mtp_eh_pairs
+                llama_test(test-llama-archs NAME test-qwen4-eh-pairs-gfx1103 LABEL hip-gfx1103 ARGS -s 1 --eh-pairs-gpu)
             endif()
             # Standalone fixtures of the shared Qwen3.5 / Qwen3.6 kernels (q35moe-hip-*, qwen35-hip-*): built and registered like the hip-* fixtures,
             # ctest -L hip-gfx1103-shared. Each one gets the directory of the backend libraries.

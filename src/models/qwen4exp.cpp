@@ -853,6 +853,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             ggml_tensor * rest = ggml_view_3d(ctx0, eh_in, 2*n_embd, hc, n_rest, eh_in->nb[1], eh_in->nb[2], n_grp*eh_group*eh_in->nb[2]);
             res_hc = ggml_concat(ctx0, res_hc, build_lora_mm(layer.nextn.eh_proj, rest), 2);
         }
+        if (ggml_kperf_trace(GGML_KPERF_QWEN4_MTP_EH_PAIRS)) {
+            LLAMA_LOG_INFO("QWEN4_MTP_EH_PAIRS_HIT T=%ld hc=%ld group=%ld rest=%ld\n", long(n_tokens), long(hc), long(eh_group), long(n_rest));
+        }
     } else {
         res_hc = build_lora_mm(layer.nextn.eh_proj, eh_in);
     }

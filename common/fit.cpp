@@ -307,8 +307,28 @@ static void common_params_fit_impl(
 
             dmds_t measured;
             try {
+                // a qwen4exp MTP draft without token embedding and output head (--spec-draft-target-io) takes those of the model of
+                // ctx_other: its context is made next to a context of the main model, which is not measured
+                llama_model_ptr      model_other;
+                llama_context_ptr    ctx_other;
+                llama_context_params cparams_extra = *extra->cparams;
+                if (extra->mparams->no_tok_embd_output) {
+                    common_fit_log_scope log_scope(log_level);
+                    llama_model_params mparams_other = *mparams;
+                    mparams_other.no_alloc  = true;
+                    mparams_other.load_mode = LLAMA_LOAD_MODE_NONE;
+                    model_other.reset(common_model_load(paths_model, mparams_other));
+                    if (!model_other) {
+                        throw std::runtime_error("failed to load the main model for the context of the extra model");
+                    }
+                    ctx_other.reset(llama_init_from_model(model_other.get(), *cparams));
+                    if (!ctx_other) {
+                        throw std::runtime_error("failed to create the context of the main model for the extra model");
+                    }
+                    cparams_extra.ctx_other = ctx_other.get();
+                }
                 measured = common_get_device_memory_data_impl(
-                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                    extra->paths_model, extra->mparams, &cparams_extra, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());

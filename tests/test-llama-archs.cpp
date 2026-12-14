@@ -1,4 +1,5 @@
 #include "common.h"
+#include "fit.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -181,6 +182,11 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
             tmp16[i] = ggml_fp32_to_fp16(tmp[i]);
         }
         ggml_backend_tensor_set(tensor, tmp16.data(), 0, ggml_nbytes(tensor));
+    } else if (ggml_is_quantized(tensor->type) && !ggml_quantize_requires_imatrix(tensor->type)) {
+        // a weight type set in the metadata by a test
+        std::vector<uint8_t> q(ggml_nbytes(tensor));
+        ggml_quantize_chunk(tensor->type, tmp.data(), q.data(), 0, ggml_nrows(tensor), tensor->ne[0], nullptr);
+        ggml_backend_tensor_set(tensor, q.data(), 0, q.size());
     } else {
         GGML_ABORT("fatal error");
     }
@@ -204,6 +210,8 @@ static void usage(char ** argv) {
     LOG("  --qsa-window             Check that a qwen4exp request gives the same logits alone and next to another sequence (CPU only)\n");
     LOG("  --ckpt-staged            Check the copies of context checkpoints with host.ckpt_staged (CPU only)\n");
     LOG("  --prewarm                Check the full-ubatch warm-up of host.prewarm against the default one (CPU only)\n");
+    LOG("  --eh-pairs               Check that the guards of qwen4.mtp_eh_pairs keep the MTP eh_proj per token (CPU)\n");
+    LOG("  --eh-pairs-gpu           The same on the ROCm device, where the reference case must take the products of 2 tokens\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2589,15 +2597,19 @@ static int test_qsa_window(const size_t seed, const float stdev) {
 
 // --spec-draft-target-io: a qwen4exp MTP draft model loaded with no_tok_embd_output has no token embedding and no output head and
 // takes those of the model of ctx_other; the context constructor refuses what it cannot take (no MTP context, no ctx_other, a model
-// of another n_embd or vocabulary, a model without them) with an error, before the graphs are reserved (CPU only)
+// of another n_embd or vocabulary, a model without them) with an error, before the graphs are reserved; --fit measures such a draft
+// next to a context of the target (CPU only)
 struct target_io_log {
     std::string errors;
+    std::string all; // every level (--fit passes the lines below its level on as debug lines)
 };
 
 static void target_io_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    target_io_log * log = static_cast<target_io_log *>(user_data);
     if (level == GGML_LOG_LEVEL_ERROR) {
-        static_cast<target_io_log *>(user_data)->errors += text;
+        log->errors += text;
     }
+    log->all += text;
 }
 
 static int test_target_io(const size_t seed, const float stdev) {
@@ -2626,8 +2638,8 @@ static int test_target_io(const size_t seed, const float stdev) {
     };
     llama_model_ptr target = load(false);
     llama_model_ptr draft  = load(true);
-    std::filesystem::remove(path);
     if (!target || !draft) {
+        std::filesystem::remove(path);
         check(false, "the target and the draft model load");
         return 1;
     }
@@ -2669,6 +2681,35 @@ static int test_target_io(const size_t seed, const float stdev) {
     log.errors.clear();
     llama_context_ptr ctx_dft(llama_init_from_model(draft.get(), params(LLAMA_CONTEXT_TYPE_MTP, ctx_tgt.get())));
     check(ctx_dft != nullptr && log.errors.empty(), "an MTP context with the target as ctx_other is made, the graphs take its token embedding and output head");
+
+    // --fit with the draft as the extra model (-md and --spec-draft-target-io): the draft context needs the target as ctx_other, so the
+    // fit makes it next to a context of the target model (an MTP context logs its hnorm mode); before, the fit went on without the
+    // memory of the draft
+    {
+        llama_model_params mp_tgt = llama_model_default_params();
+        mp_tgt.devices           = no_devs;
+        mp_tgt.progress_callback = silent_model_load_progress;
+        mp_tgt.load_mtp          = true; // the file has the MTP layer, as the load above
+        llama_model_params mp_dft = mp_tgt;
+        mp_dft.no_tok_embd_output = true;
+        llama_context_params cp_tgt = params(LLAMA_CONTEXT_TYPE_DEFAULT, nullptr);
+        llama_context_params cp_dft = params(LLAMA_CONTEXT_TYPE_MTP, nullptr);
+        std::vector<float>                            tensor_split(llama_max_devices(), 0.0f);
+        std::vector<llama_model_tensor_buft_override> tbo(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
+        std::vector<size_t>                           margins(llama_max_devices(), 0);
+        const common_fit_extra_model extra = { { path }, &mp_dft, &cp_dft, /*.shares_model =*/ false };
+        log.errors.clear();
+        log.all.clear();
+        const common_params_fit_status status = common_fit_params({ path }, &mp_tgt, &cp_tgt, tensor_split.data(), tbo.data(),
+            margins.data(), cp_tgt.n_ctx, &extra, GGML_LOG_LEVEL_ERROR);
+        const bool fit_ok = status == COMMON_PARAMS_FIT_STATUS_SUCCESS && log.errors.find(no_other) == std::string::npos &&
+            log.all.find("mtp_hnorm") != std::string::npos;
+        if (!fit_ok) {
+            LOG("fit status %d, errors: %s\n", int(status), log.errors.c_str());
+        }
+        check(fit_ok, "--fit measures the draft context, made next to a context of the target model as ctx_other");
+    }
+    std::filesystem::remove(path);
     llama_log_set(nullptr, nullptr);
 
     // the draft context goes before the target model (ctx_other and its model outlive the draft context)
@@ -3262,10 +3303,10 @@ static int test_ple_mlock(const char *, const size_t, const float) {
 #endif
 
 #ifndef _WIN32
-// the output of `self <mode> <fd> -s seed -d stdev` as a child process on the CPU, with the variables of env set (the kperf variables of
-// the caller are unset first); the child writes its results to the fd
+// the output of `self <mode> <fd> [args] -s seed -d stdev` as a child process on the CPU (with gpu: with the GPU backends of the
+// build), with the variables of env set (the kperf variables of the caller are unset first); the child writes its results to the fd
 static std::string run_check_child(const char * self, const char * mode, const size_t seed, const float stdev,
-        const std::vector<std::pair<std::string, std::string>> & env) {
+        const std::vector<std::pair<std::string, std::string>> & env, const std::vector<std::string> & args = {}, const bool gpu = false) {
     int fds[2];
     GGML_ASSERT(pipe(fds) == 0);
     fflush(stdout);
@@ -3275,17 +3316,24 @@ static std::string run_check_child(const char * self, const char * mode, const s
     if (pid == 0) {
         close(fds[0]);
         // the check runs on the CPU: a CUDA or HIP build does not register its backend in the child, the GPU runtime is not started
-        setenv("GGML_DISABLE_CUDA", "1", 1);
+        if (!gpu) {
+            setenv("GGML_DISABLE_CUDA", "1", 1);
+        }
         for (const char * v : { "GGML_KPERF_OFF", "GGML_KPERF_ON", "GGML_KPERF_TRACE" }) {
             unsetenv(v);
         }
         for (const auto & e : env) {
             setenv(e.first.c_str(), e.second.c_str(), 1);
         }
-        const std::string fd_s    = std::to_string(fds[1]);
-        const std::string seed_s  = std::to_string(seed);
-        const std::string stdev_s = std::to_string(stdev);
-        execl(self, self, mode, fd_s.c_str(), "-s", seed_s.c_str(), "-d", stdev_s.c_str(), (char *) nullptr);
+        std::vector<std::string> argv_s = { self, mode, std::to_string(fds[1]) };
+        argv_s.insert(argv_s.end(), args.begin(), args.end());
+        argv_s.insert(argv_s.end(), { "-s", std::to_string(seed), "-d", std::to_string(stdev) });
+        std::vector<char *> argv_c;
+        for (std::string & a : argv_s) {
+            argv_c.push_back(a.data());
+        }
+        argv_c.push_back(nullptr);
+        execv(self, argv_c.data());
         _exit(127);
     }
     close(fds[1]);
@@ -3584,6 +3632,221 @@ static int test_prewarm(const char * self, const size_t seed, const float stdev)
     }
     return ok ? 0 : 1;
 }
+
+// qwen4.mtp_eh_pairs: the MTP eh_proj of a draft batch runs as products of 8 / hc tokens only on a gfx1103 device, with hc <= 8, a
+// weight type of hip-mmvq-cols, no LoRA adapter and no eval callback. Each case is a qwen4exp model with an MTP block, decoded in a
+// child process per setting (the kperf table reads the environment once): one draft batch of 37 tokens with random h rows (at hc 4:
+// 18 pairs and a token alone). The child writes the hash of the draft logits and the number of HIT lines of the trace.
+struct eh_pairs_case {
+    const char * name;
+    uint32_t     hc;
+    ggml_type    type; // of eh_proj
+    bool         cb;   // an eval callback on the draft context
+    bool         lora; // a LoRA adapter of eh_proj on the draft context
+};
+
+static const eh_pairs_case eh_pairs_cases[] = {
+    { "pairs", 4,  GGML_TYPE_Q8_0, false, false }, // the reference case: pairs where the device allows them
+    { "hc16",  16, GGML_TYPE_Q8_0, false, false },
+    { "f16",   4,  GGML_TYPE_F16,  false, false },
+    { "cb",    4,  GGML_TYPE_Q8_0, true,  false },
+    { "lora",  4,  GGML_TYPE_Q8_0, false, true  },
+};
+
+struct eh_pairs_state {
+    int         n_hit = 0; // QWEN4_MTP_EH_PAIRS_HIT lines
+    std::string weight;    // the name of eh_proj
+    std::string products;  // with the eval callback: the weight type and [columns x products] of src1 of each eh_proj product
+};
+
+static void eh_pairs_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    if (strstr(text, "QWEN4_MTP_EH_PAIRS_HIT ") != nullptr) {
+        ((eh_pairs_state *) user_data)->n_hit++;
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+static bool eh_pairs_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * st = (eh_pairs_state *) user_data;
+    if (ask && t->op == GGML_OP_MUL_MAT && st->weight == t->src[0]->name) {
+        st->products += (st->products.empty() ? std::string(ggml_type_name(t->src[0]->type)) + " " : std::string(",")) +
+            std::to_string(t->src[1]->ne[1]) + "x" + std::to_string(t->src[1]->ne[2]);
+    }
+    return false;
+}
+
+// a LoRA adapter of rank 4 (F32 A and B) for the weight of that name, [n_in, n_out]
+static bool write_eh_pairs_lora(const std::string & path, const std::string & name, const int64_t n_in, const int64_t n_out) {
+    const int64_t r = 4;
+    ggml_init_params ip = { 2*ggml_tensor_overhead() + (size_t) (n_in + n_out)*r*sizeof(float) + 1024, nullptr, false };
+    ggml_context_ptr ctx(ggml_init(ip));
+    ggml_tensor * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_in, r);
+    ggml_tensor * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, r, n_out);
+    ggml_format_name(a, "%s.lora_a", name.c_str());
+    ggml_format_name(b, "%s.lora_b", name.c_str());
+    for (ggml_tensor * t : { a, b }) {
+        std::vector<float> v(ggml_nelements(t));
+        fill_normal(v, t->name, {});
+        memcpy(t->data, v.data(), ggml_nbytes(t));
+    }
+    gguf_context_ptr g(gguf_init_empty());
+    gguf_set_val_str(g.get(), "general.type", "adapter");
+    gguf_set_val_str(g.get(), "general.architecture", llama_arch_name(LLM_ARCH_QWEN4EXP));
+    gguf_set_val_str(g.get(), "adapter.type", "lora");
+    gguf_set_val_f32(g.get(), "adapter.lora.alpha", (float) r);
+    gguf_add_tensor(g.get(), a);
+    gguf_add_tensor(g.get(), b);
+    return gguf_write_to_file(g.get(), path.c_str(), false);
+}
+
+static int test_eh_pairs_child(const size_t seed, const float stdev, const int fd, const std::string & name, const bool gpu) {
+    const eh_pairs_case * c = nullptr;
+    for (const eh_pairs_case & ec : eh_pairs_cases) {
+        if (name == ec.name) {
+            c = &ec;
+        }
+    }
+    FILE * out = fdopen(fd, "w");
+    if (c == nullptr || out == nullptr) {
+        return 1;
+    }
+    // static: the log callback may still run at the exit of a child that failed
+    static eh_pairs_state st;
+    llama_log_set(eh_pairs_log_cb, &st);
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (gpu) {
+        for (size_t i = 0; i < ggml_backend_dev_count() && devs.empty(); i++) {
+            // a ROCm device of any type: the gfx1103 of an APU is an IGPU
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0) {
+                devs.push_back(dev);
+            }
+        }
+        if (devs.empty()) {
+            fprintf(stderr, "no ROCm device\n");
+            return 1;
+        }
+    }
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 0, 1);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_HYPER_CONNECTION_COUNT).c_str(), c->hc);
+    const int64_t kid = gguf_find_key(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_BLOCK_COUNT).c_str());
+    st.weight = "blk." + std::to_string(gguf_get_val_u32(gguf_ctx.get(), kid) - 1) + ".nextn.eh_proj.weight";
+    {
+        ggml_tensor t;
+        memset(&t, 0, sizeof(ggml_tensor));
+        t.type = c->type;
+        ggml_set_name(&t, st.weight.c_str());
+        gguf_add_tensor(gguf_ctx.get(), &t);
+    }
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, true);
+    const int64_t n_embd = llama_model_n_embd(model.get());
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 256;
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ubatch        = 64;
+    llama_context_ptr ctx_tgt(llama_init_from_model(model.get(), cp));
+    cp.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
+    cp.ctx_other = ctx_tgt.get();
+    if (c->cb) {
+        cp.cb_eval           = eh_pairs_eval_cb;
+        cp.cb_eval_user_data = &st;
+    }
+    llama_context_ptr ctx_dft(ctx_tgt ? llama_init_from_model(model.get(), cp) : nullptr);
+    if (!ctx_dft) {
+        return 1;
+    }
+    if (c->lora) {
+        const char * dir = getenv("TMPDIR");
+        std::string tmpl = std::string(dir && dir[0] ? dir : "/tmp") + "/test-llama-archs-lora-XXXXXX.gguf";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        const int fd_lora = mkstemps(buf.data(), 5);
+        if (fd_lora < 0) {
+            fprintf(stderr, "%s: cannot create %s\n", c->name, tmpl.c_str());
+            return 1;
+        }
+        close(fd_lora);
+        const std::string path = buf.data();
+        const bool written = write_eh_pairs_lora(path, st.weight, 2*n_embd, n_embd);
+        llama_adapter_lora * lora = written ? llama_adapter_lora_init(model.get(), path.c_str()) : nullptr;
+        unlink(path.c_str());
+        float scale = 1.0f;
+        if (lora == nullptr || llama_set_adapters_lora(ctx_dft.get(), &lora, 1, &scale) != 0) {
+            fprintf(stderr, "%s: the LoRA adapter of %s was not set\n", c->name, st.weight.c_str());
+            return 1;
+        }
+    }
+
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const uint32_t n_tokens = 37;
+    const std::vector<llama_token> tokens = get_tokens(n_tokens, n_vocab, seed);
+    std::vector<float> h(n_tokens*llama_model_n_embd_out(model.get()));
+    fill_normal(h, "eh_pairs.h", {});
+    common_batch batch(ctx_dft.get());
+    for (uint32_t i = 0; i < n_tokens; i++) {
+        const int32_t idx = batch.add(tokens[i], (llama_pos) i, 0, true);
+        batch.set_embd_state(idx, { h.data() + i*llama_model_n_embd_out(model.get()), 1, (size_t) llama_model_n_embd_out(model.get()) });
+    }
+    // only the graph of the batch counts, not the ones of the reserve at the context creation
+    st.n_hit = 0;
+    if (llama_process(ctx_dft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        return 1;
+    }
+    uint64_t hash = 1469598103934665603ULL;
+    for (uint32_t i = 0; i < n_tokens; i++) {
+        const float * logits = llama_get_logits_ith(ctx_dft.get(), (int32_t) i);
+        for (uint32_t j = 0; j < n_vocab; j++) {
+            uint32_t bits;
+            memcpy(&bits, &logits[j], sizeof(bits));
+            hash = (hash ^ bits) * 1099511628211ULL;
+        }
+    }
+    llama_log_set(nullptr, nullptr);
+
+    fprintf(out, "entry %d\n", (int) ggml_kperf_on_for(GGML_KPERF_QWEN4_MTP_EH_PAIRS, "qwen4exp"));
+    fprintf(out, "device %s\n", gpu ? ggml_backend_dev_name(devs[0]) : "CPU");
+    fprintf(out, "device_ok %d\n", (int) ggml_kperf_device_ok());
+    fprintf(out, "hits %d\n", st.n_hit);
+    fprintf(out, "products %s\n", c->cb ? st.products.c_str() : "-");
+    fprintf(out, "logits %016" PRIx64 "\n", hash);
+    fclose(out);
+    return 0;
+}
+
+// gpu: the models on the ROCm device (the hip-gfx1103 ctest); the reference case must take the pairs there, and every case must give the
+// logits of GGML_KPERF_OFF=qwen4.mtp_eh_pairs. Without gpu every case runs on the CPU, where the products of 2 tokens never run.
+static int test_eh_pairs(const char * self, const size_t seed, const float stdev, const bool gpu) {
+    const std::pair<std::string, std::string> trace = { "GGML_KPERF_TRACE", "qwen4.mtp_eh_pairs" };
+    bool ok = true;
+    for (const eh_pairs_case & c : eh_pairs_cases) {
+        const std::vector<std::string> args = { c.name, gpu ? "1" : "0" };
+        const std::string on  = run_check_child(self, "--eh-pairs-child", seed, stdev, { trace }, args, gpu);
+        const std::string off = run_check_child(self, "--eh-pairs-child", seed, stdev, { trace, { "GGML_KPERF_OFF", "qwen4.mtp_eh_pairs" } }, args, gpu);
+        LOG("qwen4.mtp_eh_pairs, case %s (hc %u, eh_proj %s%s%s), on:\n%s", c.name, c.hc, ggml_type_name(c.type), c.cb ? ", eval callback" : "",
+            c.lora ? ", LoRA adapter" : "", on.c_str());
+        LOG("GGML_KPERF_OFF=qwen4.mtp_eh_pairs:\n%s", off.c_str());
+
+        const bool pairs = gpu && strcmp(c.name, "pairs") == 0;
+        const std::string hits_on = leaves_field(on, "hits");
+        // with the eval callback the graph has the product of hc columns per token (the 37 tokens of the batch)
+        const std::string products = std::string(ggml_type_name(c.type)) + " " + std::to_string(c.hc) + "x37";
+        const bool this_ok =
+            leaves_field(on, "entry") == "1" && leaves_field(off, "entry") == "0" &&
+            (!gpu || (leaves_field(on, "device_ok") == "1" && leaves_field(off, "device_ok") == "1")) &&
+            (pairs ? !hits_on.empty() && hits_on != "0" : hits_on == "0") && leaves_field(off, "hits") == "0" &&
+            (!c.cb || (leaves_field(on, "products") == products && leaves_field(off, "products") == products)) &&
+            !leaves_field(on, "logits").empty() && leaves_field(on, "logits") == leaves_field(off, "logits");
+        LOG("qwen4.mtp_eh_pairs, case %s: %s\n", c.name, this_ok ? "OK" : "FAIL");
+        ok = ok && this_ok;
+    }
+    return ok ? 0 : 1;
+}
 #else
 static int test_ckpt_staged_child(const size_t, const float, const int) {
     return 1;
@@ -3600,6 +3863,15 @@ static int test_prewarm_child(const size_t, const float, const int) {
 
 static int test_prewarm(const char *, const size_t, const float) {
     LOG("--prewarm needs fork, skipped\n");
+    return 0;
+}
+
+static int test_eh_pairs_child(const size_t, const float, const int, const std::string &, const bool) {
+    return 1;
+}
+
+static int test_eh_pairs(const char *, const size_t, const float, const bool) {
+    LOG("--eh-pairs needs fork, skipped\n");
     return 0;
 }
 #endif
@@ -3821,6 +4093,10 @@ int main(int argc, char ** argv) {
     int  ckpt_staged_child_fd = -1;
     bool prewarm = false;
     int  prewarm_child_fd = -1;
+    int  eh_pairs = 0; // 1: CPU, 2: ROCm device
+    int  eh_pairs_child_fd = -1;
+    std::string eh_pairs_child_case;
+    bool eh_pairs_child_gpu = false;
     int  ple_mlock_child_fd = -1;
     std::string ple_mlock_child_name;
     std::string ple_mlock_child_path;
@@ -3931,6 +4207,19 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--eh-pairs") == 0) {
+            eh_pairs = 1;
+        } else if (strcmp(argv[i], "--eh-pairs-gpu") == 0) {
+            eh_pairs = 2;
+        } else if (strcmp(argv[i], "--eh-pairs-child") == 0) {
+            if (i + 3 < argc) {
+                eh_pairs_child_fd   = std::stoi(argv[++i]);
+                eh_pairs_child_case = argv[++i];
+                eh_pairs_child_gpu  = strcmp(argv[++i], "1") == 0;
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--ple-mlock-child") == 0) {
             if (i + 3 < argc) {
                 ple_mlock_child_fd   = std::stoi(argv[++i]);
@@ -3993,6 +4282,12 @@ int main(int argc, char ** argv) {
         }
         if (prewarm) {
             return test_prewarm(argv[0], seed, stdev);
+        }
+        if (eh_pairs_child_fd >= 0) {
+            return test_eh_pairs_child(seed, stdev, eh_pairs_child_fd, eh_pairs_child_case, eh_pairs_child_gpu);
+        }
+        if (eh_pairs > 0) {
+            return test_eh_pairs(argv[0], seed, stdev, eh_pairs == 2);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
