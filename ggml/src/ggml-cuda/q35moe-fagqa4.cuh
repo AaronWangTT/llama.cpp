@@ -93,7 +93,8 @@ static __device__ __forceinline__ const char * q35moe_fagqa4_row(const half2 * _
 // The caller gives a tile of q35moe_fagqa4_tile_ne() half2.
 // FX (qwen35moe.fa4valu): bits QWEN35_PFX_EXP, QWEN35_PFX_CVT and QWEN35_PFX_ADDR of qwen35-pfattn.cuh, the same values with fewer instructions.
 // With ADDR the caller makes sure that qwen35_pf_offsets_fit holds for K and V.
-template<int ncols1, int ncols2, int G, int NB, int SA, int SQ, bool needs_fixup, bool is_fixup, bool Q8, int FX>
+// none: the list has no first entry (rows[0] < 0), its padding entries load nothing (ggml_cuda_fa_row).
+template<int ncols1, int ncols2, int G, int NB, int SA, int SQ, bool needs_fixup, bool is_fixup, bool Q8, int FX, bool none>
 static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
         const float2  * const __restrict__ Q_f2,
         const half2   * const __restrict__ K_h2,
@@ -205,12 +206,15 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
         mask_lane[g] = mask_h + int64_t(min(jc / ncols2, ne01 - 1))*stride_mask;
     }
 
+    const int row_pad = max(rows[0], 0); // the row of a padding entry, see ggml_cuda_fa_row
+
     // The last tile is done also if kb0_start >= kb0_stop, as in flash_attn_ext_f16_process_tile.
     for (int kb0 = kb0_start; ; ++kb0) {
         const int k_warp = kb0*nbatch_fa + i_warp; // First list entry of this warp.
 
         // K row of this thread and the mask of the rows of the warp. A negative row is padding, its mask is -inf.
-        const int row_K = max(rows[k_warp + lane], 0);
+        const int r_K   = rows[k_warp + lane];
+        const int row_K = ggml_cuda_fa_row(r_K, row_pad);
         __align__(16) half mask_w[G][T_A_KQ::I];
 #pragma unroll
         for (int g = 0; g < G; ++g) {
@@ -228,6 +232,7 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
         [[maybe_unused]] const int m_Vq = threadIdx.x / 4;
         [[maybe_unused]] const int u_Vq = threadIdx.x % 4;
         [[maybe_unused]] const char * V_row[2] = {nullptr, nullptr};
+        [[maybe_unused]] uint32_t V_neg = 0; // bit i: the list entry of V_row[i] is padding, +0 for its V values
         [[maybe_unused]] q35moe_q8_blk V_b[2];
 
         // Calculate tile of KQ. On the way the first half of the values of the V rows of this warp goes to the shared tile.
@@ -244,15 +249,16 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
                 __align__(16) half2 V_tmp[NB/2][4];
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
-                    ggml_cuda_memcpy_1<16>(K_A[b].x + 0, K_row + (i0 + b)*T_A_KQ::J + 0);
-                    ggml_cuda_memcpy_1<16>(K_A[b].x + 4, K_row + (i0 + b)*T_A_KQ::J + 4);
+                    ggml_cuda_fa_load_row<16, none>(K_A[b].x + 0, K_row + (i0 + b)*T_A_KQ::J + 0, r_K < 0);
+                    ggml_cuda_fa_load_row<16, none>(K_A[b].x + 4, K_row + (i0 + b)*T_A_KQ::J + 4, r_K < 0);
                 }
 #pragma unroll
                 for (int b = 0; b < NB/2; ++b) {
+                    const int r = row_V[i0/2 + b];
                     if constexpr (x_addr) {
-                        ggml_cuda_memcpy_1<16>(V_tmp[b], q35moe_fagqa4_row(V_h2, max(row_V[i0/2 + b], 0), stride_V, c_Vh*sizeof(half2)));
+                        ggml_cuda_fa_load_row<16, none>(V_tmp[b], q35moe_fagqa4_row(V_h2, ggml_cuda_fa_row(r, row_pad), stride_V, c_Vh*sizeof(half2)), r < 0);
                     } else {
-                    ggml_cuda_memcpy_1<16>(V_tmp[b], V_h2 + int64_t(max(row_V[i0/2 + b], 0))*stride_V + c_Vh);
+                    ggml_cuda_fa_load_row<16, none>(V_tmp[b], V_h2 + int64_t(ggml_cuda_fa_row(r, row_pad))*stride_V + c_Vh, r < 0);
                     }
                 }
 
@@ -266,6 +272,10 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
                     asm volatile("" : : "v"(V_tmp[b][0]));
                 }
 
+#pragma unroll
+                for (int b = 0; b < NB/2; ++b) {
+                    q35moe_zero_h2x4(V_tmp[b], row_V[i0/2 + b]);
+                }
 #pragma unroll
                 for (int b = 0; b < NB/2; b += 2) {
                     q35moe_fagqa4_store_A<S>(tile_A, c_Vh, (i_Vh + i0/2 + b)/2, V_tmp[b], V_tmp[b + 1]);
@@ -291,8 +301,10 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
             ggml_cuda_memcpy_1<8>(r2, rows + k_warp + 2*m_Vq);
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                V_row[i] = x_addr ? q35moe_fagqa4_row(V_h2, max(r2[i], 0), stride_V, u_Vq*sizeof(block_q8_0)) :
-                    (const char *) (V_h2 + int64_t(max(r2[i], 0))*stride_V) + u_Vq*sizeof(block_q8_0);
+                const int r = ggml_cuda_fa_row(r2[i], row_pad);
+                V_row[i] = x_addr ? q35moe_fagqa4_row(V_h2, r, stride_V, u_Vq*sizeof(block_q8_0)) :
+                    (const char *) (V_h2 + int64_t(r)*stride_V) + u_Vq*sizeof(block_q8_0);
+                V_neg |= uint32_t(r2[i] < 0) << i;
             }
 
 #pragma unroll
@@ -300,11 +312,11 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
                 q35moe_q8_part K_p[NB/4];
 #pragma unroll
                 for (int p = 0; p < NB/4; ++p) {
-                    K_p[p].load(K_row + (i0/4 + p)*2*sizeof(block_q8_0));
+                    q35moe_q8_load_row<none>(K_p[p], K_row + (i0/4 + p)*2*sizeof(block_q8_0), r_K < 0);
                 }
                 if (i0 == 0) {
-                    V_b[0].load(V_row[0]);
-                    V_b[1].load(V_row[1]);
+                    q35moe_q8_load_row<none>(V_b[0], V_row[0], V_neg & 1u);
+                    q35moe_q8_load_row<none>(V_b[1], V_row[1], V_neg & 2u);
                 }
 
                 // All loads above go out before the first wait.
@@ -315,6 +327,8 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
                 if (i0 == 0) {
                     V_b[0].use();
                     V_b[1].use();
+                    V_b[0].zero_if(V_neg & 1u);
+                    V_b[1].zero_if(V_neg & 2u);
                     q35moe_fagqa4_q8_store_A<S>(tile_A, u_Vq*(QK8_0/2), m_Vq, V_b[0], V_b[1]);
                 }
 #pragma unroll
@@ -397,15 +411,16 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
         // The loads of the second half of the values of the V rows go out here. Their data goes to the shared tile when the first half is done.
         [[maybe_unused]] __align__(16) half2 V_tmp[T_A_KQ::I/2][4];
         if constexpr (Q8) {
-            V_b[0].load(V_row[0] + (DV/(2*QK8_0))*sizeof(block_q8_0));
-            V_b[1].load(V_row[1] + (DV/(2*QK8_0))*sizeof(block_q8_0));
+            q35moe_q8_load_row<none>(V_b[0], V_row[0] + (DV/(2*QK8_0))*sizeof(block_q8_0), V_neg & 1u);
+            q35moe_q8_load_row<none>(V_b[1], V_row[1] + (DV/(2*QK8_0))*sizeof(block_q8_0), V_neg & 2u);
         } else {
 #pragma unroll
             for (int i = 0; i < T_A_KQ::I/2; ++i) {
+                const int r = row_V[i];
                 if constexpr (x_addr) {
-                    ggml_cuda_memcpy_1<16>(V_tmp[i], q35moe_fagqa4_row(V_h2, max(row_V[i], 0), stride_V, (DV/4 + c_Vh)*sizeof(half2)));
+                    ggml_cuda_fa_load_row<16, none>(V_tmp[i], q35moe_fagqa4_row(V_h2, ggml_cuda_fa_row(r, row_pad), stride_V, (DV/4 + c_Vh)*sizeof(half2)), r < 0);
                 } else {
-                ggml_cuda_memcpy_1<16>(V_tmp[i], V_h2 + int64_t(max(row_V[i], 0))*stride_V + DV/4 + c_Vh);
+                ggml_cuda_fa_load_row<16, none>(V_tmp[i], V_h2 + int64_t(ggml_cuda_fa_row(r, row_pad))*stride_V + DV/4 + c_Vh, r < 0);
                 }
             }
         }
@@ -415,8 +430,14 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_tile(
         for (int i_VKQ_0 = 0; i_VKQ_0 < DV; i_VKQ_0 += T_A_VKQ::I) {
             if (i_VKQ_0 == DV/2) {
                 if constexpr (Q8) {
+                    V_b[0].zero_if(V_neg & 1u);
+                    V_b[1].zero_if(V_neg & 2u);
                     q35moe_fagqa4_q8_store_A<S>(tile_A, u_Vq*(QK8_0/2), m_Vq, V_b[0], V_b[1]);
                 } else {
+#pragma unroll
+                    for (int i = 0; i < T_A_KQ::I/2; ++i) {
+                        q35moe_zero_h2x4(V_tmp[i], row_V[i]);
+                    }
 #pragma unroll
                     for (int i = 0; i < T_A_KQ::I/2; i += 2) {
                         q35moe_fagqa4_store_A<S>(tile_A, c_Vh, (i_Vh + i)/2, V_tmp[i], V_tmp[i + 1]);
@@ -652,10 +673,22 @@ static __device__ __forceinline__ void q35moe_fagqa4_wmma_part(
     const int32_t * rows   = KV_rows + int64_t(sequence)*ne11;
     float2        * dstk   = ((float2 *) dst) + (sequence*ne01*ne02 + zt_Q) * (DV/2);
 
-    q35moe_fagqa4_wmma_tile<ncols1, ncols2, G, NB, SA, SQ, needs_fixup, is_fixup, Q8, FX>
-        (Q_f2, K_h2, V_h2, mask_h, rows, dstk, dst_meta, tile, scale, ne01, ne02,
-         nb01 / sizeof(float2), nb02 / sizeof(float2), nb11 / sizeof(half2), nb21 / sizeof(half2), nb31 / sizeof(half),
-         kb0_start, min(kb0_stop, KV_max[sequence] / nbatch_fa));
+    // a list without a first entry (ggml_cuda_fa_row) takes the copy of the tile function whose loads check the entries: out of line for 8
+    // query heads per KV head (qwen35moe: inline, fa4valu and fa4pipe took 5 to 23 percent longer), inline for 4 (qwen35: out of line,
+    // qwen35.fagqa4 with 8 tokens took 20 percent longer; inline it takes as long as before), as measured on gfx1103
+    const auto run = [=](auto none) {
+        q35moe_fagqa4_wmma_tile<ncols1, ncols2, G, NB, SA, SQ, needs_fixup, is_fixup, Q8, FX, decltype(none)::value>
+            (Q_f2, K_h2, V_h2, mask_h, rows, dstk, dst_meta, tile, scale, ne01, ne02,
+             nb01 / sizeof(float2), nb02 / sizeof(float2), nb11 / sizeof(half2), nb21 / sizeof(half2), nb31 / sizeof(half),
+             kb0_start, min(kb0_stop, KV_max[sequence] / nbatch_fa));
+    };
+    if (rows[0] >= 0) {
+        run(std::false_type());
+    } else if constexpr (ncols2 == 8) {
+        ggml_cuda_fa_run_none(run);
+    } else {
+        run(std::true_type());
+    }
 }
 #endif // defined(AMD_WMMA_256B_AVAILABLE)
 

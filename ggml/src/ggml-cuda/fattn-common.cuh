@@ -62,7 +62,7 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
 };
 
 // hip.fa_rows_f16: with K/V row lists (kv_rows, a unified KV cache) the kernels read only the listed rows of K and V, so the F16 copies of Q8_0 K and V
-// hold only these rows: row i of the copies is row kv_rows[i] (row 0 for a negative row, the padding, as the kernels read it), i over the n_slices lists
+// hold only these rows: row i of the copies is row kv_rows[i] (for a negative row, the padding, as the kernels read it: ggml_cuda_fa_row), i over the n_slices lists
 // one after the other, and the kernel gets the identity list 0 .. n_rows-1 instead of kv_rows. Per mask column it reads the same values (the F16 product
 // of the conversion that it replaces: dequantize_block_q8_0_f16 or the planar conversion), through the same kernel with the same launch; the copies
 // and their conversion are sized by the listed rows instead of all rows of the K/V view (the cells of the cache: a shallow sequence next to a deep one).
@@ -796,6 +796,49 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * __restrict
     }
 }
 
+// AMD WMMA kernels that read K/V through a row list (kv_rows, the lists of hip.fasparse_dec and of flash_attn_masked_rows): the row of list
+// entry r. A negative entry is padding, its mask is -inf. It reads the row of the first entry of this list, pad = max(rows[0], 0), and not
+// row 0 of the K/V view, a row that the list does not name: NaN or Inf in the K of the row that a padding entry reads make its score NaN
+// despite the mask. The first entry is a row of the list's own sequence only when one sequence owns the list: a kv_rows list can hold the
+// cells of several sequences, a list of flash_attn_masked_rows has the columns that any query of its slice sees, and the list of the direct
+// QSA decode is the union over a stream. So a padding entry reads a row that this list names, nothing more. The V of a padding entry is +0
+// (see flash_attn_masked_rows). If rows[0] < 0 (an empty list, or a list of flash_attn_masked_rows whose column 0 no query sees) a padding
+// entry has no row: it reads no K/V row, its K and V are +0. The kernels either load nothing for it (ggml_cuda_fa_load_row with none) or
+// read the zero row ggml_cuda_fa_zero_row (the MMA kernel, and the pfvalu kernels of qwen35-pfattn.cuh in parts of their loads).
+static __device__ __forceinline__ int ggml_cuda_fa_row(const int r, const int pad) {
+    return r >= 0 ? r : pad;
+}
+
+#if defined(GGML_USE_HIP)
+// flash_attn_load_tile (the MMA kernel): a padding entry of a list without a first entry reads this row of zeros instead of K/V, so that its
+// tile loads need no second copy (the kernel spills; a copy of its loads made it up to 1.6 times slower). Never written, zero-initialized.
+// Its length is the half2 of the widest tile row, DKQ/2 of the largest head size of the MMA kernel (576), checked by flash_attn_load_tile. The pfvalu kernels read it too (qwen35_pf_none_src, its own length check).
+#define GGML_CUDA_FA_ZERO_ROW_NE2 288
+[[maybe_unused]] static __device__ __align__(16) uint32_t ggml_cuda_fa_zero_row[GGML_CUDA_FA_ZERO_ROW_NE2];
+#endif // defined(GGML_USE_HIP)
+
+// nbytes from src to dst, src is in the row of a list entry (ggml_cuda_fa_row), is_pad: the entry is padding. none (rows[0] < 0): a padding entry
+// loads nothing, dst gets +0. The kernels test rows[0] once and give none as a constant, so the loads of a list with a first entry have no test.
+template <int nbytes, bool none>
+static __device__ __forceinline__ void ggml_cuda_fa_load_row(void * __restrict__ dst, const void * __restrict__ src, const bool is_pad) {
+    if constexpr (none) {
+        if (is_pad) {
+            __builtin_memset(dst, 0, nbytes);
+            return;
+        }
+    }
+    ggml_cuda_memcpy_1<nbytes>(dst, src);
+}
+
+// The copy of a decode / verification kernel for a list without a first entry, out of line: run is the generic lambda of the kernel (captures
+// by value) that calls its tile function with std::true_type (none) or std::false_type. Inlined next to the copy for a list with a first entry
+// it raised the registers and spills of the qwen35moe kernels (fa4valu and fa4pipe 5 to 23 percent slower); as a call only this rare copy
+// pays (its values pass through the call, its pointers to shared memory become generic). Not for every kernel: see q35moe_fagqa4_wmma_part.
+template <typename F>
+static __device__ __noinline__ void ggml_cuda_fa_run_none(const F run) {
+    run(std::true_type());
+}
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile,
               bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle,
               typename T_src, typename T_dst>
@@ -805,7 +848,7 @@ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_che
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob_check, use_sparse, KV_indirection, use_swizzle, half2, half2> {
     static __device__ __forceinline__ void load(
             const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
-            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const bool zero_neg) {
         constexpr int cpy_nb = 16;
         constexpr int cpy_ne = cpy_nb / 4;
 
@@ -815,6 +858,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
         static_assert(J % 8 == 0, "bad J");
         static_assert((J/2) % cpy_ne == 0, "bad J");
         GGML_UNUSED(indices);
+        GGML_UNUSED(zero_neg); // no AMD kernel loads with cp.async
 
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
         const int chunks_per_row = D2 / cpy_ne;
@@ -876,7 +920,7 @@ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_che
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, half2, half2> {
     static __device__ __forceinline__ void load(
             const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
-            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const bool zero_neg) {
         constexpr int cpy_nb = 16;
         constexpr int cpy_ne = cpy_nb / 4;
 
@@ -887,6 +931,18 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
         const int chunks_per_row = D2 / cpy_ne;
+
+#if defined(AMD_WMMA_AVAILABLE)
+        // the row that a padding entry reads (ggml_cuda_fa_row): the row of the first entry of the list, or the zero row if the list has no
+        // first entry (indices[0] < 0). A pointer for all lanes, so that the loads need no second copy and no test per entry.
+        static_assert(J/2 <= GGML_CUDA_FA_ZERO_ROW_NE2, "the zero row is shorter than a row of the tile");
+        const half2 * pad_row = (const half2 *) ggml_cuda_fa_zero_row;
+        if constexpr (KV_indirection && !use_sparse) {
+            if (indices && indices[0] >= 0) {
+                pad_row = KV + int64_t(indices[0])*stride_KV;
+            }
+        }
+#endif // defined(AMD_WMMA_AVAILABLE)
 
         auto load_step = [&] __device__ (const int n) {
             const int stride_k = warp_size >> n;
@@ -916,13 +972,21 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
                     const half2 * src;
+                    // a negative list entry is padding: on AMD WMMA the row of the first entry of the list or the zero row (ggml_cuda_fa_row),
+                    // else row 0; its V values +0 (zero_neg), see flash_attn_masked_rows
+                    bool neg = false;
                     if constexpr (use_sparse) {
                         const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
                         src = index >= 0 ? KV + int64_t(index)*stride_KV + k*cpy_ne : zero;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
-                            const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
-                            src = KV + i_KV*stride_KV + k*cpy_ne;
+                            const int32_t index = indices ? indices[k_VKQ_0 + i] : k_VKQ_0 + i;
+#if defined(AMD_WMMA_AVAILABLE)
+                            src = (index >= 0 ? KV + int64_t(index)*stride_KV : pad_row) + k*cpy_ne;
+#else
+                            src = KV + int64_t(max(index, 0))*stride_KV + k*cpy_ne;
+#endif // defined(AMD_WMMA_AVAILABLE)
+                            neg = zero_neg && index < 0;
                         } else {
                             src = KV + int64_t(k_VKQ_0 + i)*stride_KV + k*cpy_ne;
                         }
@@ -937,7 +1001,19 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                         dst = tile_KV + i*stride_tile + k*cpy_ne;
                     }
 
-                    ggml_cuda_memcpy_1<cpy_nb>(dst, src);
+                    if (zero_neg) {
+                        // the loaded values ANDed with 0 instead of a load from a local zero array (no stack memory)
+                        __align__(16) uint32_t tmp[cpy_ne];
+                        ggml_cuda_memcpy_1<cpy_nb>(tmp, src);
+                        const uint32_t keep = neg ? 0u : 0xFFFFFFFFu;
+#pragma unroll
+                        for (int l = 0; l < cpy_ne; ++l) {
+                            tmp[l] &= keep;
+                        }
+                        ggml_cuda_memcpy_1<cpy_nb>(dst, tmp);
+                    } else {
+                        ggml_cuda_memcpy_1<cpy_nb>(dst, src);
+                    }
                 }
             }
         };
@@ -949,7 +1025,7 @@ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_che
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, half2, float> {
     static __device__ __forceinline__ void load(
             const half2 * const __restrict__ KV, float * const __restrict__ tile_KV, const int D2, const int stride_KV,
-            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const bool zero_neg) {
         constexpr int cpy_nb = 16;
         constexpr int cpy_ne = cpy_nb / 4;
         constexpr int h2_per_chunk = cpy_ne / 2;
@@ -991,14 +1067,16 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
                     const half2 * src;
+                    bool neg = false; // a negative list entry: +0 for V (zero_neg)
                     if constexpr (use_sparse) {
                         const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
                         src = index >= 0 ? KV + int64_t(index)*stride_KV + k*h2_per_chunk : zero;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
                             if (indices) {
-                                const int64_t i_KV = max(indices[k_VKQ_0 + i], 0);
-                                src = KV_0 + i_KV*stride_KV + k*h2_per_chunk;
+                                const int32_t index = indices[k_VKQ_0 + i];
+                                src = KV_0 + int64_t(max(index, 0))*stride_KV + k*h2_per_chunk;
+                                neg = zero_neg && index < 0;
                             } else {
                                 src = KV_0 + i*stride_KV + k*h2_per_chunk;
                             }
@@ -1011,6 +1089,12 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
                     __align__(16) half2 tmp_h2[h2_per_chunk];
                     ggml_cuda_memcpy_1<sizeof(tmp_h2)>(tmp_h2, src);
+                    if (neg) {
+#pragma unroll
+                        for (int l = 0; l < h2_per_chunk; ++l) {
+                            tmp_h2[l] = make_half2(0.0f, 0.0f);
+                        }
+                    }
 
                     __align__(16) float2 tmp_f2[h2_per_chunk];
 #pragma unroll
@@ -1028,9 +1112,9 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
-        const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const bool zero_neg = false) {
     flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, T_src, T_dst>::load(
-        KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
+        KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, zero_neg);
 }
 
 // Helper function to get a C++ type for calculating pointer offsets from a ggml type:
@@ -1150,6 +1234,69 @@ static __global__ void flash_attn_mask_to_KV_max(
     }
 
     KV_max[sequence*gridDim.x + jt] = KV_max_sj;
+}
+
+// AMD WMMA (measured on gfx1103): in the PV products of the MMA kernels a key that is masked for a query has P = +0, and +0 times a negative V
+// value is -0. The F16 and F32 WMMA sums round differently with a -0 product than with a +0 product, so the V rows of masked keys still change
+// bits of the result (the sign of their values). The kernels that read K/V through a row list take +0 for the V of a negative row (padding),
+// and this kernel makes such a list for an op without one: row c for a mask column that a query of the slice sees, -1 for a column that no
+// query sees. The result then does not depend on what these cells hold; where they hold zeros (cells that were never written) or V >= 0,
+// it is the result of reading them.
+// One block per warp_size mask columns of a slice, a lane per column. The warps take the queries in the order last, 0, 1, ...: with a causal
+// mask the last query sees every column that any query sees, so the first round usually ends the scan.
+template <int nwarps, int unroll>
+__launch_bounds__(nwarps*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void flash_attn_masked_rows(
+        const half * __restrict__ mask, int32_t * __restrict__ rows, const int n_cols, const int n_queries, const int ne33,
+        const int64_t s31, const int64_t s33) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr ggml_cuda_thread_mask_t all_lanes = warp_size == 64 ? GGML_CUDA_FULL_THREAD_MASK : (ggml_cuda_thread_mask_t) 0xffffffffULL;
+
+    const int lane = threadIdx.x;
+    const int w    = threadIdx.y;
+    const int c    = blockIdx.x*warp_size + lane;
+    const int s    = blockIdx.y;
+
+    const half * m = mask + (s % ne33)*s33 + c;
+
+    __shared__ ggml_cuda_thread_mask_t seen_w[nwarps];
+
+    // a column past the end counts as seen
+    bool seen = c >= n_cols;
+    for (int i0 = 0; i0 < n_queries; i0 += nwarps*unroll) {
+        half v[unroll];
+#pragma unroll
+        for (int u = 0; u < unroll; ++u) {
+            const int i = i0 + u*nwarps + w;
+            const int q = i == 0 ? n_queries - 1 : i - 1;
+            v[u] = !seen && i < n_queries ? m[int64_t(q)*s31] : __float2half(-INFINITY);
+        }
+#pragma unroll
+        for (int u = 0; u < unroll; ++u) {
+            seen = seen || __half2float(v[u]) != -INFINITY;
+        }
+
+        const ggml_cuda_thread_mask_t b = ggml_cuda_ballot(seen);
+        if (lane == 0) {
+            seen_w[w] = b;
+        }
+        __syncthreads();
+        ggml_cuda_thread_mask_t seen_all = 0;
+#pragma unroll
+        for (int iw = 0; iw < nwarps; ++iw) {
+            seen_all |= seen_w[iw];
+        }
+        __syncthreads();
+
+        seen = (seen_all >> lane) & 1;
+        if ((seen_all & all_lanes) == all_lanes) {
+            break;
+        }
+    }
+
+    if (w == 0 && c < n_cols) {
+        rows[int64_t(s)*n_cols + c] = seen ? c : -1;
+    }
 }
 
 void ggml_cuda_flash_attn_ext_compact_mask(
@@ -1414,7 +1561,9 @@ void launch_fattn(
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool planar_f16 = false,
     // qwen35moe.pfslice: a kernel with two output tiles per block, the shared memory of a block and the float2 of pool memory that a block needs.
     // It runs instead of fattn_kernel when each block of fattn_kernel is one whole output tile.
-    const fattn_kernel_t pair_kernel = nullptr, const size_t pair_nbytes_shared = 0, const size_t pair_pool_f2 = 0
+    const fattn_kernel_t pair_kernel = nullptr, const size_t pair_nbytes_shared = 0, const size_t pair_pool_f2 = 0,
+    // AMD WMMA: an op without a row list reads K/V through a list with -1 for the mask columns that no query sees, see flash_attn_masked_rows
+    const bool zero_masked_V = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1490,8 +1639,10 @@ void launch_fattn(
         half    * K_f16  = (half *) f16_extra.K;
         half    * V_f16  = (half *) f16_extra.V;
         int32_t * rows_c = (int32_t *) f16_extra.rows;
-        ggml_cuda_q8_0_to_f16_rows(K_data, rows_data, K_f16, rows_c,  n_rows, K->ne[2], K->ne[0], K->nb[1], K->nb[2], planar, main_stream);
-        ggml_cuda_q8_0_to_f16_rows(V_data, rows_data, V_f16, nullptr, n_rows, V->ne[2], V->ne[0], V->nb[1], V->nb[2], planar, main_stream);
+        // the K rows of padding entries are those of the first entry of their list, the V rows +0, as the kernels that read K/V through a list take them
+        const int64_t n_list = kv_rows->ne[0];
+        ggml_cuda_q8_0_to_f16_rows(K_data, rows_data, K_f16, rows_c,  n_rows, K->ne[2], K->ne[0], K->nb[1], K->nb[2], n_list, planar, false, main_stream);
+        ggml_cuda_q8_0_to_f16_rows(V_data, rows_data, V_f16, nullptr, n_rows, V->ne[2], V->ne[0], V->nb[1], V->nb[2], n_list, planar, true,  main_stream);
         if (planar) {
             nb11 = K->ne[0] * sizeof(half);
             nb12 = n_rows   * nb11;
@@ -1595,6 +1746,24 @@ void launch_fattn(
             }
             V_data = (char *) V_f16;
         }
+    }
+
+    // An op without kv_rows: a row list with -1 for the mask columns that no query of the slice sees, the kernels take +0 for the V of such a
+    // row. The list has n_kv_cols entries per slice of K/V (ne[3]); the K/V strides stay. The sparse kernel gathers only seen columns.
+    ggml_cuda_pool_alloc<int32_t> masked_rows(pool);
+    if (zero_masked_V && !kv_rows && mask && !use_sparse && !V_is_K_view && mask->ne[2] == 1 && Q->ne[1] > 0 && K->ne[3] == Q->ne[3] &&
+            V->ne[3] == Q->ne[3] && (mask->ne[3] == 1 || mask->ne[3] == Q->ne[3])) {
+        constexpr int nwarps_rows = 8;
+        constexpr int unroll_rows = 4;
+        masked_rows.alloc(size_t(n_kv_cols)*Q->ne[3]);
+        const dim3 blocks_rows((n_kv_cols + warp_size - 1)/warp_size, Q->ne[3], 1);
+        const dim3 block_dim_rows(warp_size, nwarps_rows, 1);
+        ggml_cuda_kernel_launch_params launch_params_rows = ggml_cuda_kernel_launch_params(blocks_rows, block_dim_rows, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_masked_rows<nwarps_rows, unroll_rows>, launch_params_rows,
+            (const half *) mask->data, masked_rows.ptr, int(n_kv_cols), int(Q->ne[1]), int(mask->ne[3]),
+            int64_t(mask->nb[1] / sizeof(half)), int64_t(mask->nb[3] / sizeof(half)));
+        CUDA_CHECK(cudaGetLastError());
+        rows_data = masked_rows.ptr;
     }
 
     GGML_ASSERT(nb11 % sizeof(T_K_stride) == 0);

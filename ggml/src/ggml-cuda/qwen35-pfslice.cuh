@@ -53,9 +53,9 @@ static __device__ __forceinline__ float qwen35_ps_crs(const float cms0, const fl
 // The accumulators of the first pass wait in pool (QWEN35_PS_POOL_F2_PER_BLOCK float2 per block); the combine of the two passes is the one of the two parallel warps.
 // Launch with (iter_j + 1)/2 blocks per KV head and sequence; the last block of an odd number of output tiles has one.
 // The caller makes sure of what the pfvalu kernel needs (qwen35_pfattn_f16 with pfx).
-template<int DKQ, int DV, int ncols1, int ncols2>
-__launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
-static __global__ void qwen35_pfslice_f16(
+// none: the list has no first entry (indices[0] < 0), its padding entries load nothing (ggml_cuda_fa_row); qwen35_pfslice_f16 below takes the copy.
+template<int DKQ, int DV, int ncols1, int ncols2, bool none>
+static __device__ __forceinline__ void qwen35_pfslice_tile(
         const float2 * Q_in,
         const char   * K_ptr,
         const char   * V_ptr,
@@ -78,13 +78,13 @@ static __global__ void qwen35_pfslice_f16(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33) {
-    ggml_cuda_pdl_sync();
     GGML_UNUSED_VARS(sinks_in, max_bias, m0_, m1_, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31);
 #if defined(FLASH_ATTN_AVAILABLE) && defined(AMD_WMMA_256B_AVAILABLE)
     static_assert(DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8, "the kernel is written for this shape");
     constexpr int ncols  = ncols1 * ncols2;
     constexpr int nwarps = 8;
     constexpr int nkeep  = QWEN35_PS_NKEEP;
+    static_assert(nwarps <= 8, "qwen35_pf_put_neg: one byte per warp in the padding of mask row 0");
 
     using     T_A_KQ    = typename mma_tile_sizes<DKQ, ncols>::T_A_KQ;
     using     T_B_KQ    = typename mma_tile_sizes<DKQ, ncols>::T_B_KQ;
@@ -129,6 +129,8 @@ static __global__ void qwen35_pfslice_f16(
     const half    * mask_h  = mask_in + s33*(sequence % ne33) + s32*(zt_Q % ne32);
     float2        * dstk    = ((float2 *) dst_ptr) + (int64_t(sequence)*ne01.z*ne02 + zt_Q) * (DV/2);
     const int32_t * indices = KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+
+    const int pad = indices ? max(indices[0], 0) : 0; // the row of a padding entry, see ggml_cuda_fa_row
 
     // K/V tiles of the two output tiles: tile 0 always, then the tiles below the stop of the output tile, as in qwen35_pfattn_f16. A missing second output tile only has tile 0. launch_fattn always has the mask scan for this kernel: the op only reaches the 8 x 8 instance with a row list of a multiple of 256 rows. Without it all tiles run, as in qwen35_pfattn_f16.
     int stop0 = iter_k;
@@ -241,11 +243,15 @@ static __global__ void qwen35_pfslice_f16(
         int32_t idx[4];
         const uint32_t row0 = (threadIdx.y / 4)*32 + r0 + (threadIdx.y % 4)*4;
         qwen35_ps_load_index(idx, row0, indices);
-        qwen35_pf_load_rows_off(R, K_c, stride_K_b, idx);
+        qwen35_pf_load_rows_off<none>(R, K_c, stride_K_b, idx, pad);
         qwen35_pf_load_mask<16, nwarps>(M, mask_h, stride_mask, 0, 2*J*ncols1, ne01);
 
         __syncthreads();
 
+        // No peeled first K/V tile: in the copy with none the compiler peels it, and there the PV products of the accumulators that are still
+        // +0 take a shared zero register as C and write other registers as D. The F16 WMMA with op_sel writes one half of D and keeps the other
+        // half of D, not of C: the high halves of the accumulators were then the bits of other values (the KQ values, -inf with a masked tile).
+#pragma nounroll
         do {
             const int  k_VKQ_0  = kb0 * nbatch_fa;
             const bool has_next = kb0 + 1 < stop_blk;
@@ -263,7 +269,9 @@ static __global__ void qwen35_pfslice_f16(
             qwen35_pf_store_rows(tile_KV, R);
             qwen35_pf_sync<true>();
 
-            qwen35_pf_load_rows_off(R, V_c, stride_V_b, idx);
+            qwen35_pf_load_rows_off<none>(R, V_c, stride_V_b, idx, pad);
+            // V rows of padding entries get +0 at the store, see qwen35_pf_put_neg
+            qwen35_pf_put_neg<nbatch_fa>(tile_mask, 0, idx);
             if (has_next) {
                 qwen35_ps_load_index(idx, k_VKQ_0 + nbatch_fa + row0, indices);
             }
@@ -363,6 +371,7 @@ static __global__ void qwen35_pfslice_f16(
 
             qwen35_pf_sync<true>();
 
+            qwen35_pf_zero_rows(R, qwen35_pf_get_neg<nbatch_fa>(tile_mask, 0));
             qwen35_pf_store_rows_t(tile_KV, R);
 
             if (active) {
@@ -371,7 +380,7 @@ static __global__ void qwen35_pfslice_f16(
             qwen35_pf_sync<true>();
 
             if (has_next) {
-                qwen35_pf_load_rows_off(R, K_c, stride_K_b, idx);
+                qwen35_pf_load_rows_off<none>(R, K_c, stride_K_b, idx, pad);
                 qwen35_pf_load_mask<16, nwarps>(M, mask_h, stride_mask, k_VKQ_0 + nbatch_fa, 2*J*ncols1, ne01);
             }
 
@@ -487,6 +496,50 @@ static __global__ void qwen35_pfslice_f16(
         ne32, ne33, s31, s32, s33);
     NO_DEVICE_CODE;
 #endif // defined(FLASH_ATTN_AVAILABLE) && defined(AMD_WMMA_256B_AVAILABLE)
+}
+
+// qwen35_pfslice_tile for the row list of the slice of the block (Q->ne[3]): a list without a first entry (ggml_cuda_fa_row) takes the copy whose loads check
+// the entries. A branch in the K/V loop instead changes the basic blocks of the copy of a list with a first entry, and with them the bits of its result.
+template<int DKQ, int DV, int ncols1, int ncols2>
+__launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
+static __global__ void qwen35_pfslice_f16(
+        const float2 * Q_in,
+        const char   * K_ptr,
+        const char   * V_ptr,
+        const half   * mask_in,
+        const float  * sinks_in,
+        const int    * KV_max_ptr,
+        const int  * KV_rows_ptr,
+        float      * dst_ptr,
+        float2     * pool_ptr,
+        const float scale,
+        const float max_bias,
+        const float m0_,
+        const float m1_,
+        const uint32_t n_head_log2,
+        const float logit_softcap,
+        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
+        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
+                            const int32_t s11,  const int32_t s12,  const int64_t s13,
+                            const int32_t s21,  const int32_t s22,  const int64_t s23,
+                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
+                            const int32_t s31,  const int64_t s32,  const int64_t s33) {
+    ggml_cuda_pdl_sync();
+    // the slice of the block (sequence in qwen35_pfslice_tile)
+    const int iter_j2    = ((int(ne01.z) + ncols1 - 1)/ncols1 + 1) / 2;
+    const int iter_z_gqa = (ne02/ne12 + ncols2 - 1) / ncols2;
+    const int sequence   = blockIdx.x / (iter_j2*iter_z_gqa*ne12);
+    const auto run = [&](auto none) {
+        qwen35_pfslice_tile<DKQ, DV, ncols1, ncols2, decltype(none)::value>(Q_in, K_ptr, V_ptr, mask_in, sinks_in, KV_max_ptr, KV_rows_ptr, dst_ptr, pool_ptr,
+            scale, max_bias, m0_, m1_, n_head_log2, logit_softcap, ne00, ne01, ne02, ne03, s01, s02, s03, ne10, ne11, ne12, ne13, s11, s12, s13,
+            s21, s22, s23, ne31, ne32, ne33, s31, s32, s33);
+    };
+    if (!KV_rows_ptr || KV_rows_ptr[int64_t(sequence)*ne11] >= 0) {
+        run(std::false_type());
+    } else {
+        run(std::true_type());
+    }
 }
 
 #endif // defined(GGML_USE_HIP)

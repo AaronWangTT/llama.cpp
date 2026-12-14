@@ -9,8 +9,8 @@
 //   2. fast logs HIP_FA_ROWS_F16_HIT exactly when the case wants the compact copies (and the prefill kernel hits the case names);
 //   3. the allocation size of the op (ggml_backend_buft_get_alloc_size) is smaller in fast than in ref when the case wants the compact copies,
 //      equal otherwise.
-// The cells that no list names hold Q8_0 blocks with scale NaN (row 0 excepted: the padding rows of the lists read row 0): a read of an unlisted row
-// shows up as a NaN output. Cases: one list and several (slices), scattered cells and a block at the end of a long cache (a shallow sequence
+// The cells that no list names hold Q8_0 blocks with scale NaN, also cell 0 (the padding rows of a list read the first row of the list, not
+// row 0): a read of an unlisted row shows up as a NaN output. Cases: one list and several (slices), scattered cells and a block at the end of a long cache (a shallow sequence
 // next to a deep one), the qwen4exp prefill kernels (pfkeep with pfplanar, pfslice for 1024 tokens), fa8q8 for 8 tokens (reads Q8_0, no copies),
 // the generic MMA kernel of another arch (non-planar copies), heads of 128 values (the generic row conversion dequantize_q8_0_f16_rows), 4 query
 // heads per KV head (qwen35), and the guards (lists with as many rows as K/V, F16 K/V, K/V with the heads apart: a non-transposed
@@ -150,7 +150,7 @@ static case_data make_case(const fa_case & c, uint32_t seed) {
         }
     }
 
-    // K/V: random Q8_0 rows for the listed cells and cell 0, scale NaN for the other cells
+    // K/V: random Q8_0 rows for the listed cells, scale NaN for the other cells
     const int64_t row_el = c.dkq * c.nhk;
     std::uniform_real_distribution<float> vdis(-0.5f, 0.5f);
     std::vector<float> f(row_el);
@@ -164,7 +164,7 @@ static case_data make_case(const fa_case & c, uint32_t seed) {
                 x = vdis(gen);
             }
             ggml_quantize_chunk(type, f.data(), dst, 0, 1, row_el, nullptr);
-            if (!listed[cell] && cell != 0) {
+            if (!listed[cell]) {
                 if (type == GGML_TYPE_Q8_0) {
                     for (int64_t ib = 0; ib < row_el/32; ++ib) {
                         const ggml_fp16_t h = nan_h();

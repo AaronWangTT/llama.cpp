@@ -102,7 +102,40 @@ struct q35moe_q8_blk {
     __device__ __forceinline__ uint32_t word(const int w) const {
         return w < 8 ? uint32_t(c[w/4][w%4]) : t;
     }
+
+    // a padding entry (negative row) of the list (neg): scale and int8 0, the halves of the row are +0 (the V of a padding entry, see
+    // flash_attn_masked_rows); an AND of the bits, no branch
+    __device__ __forceinline__ void zero_if(const bool neg) {
+        const int keep = neg ? 0 : -1;
+        c[0] &= keep;
+        c[1] &= keep;
+        t    &= uint32_t(keep);
+    }
 };
+
+// The load of a q35moe_q8_part or q35moe_q8_blk x from the row of a list entry, is_pad: the entry is padding. none: as ggml_cuda_fa_load_row, a
+// padding entry loads nothing, its scales and int8 are 0 (halves +0).
+template <bool none, typename T>
+static __device__ __forceinline__ void q35moe_q8_load_row(T & x, const char * __restrict__ src, const bool is_pad) {
+    if (none && is_pad) {
+        x = T{};
+        return;
+    }
+    x.load(src);
+}
+
+// A padding entry (negative row) of the list: +0 for its V values instead of the ones of the row that it loads (with WMMA a product of P = +0 and
+// V < 0 is -0, and the sums round differently), see flash_attn_masked_rows. An AND of the bits, no branch.
+static __device__ __forceinline__ void q35moe_zero_h2x4(half2 * __restrict__ v, const int row) {
+    const uint32_t keep = row < 0 ? 0u : 0xFFFFFFFFu;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        uint32_t x;
+        __builtin_memcpy(&x, &v[c], sizeof(x));
+        x &= keep;
+        __builtin_memcpy(&v[c], &x, sizeof(x));
+    }
+}
 
 // As q35moe_store_A for the same block a and b of two Q8_0 rows: 16 half2 of each row.
 // The byte numbers 12 of q35moe_perm_b32 give zero, so its result has one int8 of each row. The other steps are the ones of q35moe_q8_part::h2 for both of them.
@@ -135,7 +168,8 @@ static __device__ __forceinline__ void q35moe_q8_store_A(half2 * __restrict__ ds
 // Q8 == K and V are Q8_0 rows, stride_K and stride_V are still in units of 4 bytes. The kernel that this one replaces then gets K and V as F16 from dequantize_block_q8_0_f16.
 // Here each thread makes the same halves in registers from the int8 that it loads.
 // The caller gives a tile of q35moe_fagqa_tile_ne() half2.
-template<bool needs_fixup, bool is_fixup, bool Q8>
+// none: the list has no first entry (rows[0] < 0), its padding entries load nothing (ggml_cuda_fa_row).
+template<bool needs_fixup, bool is_fixup, bool Q8, bool none>
 static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
         const float2  * const __restrict__ Q_f2,
         const half2   * const __restrict__ K_h2,
@@ -227,6 +261,7 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
 
     // List entries and mask of a tile: K row of this thread, mask of the warp, F16 V rows of this thread. A negative row is padding, its mask is -inf.
     // PIPE: the entries of the next tile are loaded during this one.
+    const int row_pad = max(rows[0], 0); // the row of a padding entry, see ggml_cuda_fa_row
     int row_K_raw = 0;
     __align__(16) half mask_w[T_A_KQ::I];
     [[maybe_unused]] __align__(16) int row_V[T_A_KQ::I/2];
@@ -259,20 +294,21 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
         __align__(16) half2 V[2][4];
     };
     [[maybe_unused]] burst_t bb[2];
-    const auto issue_burst = [&](burst_t & bt, const half2 * K_row_b, const int * rV, const int i0) {
+    const auto issue_burst = [&](burst_t & bt, const half2 * K_row_b, const int rK, const int * rV, const int i0) {
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            ggml_cuda_memcpy_1<16>(bt.K_A[b].x + 0, K_row_b + (i0 + b)*T_A_KQ::J + 0);
-            ggml_cuda_memcpy_1<16>(bt.K_A[b].x + 4, K_row_b + (i0 + b)*T_A_KQ::J + 4);
+            ggml_cuda_fa_load_row<16, none>(bt.K_A[b].x + 0, K_row_b + (i0 + b)*T_A_KQ::J + 0, rK < 0);
+            ggml_cuda_fa_load_row<16, none>(bt.K_A[b].x + 4, K_row_b + (i0 + b)*T_A_KQ::J + 4, rK < 0);
         }
 #pragma unroll
         for (int b = 0; b < 2; ++b) {
-            ggml_cuda_memcpy_1<16>(bt.V[b], V_h2 + int64_t(max(rV[i0/2 + b], 0))*stride_V + c_Vh);
+            const int r = rV[i0/2 + b];
+            ggml_cuda_fa_load_row<16, none>(bt.V[b], V_h2 + int64_t(ggml_cuda_fa_row(r, row_pad))*stride_V + c_Vh, r < 0);
         }
     };
     if constexpr (PIPE) {
         static_assert(NB == 4 && T_A_KQ::I % NB == 0, "a burst has 4 WMMA steps of K and 2 rows of V per lane");
-        issue_burst(bb[0], K_h2 + int64_t(max(row_K_raw, 0))*stride_K, row_V, 0);
+        issue_burst(bb[0], K_h2 + int64_t(ggml_cuda_fa_row(row_K_raw, row_pad))*stride_K, row_K_raw, row_V, 0);
     }
 
     // The last tile is done also if kb0_start >= kb0_stop, as in flash_attn_ext_f16_process_tile.
@@ -282,11 +318,12 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
         if constexpr (!PIPE) {
             load_entries(k_warp, row_K_raw, mask_w, row_V);
         }
-        const int row_K = max(row_K_raw, 0);
+        const int row_K = ggml_cuda_fa_row(row_K_raw, row_pad);
         // Q8: this thread takes one block of each half of two V rows of the warp that are side by side in the A tiles.
         [[maybe_unused]] const int m_Vq = threadIdx.x / 4;
         [[maybe_unused]] const int u_Vq = threadIdx.x % 4;
         [[maybe_unused]] const char * V_row[2] = {nullptr, nullptr};
+        [[maybe_unused]] uint32_t V_neg = 0; // bit i: the list entry of V_row[i] is padding
         [[maybe_unused]] q35moe_q8_blk V_b[2];
 
         // Calculate tile of KQ. On the way the first half of the values of the V rows of this warp goes to the shared tile.
@@ -299,14 +336,14 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
             for (int i = 0; i < T_A_KQ::I/NB; ++i) {
                 const int i0 = NB*i;
                 if (i + 1 < T_A_KQ::I/NB) {
-                    issue_burst(bb[(i + 1) % 2], K_row, row_V, i0 + NB);
+                    issue_burst(bb[(i + 1) % 2], K_row, row_K_raw, row_V, i0 + NB);
                 } else {
 #pragma unroll
                     for (int r = 0; r < T_A_KQ::I/2; ++r) {
-                        ggml_cuda_memcpy_1<16>(V_tmp2[r], V_h2 + int64_t(max(row_V[r], 0))*stride_V + DV/4 + c_Vh);
+                        ggml_cuda_fa_load_row<16, none>(V_tmp2[r], V_h2 + int64_t(ggml_cuda_fa_row(row_V[r], row_pad))*stride_V + DV/4 + c_Vh, row_V[r] < 0);
                     }
                     if (kb0 + 1 < kb0_stop) {
-                        issue_burst(bb[0], K_h2 + int64_t(max(nx_row_K_raw, 0))*stride_K, nx_row_V, 0);
+                        issue_burst(bb[0], K_h2 + int64_t(ggml_cuda_fa_row(nx_row_K_raw, row_pad))*stride_K, nx_row_K_raw, nx_row_V, 0);
                     }
                 }
                 if (i == 0 && kb0 + 1 < kb0_stop) {
@@ -320,6 +357,8 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
                 }
                 asm volatile("" : : "v"(cur.V[0][0]), "v"(cur.V[1][0]));
 
+                q35moe_zero_h2x4(cur.V[0], row_V[i0/2 + 0]);
+                q35moe_zero_h2x4(cur.V[1], row_V[i0/2 + 1]);
                 q35moe_store_A(tile_A + c_Vh*T_A_VKQ::ne + (i_Vh + i0/2)/2, cur.V[0], cur.V[1]);
 #pragma unroll
                 for (int b = 0; b < 4; ++b) {
@@ -339,7 +378,8 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
             ggml_cuda_memcpy_1<8>(r2, rows + k_warp + 2*m_Vq);
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                V_row[i] = (const char *) (V_h2 + int64_t(max(r2[i], 0))*stride_V) + u_Vq*sizeof(block_q8_0);
+                V_row[i] = (const char *) (V_h2 + int64_t(ggml_cuda_fa_row(r2[i], row_pad))*stride_V) + u_Vq*sizeof(block_q8_0);
+                V_neg |= uint32_t(r2[i] < 0) << i;
             }
 
 #pragma unroll
@@ -347,11 +387,11 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
                 q35moe_q8_part K_p[NB/4];
 #pragma unroll
                 for (int p = 0; p < NB/4; ++p) {
-                    K_p[p].load(K_row + (i0/4 + p)*2*sizeof(block_q8_0));
+                    q35moe_q8_load_row<none>(K_p[p], K_row + (i0/4 + p)*2*sizeof(block_q8_0), row_K_raw < 0);
                 }
                 if (i0 == 0) {
-                    V_b[0].load(V_row[0]);
-                    V_b[1].load(V_row[1]);
+                    q35moe_q8_load_row<none>(V_b[0], V_row[0], V_neg & 1u);
+                    q35moe_q8_load_row<none>(V_b[1], V_row[1], V_neg & 2u);
                 }
 
                 // All loads above go out before the first wait.
@@ -362,6 +402,8 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
                 if (i0 == 0) {
                     V_b[0].use();
                     V_b[1].use();
+                    V_b[0].zero_if(V_neg & 1u);
+                    V_b[1].zero_if(V_neg & 2u);
                     q35moe_q8_store_A(tile_A + u_Vq*(QK8_0/2)*T_A_VKQ::ne + m_Vq, V_b[0], V_b[1]);
                 }
 #pragma unroll
@@ -430,8 +472,8 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
 
         // Q8: the loads of the second half of the values of the V rows go out here. Their data goes to the shared tile when the first half is done.
         if constexpr (Q8) {
-            V_b[0].load(V_row[0] + (DV/(2*QK8_0))*sizeof(block_q8_0));
-            V_b[1].load(V_row[1] + (DV/(2*QK8_0))*sizeof(block_q8_0));
+            q35moe_q8_load_row<none>(V_b[0], V_row[0] + (DV/(2*QK8_0))*sizeof(block_q8_0), V_neg & 1u);
+            q35moe_q8_load_row<none>(V_b[1], V_row[1] + (DV/(2*QK8_0))*sizeof(block_q8_0), V_neg & 2u);
         }
 
         // Calculate VKQ tile, need to use logical rather than physical elements for i0 due to transposition of V:
@@ -439,8 +481,14 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_tile(
         for (int i_VKQ_0 = 0; i_VKQ_0 < DV; i_VKQ_0 += T_A_VKQ::I) {
             if (i_VKQ_0 == DV/2) {
                 if constexpr (Q8) {
+                    V_b[0].zero_if(V_neg & 1u);
+                    V_b[1].zero_if(V_neg & 2u);
                     q35moe_q8_store_A(tile_A + u_Vq*(QK8_0/2)*T_A_VKQ::ne + m_Vq, V_b[0], V_b[1]);
                 } else {
+#pragma unroll
+                    for (int i = 0; i < T_A_KQ::I/2; ++i) {
+                        q35moe_zero_h2x4(V_tmp2[i], row_V[i]);
+                    }
 #pragma unroll
                     for (int i = 0; i < T_A_KQ::I/2; i += 2) {
                         q35moe_store_A(tile_A + c_Vh*T_A_VKQ::ne + (i_Vh + i)/2, V_tmp2[i], V_tmp2[i + 1]);
@@ -615,9 +663,17 @@ static __device__ __forceinline__ void q35moe_fagqa_wmma_part(
     const int32_t * rows   = KV_rows + int64_t(sequence)*ne11;
     float2        * dstk   = ((float2 *) dst) + (sequence*ne02 + zt_Q) * (DV/2);
 
-    q35moe_fagqa_wmma_tile<needs_fixup, is_fixup, Q8>
-        (Q_f2, K_h2, V_h2, mask_h, rows, dstk, dst_meta, tile, scale, nb02 / sizeof(float2), nb11 / sizeof(half2), nb21 / sizeof(half2),
-         kb0_start, min(kb0_stop, KV_max[sequence] / nbatch_fa));
+    // a list without a first entry (ggml_cuda_fa_row) takes the copy of the tile function whose loads check the entries, out of line
+    const auto run = [=](auto none) {
+        q35moe_fagqa_wmma_tile<needs_fixup, is_fixup, Q8, decltype(none)::value>
+            (Q_f2, K_h2, V_h2, mask_h, rows, dstk, dst_meta, tile, scale, nb02 / sizeof(float2), nb11 / sizeof(half2), nb21 / sizeof(half2),
+             kb0_start, min(kb0_stop, KV_max[sequence] / nbatch_fa));
+    };
+    if (rows[0] >= 0) {
+        run(std::false_type());
+    } else {
+        ggml_cuda_fa_run_none(run);
+    }
 }
 #endif // defined(AMD_WMMA_256B_AVAILABLE)
 
@@ -953,7 +1009,15 @@ static bool ggml_cuda_flash_attn_ext_q35moe_fagqa(ggml_backend_cuda_context & ct
     if (!ggml_kperf_on(GGML_KPERF_QWEN35MOE_FAGQA)) {
         return false;
     }
-    return ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(ctx, dst, mma_f16, "qwen35moe.fagqa", true);
+    if (!ggml_cuda_flash_attn_ext_q35moe_fagqa_dispatch(ctx, dst, mma_f16, "qwen35moe.fagqa", true)) {
+        return false;
+    }
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_FAGQA)) {
+        const ggml_tensor * rows = dst->src[5];
+        GGML_LOG_INFO("Q35MOE_FAGQA_HIT K %s kv=%lld sequences=%lld\n", ggml_type_name(dst->src[1]->type), (long long) (rows ? rows->ne[0] : -1),
+            (long long) dst->src[0]->ne[3]);
+    }
+    return true;
 }
 
 #endif // defined(GGML_USE_HIP)

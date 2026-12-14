@@ -145,19 +145,36 @@ void ggml_cuda_q8_0_to_f16_planar(const void * vx, half * y, const int64_t n_row
 }
 
 // hip.fa_rows_f16 (ggml_cuda_q8_0_to_f16_rows): a block of 32 threads per head of a listed row (blockIdx.x row, blockIdx.y head), each value as in
-// dequantize_block_q8_0_f16: __hmul2(half(q), d), one rounding of the exact product. A negative row (the padding of a K/V row list) is row 0, the row
-// that the attention kernels read for it.
+// dequantize_block_q8_0_f16: __hmul2(half(q), d), one rounding of the exact product. A negative row (the padding of a K/V row list) is the first
+// row of its list (n_list entries per list), the row that the attention kernels read for it (ggml_cuda_fa_row), or +0 with zero_neg (the copy of
+// V: the kernels take +0 for the V of a padding row, see flash_attn_masked_rows) or when that first row is negative too (an empty list).
+// A row that becomes +0 loads nothing.
+static __device__ __forceinline__ bool q8_0_f16_rows_pad(const int32_t * __restrict__ rows, const int i, const int n_list, const bool zero_neg, int & r) {
+    r = rows[i];
+    if (r >= 0) {
+        return false;
+    }
+    r = rows[(i / n_list)*n_list];
+    return zero_neg || r < 0;
+}
+
 template <bool planar>
 static __global__ void dequantize_q8_0_f16_rows(const char * __restrict__ vx, const int32_t * __restrict__ rows, half * __restrict__ y,
-        int32_t * __restrict__ rows_out, const int n_rows, const int n_heads, const int ne0, const int64_t s_row, const int64_t s_head) {
+        int32_t * __restrict__ rows_out, const int n_rows, const int n_heads, const int ne0, const int64_t s_row, const int64_t s_head, const int n_list,
+        const bool zero_neg) {
     const int i = blockIdx.x;
     const int h = blockIdx.y;
 
-    const int r = max(rows[i], 0);
-    const block_q8_0 * x = (const block_q8_0 *) (vx + int64_t(r)*s_row + int64_t(h)*s_head);
+    int r;
+    const bool zero = q8_0_f16_rows_pad(rows, i, n_list, zero_neg, r);
+    const block_q8_0 * x = (const block_q8_0 *) (vx + int64_t(zero ? 0 : r)*s_row + int64_t(h)*s_head);
     half2 * y2 = (half2 *) (y + (planar ? int64_t(h)*n_rows + i : int64_t(i)*n_heads + h)*ne0);
 
     for (int k = threadIdx.x; k < ne0/2; k += WARP_SIZE) {
+        if (zero) {
+            y2[k] = make_half2(0.0f, 0.0f);
+            continue;
+        }
         const block_q8_0 & b = x[(2*k)/QK8_0];
         const int iq = (2*k) % QK8_0;
         y2[k] = __hmul2(make_half2(b.qs[iq], b.qs[iq + 1]), __half2half2(b.d));
@@ -172,7 +189,8 @@ static __global__ void dequantize_q8_0_f16_rows(const char * __restrict__ vx, co
 // 2176 bytes, through shared memory) from the heads of the listed rows, the same expression per value.
 template <bool planar>
 static __global__ void dequantize_q8_0_f16_rows_256(const char * __restrict__ vx, const int32_t * __restrict__ rows, half * __restrict__ y,
-        int32_t * __restrict__ rows_out, const int n_rows, const int n_heads, const uint3 n_heads_fd, const int64_t s_row, const int64_t s_head) {
+        int32_t * __restrict__ rows_out, const int n_rows, const int n_heads, const uint3 n_heads_fd, const int64_t s_row, const int64_t s_head,
+        const int n_list, const bool zero_neg) {
     constexpr int nhead = 256/QK8_0*int(sizeof(block_q8_0))/int(sizeof(int)); // ints of a head
     constexpr int nper  = CUDA_Q8_0_NE_ALIGN/256;                             // heads of a block
     constexpr int nint  = nper*nhead;
@@ -182,11 +200,16 @@ static __global__ void dequantize_q8_0_f16_rows_256(const char * __restrict__ vx
 
     __shared__ int vals[nint];
 
+    // bit e: head e of the block is +0, its row loads nothing (q8_0_f16_rows_pad)
+    uint32_t zero_e = 0;
     const int * xh[nper];
 #pragma unroll
     for (int e = 0; e < nper; ++e) {
         const uint2 dm = fast_div_modulo(uint32_t(min(i0 + e, n - 1)), n_heads_fd);
-        xh[e] = (const int *) (vx + int64_t(max(rows[dm.x], 0))*s_row + int64_t(dm.y)*s_head);
+        int r;
+        const bool zero = q8_0_f16_rows_pad(rows, int(dm.x), n_list, zero_neg, r);
+        zero_e |= uint32_t(zero) << e;
+        xh[e] = (const int *) (vx + int64_t(zero ? 0 : r)*s_row + int64_t(dm.y)*s_head);
     }
 
 #pragma unroll
@@ -194,8 +217,9 @@ static __global__ void dequantize_q8_0_f16_rows_256(const char * __restrict__ vx
         const int ix = ix0 + threadIdx.x;
         const int e0 = ix0/nhead;
         const int e1 = (ix0 + WARP_SIZE - 1)/nhead;
-        const int * p = (e0 == e1 || ix < e1*nhead) ? xh[e0] + (ix - e0*nhead) : xh[e1] + (ix - e1*nhead);
-        vals[ix] = *p;
+        const bool first = e0 == e1 || ix < e1*nhead;
+        const int * p = first ? xh[e0] + (ix - e0*nhead) : xh[e1] + (ix - e1*nhead);
+        vals[ix] = (zero_e >> (first ? e0 : e1)) & 1 ? 0 : *p;
     }
 
     __syncthreads();
@@ -209,13 +233,14 @@ static __global__ void dequantize_q8_0_f16_rows_256(const char * __restrict__ vx
             return;
         }
         half2 * y2 = (half2 *) (y + (planar ? int64_t(h)*n_rows + r : int64_t(r)*n_heads + h)*256);
+        const bool zero = (zero_e >> e) & 1;
 #pragma unroll
         for (int iy = 0; iy < 256; iy += 2*WARP_SIZE) {
             const half * b0 = ((const half  *) vals) + (sizeof(block_q8_0)/sizeof(half)) * ((e*256 + iy + 2*threadIdx.x)/QK8_0);
             const half    d = *b0;
             const char2  qs = ((const char2 *) (b0 + 1))[threadIdx.x % (QK8_0/2)];
 
-            y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
+            y2[iy/2 + threadIdx.x] = zero ? make_half2(0.0f, 0.0f) : __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
         }
         if (rows_out != nullptr && h == 0 && threadIdx.x == 0) {
             rows_out[r] = r;
@@ -228,25 +253,26 @@ static __global__ void dequantize_q8_0_f16_rows_256(const char * __restrict__ vx
 }
 
 void ggml_cuda_q8_0_to_f16_rows(const void * vx, const int32_t * rows, half * y, int32_t * rows_out, const int64_t n_rows, const int64_t n_heads,
-        const int64_t ne0, const int64_t s_row, const int64_t s_head, const bool planar, cudaStream_t stream) {
+        const int64_t ne0, const int64_t s_row, const int64_t s_head, const int64_t n_list, const bool planar, const bool zero_neg, cudaStream_t stream) {
     GGML_ASSERT(n_rows > 0 && n_rows <= INT32_MAX && n_heads > 0 && n_heads <= 65535 && ne0 > 0 && ne0 % QK8_0 == 0 && ne0 <= INT32_MAX);
+    GGML_ASSERT(n_list > 0 && n_rows % n_list == 0);
     if (ne0 == 256 && uintptr_t(vx) % sizeof(int) == 0 && s_row % int64_t(sizeof(int)) == 0 && s_head % int64_t(sizeof(int)) == 0 &&
             n_rows*n_heads <= INT32_MAX - CUDA_Q8_0_NE_ALIGN/256) {
         const int num_blocks = (n_rows*n_heads + CUDA_Q8_0_NE_ALIGN/256 - 1)/(CUDA_Q8_0_NE_ALIGN/256);
         if (planar) {
             dequantize_q8_0_f16_rows_256<true> <<<num_blocks, WARP_SIZE, 0, stream>>>((const char *) vx, rows, y, rows_out, int(n_rows), int(n_heads),
-                init_fastdiv_values(n_heads), s_row, s_head);
+                init_fastdiv_values(n_heads), s_row, s_head, int(n_list), zero_neg);
         } else {
             dequantize_q8_0_f16_rows_256<false><<<num_blocks, WARP_SIZE, 0, stream>>>((const char *) vx, rows, y, rows_out, int(n_rows), int(n_heads),
-                init_fastdiv_values(n_heads), s_row, s_head);
+                init_fastdiv_values(n_heads), s_row, s_head, int(n_list), zero_neg);
         }
         return;
     }
     const dim3 num_blocks(n_rows, n_heads, 1);
     if (planar) {
-        dequantize_q8_0_f16_rows<true> <<<num_blocks, WARP_SIZE, 0, stream>>>((const char *) vx, rows, y, rows_out, int(n_rows), int(n_heads), int(ne0), s_row, s_head);
+        dequantize_q8_0_f16_rows<true> <<<num_blocks, WARP_SIZE, 0, stream>>>((const char *) vx, rows, y, rows_out, int(n_rows), int(n_heads), int(ne0), s_row, s_head, int(n_list), zero_neg);
     } else {
-        dequantize_q8_0_f16_rows<false><<<num_blocks, WARP_SIZE, 0, stream>>>((const char *) vx, rows, y, rows_out, int(n_rows), int(n_heads), int(ne0), s_row, s_head);
+        dequantize_q8_0_f16_rows<false><<<num_blocks, WARP_SIZE, 0, stream>>>((const char *) vx, rows, y, rows_out, int(n_rows), int(n_heads), int(ne0), s_row, s_head, int(n_list), zero_neg);
     }
 }
 #endif // defined(GGML_USE_HIP)

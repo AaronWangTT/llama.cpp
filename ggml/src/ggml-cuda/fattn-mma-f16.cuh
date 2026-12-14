@@ -576,7 +576,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         cp_async_wait_all();
         __syncthreads();
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
-            (V_h2, tile_V, min(nbatch_V2, DV/2), stride_V, k_VKQ_0, k_VKQ_sup, indices);
+            (V_h2, tile_V, min(nbatch_V2, DV/2), stride_V, k_VKQ_0, k_VKQ_sup, indices, /*zero_neg =*/ true);
     } else {
         // the sparse mask values are gathered per element, always load them synchronously
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
@@ -949,7 +949,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
                 constexpr bool use_cp_async = nstages == 1;
                 flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
-                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices, /*zero_neg =*/ true);
                 if (use_cp_async) {
                     cp_async_wait_all();
                 }
@@ -2253,7 +2253,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 const bool f16_KV = !c.q8; // launch_fattn makes F16 copies of quantized K/V
                 launch_fattn<DV, ncols1, ncols2, T_K, T_V>
                     (ctx, dst, c.kernel, nwarps, QWEN35_PF_NBYTES_SHARED, nbatch_fa, f16_KV, f16_KV, true, false, warp_size_host, false, c.planar,
-                     pair >= 0 ? cand[pair].kernel : nullptr, QWEN35_PS_NBYTES_SHARED, QWEN35_PS_POOL_F2_PER_BLOCK);
+                     pair >= 0 ? cand[pair].kernel : nullptr, QWEN35_PS_NBYTES_SHARED, QWEN35_PS_POOL_F2_PER_BLOCK, /*zero_masked_V =*/ true);
                 return;
             }
         }
@@ -2261,8 +2261,11 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 #endif // defined(GGML_USE_HIP)
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;
+    // AMD WMMA: the PV products of masked keys are not neutral, see flash_attn_masked_rows
+    const bool zero_masked_V = amd_wmma_available(cc);
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload,
+         false, nullptr, 0, 0, zero_masked_V);
 }
 
 

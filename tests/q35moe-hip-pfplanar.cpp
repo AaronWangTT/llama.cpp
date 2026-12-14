@@ -4,7 +4,8 @@
 // (GQA 8, Q8_0 K/V, a row list or, without one, a multiple of 64 cells that pfvalu reads as identity rows, 9 or more tokens).
 // None for the others: one KV head (both layouts are the same bytes, the copies are still compared), 5 to 8 tokens (qwen35moe.fa8q8 reads the Q8_0 rows), F16 K/V (no copy), GQA 4 (the kernels of qwen35 get the row copies).
 // After each op it reads both copies from the compute buffer, behind the output of the node where ggml_cuda_flash_attn_ext_get_f16_extra_data places them; the allocation of the node must end where the fixture places the end of the copies.
-// hip.fa_rows_f16: with a row list that names fewer rows than K/V has cells, the copies hold only the listed rows (copy row i is cell max(list[i], 0), the lists of all sequences one after the other)
+// hip.fa_rows_f16: with a row list that names fewer rows than K/V has cells, the copies hold only the listed rows (copy row i is cell list[i], the lists of all sequences one after the other;
+// a padding entry, list[i] < 0, is the cell of the first entry of its list in the copy of K and +0 in the copy of V)
 // and the identity list 0 .. n-1 (int32) follows the copy of V. The fixture places, guards and reads these compact copies, and checks the identity list.
 // Then it runs itself again with GGML_KPERF_OFF=qwen35moe.pfplanar,hip.fa_rows_f16 (the row conversion of all cells), with qwen35moe.pfkeep off and with qwen35moe.pfqpre off (the planar copies under the pfqpre and the pfvalu kernel),
 // with GGML_KPERF_OFF=all (the stock kernels) and with hip.fa_rows_f16 off (the planar copies of all cells).
@@ -251,7 +252,7 @@ struct fa_result {
     std::vector<uint8_t> kc;             // the F16 copy of K, empty if it is not read or does not exist
     std::vector<uint8_t> vc;
     int64_t              n_rows    = 0;  // rows of a copy: the cells of K/V, or the rows of the lists for the compact copies of hip.fa_rows_f16
-    std::vector<int32_t> rows;           // compact copies only: the row lists, copy row i is cell max(rows[i], 0)
+    std::vector<int32_t> rows;           // compact copies only: the row lists, copy row i is cell max(rows[i], 0) (V: +0 for rows[i] < 0)
     std::string          refusal;        // planar_refusal of the tensors of the op
     long                 guard_bad = -1; // guard bytes that the op changed, -1 if no pattern was written
     long                 list_bad  = -1; // entries of the identity list of the compact copies that are not their index, -1 if there is no list or it was not read
@@ -711,12 +712,20 @@ int main(int argc, char ** argv) {
                     }
                     std::vector<uint8_t> rowc(size_t(n_cells)*fc.nh*hb);
                     check(std::fread(rowc.data(), 1, rowc.size(), refs[r]) == rowc.size(), "read");
+                    // a padding entry (negative row): the K copy holds the cell of the first entry of its list, the V copy +0, as the kernels
+                    // take them (ggml_cuda_fa_row); +0 for both if the first entry is padding too
+                    const std::vector<uint8_t> zeros(hb, 0);
                     for (int64_t row = 0; row < n_rows; ++row) {
-                        const int64_t cell = compact ? std::max(got.rows[row], 0) : row;
+                        int64_t entry = compact ? got.rows[row] : row;
+                        if (entry < 0) {
+                            entry = got.rows[(row / fc.n_kv)*fc.n_kv];
+                        }
+                        const int64_t cell = std::max<int64_t>(entry, 0);
+                        const bool    zero = compact && got.rows[row] < 0 && (c == 1 || entry < 0);
                         check(cell < n_cells, "a row list names a cell behind K/V");
                         for (int64_t h = 0; h < fc.nh; ++h) {
                             const uint8_t * a = pc.data() + (planar ? h*n_rows + row : row*fc.nh + h)*hb;
-                            const uint8_t * b = rowc.data() + (cell*fc.nh + h)*hb;
+                            const uint8_t * b = zero ? zeros.data() : rowc.data() + (cell*fc.nh + h)*hb;
                             if (std::memcmp(a, b, hb) != 0) {
                                 for (size_t j = 0; j < hb; ++j) {
                                     copy_diff += a[j] != b[j];
