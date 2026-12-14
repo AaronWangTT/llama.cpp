@@ -2272,7 +2272,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // assumes that the tokens in the batch are sequential for each sequence
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem
-            // TODO:this is generally true, but would be nice to assert it
+            // common_speculative_process() rejects such a batch
             if (dev_rows) {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -3736,6 +3736,34 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 
     if (spec == nullptr) {
         return result;
+    }
+
+    // the drafters pair each token with the one before it in the same sequence: every token belongs to one known sequence, and the
+    // tokens of a sequence are one contiguous run; check this before any state changes
+    {
+        const llama_seq_id n_seq = (llama_seq_id) spec->dparams.size();
+
+        std::vector<bool> seen(n_seq, false);
+
+        for (size_t i = 0; i < batch.tokens.size(); ++i) {
+            const auto & t = batch.tokens[i];
+
+            if (t.seq_id < 0 || t.seq_id >= n_seq || !t.seq_ids_extra.empty()) {
+                LOG_ERR("%s: token %zu: sequence %d is not one of the %d sequences, or the token is shared\n", __func__, i, t.seq_id, n_seq);
+                return false;
+            }
+
+            if (i > 0 && batch.tokens[i - 1].seq_id == t.seq_id) {
+                continue;
+            }
+
+            if (seen[t.seq_id]) {
+                LOG_ERR("%s: token %zu: the tokens of sequence %d are not one contiguous run\n", __func__, i, t.seq_id);
+                return false;
+            }
+
+            seen[t.seq_id] = true;
+        }
     }
 
     for (auto & impl : spec->impls) {
