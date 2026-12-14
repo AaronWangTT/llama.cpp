@@ -7,8 +7,11 @@
 // hip.fa_rows_f16: with a row list that names fewer rows than K/V has cells, the copies hold only the listed rows (copy row i is cell list[i], the lists of all sequences one after the other;
 // a padding entry, list[i] < 0, is the cell of the first entry of its list in the copy of K and +0 in the copy of V)
 // and the identity list 0 .. n-1 (int32) follows the copy of V. The fixture places, guards and reads these compact copies, and checks the identity list.
-// Then it runs itself again with GGML_KPERF_OFF=qwen35moe.pfplanar,hip.fa_rows_f16 (the row conversion of all cells), with qwen35moe.pfkeep off and with qwen35moe.pfqpre off (the planar copies under the pfqpre and the pfvalu kernel),
-// with GGML_KPERF_OFF=all (the stock kernels) and with hip.fa_rows_f16 off (the planar copies of all cells).
+// It also runs itself with GGML_KPERF_OFF=qwen35moe.pfplanar,hip.fa_rows_f16 (the row conversion of all cells), with qwen35moe.pfkeep off and with qwen35moe.pfqpre off (the planar copies under the pfqpre and the pfvalu kernel),
+// with every entry of the FLASH_ATTN_EXT code off by name (FA_REF_OFF of hip-fa-ref.h, not GGML_KPERF_OFF=all: the stock kernels) and with hip.fa_rows_f16 off (the planar copies of all cells).
+// These reference runs come before the cases. The run with the FA entries off checks before it loads a backend that each FA entry is off: if one is on, the setup is invalid
+// (exit 2) before any check of the fixture. Exit: 0 all checks passed, 1 a check failed, 2 the setup is invalid. "ABS_LIBDIR --preflight" runs only that check, in the process
+// itself, without a backend (exit 0 or 2).
 // Check 1: the planar copies hold, byte for byte, the values of the row conversion at their new places: head h of copy row i at (h*n_rows + i)*512 bytes of the copy, in the row copy of all cells at (r*n_heads + h)*512,
 // r = i, or the cell of list entry i for compact copies. The planar copies of all cells (hip.fa_rows_f16 off) must have the heads of the row conversion (a 64-bit hash per head): this covers the cells that no list names.
 // Check 2: a pattern written before the op to the 128 bytes before each copy and behind the copy of K is still there, also behind the copy of V where the node has room for it.
@@ -31,11 +34,13 @@
 // One more run has GGML_KPERF_OFF=qwen35moe.pfoffset: qwen35moe.pfplanar does not need that entry. The copies start 128-byte aligned behind the output, with no padding.
 // That run must log no Q35MOE_PFOFFSET_HIT line, take the planar copies for the same ops, and have the same bytes in the copies and in the output.
 // The reference runs write about 2.4 GB to TMPDIR (default /tmp), 1.2 GB of it the copies of the row conversion; the files are unlinked as soon as they are open.
-//   q35moe-hip-pfplanar ABS_LIBDIR
+//   q35moe-hip-pfplanar ABS_LIBDIR [--preflight]
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
+
+#include "hip-fa-ref.h"
 
 #include <algorithm>
 #include <cmath>
@@ -551,25 +556,42 @@ static uint64_t fnv(uint64_t h, const void * p, const size_t n) {
 }
 
 int main(int argc, char ** argv) {
-    check(argc == 2 || (argc == 5 && std::strcmp(argv[2], "--ref") == 0), "usage: q35moe-hip-pfplanar ABS_LIBDIR");
-    const bool ref        = argc == 5;
-    const bool ref_all    = ref && std::strcmp(argv[3], "all") == 0;
+    // ABS_LIBDIR [--preflight]; "ABS_LIBDIR --ref MODE FILE" is a reference run that the fixture starts (MODE: one of modes below)
+    const bool preflight  = argc == 3 && std::strcmp(argv[2], "--preflight") == 0;
+    const bool ref        = argc == 5 && std::strcmp(argv[2], "--ref") == 0;
+    const bool ref_fa     = ref && std::strcmp(argv[3], "fa-ref") == 0;
     const bool ref_planar = ref && std::strcmp(argv[3], "planar") == 0; // qwen35moe.pfplanar and hip.fa_rows_f16 off: the row conversion of all cells, the copies go to the file
     const bool ref_offset = ref && std::strcmp(argv[3], "offset") == 0; // only qwen35moe.pfoffset off: the planar copies at other places, their hashes go to the file
     const bool ref_rows   = ref && std::strcmp(argv[3], "rows")   == 0; // only hip.fa_rows_f16 off: the planar copies of all cells, a hash per head goes to the file
+    const bool ref_known  = ref_fa || ref_planar || ref_offset || ref_rows || (ref && (std::strcmp(argv[3], "keep") == 0 || std::strcmp(argv[3], "qpre") == 0));
+    if ((argc != 2 && !preflight && !ref_known) || !fa_ref_dir_ok(argv[1])) {
+        return fa_ref_usage("q35moe-hip-pfplanar ABS_LIBDIR [--preflight]");
+    }
+    if (preflight) {
+        return fa_ref_setup({}) ? 0 : 2;
+    }
     setenv("GGML_KPERF_TRACE", "qwen35moe.pfplanar,qwen35moe.pfvalu,qwen35moe.fa8q8,qwen35moe.pfoffset", 1);
+    if (ref_fa && !fa_ref_setup({})) {
+        return 2;
+    }
     const bool on = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFPLANAR);
-    check(ref ? on == !(ref_all || ref_planar) : on, ref ? "a reference run has the wrong entries off" : "qwen35moe.pfplanar is off (GGML_KPERF_OFF)");
-    check(ref_all || (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFVALU) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8)), "qwen35moe.pfvalu or fa8q8 is off (GGML_KPERF_OFF)");
-    check(ref_all || ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFOFFSET) == !ref_offset, "qwen35moe.pfoffset is off (GGML_KPERF_OFF), or on in the run that has it off");
+    check(ref ? on == !(ref_fa || ref_planar) : on, ref ? "a reference run has the wrong entries off" : "qwen35moe.pfplanar is off (GGML_KPERF_OFF)");
+    check(ref_fa || (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFVALU) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8)), "qwen35moe.pfvalu or fa8q8 is off (GGML_KPERF_OFF)");
+    check(ref_fa || ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFOFFSET) == !ref_offset, "qwen35moe.pfoffset is off (GGML_KPERF_OFF), or on in the run that has it off");
     check(ref || (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQPRE) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFKEEP)), "qwen35moe.pfqpre or pfkeep is off (GGML_KPERF_OFF)");
-    check(ref_all || ggml_kperf_on(GGML_KPERF_HIP_FA_ROWS_F16) == !(ref_planar || ref_rows), "hip.fa_rows_f16 is off (GGML_KPERF_OFF), or on in a run that has it off");
+    check(ref_fa || ggml_kperf_on(GGML_KPERF_HIP_FA_ROWS_F16) == !(ref_planar || ref_rows), "hip.fa_rows_f16 is off (GGML_KPERF_OFF), or on in a run that has it off");
 
     ggml_log_set(log_callback, nullptr);
     ggml_backend_load_all_from_path(argv[1]);
     ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
     check(hip != nullptr, "backend ROCm0");
     const std::vector<fa_case> cases = make_cases();
+    int n_want   = 0;
+    int n_copies = 0;
+    for (const fa_case & fc : cases) {
+        n_want   += want_planar(fc) ? 1 : 0;
+        n_copies += with_copies(fc) && fc.refusal == nullptr ? 1 : 0;
+    }
 
     if (ref) {
         // per case: the output; in the run with pfplanar off the copies, in the run with only pfoffset off their hashes, in the run with only
@@ -616,32 +638,32 @@ int main(int argc, char ** argv) {
         const int counts[5] = { g_planar, g_unused, int(std::min(guard_bad, 1000000L)), g_offset, int(std::min(list_bad, 1000000L)) };
         check(std::fwrite(counts, sizeof(counts), 1, f) == 1, "write");
         check(std::fclose(f) == 0, "close");
+        // the counts of this run alone are checked here: a failed one stops the fixture at this run (exit 1), so a reference run after it
+        // that stops in its preflight (exit 2) cannot hide it
+        const bool planar_off = ref_planar || ref_fa;
+        check(g_planar == (planar_off ? 0 : n_want), planar_off ? "a run with qwen35moe.pfplanar off took planar copies" :
+            "a run with pfkeep, pfqpre, pfoffset or fa_rows_f16 off did not take the planar copies for each op");
+        check(ref_fa || g_unused == 0, "a prefill kernel is not used (occupancy)");
+        check(!ref_planar || guard_bad == 0, "the row conversion changed guard bytes: the fixture reads the wrong places");
+        check(!ref_rows || guard_bad == 0, "the planar copies of all cells (hip.fa_rows_f16 off) changed guard bytes");
+        check(!ref_offset || g_offset == 0, "qwen35moe.pfoffset placed the copies in the run that has it off");
+        check(!(ref_planar || ref_offset || ref_rows) || list_bad == 0, "an identity list of the compact copies is not 0 .. n-1");
         ggml_backend_free(hip);
         return 0;
     }
 
     // the reference runs first: their files are read case by case
-    char exe[4096];
-    const ssize_t n_exe = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    check(n_exe > 0, "own path");
-    exe[n_exe] = '\0';
     constexpr int N_REF = 6;
-    const char * modes[N_REF]    = { "planar", "keep", "qpre", "all", "offset", "rows" };
-    const char * off_list[N_REF] = { "qwen35moe.pfplanar,hip.fa_rows_f16", "qwen35moe.pfkeep", "qwen35moe.pfqpre", "all", "qwen35moe.pfoffset", "hip.fa_rows_f16" };
+    const char * modes[N_REF]    = { "planar", "keep", "qpre", "fa-ref", "offset", "rows" };
+    const char * off_list[N_REF] = { "qwen35moe.pfplanar,hip.fa_rows_f16", "qwen35moe.pfkeep", "qwen35moe.pfqpre", FA_REF_OFF, "qwen35moe.pfoffset", "hip.fa_rows_f16" };
     std::vector<FILE *> refs;
-    const char * tmpdir = std::getenv("TMPDIR");
     for (int r = 0; r < N_REF; ++r) {
-        std::string path = std::string(tmpdir && tmpdir[0] ? tmpdir : "/tmp") + "/q35moe-hip-pfplanar-XXXXXX";
-        const int fd = mkstemp(path.data());
-        check(fd >= 0, "temporary file");
-        close(fd);
         setenv("GGML_KPERF_OFF", off_list[r], 1);
-        const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref " + modes[r] + " '" + path + "'";
-        const int rc = std::system(cmd.c_str());
-        FILE * f = std::fopen(path.c_str(), "rb");
-        std::remove(path.c_str()); // the open file keeps the data, nothing stays behind when a check fails
-        check(rc == 0, "reference run");
-        check(f != nullptr, "reference file");
+        FILE * f = nullptr;
+        const int rc = fa_ref_run("q35moe-hip-pfplanar", argv[1], modes[r], &f);
+        if (rc != 0) {
+            return rc; // 1: the reference run failed; 2: invalid setup, the runs before it passed their own checks and no check has run here
+        }
         refs.push_back(f);
     }
 
@@ -777,7 +799,7 @@ int main(int argc, char ** argv) {
             hash = fnv(hash, got.out.data(), got.out.size()*sizeof(float));
         }
         const std::string types = std::string(ggml_type_name(fc.type)) + (type_v_of(fc) != fc.type ? std::string("/") + ggml_type_name(type_v_of(fc)) : "");
-        std::printf("gqa %lld %-4s %s %6lld (%6lld cells used, %6lld cells), %4lld tokens, %lld KV heads, %lld sequences%s%s%s, planar copies asked for %d (expected %d), refused by: %s%s%s, pfplanar %d (expected %d): copies of %lld rows%s, %ld bytes differ from the row conversion, %ld copies differ from the run with pfoffset off, %ld heads of all cells differ (fa_rows_f16 off), %ld guard bytes changed, %ld bad identity list entries; values that differ: %ld/%zu (pfplanar off), %ld (pfkeep off), %ld (pfqpre off), %ld (all off), %ld (pfoffset off), %ld (fa_rows_f16 off), %ld not finite\n",
+        std::printf("gqa %lld %-4s %s %6lld (%6lld cells used, %6lld cells), %4lld tokens, %lld KV heads, %lld sequences%s%s%s, planar copies asked for %d (expected %d), refused by: %s%s%s, pfplanar %d (expected %d): copies of %lld rows%s, %ld bytes differ from the row conversion, %ld copies differ from the run with pfoffset off, %ld heads of all cells differ (fa_rows_f16 off), %ld guard bytes changed, %ld bad identity list entries; values that differ: %ld/%zu (pfplanar off), %ld (pfkeep off), %ld (pfqpre off), %ld (FA entries off), %ld (pfoffset off), %ld (fa_rows_f16 off), %ld not finite\n",
             (long long) fc.gqa, types.c_str(), fc.list ? "list" : "no list", (long long) fc.n_kv, (long long) fc.n_used, (long long) n_cells,
             (long long) fc.n_tok, (long long) fc.nh, (long long) fc.n_seq, fc.special ? ", special scales" : "", form_name(fc.form), got.supported ? "" : ", not supported: skipped",
             asked, want_asked(fc) ? 1 : 0, got.refusal.empty() ? "nothing" : got.refusal.c_str(), is_guard ? ", expected: " : "", is_guard ? fc.refusal : "",
@@ -797,13 +819,7 @@ int main(int argc, char ** argv) {
         std::fclose(refs[r]);
     }
 
-    int n_want   = 0;
-    int n_copies = 0;
-    for (const fa_case & fc : cases) {
-        n_want   += want_planar(fc) ? 1 : 0;
-        n_copies += with_copies(fc) && fc.refusal == nullptr ? 1 : 0;
-    }
-    std::printf("hash %016llx, copies hash %016llx (%ld ops, %ld with compact copies, %ld with the guard behind V), pfplanar hits %d of %d ops (reference runs: pfplanar off %d, pfkeep off %d, pfqpre off %d, all off %d, pfoffset off %d, fa_rows_f16 off %d), not used lines %d (reference runs %d / %d / %d / %d / %d), guard bytes changed by the row conversion %d, by the planar copies of all cells %d, cases skipped %ld\n",
+    std::printf("hash %016llx, copies hash %016llx (%ld ops, %ld with compact copies, %ld with the guard behind V), pfplanar hits %d of %d ops (reference runs: pfplanar off %d, pfkeep off %d, pfqpre off %d, FA entries off %d, pfoffset off %d, fa_rows_f16 off %d), not used lines %d (reference runs %d / %d / %d / %d / %d), guard bytes changed by the row conversion %d, by the planar copies of all cells %d, cases skipped %ld\n",
         (unsigned long long) hash, (unsigned long long) hash_copy, n_copy_ops, n_compact, n_v_end, g_planar, n_want, ref_counts[0][0], ref_counts[1][0], ref_counts[2][0], ref_counts[3][0], ref_counts[4][0], ref_counts[5][0],
         g_unused, ref_counts[0][1], ref_counts[1][1], ref_counts[2][1], ref_counts[4][1], ref_counts[5][1], ref_counts[0][2], ref_counts[5][2], n_skipped);
     std::printf("hash of the guard cases %016llx: %ld cases ran, %ld of them asked for the planar copies, took none and were refused by their conditions (%ld by one condition alone), copies compared for %ld; pfoffset lines %d of %d ops (run with pfoffset off: %d); bad identity list entries %ld (run with pfoffset off: %d)\n",
@@ -814,15 +830,9 @@ int main(int argc, char ** argv) {
     check(n_guard_alone > 0, "no guard case is refused by one condition alone");
     check(n_copy_ops == n_copies && n_v_end > 0, "the copies were not compared for each op with copies, or no op had the guard behind the copy of V");
     check(n_compact > 0, "no op had the compact copies of hip.fa_rows_f16");
-    check(ref_counts[0][0] == 0 && ref_counts[3][0] == 0, "a run with qwen35moe.pfplanar off took planar copies");
-    check(ref_counts[1][0] == n_want && ref_counts[2][0] == n_want, "a run with pfkeep or pfqpre off did not take the planar copies for each op");
-    check(ref_counts[4][0] == n_want, "the run with qwen35moe.pfoffset off did not take the planar copies for each op");
-    check(ref_counts[5][0] == n_want, "the run with hip.fa_rows_f16 off did not take the planar copies for each op");
-    check(g_offset == n_want_offset && ref_counts[4][3] == 0, "qwen35moe.pfoffset did not place the copies as expected, or it did in the run that has it off");
-    check(g_unused == 0 && ref_counts[0][1] == 0 && ref_counts[1][1] == 0 && ref_counts[2][1] == 0 && ref_counts[4][1] == 0 && ref_counts[5][1] == 0, "a prefill kernel is not used (occupancy)");
-    check(ref_counts[0][2] == 0, "the row conversion changed guard bytes: the fixture reads the wrong places");
-    check(ref_counts[5][2] == 0, "the planar copies of all cells (hip.fa_rows_f16 off) changed guard bytes");
-    check(n_list_bad == 0 && ref_counts[0][4] == 0 && ref_counts[4][4] == 0 && ref_counts[5][4] == 0, "an identity list of the compact copies is not 0 .. n-1");
+    check(g_offset == n_want_offset, "qwen35moe.pfoffset did not place the copies as expected");
+    check(g_unused == 0, "a prefill kernel is not used (occupancy)");
+    check(n_list_bad == 0, "an identity list of the compact copies is not 0 .. n-1");
     check(n_diff == 0, "pfplanar is not bit-exact");
     std::printf("PASS bit-exact qwen35moe.pfplanar, %zu cases\n", cases.size());
     ggml_backend_free(hip);

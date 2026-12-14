@@ -1,16 +1,22 @@
 // Fixture for qwen35moe.fa8q8 (ggml/src/ggml-cuda/qwen35-pfattn.cuh, pfx QWEN35_PFX_Q8): FLASH_ATTN_EXT with K/V row lists in the shape of the qwen35moe attention
 // (head size 256, GQA 8, Q8_0 K/V) for 2 to 8 query tokens per sequence, as the batches that verify 1 to 7 drafts run it.
-// The fixture runs every case on ROCm0 with the entry on and logs the Q35MOE_FA8Q8_HIT lines (one per op of 5 to 8 tokens with Q8_0 K/V, none for the others),
-// then runs itself again with GGML_KPERF_OFF=qwen35moe.fa8q8 (the prefill kernel on the F16 copy of K/V: pfvalu with the entries inside it that are on) and with GGML_KPERF_OFF=all (the stock kernels on the
-// F16 copy), and compares the results bit for bit with both. The CPU backend checks that the values are sane. Cases: list lengths 256, 4096, 16640 and 33024
+// The fixture runs every case on ROCm0 with the entry on and logs the Q35MOE_FA8Q8_HIT lines (one per op of 5 to 8 tokens with Q8_0 K/V, none for the others).
+// The reference runs log these lines too: they must have none.
+// Before its own cases it runs itself with GGML_KPERF_OFF=qwen35moe.fa8q8 (the prefill kernel on the F16 copy of K/V: pfvalu with the entries inside it that are on) and with every entry of the
+// FLASH_ATTN_EXT code off by name (FA_REF_OFF of hip-fa-ref.h, not GGML_KPERF_OFF=all: the stock kernels on the F16 copy), and compares the results bit for bit with both. That reference run
+// checks before it loads a backend that each FA entry is off: if one is on, the setup is invalid (exit 2) before any check of the fixture.
+// Exit: 0 all checks passed, 1 a check failed, 2 the setup is invalid. "ABS_LIBDIR --preflight" runs only that check, in the process itself, without a backend (exit 0 or 2).
+// The CPU backend checks that the values are sane. Cases: list lengths 256, 4096, 16640 and 33024
 // with padding (-1 rows) after the cells of the sequence, the cells of a sequence in a shuffled order, 1 and 2 sequences (2 x 4 tokens is a verification
 // batch of two slots), 1, 2 and 4 KV heads (Stream-K with a uniform fixup, with the general fixup, and without), Q scaled by 2 and by 16 (softmax maxima
 // that move a lot), lists of 104960 rows, and F16 K/V with 5 and 8 tokens (no hit).
-//   q35moe-hip-fa8q8 ABS_LIBDIR
+//   q35moe-hip-fa8q8 ABS_LIBDIR [--preflight]
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
+
+#include "hip-fa-ref.h"
 
 #include <algorithm>
 #include <cmath>
@@ -174,16 +180,23 @@ static std::vector<fa_case> make_cases() {
 }
 
 int main(int argc, char ** argv) {
-    check(argc == 2 || (argc == 5 && std::strcmp(argv[2], "--ref") == 0), "usage: q35moe-hip-fa8q8 ABS_LIBDIR");
-    const bool ref     = argc == 5;
-    const bool ref_all = ref && std::strcmp(argv[3], "all") == 0;
-    if (!ref) {
-        setenv("GGML_KPERF_TRACE", "qwen35moe.fa8q8", 1);
+    // ABS_LIBDIR [--preflight]; "ABS_LIBDIR --ref entry|fa-ref FILE" is a reference run that the fixture starts
+    const bool preflight = argc == 3 && std::strcmp(argv[2], "--preflight") == 0;
+    const bool ref       = argc == 5 && std::strcmp(argv[2], "--ref") == 0;
+    const bool ref_fa    = ref && std::strcmp(argv[3], "fa-ref") == 0;
+    if ((argc != 2 && !preflight && !(ref && (ref_fa || std::strcmp(argv[3], "entry") == 0))) || !fa_ref_dir_ok(argv[1])) {
+        return fa_ref_usage("q35moe-hip-fa8q8 ABS_LIBDIR [--preflight]");
+    }
+    if (preflight) {
+        return fa_ref_setup({}) ? 0 : 2;
+    }
+    setenv("GGML_KPERF_TRACE", "qwen35moe.fa8q8", 1);
+    if (ref_fa && !fa_ref_setup({})) {
+        return 2;
     }
     const bool on = ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8);
     check(ref ? !on : on, ref ? "the reference runs must have qwen35moe.fa8q8 off" : "qwen35moe.fa8q8 is off (GGML_KPERF_OFF)");
-    check(ref_all || ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFVALU), "qwen35moe.pfvalu is off (GGML_KPERF_OFF)");
-    check(!ref_all || !ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFATTN), "the stock reference run must have all entries off");
+    check(ref_fa || ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFVALU), "qwen35moe.pfvalu is off (GGML_KPERF_OFF)");
 
     ggml_log_set(log_callback, nullptr);
     ggml_backend_load_all_from_path(argv[1]);
@@ -202,8 +215,24 @@ int main(int argc, char ** argv) {
         const int counts[2] = { g_hits, g_unused };
         check(std::fwrite(counts, sizeof(counts), 1, f) == 1, "write");
         std::fclose(f);
+        // the counts of this run alone are checked here: a failed one stops the fixture at this run (exit 1), so a reference run after it
+        // that stops in its preflight (exit 2) cannot hide it
+        check(g_hits == 0, "a reference run took qwen35moe.fa8q8");
         ggml_backend_free(hip);
         return 0;
+    }
+
+    // the reference runs first (a reference setup that is not valid stops the fixture before any check): the same cases with the entry
+    // off, and with the FA entries off
+    std::vector<FILE *> refs;
+    for (const char * mode : { "entry", "fa-ref" }) {
+        setenv("GGML_KPERF_OFF", std::strcmp(mode, "fa-ref") == 0 ? FA_REF_OFF : "qwen35moe.fa8q8", 1);
+        FILE * f = nullptr;
+        const int rc = fa_ref_run("q35moe-hip-fa8q8", argv[1], mode, &f);
+        if (rc != 0) {
+            return rc; // 1: the reference run failed; 2: invalid setup, the runs before it passed their own checks and no check has run here
+        }
+        refs.push_back(f);
     }
 
     ggml_backend_t cpu = ggml_backend_init_by_name("CPU", nullptr);
@@ -227,30 +256,6 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // the same cases with the entry off, and with all entries off
-    char exe[4096];
-    const ssize_t n_exe = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    check(n_exe > 0, "own path");
-    exe[n_exe] = '\0';
-    unsetenv("GGML_KPERF_TRACE");
-    std::vector<FILE *> refs;
-    std::vector<std::string> paths;
-    for (const char * mode : { "entry", "all" }) {
-        // mkstemp in TMPDIR (default /tmp)
-        const char * tmpdir = std::getenv("TMPDIR");
-        std::string path = std::string(tmpdir && tmpdir[0] ? tmpdir : "/tmp") + "/q35moe-hip-fa8q8-XXXXXX";
-        const int fd = mkstemp(path.data());
-        check(fd >= 0, "temporary file");
-        close(fd);
-        setenv("GGML_KPERF_OFF", std::strcmp(mode, "all") == 0 ? "all" : "qwen35moe.fa8q8", 1);
-        const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref " + mode + " '" + path + "'";
-        check(std::system(cmd.c_str()) == 0, "reference run");
-        FILE * f = std::fopen(path.c_str(), "rb");
-        check(f != nullptr, "reference file");
-        refs.push_back(f);
-        paths.push_back(path);
-    }
-
     long n_diff = 0;
     uint64_t hash = 0xcbf29ce484222325ull;
     for (size_t i = 0; i < cases.size(); ++i) {
@@ -270,7 +275,7 @@ int main(int argc, char ** argv) {
         for (size_t j = 0; j < got[i].size()*sizeof(float); ++j) {
             hash = (hash ^ ((const unsigned char *) got[i].data())[j])*0x100000001b3ull;
         }
-        std::printf("%-4s list %6lld (%6lld cells), %lld tokens, %lld KV heads, %lld sequences, q %4.1f, hit %d: %ld/%zu values differ (entry off), %ld/%zu (all off), %ld not finite\n",
+        std::printf("%-4s list %6lld (%6lld cells), %lld tokens, %lld KV heads, %lld sequences, q %4.1f, hit %d: %ld/%zu values differ (entry off), %ld/%zu (FA entries off), %ld not finite\n",
             ggml_type_name(fc.type), (long long) fc.n_kv, (long long) fc.n_used, (long long) fc.n_tok, (long long) fc.nh, (long long) fc.n_seq,
             fc.q_amp, want_hits(fc), diff[0], got[i].size(), diff[1], got[i].size(), n_nonfinite);
         n_diff += diff[0] + diff[1] + n_nonfinite;
@@ -279,7 +284,6 @@ int main(int argc, char ** argv) {
     for (size_t r = 0; r < refs.size(); ++r) {
         check(std::fread(ref_counts[r], sizeof(ref_counts[r]), 1, refs[r]) == 1, "read");
         std::fclose(refs[r]);
-        std::remove(paths[r].c_str());
     }
 
     int n_want = 0;
@@ -289,7 +293,6 @@ int main(int argc, char ** argv) {
     std::printf("hash %016llx, hits %d of %d ops (reference runs %d / %d), not used lines %d (reference runs %d / %d), worst cpu nmse %.2e\n",
         (unsigned long long) hash, g_hits, n_want, ref_counts[0][0], ref_counts[1][0], g_unused, ref_counts[0][1], ref_counts[1][1], worst);
     check(n_hit_bad == 0, "an op of 5 to 8 tokens with Q8_0 K/V did not take qwen35moe.fa8q8, or another op took it");
-    check(ref_counts[0][0] == 0 && ref_counts[1][0] == 0, "a reference run took qwen35moe.fa8q8");
     check(g_unused == 0, "qwen35moe.fa8q8 is not used (occupancy)");
     check(n_diff == 0, "qwen35moe.fa8q8 is not bit-exact");
     check(worst < 5e-4, "cpu reference error above 5e-4");

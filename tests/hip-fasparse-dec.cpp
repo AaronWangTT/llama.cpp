@@ -3,20 +3,39 @@
 //
 // For each eligible case, verifies:
 //   1. HIP_FASPARSE_DEC_HIT is logged when GGML_KPERF_TRACE=hip.fasparse_dec.
-//   2. Result is BIT-EXACT (0 ULP) against stock flash_attn_ext_f16 (GGML_KPERF_OFF=all) given the exact same
-//      CPU-compacted (rows, mask) tensor pair.
-//   3. Result agrees closely (max_abs_diff < 2e-3) with stock dense masked FLASH_ATTN_EXT (GGML_KPERF_OFF=all).
+//   2. Result is BIT-EXACT (0 ULP) against stock flash_attn_ext_f16 given the exact same CPU-compacted (rows, mask) tensor pair: the
+//      rows_ref child has every entry of the FLASH_ATTN_EXT code off by name (FA_REF_OFF of hip-fa-ref.h, not GGML_KPERF_OFF=all).
+//   3. Result agrees closely (max_abs_diff < 2e-3) with the same op (dense mask, n_kv_max set) with only hip.fasparse_dec off.
 // Also tests edge cases: non-256-multiple n_kv (300), multi-CU path (>4096 up to 200704), n_seq=2 with both
 // broadcast (ne3=1) and per-sequence (ne3=2) masks, non-zero finite mask values, cells at [0..7] and [n_kv-8..n_kv-1],
 // and guard refusals (n_kv_max==0, T==5, K->ne[3]==2, DKQ==128).
 //
+// The rows_ref child checks before it loads a backend that each FA entry is off (hip-fa-ref.h); if one is on, the setup is invalid (exit 2).
+// The children write their results to temporary files in TMPDIR (default /tmp) that are unlinked as soon as they are made, before any child
+// starts (a file that cannot be unlinked is an invalid setup, named in its line): the fixture writes nothing to the library directory.
+// The fast output of a sparse case must be finite (a guard case only compares it with dense_ref, bit for bit). A non-finite value of a
+// reference (rows_ref, dense_ref) is no measure of the fast output: the checks use the finite values, and a case that passes them with a
+// non-finite reference value is invalid (an "INVALID" line, the next cases run).
+// The parent knows the number of values of each result (the size of the op's output, none for rows_ref in a guard case) and checks it
+// before it uses a file: a result file with another number, or that cannot be read, is invalid as a whole (no case of it is used).
+// A run that cannot be started (fork) or waited for (waitpid), or that exits 2 (the rows_ref preflight stopped, or its result file cannot
+// be written), is invalid and not judged. The pairs of the other runs are still compared (fast with rows_ref; fast with dense_ref and the
+// guard cases): a failure there gives 1. Without a valid fast run nothing is compared. A run that fails its own check exits 1 at once.
+// Exit: 0 all checks passed, 1 a check failed, 2 no check failed but the setup is invalid (a bad argument, a temporary file that cannot be
+// made or unlinked, an invalid run or result file, or a case with a non-finite reference value).
+// A case prints its "PASS" line after its checks passed; a sparse case that fails them prints its numbers in a "FAIL sparse" line.
+// "ABS_LIBDIR --preflight" runs only that check with the setting of rows_ref, in the process itself, without a backend (exit 0 or 2); it
+// is not a run of the fixture.
 // Build & run:
 //   g++ -O2 -std=c++17 -Iggml/include tests/hip-fasparse-dec.cpp -L$B/bin -lggml -lggml-base -Wl,-rpath,$B/bin -o $B/bin/hip-fasparse-dec
 //   $B/bin/hip-fasparse-dec $B/bin
+//   hip-fasparse-dec ABS_LIBDIR [--preflight]
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
+
+#include "hip-fa-ref.h"
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +53,16 @@ static void check(bool ok, const char * what) {
     if (!ok) {
         std::fprintf(stderr, "FAIL: %s\n", what);
         std::exit(1);
+    }
+}
+
+// a child whose result file cannot be written (call: fdopen, fwrite or fclose): an INVALID line, exit 2 (its checks so far passed: a failed
+// check exits 1 at once)
+static void check_write(bool ok, const char * call, const char * mode) {
+    if (!ok) {
+        std::printf("INVALID setup: %s of the result file of the run %s: %s\n", call, mode, std::strerror(errno));
+        std::fflush(stdout);
+        _exit(2);
     }
 }
 
@@ -246,13 +275,16 @@ static std::vector<float> run_rows_op(
     return out;
 }
 
-static void run_child(const char * libdir, const std::vector<sparse_case> & cases, const char * mode, const char * out_path) {
+static void run_child(const char * libdir, const std::vector<sparse_case> & cases, const char * mode, const int out_fd) {
     if (std::strcmp(mode, "fast") == 0) {
         unsetenv("GGML_KPERF_OFF");
         setenv("GGML_KPERF_TRACE", "hip.fasparse_dec", 1);
     } else if (std::strcmp(mode, "rows_ref") == 0) {
-        setenv("GGML_KPERF_OFF", "all", 1);
         unsetenv("GGML_KPERF_TRACE");
+        if (!fa_ref_setup({})) {
+            std::fflush(stdout);
+            _exit(2);
+        }
     } else {
         setenv("GGML_KPERF_OFF", "hip.fasparse_dec", 1);
         unsetenv("GGML_KPERF_TRACE");
@@ -265,8 +297,8 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
     ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
     check(be != nullptr, "ROCm0 init");
 
-    FILE * f = std::fopen(out_path, "wb");
-    check(f != nullptr, "open out file");
+    FILE * f = fdopen(out_fd, "wb");
+    check_write(f != nullptr, "fdopen", mode);
 
     int expected_hits = 0;
     for (size_t ci = 0; ci < cases.size(); ++ci) {
@@ -306,11 +338,8 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
             expected_hits += want;
         }
 
-        uint64_t n = res.size();
-        std::fwrite(&n, sizeof(n), 1, f);
-        if (n > 0) {
-            std::fwrite(res.data(), sizeof(float), n, f);
-        }
+        const uint64_t n = res.size();
+        check_write(std::fwrite(&n, sizeof(n), 1, f) == 1 && (n == 0 || std::fwrite(res.data(), sizeof(float), n, f) == n), "fwrite", mode);
     }
 
     // Regression test for masked-tail stale-V invariance:
@@ -371,7 +400,7 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
         }
     }
 
-    // Observational check under GGML_KPERF_OFF=all (rows_ref child) on stock ggml_flash_attn_ext
+    // Observational check in the rows_ref child (the FA entries off) on stock ggml_flash_attn_ext
     // (T=87, n_kv=256, F16 KV, causal mask with [87..255] = -inf): records whether setting finite V[87]
     // to +1.0f or -1.0f changes output relative to +0.0f. Asserts finiteness only so future ROCm/compiler/
     // upstream changes that eliminate the stock drift do not fail this test.
@@ -451,11 +480,11 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
                 q_max = std::max(q_max, qi);
             }
         }
-        std::printf("NOTE stock_rdna3_masked_v_obs(OFF=all,r87): +1.0f->%zu diffs (max=%.3e), -1.0f->%zu diffs (max=%.3e, q=[%d..%d], finite)\n",
+        std::printf("NOTE stock_rdna3_masked_v_obs(fa-ref,r87): +1.0f->%zu diffs (max=%.3e), -1.0f->%zu diffs (max=%.3e, q=[%d..%d], finite)\n",
             pos_diffs, pos_max, neg_diffs, neg_max, q_min, q_max);
     }
 
-    std::fclose(f);
+    check_write(std::fclose(f) == 0, "fclose", mode);
     ggml_backend_free(be);
     if (std::strcmp(mode, "fast") == 0) {
         std::printf("fast mode OK: %d/%d hits\n", g_hits, expected_hits);
@@ -464,26 +493,77 @@ static void run_child(const char * libdir, const std::vector<sparse_case> & case
     _exit(0);
 }
 
-static std::vector<std::vector<float>> read_outputs(const char * path, size_t n_cases) {
-    FILE * f = std::fopen(path, "rb");
-    check(f != nullptr, "open read file");
-    std::vector<std::vector<float>> out(n_cases);
-    for (size_t i = 0; i < n_cases; ++i) {
+// the number of values of the result of a case in the run mode: the size of the op's output, none for rows_ref in a guard case (no op)
+static uint64_t n_values(const sparse_case & sc, const char * mode) {
+    if (!sc.want_hit && std::strcmp(mode, "rows_ref") == 0) {
+        return 0;
+    }
+    return uint64_t(sc.hs * sc.nh * sc.gqa * sc.n_tok * sc.n_seq);
+}
+
+// the results of the child mode from the start of its file: a record per case (a length n = want[i], then n floats) and nothing after them.
+// A file that cannot be read or has other data: an INVALID line, false
+static bool read_outputs(const int fd, const char * mode, const std::vector<uint64_t> & want, std::vector<std::vector<float>> & out) {
+    FILE * f = lseek(fd, 0, SEEK_SET) == 0 ? fdopen(fd, "rb") : nullptr;
+    if (f == nullptr) {
+        std::printf("INVALID setup: the result file of the run %s cannot be read: %s\n", mode, std::strerror(errno));
+        return false;
+    }
+    std::vector<uint8_t> buf;
+    uint8_t chunk[65536];
+    size_t k = 0;
+    while ((k = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        buf.insert(buf.end(), chunk, chunk + k);
+    }
+    const bool read_error = std::ferror(f) != 0;
+    const int err = errno;
+    std::fclose(f);
+    if (read_error) {
+        std::printf("INVALID setup: the result file of the run %s cannot be read: %s\n", mode, std::strerror(err));
+        return false;
+    }
+    out.assign(want.size(), {});
+    size_t pos = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
         uint64_t n = 0;
-        check(std::fread(&n, sizeof(n), 1, f) == 1, "fread len");
+        if (buf.size() - pos < sizeof(n)) {
+            std::printf("INVALID setup: the result file of the run %s ends before the result of the case %zu\n", mode, i);
+            return false;
+        }
+        std::memcpy(&n, buf.data() + pos, sizeof(n));
+        pos += sizeof(n);
+        if (n != want[i]) {
+            std::printf("INVALID setup: the result file of the run %s has %llu values for the case %zu, not %llu\n", mode, (unsigned long long) n, i,
+                (unsigned long long) want[i]);
+            return false;
+        }
+        if (n > (buf.size() - pos) / sizeof(float)) {
+            std::printf("INVALID setup: the result file of the run %s ends in the result of the case %zu\n", mode, i);
+            return false;
+        }
         out[i].resize(n);
         if (n > 0) {
-            check(std::fread(out[i].data(), sizeof(float), n, f) == n, "fread data");
+            std::memcpy(out[i].data(), buf.data() + pos, n * sizeof(float));
         }
+        pos += n * sizeof(float);
     }
-    std::fclose(f);
-    return out;
+    if (pos != buf.size()) {
+        std::printf("INVALID setup: the result file of the run %s has %zu bytes after the %zu results\n", mode, buf.size() - pos, want.size());
+        return false;
+    }
+    return true;
 }
 
 int main(int argc, char ** argv) {
     // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    check(argc >= 2, "usage: hip-fasparse-dec ABS_LIBDIR");
+    const bool preflight = argc == 3 && std::strcmp(argv[2], "--preflight") == 0;
+    if ((argc != 2 && !preflight) || !fa_ref_dir_ok(argv[1])) {
+        return fa_ref_usage("hip-fasparse-dec ABS_LIBDIR [--preflight]");
+    }
+    if (preflight) {
+        return fa_ref_setup({}) ? 0 : 2;
+    }
     const char * libdir = argv[1];
 
     const std::vector<sparse_case> cases = {
@@ -510,63 +590,148 @@ int main(int argc, char ** argv) {
         { "guard_dkq128",       128, 8, 2, 8192, 1, 1, 1, 1,  512,  400, GGML_TYPE_Q8_0, false, false, false },
     };
 
-    const std::string p_fast  = std::string(libdir) + "/.hip_fasparse_dec_fast.bin";
-    const std::string p_rows  = std::string(libdir) + "/.hip_fasparse_dec_rows.bin";
-    const std::string p_dense = std::string(libdir) + "/.hip_fasparse_dec_dense.bin";
-
-    for (const auto & item : std::vector<std::pair<const char *, const char *>>{
-            {"fast", p_fast.c_str()}, {"rows_ref", p_rows.c_str()}, {"dense_ref", p_dense.c_str()}}) {
-        pid_t pid = fork();
-        check(pid >= 0, "fork");
-        if (pid == 0) {
-            run_child(libdir, cases, item.first, item.second);
+    // a file per child, made before the children and unlinked at once: when the children start no name is left in a directory
+    const char * modes[3] = { "fast", "rows_ref", "dense_ref" };
+    int fds[3];
+    for (int & fd : fds) {
+        std::string path;
+        fd = fa_ref_mkstemp("hip-fasparse-dec", path);
+        if (fd < 0) {
+            return 2; // no child has run yet
         }
-        int status = 0;
-        waitpid(pid, &status, 0);
-        check(WIFEXITED(status) && WEXITSTATUS(status) == 0, item.first);
+        if (unlink(path.c_str()) != 0) {
+            std::printf("INVALID setup: %s cannot be removed: %s\n", path.c_str(), std::strerror(errno));
+            return 2; // no child has run yet
+        }
     }
 
-    auto v_fast  = read_outputs(p_fast.c_str(),  cases.size());
-    auto v_rows  = read_outputs(p_rows.c_str(),  cases.size());
-    auto v_dense = read_outputs(p_dense.c_str(), cases.size());
+    // the status of each run: an invalid run (not started, not waited for, exit 2) prints its line and is not judged; the other runs still
+    // run. A run that exits 1 (or another code, or by a signal) failed a check: FAIL at once. No check failed before any of these returns.
+    bool valid[3] = { false, false, false };
+    for (int i = 0; i < 3; ++i) {
+        const pid_t pid = fork();
+        int status = 0;
+        if (pid < 0) {
+            (void) fa_ref_fork_error("fork", modes[i], errno, 0);
+        } else if (pid == 0) {
+            run_child(libdir, cases, modes[i], fds[i]);
+        } else if (fa_ref_waitpid(pid, &status) != pid) {
+            (void) fa_ref_fork_error("waitpid", modes[i], errno, 0);
+        } else if (WIFEXITED(status) && WEXITSTATUS(status) == 2) {
+            (void) fa_ref_run_invalid(modes[i], std::strcmp(modes[i], "rows_ref") == 0, 0);
+        } else {
+            check(WIFEXITED(status) && WEXITSTATUS(status) == 0, modes[i]);
+            valid[i] = true;
+        }
+        if (!valid[0]) {
+            return 2; // every pair needs the fast run
+        }
+    }
 
+    // the result files of the valid runs, each with the expected number of values per case
+    std::vector<std::vector<float>> res[3];
+    for (int m = 0; m < 3; ++m) {
+        std::vector<uint64_t> want;
+        for (const sparse_case & sc : cases) {
+            want.push_back(n_values(sc, modes[m]));
+        }
+        valid[m] = valid[m] && read_outputs(fds[m], modes[m], want, res[m]);
+    }
+    if (!valid[0]) {
+        return 2; // every pair needs the fast results
+    }
+    const bool rows_ok = valid[1], dense_ok = valid[2];
+
+    // the cases whose references have a non-finite value and that failed no check
+    int n_invalid = 0;
     for (size_t i = 0; i < cases.size(); ++i) {
         const sparse_case & sc = cases[i];
-        const auto & a = v_fast[i];
-        const auto & d = v_dense[i];
-        check(a.size() == d.size() && !a.empty(), sc.name);
+        const auto & a = res[0][i];
 
         if (!sc.want_hit) {
-            check(std::memcmp(a.data(), d.data(), a.size() * sizeof(float)) == 0, sc.name);
+            if (!dense_ok) {
+                continue; // a guard case is compared with dense_ref only
+            }
+            // bit-exact where the dense reference is finite
+            const auto & d = res[2][i];
+            size_t n_diff = 0, d_bad = 0;
+            for (size_t j = 0; j < a.size(); ++j) {
+                if (!std::isfinite(d[j])) {
+                    d_bad++;
+                } else if (std::memcmp(&a[j], &d[j], sizeof(float)) != 0) {
+                    n_diff++;
+                }
+            }
+            check(n_diff == 0, sc.name);
+            if (d_bad > 0) {
+                std::printf("INVALID guard %-18s: %zu non-finite values in dense_ref\n", sc.name, d_bad);
+                n_invalid++;
+                continue;
+            }
             std::printf("PASS guard  %-18s: bit-exact fallback\n", sc.name);
             continue;
         }
 
-        const auto & r = v_rows[i];
-        check(a.size() == r.size(), sc.name);
-        size_t bit_diffs = 0;
-        for (size_t j = 0; j < a.size(); ++j) {
-            uint32_t ua, ur;
-            std::memcpy(&ua, &a[j], 4);
-            std::memcpy(&ur, &r[j], 4);
-            if (ua != ur) {
-                bit_diffs++;
-            }
-        }
+        // the fast output finite; bit-exact where rows_ref is finite, close where dense_ref is finite (each if its file is valid)
+        size_t bit_diffs = 0, r_bad = 0, d_bad = 0;
         float max_diff = 0.0f;
         for (size_t j = 0; j < a.size(); ++j) {
             check(std::isfinite(a[j]), sc.name);
-            max_diff = std::max(max_diff, std::fabs(a[j] - d[j]));
+            if (rows_ok) {
+                const float r = res[1][i][j];
+                if (!std::isfinite(r)) {
+                    r_bad++;
+                } else if (std::memcmp(&a[j], &r, sizeof(float)) != 0) {
+                    bit_diffs++;
+                }
+            }
+            if (dense_ok) {
+                const float d = res[2][i][j];
+                if (!std::isfinite(d)) {
+                    d_bad++;
+                } else {
+                    max_diff = std::max(max_diff, std::fabs(a[j] - d));
+                }
+            }
+        }
+        const bool exact = bit_diffs == 0;
+        const bool agree = max_diff < 2e-3f;
+        if (!exact || !agree) {
+            char rb[32] = "n/a", db[32] = "n/a";
+            if (rows_ok) {
+                std::snprintf(rb, sizeof(rb), "%zu", bit_diffs);
+            }
+            if (dense_ok) {
+                std::snprintf(db, sizeof(db), "%.3e", max_diff);
+            }
+            std::fprintf(stderr, "FAIL sparse %s: bit_diffs_vs_rows_ref=%s max_abs_vs_dense=%s%s\n", sc.name, rb, db,
+                r_bad + d_bad > 0 ? " (non-finite reference values not compared)" : "");
+        }
+        check(exact, "bit-exact vs compacted rows stock flash_attn_ext_f16");
+        check(agree, "numeric agreement vs dense masked stock FA");
+        if (!rows_ok || !dense_ok) {
+            continue; // not compared with both references: no PASS line
+        }
+        if (r_bad + d_bad > 0) {
+            std::printf("INVALID sparse %-18s: non-finite values in rows_ref %zu, in dense_ref %zu (the finite ones: bit_diffs_vs_rows_ref=%zu "
+                "max_abs_vs_dense=%.3e)\n", sc.name, r_bad, d_bad, bit_diffs, max_diff);
+            n_invalid++;
+            continue;
         }
         std::printf("PASS sparse %-18s: bit_diffs_vs_rows_ref=%zu max_abs_vs_dense=%.3e\n",
             sc.name, bit_diffs, max_diff);
-        check(bit_diffs == 0, "bit-exact vs compacted rows stock flash_attn_ext_f16");
-        check(max_diff < 2e-3f, "numeric agreement vs dense masked stock FA");
     }
 
-    std::remove(p_fast.c_str());
-    std::remove(p_rows.c_str());
-    std::remove(p_dense.c_str());
+    if (!rows_ok || !dense_ok) {
+        std::printf("INVALID: no check failed, but the cases were not compared with %s (its run or its result file is invalid)\n",
+            !rows_ok && !dense_ok ? "rows_ref and dense_ref" : !rows_ok ? "rows_ref" : "dense_ref");
+    }
+    if (n_invalid > 0) {
+        std::printf("INVALID: %d of %zu cases have a non-finite reference value, no check failed\n", n_invalid, cases.size());
+    }
+    if (!rows_ok || !dense_ok || n_invalid > 0) {
+        return 2;
+    }
     std::printf("ALL %zu CASES PASSED\n", cases.size());
     return 0;
 }

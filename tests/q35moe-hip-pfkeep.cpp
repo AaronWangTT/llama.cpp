@@ -2,18 +2,23 @@
 // FLASH_ATTN_EXT with K/V row lists in the shapes of the prompt attention of qwen35moe (head size 256, GQA 8) and of qwen35 (GQA 4, which has no pfkeep kernel), F16 and Q8_0 K/V.
 // The fixture runs every case on ROCm0 with the entries on and counts the Q35MOE_PFKEEP_HIT lines: one per op with GQA 8, none with GQA 4.
 // It also counts none where qwen35moe.fa8q8 takes the op (Q8_0 K/V with 5 to 8 tokens).
-// Then it runs itself again with GGML_KPERF_OFF=qwen35moe.pfkeep (the pfqpre kernel) and with GGML_KPERF_OFF=all (the stock kernels) and compares the results bit for bit with both.
+// Before its own cases it runs itself with GGML_KPERF_OFF=qwen35moe.pfkeep (the pfqpre kernel) and with every entry of the FLASH_ATTN_EXT code off by name (FA_REF_OFF of hip-fa-ref.h,
+// not GGML_KPERF_OFF=all: the stock kernels), and compares the results bit for bit with both. That reference run checks before it loads a backend that each FA entry is off:
+// if one is on, the setup is invalid (exit 2) before any check of the fixture. Exit: 0 all checks passed, 1 a check failed, 2 the setup is invalid.
+// "ABS_LIBDIR --preflight" runs only that check, in the process itself, without a backend (exit 0 or 2).
 // The CPU backend checks that the values are sane on the small cases.
 // The first run has qwen35moe.pfslice off, so that the ops of 512 and more tokens take the pfkeep kernel and not the kernel inside it (q35moe-hip-pfslice has that one); it counts no Q35MOE_PFSLICE_HIT line.
 // Cases: 5 to 1024 tokens (batches of 9 to 63 tokens, last tiles with fewer queries than the tile), 1 and 2 sequences, 1 and 2 KV heads, Q scaled by 2 and by 16.
 // Lists of 4096 to 104960 rows with padding and the cells of a sequence in a shuffled order.
 // Few tiles on a long list: the blocks split the list inside a tile, so the copies of the kernel for a part of a tile run, which keep no fragment.
 // The two reference runs write 171 MB each to TMPDIR (default /tmp); the files are unlinked as soon as they are open.
-//   q35moe-hip-pfkeep ABS_LIBDIR
+//   q35moe-hip-pfkeep ABS_LIBDIR [--preflight]
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
+
+#include "hip-fa-ref.h"
 
 #include <algorithm>
 #include <cmath>
@@ -206,24 +211,39 @@ static std::vector<fa_case> make_cases() {
 }
 
 int main(int argc, char ** argv) {
-    check(argc == 2 || (argc == 5 && std::strcmp(argv[2], "--ref") == 0), "usage: q35moe-hip-pfkeep ABS_LIBDIR");
-    const bool ref     = argc == 5;
-    const bool ref_all = ref && std::strcmp(argv[3], "all") == 0;
+    // ABS_LIBDIR [--preflight]; "ABS_LIBDIR --ref entry|fa-ref FILE" is a reference run that the fixture starts
+    const bool preflight = argc == 3 && std::strcmp(argv[2], "--preflight") == 0;
+    const bool ref       = argc == 5 && std::strcmp(argv[2], "--ref") == 0;
+    const bool ref_fa    = ref && std::strcmp(argv[3], "fa-ref") == 0;
+    if ((argc != 2 && !preflight && !(ref && (ref_fa || std::strcmp(argv[3], "entry") == 0))) || !fa_ref_dir_ok(argv[1])) {
+        return fa_ref_usage("q35moe-hip-pfkeep ABS_LIBDIR [--preflight]");
+    }
+    if (preflight) {
+        return fa_ref_setup({}) ? 0 : 2;
+    }
     if (!ref) {
         setenv("GGML_KPERF_OFF", "qwen35moe.pfslice", 1); // the pfkeep kernel, not the kernel inside it
     }
     setenv("GGML_KPERF_TRACE", "qwen35moe.pfkeep,qwen35.pfqpre,qwen35moe.pfqpre,qwen35moe.pfslice", 1);
+    if (ref_fa && !fa_ref_setup({})) {
+        return 2;
+    }
     const bool on = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFKEEP);
     check(ref ? !on : on, ref ? "the reference runs must have qwen35moe.pfkeep off" : "qwen35moe.pfkeep is off (GGML_KPERF_OFF)");
-    check(ref_all || (ggml_kperf_on(GGML_KPERF_QWEN35_PFQPRE) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQPRE)), "a pfqpre entry is off (GGML_KPERF_OFF)");
-    check(ref_all || ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8), "qwen35moe.fa8q8 is off (GGML_KPERF_OFF)");
-    check(!ref_all || (!ggml_kperf_on(GGML_KPERF_QWEN35_PFATTN) && !ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFATTN)), "the stock reference run must have all entries off");
+    check(ref_fa || (ggml_kperf_on(GGML_KPERF_QWEN35_PFQPRE) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQPRE)), "a pfqpre entry is off (GGML_KPERF_OFF)");
+    check(ref_fa || ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8), "qwen35moe.fa8q8 is off (GGML_KPERF_OFF)");
 
     ggml_log_set(log_callback, nullptr);
     ggml_backend_load_all_from_path(argv[1]);
     ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
     check(hip != nullptr, "backend ROCm0");
     const std::vector<fa_case> cases = make_cases();
+    int n_want_keep = 0;
+    int n_want_qpre = 0;
+    for (const fa_case & fc : cases) {
+        n_want_keep += want_keep(fc);
+        n_want_qpre += want_qpre(fc);
+    }
 
     if (ref) {
         // the kernels without the entry: all results to the file, then the numbers of hits and of "not used" lines
@@ -236,8 +256,26 @@ int main(int argc, char ** argv) {
         const int counts[3] = { g_keep, g_qpre, g_unused };
         check(std::fwrite(counts, sizeof(counts), 1, f) == 1, "write");
         std::fclose(f);
+        // the counts of this run alone are checked here: a failed one stops the fixture at this run (exit 1), so a reference run after it
+        // that stops in its preflight (exit 2) cannot hide it
+        check(g_keep == 0 && g_qpre == (ref_fa ? 0 : n_want_qpre), ref_fa ? "the run with the FA entries off took pfkeep or pfqpre" :
+            "the run with qwen35moe.pfkeep off took pfkeep, or did not take pfqpre for each op");
+        check(ref_fa || g_unused == 0, "a prefill kernel is not used (occupancy)");
         ggml_backend_free(hip);
         return 0;
+    }
+
+    // the reference runs first (a reference setup that is not valid stops the fixture before any check): the same cases with the entry
+    // off, and with the FA entries off
+    std::vector<FILE *> refs;
+    for (const char * mode : { "entry", "fa-ref" }) {
+        setenv("GGML_KPERF_OFF", std::strcmp(mode, "fa-ref") == 0 ? FA_REF_OFF : "qwen35moe.pfkeep", 1);
+        FILE * f = nullptr;
+        const int rc = fa_ref_run("q35moe-hip-pfkeep", argv[1], mode, &f);
+        if (rc != 0) {
+            return rc; // 1: the reference run failed; 2: invalid setup, the runs before it passed their own checks and no check has run here
+        }
+        refs.push_back(f);
     }
 
     ggml_backend_t cpu = ggml_backend_init_by_name("CPU", nullptr);
@@ -264,28 +302,6 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // the same cases with the entry off, and with all entries off
-    char exe[4096];
-    const ssize_t n_exe = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    check(n_exe > 0, "own path");
-    exe[n_exe] = '\0';
-    std::vector<FILE *> refs;
-    const char * tmpdir = std::getenv("TMPDIR");
-    for (const char * mode : { "entry", "all" }) {
-        std::string path = std::string(tmpdir && tmpdir[0] ? tmpdir : "/tmp") + "/q35moe-hip-pfkeep-XXXXXX";
-        const int fd = mkstemp(path.data());
-        check(fd >= 0, "temporary file");
-        close(fd);
-        setenv("GGML_KPERF_OFF", std::strcmp(mode, "all") == 0 ? "all" : "qwen35moe.pfkeep", 1);
-        const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref " + mode + " '" + path + "'";
-        const int rc = std::system(cmd.c_str());
-        FILE * f = std::fopen(path.c_str(), "rb");
-        std::remove(path.c_str()); // the open file keeps the data, nothing stays behind when a check fails
-        check(rc == 0, "reference run");
-        check(f != nullptr, "reference file");
-        refs.push_back(f);
-    }
-
     long n_diff = 0;
     uint64_t hash = 0xcbf29ce484222325ull;
     for (size_t i = 0; i < cases.size(); ++i) {
@@ -305,7 +321,7 @@ int main(int argc, char ** argv) {
         for (size_t j = 0; j < got[i].size()*sizeof(float); ++j) {
             hash = (hash ^ ((const unsigned char *) got[i].data())[j])*0x100000001b3ull;
         }
-        std::printf("gqa %lld %-4s list %6lld (%6lld cells), %4lld tokens, %lld KV heads, %lld sequences, q %4.1f, pfkeep %d (expected %d), pfqpre %d (expected %d): %ld/%zu values differ (entry off), %ld/%zu (all off), %ld not finite\n",
+        std::printf("gqa %lld %-4s list %6lld (%6lld cells), %4lld tokens, %lld KV heads, %lld sequences, q %4.1f, pfkeep %d (expected %d), pfqpre %d (expected %d): %ld/%zu values differ (entry off), %ld/%zu (FA entries off), %ld not finite\n",
             (long long) fc.gqa, ggml_type_name(fc.type), (long long) fc.n_kv, (long long) fc.n_used, (long long) fc.n_tok, (long long) fc.nh, (long long) fc.n_seq,
             fc.q_amp, hk[i], want_keep(fc), hq[i], want_qpre(fc), diff[0], got[i].size(), diff[1], got[i].size(), n_nonfinite);
         n_diff += diff[0] + diff[1] + n_nonfinite;
@@ -316,20 +332,12 @@ int main(int argc, char ** argv) {
         std::fclose(refs[r]);
     }
 
-    int n_want_keep = 0;
-    int n_want_qpre = 0;
-    for (const fa_case & fc : cases) {
-        n_want_keep += want_keep(fc);
-        n_want_qpre += want_qpre(fc);
-    }
     std::printf("hash %016llx, pfkeep hits %d of %d ops, pfqpre hits %d of %d (reference runs: pfkeep %d / %d, pfqpre %d / %d), not used lines %d (reference runs %d / %d), worst cpu nmse %.2e\n",
         (unsigned long long) hash, g_keep, n_want_keep, g_qpre, n_want_qpre, ref_counts[0][0], ref_counts[1][0], ref_counts[0][1], ref_counts[1][1],
         g_unused, ref_counts[0][2], ref_counts[1][2], worst);
     check(n_hit_bad == 0, "an op did not take pfkeep or pfqpre as expected");
     check(g_slice == 0, "an op took the pfslice kernel");
-    check(ref_counts[0][0] == 0 && ref_counts[0][1] == n_want_qpre, "the run with qwen35moe.pfkeep off took pfkeep, or did not take pfqpre for each op");
-    check(ref_counts[1][0] == 0 && ref_counts[1][1] == 0, "the run with all entries off took pfkeep or pfqpre");
-    check(g_unused == 0 && ref_counts[0][2] == 0, "a prefill kernel is not used (occupancy)");
+    check(g_unused == 0, "a prefill kernel is not used (occupancy)");
     check(n_diff == 0, "pfkeep is not bit-exact");
     check(worst < 5e-4, "cpu reference error above 5e-4");
     std::printf("PASS bit-exact qwen35moe.pfkeep, %zu cases\n", cases.size());

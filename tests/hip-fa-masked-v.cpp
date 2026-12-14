@@ -10,10 +10,22 @@
 //   - ops without a list: the hidden cells (no query sees them) hold A: other K and V >= 0, B: other K and V <= 0, Z: zeros;
 //   - ops with a row list (ggml_flash_attn_ext_rows, padding -1 after the cells of each sequence): cell 0, in no list, holds A, B or Z.
 // A, B and Z must give the same output, bit for bit, and it must be finite. The cases run in child processes with the kperf entries on, with
-// GGML_KPERF_OFF=all (the stock kernels) and with one entry of a list kernel off at a time (for the prefill kernels: their base kernels run);
+// every entry that the FLASH_ATTN_EXT code reads off (FA_REF_OFF of hip-fa-ref.h: the stock kernels; not GGML_KPERF_OFF=all, which also
+// turns off the hip family) and with one entry of a list kernel off at a time (for the prefill kernels: their base kernels run);
 // the output of A must be the same bit for bit in all of them (the list kernels give the results of the stock kernel), except for the sparse
 // cases (the sparse kernels sum other tiles than the dense one). The run with the entries on must print the trace line of the kernel that a
-// case is for.
+// case is for (in arm A). The run with FA_REF_OFF first checks that every entry of FA_ENTRIES (the same entries by id, not read from
+// FA_REF_OFF) is off for every model scope of the cases (llama, qwen35, qwen35moe, qwen4exp: not a query of the GPU); an entry that is still
+// on stops the run before any backend is loaded. Its cases must also print no trace line in any arm, but that silence shows only the
+// entries that print trace lines (hip.sparse_wmma, the two pfattn bases and the qwen35moe.fagqa4 base do not).
+// A run sends a record per case to the parent: its run, its case, its verdict and the hash of A. The parent takes a record only if it is
+// complete and is the next one of the run that it started: a FAIL verdict of such a record counts even if the exit status of the run is lost.
+// The hashes of A of a run are compared with those of run 0 as soon as the run sent all its records (a later invalid run keeps the FAIL).
+// Exit: 0 all checks passed, 1 a check failed (also when a later run then stopped in its preflight, could not be started or waited for, or
+// its results are incomplete), 2 no check failed but the setup is invalid (a bad argument, the reference preflight stopped, a run cannot be
+// started (pipe, fork) or waited for (waitpid), a run cannot send its results, or the results of a run are incomplete).
+// "hip-fa-masked-v ABS_LIBDIR --preflight" runs only that check with FA_REF_OFF, in the process itself, without a backend (exit 0 or 2);
+// it is not a run of the fixture.
 // Cases without a list: the two QSA ubatch shapes of a 4619-token Qwen4 prompt (1024 tokens over 3072 cells with a mask scan, 519 tokens over
 // 3840 cells with cells after the prompt), 1024 tokens over 4096 cells with QSA (qwen35moe.pfslice on a list of flash_attn_masked_rows whose
 // first tile is padding: the copy for a list without a first entry), causal prompts with cells after the prompt (head sizes 256, 128 and 64, Stream-K with a fixup, 4 query
@@ -30,11 +42,13 @@
 // sequence has no cells and its queries see nothing): its output only has to be the same in all arms, the other sequences must be finite.
 // The list cases for this: qwen35 with F16 K/V (1, 2, 4, 8 tokens, 16 and 64 tokens through the prefill kernels, two
 // sequences), qwen35moe with two sequences, and empty lists for each list kernel.
-//   hip-fa-masked-v ABS_LIBDIR
+//   hip-fa-masked-v ABS_LIBDIR [--preflight]
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
+
+#include "hip-fa-ref.h"
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +58,7 @@
 #include <cstring>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -388,22 +403,88 @@ const std::vector<fa_case> & cases() {
     return c;
 }
 
-// the runs: entries on, all off, and each list kernel off alone (pfkeep, pfvalu, pfqpre off: the kernel that each one is a variant of runs)
+// the model scopes of the cases, in order (the scopes of the reference preflight; FA_REF_OFF is also the trace list)
+std::vector<std::string> case_scopes() {
+    std::set<std::string> archs;
+    for (const fa_case & c : cases()) {
+        archs.insert(c.arch);
+    }
+    return std::vector<std::string>(archs.begin(), archs.end());
+}
+
+// the runs: entries on, the FA entries off, and each list kernel off alone (pfkeep, pfvalu, pfqpre off: the kernel that each one is a
+// variant of runs)
 const char * const RUNS[] = {
-    nullptr, "all", "hip.fa_rows_f16", "qwen35moe.fa8q8", "qwen35moe.fagqa", "qwen35moe.fagqa4", "qwen35moe.fa4valu", "qwen35moe.fa4pipe",
+    nullptr, FA_REF_OFF, "hip.fa_rows_f16", "qwen35moe.fa8q8", "qwen35moe.fagqa", "qwen35moe.fagqa4", "qwen35moe.fa4valu", "qwen35moe.fa4pipe",
     "qwen35.fagqa", "qwen35.fagqa4", "qwen35moe.pfslice", "qwen35moe.pfkeep", "qwen35moe.pfvalu", "qwen35.pfqpre", "qwen35.pfvalu",
 };
 constexpr int N_RUNS = int(sizeof(RUNS)/sizeof(RUNS[0]));
 
-// a child: the cases with the environment of the run; per case one line and the hash of A to the pipe
-[[noreturn]] void run_child(const char * libdir, const char * kperf_off, int fd) {
+// the name of a run in the lines: default, fa-ref, or the entry that it turns off
+const char * run_name(int r) {
+    return r == 0 ? "default" : r == 1 ? "fa-ref" : RUNS[r];
+}
+
+// the record of a case that a run sends to the parent
+struct case_record {
+    uint64_t run;
+    uint64_t ci;
+    uint64_t verdict; // 0 PASS, 1 FAIL
+    uint64_t h;       // the hash of A
+};
+
+// writes all n bytes of p to fd: false on an error
+bool write_all(int fd, const void * p, size_t n) {
+    const char * c = (const char *) p;
+    while (n > 0) {
+        const ssize_t k = write(fd, c, n);
+        if (k < 0 && errno == EINTR) {
+            continue;
+        }
+        if (k <= 0) {
+            if (k == 0) {
+                errno = EIO;
+            }
+            return false;
+        }
+        c += k;
+        n -= size_t(k);
+    }
+    return true;
+}
+
+// reads up to n bytes from fd into p: the number of bytes (less than n only at the end of the data), -1 on an error
+ssize_t read_full(int fd, void * p, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        const ssize_t k = read(fd, (char *) p + got, n - got);
+        if (k < 0 && errno == EINTR) {
+            continue;
+        }
+        if (k < 0) {
+            return -1;
+        }
+        if (k == 0) {
+            break;
+        }
+        got += size_t(k);
+    }
+    return ssize_t(got);
+}
+
+// a child: the cases with the environment of the run r; per case one line and its record to the pipe
+[[noreturn]] void run_child(const char * libdir, const int r, int fd) {
+    const char * kperf_off = RUNS[r];
     if (kperf_off) {
         setenv("GGML_KPERF_OFF", kperf_off, 1);
     } else {
         unsetenv("GGML_KPERF_OFF");
     }
-    setenv("GGML_KPERF_TRACE", "hip.fa_rows_f16,qwen35moe.pfkeep,qwen35moe.pfslice,qwen35moe.fa8q8,qwen35moe.fa4valu,qwen35moe.fa4pipe,"
-        "qwen35.fagqa4,qwen35.pfqpre,hip.fasparse_dec,qwen35moe.fagqa,qwen35.fagqa", 1);
+    setenv("GGML_KPERF_TRACE", FA_REF_OFF, 1);
+    if (kperf_off == RUNS[1] && !fa_ref_preflight(case_scopes())) {
+        std::fflush(stdout);
+        std::_Exit(2);
+    }
     ggml_log_set(log_cb, nullptr);
     ggml_backend_load_all_from_path(libdir);
     ggml_backend_dev_t dev = ggml_backend_dev_by_name("ROCm0");
@@ -419,16 +500,22 @@ constexpr int N_RUNS = int(sizeof(RUNS)/sizeof(RUNS[0]));
         case_data d = make_case(c, seed);
         const int n_arms = has_poison(c, d, kperf_off == nullptr) ? N_ARMS : 3;
         std::vector<float> out[N_ARMS];
-        std::string hits;
+        std::string hits; // the trace lines of arm A: the kernel that A's hash comes from
+        std::set<std::string> hit_names; // the trace lines of all arms
         for (int arm = 0; arm < n_arms; ++arm) {
             set_hidden(c, d, arm, seed);
             g_hits.clear();
             out[arm] = run_case(be, c, d);
-            if (arm == 0) {
-                for (const auto & h : g_hits) {
+            for (const auto & h : g_hits) {
+                if (arm == 0) {
                     hits += " " + h.first;
                 }
+                hit_names.insert(h.first);
             }
+        }
+        std::string hits_all;
+        for (const std::string & h : hit_names) {
+            hits_all += " " + h;
         }
         ggml_kperf_set_thread_model(nullptr);
 
@@ -442,10 +529,12 @@ constexpr int N_RUNS = int(sizeof(RUNS)/sizeof(RUNS[0]));
             return n;
         };
         const size_t non_finite = count_non_finite(out[0]);
-        const bool hit_ok = kperf_off || !c.want_hit || hits.find(c.want_hit) != std::string::npos;
+        // the run with the entries on: the trace line of the case's kernel in arm A; the FA_REF_OFF run: no trace line in any arm
+        const bool ref    = kperf_off == RUNS[1];
+        const bool hit_ok = ref ? hit_names.empty() : kperf_off || !c.want_hit || hits.find(c.want_hit) != std::string::npos;
         bool ok = non_finite == 0 && !d.hidden.empty() && hit_ok;
         char line[1024];
-        int len = std::snprintf(line, sizeof(line), "%-20s %s: %zu hidden cells, %zu non-finite", c.name, kperf_off ? kperf_off : "default",
+        int len = std::snprintf(line, sizeof(line), "%-20s %s: %zu hidden cells, %zu non-finite", c.name, ref ? "fa-ref" : kperf_off ? kperf_off : "default",
             d.hidden.size(), non_finite);
         for (int arm = 1; arm < n_arms; ++arm) {
             size_t n_diff = 0;
@@ -469,15 +558,59 @@ constexpr int N_RUNS = int(sizeof(RUNS)/sizeof(RUNS[0]));
             if (!hit_ok) {
                 std::snprintf(line + len, sizeof(line) - len, "%s)", c.want_hit);
             }
+        } else if (ref) {
+            len += std::snprintf(line + len, sizeof(line) - len, ",%s", hits_all.empty() ? " no trace lines" : hits_all.c_str());
+            if (!hit_ok) {
+                std::snprintf(line + len, sizeof(line) - len, " (want none)");
+            }
         }
         // the hash of A: the same in a build without the fix (A has V >= 0 in the hidden cells, so its products there are +0 anyway)
         std::printf("%s %s, A %016llx\n", ok ? "PASS" : "FAIL", line, (unsigned long long) h);
         n_fail += !ok;
-        check(write(fd, &h, sizeof(h)) == sizeof(h), "pipe");
+        const case_record rec = { uint64_t(r), uint64_t(ci), ok ? 0u : 1u, h };
+        if (!write_all(fd, &rec, sizeof(rec))) {
+            // no measure: exit 2, or 1 after a failed case of this run
+            std::printf("INVALID setup: the result of %s in the run %s cannot be sent: %s%s\n", c.name, run_name(r), std::strerror(errno),
+                n_fail ? " (after a failed check)" : "");
+            std::fflush(stdout);
+            std::_Exit(n_fail ? 1 : 2);
+        }
     }
     ggml_backend_free(be);
     std::fflush(stdout);
     std::_Exit(n_fail ? 1 : 0);
+}
+
+// reads the records of the run r from fd to the end of the data: the hashes of A in hashes, the number of FAIL verdicts in n_case_fail.
+// Only a complete record of the run r and of the next case counts. Returns why the results are incomplete, empty if there is one per case.
+std::string read_results(int fd, int r, std::vector<uint64_t> & hashes, int & n_case_fail) {
+    std::string bad;
+    for (;;) {
+        case_record rec;
+        const ssize_t n = read_full(fd, &rec, sizeof(rec));
+        if (n < 0) {
+            // the rest stays in the pipe (the records of a run fit in a pipe buffer)
+            return bad.empty() ? std::string("read: ") + std::strerror(errno) : bad;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (!bad.empty()) {
+            continue; // the rest is read, not used
+        }
+        if (size_t(n) != sizeof(rec)) {
+            bad = "a truncated record after " + std::to_string(hashes.size()) + " results";
+        } else if (rec.run != uint64_t(r) || rec.ci != hashes.size() || hashes.size() == cases().size() || rec.verdict > 1) {
+            bad = "a record that is not the next one of the run after " + std::to_string(hashes.size()) + " results";
+        } else {
+            hashes.push_back(rec.h);
+            n_case_fail += int(rec.verdict);
+        }
+    }
+    if (bad.empty() && hashes.size() != cases().size()) {
+        bad = std::to_string(hashes.size()) + " of " + std::to_string(cases().size()) + " results";
+    }
+    return bad;
 }
 
 } // namespace
@@ -485,31 +618,65 @@ constexpr int N_RUNS = int(sizeof(RUNS)/sizeof(RUNS[0]));
 int main(int argc, char ** argv) {
     // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    check(argc >= 2, "usage: hip-fa-masked-v ABS_LIBDIR");
+    // ABS_LIBDIR is an absolute path (checked as text, it need not exist): an empty or option-like first argument is refused
+    const bool preflight = argc == 3 && std::strcmp(argv[2], "--preflight") == 0;
+    if ((argc != 2 && !preflight) || !fa_ref_dir_ok(argv[1])) {
+        return fa_ref_usage("hip-fa-masked-v ABS_LIBDIR [--preflight]");
+    }
     const char * libdir = argv[1];
+    if (preflight) {
+        return fa_ref_setup(case_scopes()) ? 0 : 2;
+    }
 
     std::vector<uint64_t> hashes[N_RUNS];
+    // per cross case the runs whose output of A differs from run 0's: compared as soon as a run sent all its results, so a later invalid
+    // run does not hide a difference
+    std::vector<int> n_other(cases().size(), 0);
     int n_fail = 0;
     for (int r = 0; r < N_RUNS; ++r) {
         int fds[2];
-        check(pipe(fds) == 0, "pipe");
+        if (pipe(fds) != 0) {
+            return fa_ref_fork_error("pipe", run_name(r), errno, n_fail);
+        }
         const pid_t pid = fork();
-        check(pid >= 0, "fork");
+        if (pid < 0) {
+            return fa_ref_fork_error("fork", run_name(r), errno, n_fail);
+        }
         if (pid == 0) {
             close(fds[0]);
-            run_child(libdir, RUNS[r], fds[1]);
+            run_child(libdir, r, fds[1]);
         }
         close(fds[1]);
-        uint64_t h = 0;
-        while (read(fds[0], &h, sizeof(h)) == sizeof(h)) {
-            hashes[r].push_back(h);
+        int n_case_fail = 0;
+        const std::string bad = read_results(fds[0], r, hashes[r], n_case_fail);
+        for (size_t ci = 0; bad.empty() && r > 0 && ci < cases().size(); ++ci) {
+            if (cases()[ci].cross && hashes[r][ci] != hashes[0][ci]) {
+                std::printf("FAIL %-20s: the output of A in the run %s differs from the run default\n", cases()[ci].name, run_name(r));
+                n_fail += n_other[ci]++ == 0;
+            }
         }
-        close(fds[0]);
         int status = 0;
-        waitpid(pid, &status, 0);
+        const pid_t w = fa_ref_waitpid(pid, &status);
+        const int err = errno;
+        close(fds[0]); // after the wait: the run does not write to a closed pipe
+        if (w != pid) {
+            if (n_case_fail > 0) {
+                std::fprintf(stderr, "FAIL: the run %s sent a FAIL verdict for %d cases, its exit status is lost (waitpid: %s)\n", run_name(r), n_case_fail,
+                    std::strerror(err));
+                return 1;
+            }
+            return fa_ref_fork_error("waitpid", run_name(r), err, n_fail);
+        }
         check(WIFEXITED(status), "child exit");
-        n_fail += WEXITSTATUS(status) != 0;
-        check(hashes[r].size() == cases().size(), "a result per case");
+        // a FAIL of this run (its verdicts or its exit code) or of a run before stays a FAIL
+        n_fail += n_case_fail > 0 || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 2);
+        if (WEXITSTATUS(status) == 2) {
+            return fa_ref_run_invalid(run_name(r), r == 1, n_fail);
+        }
+        if (!bad.empty()) {
+            std::printf("INVALID setup: the results of the run %s: %s%s\n", run_name(r), bad.c_str(), n_fail ? " (after a failed check)" : "");
+            return n_fail ? 1 : 2;
+        }
     }
 
     // the output of A in all runs
@@ -518,13 +685,8 @@ int main(int argc, char ** argv) {
         if (!c.cross) {
             continue;
         }
-        int n_other = 0;
-        for (int r = 1; r < N_RUNS; ++r) {
-            n_other += hashes[r][ci] != hashes[0][ci];
-        }
-        std::printf("%s %-20s: the output of A is the same in all %d runs%s\n", n_other ? "FAIL" : "PASS", c.name, N_RUNS,
-            n_other ? " (not in some)" : "");
-        n_fail += n_other != 0;
+        std::printf("%s %-20s: the output of A is the same in all %d runs%s\n", n_other[ci] ? "FAIL" : "PASS", c.name, N_RUNS,
+            n_other[ci] ? " (not in some)" : "");
     }
     if (n_fail) {
         std::printf("%d CHECKS FAILED\n", n_fail);

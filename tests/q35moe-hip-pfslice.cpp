@@ -1,7 +1,10 @@
 // Fixture for qwen35moe.pfslice (ggml/src/ggml-cuda/qwen35-pfslice.cuh).
 // FLASH_ATTN_EXT with K/V row lists in the shapes of the prompt attention of qwen35moe (head size 256, GQA 8) and of qwen35 (GQA 4, which has no pfslice kernel), F16 and Q8_0 K/V.
 // The fixture runs every case on ROCm0 with the entries on and counts the Q35MOE_PFSLICE_HIT lines: one per op that passes the guards of the candidate row, none for the others.
-// Then it runs itself again with GGML_KPERF_OFF=qwen35moe.pfslice (the pfkeep kernel) and with GGML_KPERF_OFF=all (the stock kernels) and compares the results bit for bit with both.
+// Before its own cases it runs itself with GGML_KPERF_OFF=qwen35moe.pfslice (the pfkeep kernel) and with every entry of the FLASH_ATTN_EXT code off by name (FA_REF_OFF of hip-fa-ref.h,
+// not GGML_KPERF_OFF=all: the stock kernels), and compares the results bit for bit with both. That reference run checks before it loads a backend that each FA entry is off:
+// if one is on, the setup is invalid (exit 2) before any check of the fixture. Exit: 0 all checks passed, 1 a check failed, 2 the setup is invalid.
+// "ABS_LIBDIR --preflight" runs only that check, in the process itself, without a backend (exit 0 or 2).
 // Cases: the block threshold and its neighbours, full and partial ubatches (even and odd numbers of output tiles, a last tile with fewer queries), two sequences,
 // 1 to 4 KV heads, lists of 768 to 104960 rows (the row threshold) in position order (the two output tiles of a block stop at different K/V tiles) and shuffled, with padding rows.
 // Special values: Q8_0 blocks and F16 values of K and V that are infinite or NaN, and mask values that are NaN, +infinity or -infinity inside the visible rows.
@@ -9,11 +12,13 @@
 // Replay: two shapes are computed 4 times in a row. The backend runs the first compute directly, captures the launches of the second and replays them for the third and
 // the fourth without the dispatch code (no trace line); all four results must be the same.
 // A row list that is not a multiple of 256 rows never reaches the kernel: the device does not take such an op, so launch_fattn always scans the mask for it.
-//   q35moe-hip-pfslice ABS_LIBDIR
+//   q35moe-hip-pfslice ABS_LIBDIR [--preflight]
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
+
+#include "hip-fa-ref.h"
 
 #include <algorithm>
 #include <cmath>
@@ -317,20 +322,37 @@ static std::vector<fa_case> make_cases() {
 }
 
 int main(int argc, char ** argv) {
-    check(argc == 2 || (argc == 5 && std::strcmp(argv[2], "--ref") == 0), "usage: q35moe-hip-pfslice ABS_LIBDIR");
-    const bool ref     = argc == 5;
-    const bool ref_all = ref && std::strcmp(argv[3], "all") == 0;
+    // ABS_LIBDIR [--preflight]; "ABS_LIBDIR --ref entry|fa-ref FILE" is a reference run that the fixture starts
+    const bool preflight = argc == 3 && std::strcmp(argv[2], "--preflight") == 0;
+    const bool ref       = argc == 5 && std::strcmp(argv[2], "--ref") == 0;
+    const bool ref_fa    = ref && std::strcmp(argv[3], "fa-ref") == 0;
+    if ((argc != 2 && !preflight && !(ref && (ref_fa || std::strcmp(argv[3], "entry") == 0))) || !fa_ref_dir_ok(argv[1])) {
+        return fa_ref_usage("q35moe-hip-pfslice ABS_LIBDIR [--preflight]");
+    }
+    if (preflight) {
+        return fa_ref_setup({}) ? 0 : 2;
+    }
     setenv("GGML_KPERF_TRACE", "qwen35moe.pfslice,qwen35moe.pfkeep", 1);
+    if (ref_fa && !fa_ref_setup({})) {
+        return 2;
+    }
     const bool on = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFSLICE);
     check(ref ? !on : on, ref ? "the reference runs must have qwen35moe.pfslice off" : "qwen35moe.pfslice is off (GGML_KPERF_OFF)");
-    check(ref_all || (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFKEEP) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8)), "qwen35moe.pfkeep or qwen35moe.fa8q8 is off (GGML_KPERF_OFF)");
-    check(!ref_all || (!ggml_kperf_on(GGML_KPERF_QWEN35_PFATTN) && !ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFATTN)), "the stock reference run must have all entries off");
+    check(ref_fa || (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFKEEP) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8)), "qwen35moe.pfkeep or qwen35moe.fa8q8 is off (GGML_KPERF_OFF)");
 
     ggml_log_set(log_callback, nullptr);
     ggml_backend_load_all_from_path(argv[1]);
     ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
     check(hip != nullptr, "backend ROCm0");
     const std::vector<fa_case> cases = make_cases();
+    int n_want_slice = 0;
+    int n_want_keep  = 0;
+    int n_replay     = 0; // computes that must be replays, of ops that take pfslice
+    for (const fa_case & fc : cases) {
+        n_want_slice += want_slice(fc)*want_lines(fc);
+        n_want_keep  += want_keep(fc)*want_lines(fc);
+        n_replay     += want_slice(fc)*(fc.n_run - want_lines(fc));
+    }
 
     if (ref) {
         // the kernels without the entry: all results to the file, then the numbers of hits and of "not used" lines
@@ -343,8 +365,27 @@ int main(int argc, char ** argv) {
         const int counts[4] = { g_slice, g_keep, g_unused, g_rerun };
         check(std::fwrite(counts, sizeof(counts), 1, f) == 1, "write");
         std::fclose(f);
+        // the counts of this run alone are checked here: a failed one stops the fixture at this run (exit 1), so a reference run after it
+        // that stops in its preflight (exit 2) cannot hide it
+        check(g_rerun == 0, "the computes of a case differ (replay)");
+        check(g_slice == 0 && g_keep == (ref_fa ? 0 : n_want_keep), ref_fa ? "the run with the FA entries off took pfslice or pfkeep" :
+            "the run with qwen35moe.pfslice off took pfslice, or did not take pfkeep for each op");
+        check(ref_fa || g_unused == 0, "a prefill kernel is not used (occupancy)");
         ggml_backend_free(hip);
         return 0;
+    }
+
+    // the reference runs first (a reference setup that is not valid stops the fixture before any check): the same cases with the entry
+    // off, and with the FA entries off
+    std::vector<FILE *> refs;
+    for (const char * mode : { "entry", "fa-ref" }) {
+        setenv("GGML_KPERF_OFF", std::strcmp(mode, "fa-ref") == 0 ? FA_REF_OFF : "qwen35moe.pfslice", 1);
+        FILE * f = nullptr;
+        const int rc = fa_ref_run("q35moe-hip-pfslice", argv[1], mode, &f);
+        if (rc != 0) {
+            return rc; // 1: the reference run failed; 2: invalid setup, the runs before it passed their own checks and no check has run here
+        }
+        refs.push_back(f);
     }
 
     ggml_backend_t cpu = ggml_backend_init_by_name("CPU", nullptr);
@@ -373,28 +414,6 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // the same cases with the entry off, and with all entries off
-    char exe[4096];
-    const ssize_t n_exe = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    check(n_exe > 0, "own path");
-    exe[n_exe] = '\0';
-    std::vector<FILE *> refs;
-    for (const char * mode : { "entry", "all" }) {
-        const char * tmpdir = getenv("TMPDIR");
-        std::string path = std::string(tmpdir != nullptr && tmpdir[0] != '\0' ? tmpdir : "/tmp") + "/q35moe-hip-pfslice-XXXXXX";
-        const int fd = mkstemp(path.data());
-        check(fd >= 0, "temporary file");
-        close(fd);
-        setenv("GGML_KPERF_OFF", std::strcmp(mode, "all") == 0 ? "all" : "qwen35moe.pfslice", 1);
-        const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref " + mode + " '" + path + "'";
-        const int rc = std::system(cmd.c_str());
-        FILE * f = std::fopen(path.c_str(), "rb");
-        std::remove(path.c_str());
-        check(rc == 0, "reference run");
-        check(f != nullptr, "reference file");
-        refs.push_back(f);
-    }
-
     long n_diff = 0;
     long n_special_nonfinite = 0;
     long n_special_mixed     = 0; // cases with special values that have finite outputs too
@@ -416,7 +435,7 @@ int main(int argc, char ** argv) {
         for (size_t j = 0; j < got[i].size()*sizeof(float); ++j) {
             hash = (hash ^ ((const unsigned char *) got[i].data())[j])*0x100000001b3ull;
         }
-        std::printf("gqa %lld %-4s list %6lld (%6lld cells, %s%s), %4lld tokens, %lld KV heads, %lld sequences, %d computes, pfslice %d (expected %d), pfkeep %d (expected %d): %ld/%zu values differ (entry off), %ld/%zu (all off), %d/%zu (between the computes), %ld not finite\n",
+        std::printf("gqa %lld %-4s list %6lld (%6lld cells, %s%s), %4lld tokens, %lld KV heads, %lld sequences, %d computes, pfslice %d (expected %d), pfkeep %d (expected %d): %ld/%zu values differ (entry off), %ld/%zu (FA entries off), %d/%zu (between the computes), %ld not finite\n",
             (long long) fc.gqa, ggml_type_name(fc.type), (long long) fc.n_kv, (long long) fc.n_used, fc.shuffle ? "shuffled" : "in order", fc.special ? ", special values" : "",
             (long long) fc.n_tok, (long long) fc.nh, (long long) fc.n_seq, fc.n_run, hs[i], want_slice(fc)*want_lines(fc), hk[i], want_keep(fc)*want_lines(fc),
             diff[0], got[i].size(), diff[1], got[i].size(), rr[i], got[i].size()*size_t(fc.n_run - 1), n_nonfinite);
@@ -435,14 +454,6 @@ int main(int argc, char ** argv) {
         std::fclose(refs[r]);
     }
 
-    int n_want_slice = 0;
-    int n_want_keep  = 0;
-    int n_replay     = 0; // computes that must be replays, of ops that take pfslice
-    for (const fa_case & fc : cases) {
-        n_want_slice += want_slice(fc)*want_lines(fc);
-        n_want_keep  += want_keep(fc)*want_lines(fc);
-        n_replay     += want_slice(fc)*(fc.n_run - want_lines(fc));
-    }
     // a list of 4160 rows passes the guards of the candidate row, but the device only takes lists of a multiple of 256 rows: the kernel always gets the mask scan
     const fa_case c4096 = { 8, 4096, 4096, 512, 2, 1, GGML_TYPE_F16, false, false };
     const fa_case c4160 = { 8, 4160, 4160, 512, 2, 1, GGML_TYPE_F16, false, false };
@@ -457,12 +468,10 @@ int main(int argc, char ** argv) {
         int(takes_4096), int(takes_4160));
     check(n_hit_bad == 0, "an op did not take pfslice or pfkeep as expected, or a third compute was not a replay");
     check(n_replay >= 8, "fewer than 8 replayed computes of pfslice ops");
-    check(g_rerun == 0 && ref_counts[0][3] == 0 && ref_counts[1][3] == 0, "the computes of a case differ (replay)");
+    check(g_rerun == 0, "the computes of a case differ (replay)");
     check(n_cpu_slice >= 2, "fewer than 2 cases with a CPU reference took pfslice");
     check(takes_4096 && !takes_4160, "the device takes a row list that is not a multiple of 256 rows (no mask scan), or not one of 4096 rows");
-    check(ref_counts[0][0] == 0 && ref_counts[0][1] == n_want_keep, "the run with qwen35moe.pfslice off took pfslice, or did not take pfkeep for each op");
-    check(ref_counts[1][0] == 0 && ref_counts[1][1] == 0, "the run with all entries off took pfslice or pfkeep");
-    check(g_unused == 0 && ref_counts[0][2] == 0, "a prefill kernel is not used (occupancy)");
+    check(g_unused == 0, "a prefill kernel is not used (occupancy)");
     check(n_diff == 0, "pfslice is not bit-exact");
     check(n_special_mixed >= 4, "fewer than 4 cases with special values have finite and other outputs");
     check(worst < 5e-4, "cpu reference error above 5e-4");
