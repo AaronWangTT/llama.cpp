@@ -2,7 +2,11 @@
 // The process runs every case with the entry on and starts itself again with GGML_KPERF_OFF=hip.topk_rows for the stock op.
 // Checks per row, against a CPU model of the stock radix path (threshold = k-th largest ordered key, rank = its ties to take):
 //   new path : all k slots equal the model: the keys above the threshold in column order, then the first rank ties in column order
-//   stock op : its tie slots [k - rank, k) equal the model, its first k - rank slots are the same set (stock writes them in atomic order)
+//   stock op : its tie slots [k - rank, k) equal the model, its first k - rank slots are the same set (stock writes them in atomic order;
+//              up to 1024 columns the stock op is the bitonic argsort, which writes them in descending order: the same set by its
+//              TOP_K order, ties by the lower column)
+//   shift    : the rows of a GEN_SHIFT case hold one row of values at other column offsets, -inf around it (the pools of a
+//              sequence after the pools of the sequences with lower ids in a ubatch): every row must pick the same values
 //   guards   : shapes outside the entry (1024 or 65537 columns, 9 rows) do not take it; GGML_KPERF_TRACE counts the launches
 //              (the stock run has the trace on too and must have none)
 //   hip-topk-rows BACKEND_DIR [--rows FILE] [--bench [--cold]]
@@ -41,7 +45,8 @@ enum gen_mode {
     GEN_DESC,        // descending: the top values sit in the first warp
     GEN_OUTLIER,     // [0, 10) and a few 1e30: the k-th value is far below the top byte of the largest (the LDS count of pass 0)
     GEN_NEGATIVE,    // (-10, -1]: negative keys only
-    GEN_MIXED,       // row r takes the mode r % GEN_MIXED
+    GEN_SHIFT,       // one row of 480 positives and 120 zeros (the k-th value of k = 512 ties) at the offsets of SHIFT_P0, -inf around it
+    GEN_MIXED,       // row r takes the mode r % GEN_SHIFT
 };
 
 struct test_case {
@@ -65,6 +70,14 @@ static float from_bits(uint32_t b) {
     float f;
     std::memcpy(&f, &b, 4);
     return f;
+}
+
+// column offsets of the rows of a GEN_SHIFT case (row r: SHIFT_P0[r % 6], at most ncols - SHIFT_N)
+static const int64_t SHIFT_P0[] = { 0, 10, 64, 320, 375, 423 };
+static const int64_t SHIFT_N    = 600;
+
+static int64_t shift_p0(int64_t ncols, int64_t r) {
+    return std::min(SHIFT_P0[r % 6], ncols - SHIFT_N);
 }
 
 static void fill_row(float * x, int64_t n, gen_mode gen, std::mt19937 & rng) {
@@ -123,6 +136,7 @@ static void fill_row(float * x, int64_t n, gen_mode gen, std::mt19937 & rng) {
         case GEN_NEGATIVE:
             for (int64_t i = 0; i < n; ++i) x[i] = -1.0f - 9.0f * u01(rng);
             break;
+        case GEN_SHIFT:
         case GEN_MIXED:
             break;
     }
@@ -170,8 +184,20 @@ static void log_cb(ggml_log_level level, const char * text, void * user) {
 static std::vector<float> make_input(const test_case & tc) {
     std::vector<float> x(tc.ncols * tc.nrows);
     std::mt19937 rng(tc.seed);
+    if (tc.gen == GEN_SHIFT) {
+        std::uniform_real_distribution<float> u(0.01f, 5.0f);
+        std::vector<float> base(SHIFT_N, 0.0f);
+        for (int64_t i = 0; i < 480; ++i) base[i] = u(rng);
+        std::shuffle(base.begin(), base.end(), rng);
+        for (int64_t r = 0; r < tc.nrows; ++r) {
+            float * row = x.data() + r * tc.ncols;
+            std::fill(row, row + tc.ncols, -INFINITY);
+            std::copy(base.begin(), base.end(), row + shift_p0(tc.ncols, r));
+        }
+        return x;
+    }
     for (int64_t r = 0; r < tc.nrows; ++r) {
-        const gen_mode g = tc.gen == GEN_MIXED ? (gen_mode) (r % GEN_MIXED) : tc.gen;
+        const gen_mode g = tc.gen == GEN_MIXED ? (gen_mode) (r % GEN_SHIFT) : tc.gen;
         fill_row(x.data() + r * tc.ncols, tc.ncols, g, rng);
     }
     return x;
@@ -264,6 +290,19 @@ static const test_case CASES[] = {
     { "k4096_65536_T1",         65536, 1, 4096, GEN_QWEN4,       34, true  },
     { "mixed_50240_T8",         50240, 8,  512, GEN_MIXED,       35, true  },
     { "mixed_12345_T5",         12345, 5,  333, GEN_MIXED,       36, true  },
+    // up to 1024 columns: the bitonic argsort of the stock op (QSA rows of 513 to 1023 pools), checked against the same model
+    { "bitonic_qwen4_832_T4",     832, 4,  512, GEN_QWEN4,       50, false },
+    { "bitonic_qwen4_1024_T1024",1024, 1024, 512, GEN_QWEN4,     51, false },
+    { "bitonic_quant_1000_T3",   1000, 3,  512, GEN_QUANT,       52, false },
+    { "bitonic_signed_zero_640", 640,  2,  512, GEN_SIGNED_ZERO, 53, false },
+    { "bitonic_special_1000_T2", 1000, 2,  512, GEN_SPECIAL,     54, false },
+    { "bitonic_neg_nan_700_T1",   700, 1,  512, GEN_NEG_NAN_ALL, 55, false },
+    { "bitonic_zero_700_T1",      700, 1,  512, GEN_ZERO,        56, false },
+    { "bitonic_few_finite_900",   900, 2,  512, GEN_FEW_FINITE,  57, false },
+    { "bitonic_mixed_1000_T13",  1000, 13, 333, GEN_MIXED,       58, false },
+    { "shift_1024_T6",           1024, 6,  512, GEN_SHIFT,       59, false },
+    { "shift_1100_T6",           1100, 6,  512, GEN_SHIFT,       60, true  },
+    { "shift_4096_T12",          4096, 12, 512, GEN_SHIFT,       61, false },
     { "guard_ncols_1024",        1024, 2,  512, GEN_QWEN4,       37, false },
     { "guard_ncols_65537",      65537, 1,  512, GEN_QWEN4,       38, false },
     { "guard_nrows_9",           4100, 9,  512, GEN_QWEN4,       39, false },
@@ -476,10 +515,10 @@ int main(int argc, char ** argv) {
         const std::vector<int32_t> got = run_top_k(backend, tc, x, 1, 0, nullptr);
         const int hits = g_hits;
 
-        // up to 1024 columns the stock op is the bitonic argsort: no model, both runs must agree
+        // up to 1024 columns both runs take the bitonic argsort of the stock op: the same model, and the same output
         const bool radix = tc.ncols > 1024;
         int64_t bad_new = 0, bad_stock = 0, min_ties = tc.k;
-        for (int64_t r = 0; r < tc.nrows && radix; ++r) {
+        for (int64_t r = 0; r < tc.nrows; ++r) {
             int64_t n_gt = 0;
             const std::vector<int32_t> ref = model_row(x.data() + r * tc.ncols, tc.ncols, tc.k, &n_gt);
             min_ties = std::min(min_ties, tc.k - n_gt);
@@ -500,9 +539,22 @@ int main(int argc, char ** argv) {
         if (!radix) {
             bad_new += got != stock;
         }
+        if (tc.gen == GEN_SHIFT) {
+            // the values a row picks, as columns of the shifted row, must be those of row 0
+            auto picked = [&](const std::vector<int32_t> & o, int64_t r) {
+                std::vector<int64_t> v;
+                for (int64_t i = 0; i < tc.k; ++i) v.push_back(o[r * tc.k + i] - shift_p0(tc.ncols, r));
+                std::sort(v.begin(), v.end());
+                return v;
+            };
+            for (int64_t r = 1; r < tc.nrows; ++r) {
+                bad_new   += picked(got,   r) != picked(got,   0);
+                bad_stock += picked(stock, r) != picked(stock, 0);
+            }
+        }
         const bool ok = (tc.fast ? hits == 1 : hits == 0) && bad_new == 0 && bad_stock == 0;
         printf("%s %-24s: ncols %5lld nrows %lld k %4lld min ties taken %4lld | %s %lld | stock vs model %lld | launches %d\n",
-            ok ? "PASS" : "FAIL", tc.name, (long long) tc.ncols, (long long) tc.nrows, (long long) tc.k, radix ? (long long) min_ties : -1LL,
+            ok ? "PASS" : "FAIL", tc.name, (long long) tc.ncols, (long long) tc.nrows, (long long) tc.k, (long long) min_ties,
             tc.fast ? "new vs model (exact)" : "fallback vs model/stock", (long long) bad_new, (long long) bad_stock, hits);
         all_ok &= ok;
     }

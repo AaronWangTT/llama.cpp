@@ -462,6 +462,9 @@ llama_build_and_test(test-backend-staged.cpp  LABEL behavior LINK ggml-base)
 if (NOT WIN32)
     # the table reads the environment once per process: every case runs in a forked child
     llama_build_and_test(test-kperf.cpp  LABEL behavior LINK ggml-base)
+    # TOP_K / ARGSORT ties on the CPU backend; the GPU run is registered with the gfx1103 fixtures below
+    llama_build_and_test(test-sort-ties.cpp  LABEL behavior LINK ggml ggml-base)
+    set_property(TEST test-sort-ties APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
     # Reads the gfx1103 code objects in the built library: needs no GPU and links no library of the project.
@@ -497,6 +500,13 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                     llama_test(${hip_fixture} LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 endif()
             endforeach()
+            # the qwen4.qsa_* ops of the QSA part of test-sort-ties
+            if (TARGET test-sort-ties)
+                target_compile_definitions(test-sort-ties PRIVATE GGML_HIP_GFX1103_FAST)
+                if (LLAMA_CTEST_HIP_GFX1103)
+                    llama_test(test-sort-ties NAME test-sort-ties-rocm LABEL hip-gfx1103 ARGS ROCm0)
+                endif()
+            endif()
             # qwen4.qsa_kcompact invariant driver: libllama internals and a real Qwen4 model (LLAMA_KCMP_MODEL, skipped without it)
             add_executable(hip-qwen4-kcmp hip-qwen4-kcmp.cpp)
             target_compile_features(hip-qwen4-kcmp PRIVATE cxx_std_17)

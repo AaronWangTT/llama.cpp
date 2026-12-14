@@ -332,6 +332,7 @@ static void top_k_argsort_cuda(
             GGML_ABORT("CUB is not available");
 #endif // GGML_CUDA_USE_CUB
         } else {
+            // ties by the lower column, so the set is the one of the radix path and does not depend on where the values sit in the row
             argsort_f32_i32_cuda_bitonic(src, tmp, ncols, iter_nrows, GGML_SORT_ORDER_DESC, stream);
         }
         CUDA_CHECK(cudaMemcpy2DAsync(dst, k * sizeof(int), tmp, ncols * sizeof(int), k * sizeof(int), iter_nrows,

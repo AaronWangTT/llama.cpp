@@ -13,7 +13,7 @@ constexpr int TKR_NBINS   = 256;
 // 16 copies of each bin side by side, lane l adds to copy l % 16: 32 lanes with one digit (ties) make 2-way LDS conflicts, not 32-way
 constexpr int TKR_NSUB    = 16;
 
-// rows of up to 1024 values take the bitonic argsort of the stock op, whose ties do not keep the column order
+// rows of up to 1024 values take the bitonic argsort of the stock op (the same set: its ties also take the lowest columns)
 constexpr int64_t TKR_NCOLS_MIN = 1025;
 constexpr int64_t TKR_NCOLS_MAX = (int64_t) TKR_NWARPS * TKR_WARP * TKR_VPT_MAX;
 // decode and verify batches of 1 to 8 tokens (one block per row; the scan of hip-topk-rows --bench was faster than stock up to 1024 rows)

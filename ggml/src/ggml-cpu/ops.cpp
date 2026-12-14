@@ -8830,17 +8830,18 @@ void ggml_compute_forward_timestep_embedding(
 
 // ggml_compute_forward_argsort
 
-template<enum ggml_sort_order order>
-struct cmp_argsort {
-    const float * data;
-    bool operator()(int32_t a, int32_t b) const {
-        if constexpr (order == GGML_SORT_ORDER_ASC) {
-            return data[a] < data[b];
-        } else {
-            return data[a] > data[b];
-        }
-    }
-};
+// the order of the GPU sorts as one integer: the key of the value (-0.0 below +0.0, NaN by its bits), then the column, so that of
+// two equal keys the lower column comes first in both directions. A strict total order: the result does not depend on the sort.
+static inline uint64_t ggml_sort_key_f32(float v, int64_t col, enum ggml_sort_order order) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    const uint32_t key = bits ^ ((uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000u);
+    return ((uint64_t) key << 32) | (order == GGML_SORT_ORDER_ASC ? (uint32_t) col : ~(uint32_t) col);
+}
+
+static inline int32_t ggml_sort_key_col(uint64_t key, enum ggml_sort_order order) {
+    return (int32_t) (order == GGML_SORT_ORDER_ASC ? (uint32_t) key : ~(uint32_t) key);
+}
 
 static void ggml_compute_forward_argsort_f32(
     const ggml_compute_params * params,
@@ -8858,6 +8859,9 @@ static void ggml_compute_forward_argsort_f32(
     const int64_t nr = ggml_nrows(src0);
 
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
+    GGML_ASSERT(order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC);
+
+    uint64_t * tmp = (uint64_t *) params->wdata + (ne0 + CACHE_LINE_SIZE_F32) * ith;
 
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
@@ -8865,20 +8869,17 @@ static void ggml_compute_forward_argsort_f32(
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
         for (int64_t j = 0; j < ne0; j++) {
-            dst_data[j] = j;
+            tmp[j] = ggml_sort_key_f32(src_data[j], j, order);
         }
 
-        switch (order) {
-            case GGML_SORT_ORDER_ASC:
-                std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_ASC>{src_data});
-                break;
+        if (order == GGML_SORT_ORDER_ASC) {
+            std::sort(tmp, tmp + ne0);
+        } else {
+            std::sort(tmp, tmp + ne0, std::greater<uint64_t>());
+        }
 
-            case GGML_SORT_ORDER_DESC:
-                std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_DESC>{src_data});
-                break;
-
-            default:
-                GGML_ABORT("invalid sort order");
+        for (int64_t j = 0; j < ne0; j++) {
+            dst_data[j] = ggml_sort_key_col(tmp[j], order);
         }
     }
 }
@@ -8903,13 +8904,6 @@ void ggml_compute_forward_argsort(
 
 // ggml_compute_forward_top_k
 
-struct cmp_top_k {
-    const float * data;
-    bool operator()(int32_t a, int32_t b) const {
-        return data[a] > data[b];
-    }
-};
-
 static void ggml_compute_forward_top_k_f32(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
@@ -8927,20 +8921,23 @@ static void ggml_compute_forward_top_k_f32(
 
     const int top_k = ne0;
 
-    int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
+    uint64_t * tmp = (uint64_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
         for (int64_t j = 0; j < ne00; j++) {
-            tmp[j] = j;
+            tmp[j] = ggml_sort_key_f32(src_data[j], j, GGML_SORT_ORDER_DESC);
         }
 
-        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+        // the keys above the k-th largest key and the lowest columns that tie with it, as on the GPU
+        std::partial_sort(tmp, tmp + top_k, tmp + ne00, std::greater<uint64_t>());
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
-        std::copy(tmp, tmp + top_k, dst_data);
+        for (int j = 0; j < top_k; j++) {
+            dst_data[j] = ggml_sort_key_col(tmp[j], GGML_SORT_ORDER_DESC);
+        }
 
         // emphasize that the order is not important
         if (top_k > 1) {

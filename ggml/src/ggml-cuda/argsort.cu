@@ -167,6 +167,28 @@ static inline __device__ void ggml_cuda_swap(T & a, T & b) {
     b = tmp;
 }
 
+// The order of top_k_float_to_ordered (top-k.cu): -0.0 below +0.0, NaN by its bits.
+static inline __device__ uint32_t argsort_ordered_key(const float v) {
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t mask = (uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000U;
+    return bits ^ mask;
+}
+
+// true when column a comes before column b in the sorted row: by the ordered key, and of two equal keys the lower column first.
+// A strict total order, so every row gets one result wherever the values sit in the row (a stable sort): the first k entries of
+// a descending row are the keys above the k-th largest key and the lowest columns that tie with it, the set of the radix path of
+// TOP_K and of the topk-moe kernel. Without the column, ties end in the order the network leaves them.
+template<ggml_sort_order order>
+static inline __device__ bool bitonic_before(const float * x_row, const int a, const int b) {
+    const uint32_t ka = argsort_ordered_key(x_row[a]);
+    const uint32_t kb = argsort_ordered_key(x_row[b]);
+    if constexpr (order == GGML_SORT_ORDER_ASC) {
+        return ka < kb || (ka == kb && a < b);
+    } else {
+        return ka > kb || (ka == kb && a < b);
+    }
+}
+
 // One compare-exchange of the bitonic network at (k, j) for column col.
 template<ggml_sort_order order>
 static inline __device__ void bitonic_step(const float * x_row, int * dst_row, const int ncols, const int col, const int k, const int j) {
@@ -176,17 +198,13 @@ static inline __device__ void bitonic_step(const float * x_row, int * dst_row, c
     }
     if ((col & k) == 0) {
         if (dst_row[col] >= ncols ||
-            (dst_row[ixj] < ncols && (order == GGML_SORT_ORDER_ASC ?
-                x_row[dst_row[col]] > x_row[dst_row[ixj]] :
-                x_row[dst_row[col]] < x_row[dst_row[ixj]]))
+            (dst_row[ixj] < ncols && bitonic_before<order>(x_row, dst_row[ixj], dst_row[col]))
         ) {
             ggml_cuda_swap(dst_row[col], dst_row[ixj]);
         }
     } else {
         if (dst_row[ixj] >= ncols ||
-            (dst_row[col] < ncols && (order == GGML_SORT_ORDER_ASC ?
-                x_row[dst_row[col]] < x_row[dst_row[ixj]] :
-                x_row[dst_row[col]] > x_row[dst_row[ixj]]))
+            (dst_row[col] < ncols && bitonic_before<order>(x_row, dst_row[col], dst_row[ixj]))
         ) {
             ggml_cuda_swap(dst_row[col], dst_row[ixj]);
         }

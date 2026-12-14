@@ -3024,9 +3024,10 @@ struct ggml_cplan ggml_graph_plan(
                         cur += ggml_type_size(node->src[0]->type) * ne00 * ne01 * ne02 * ne03;
 
                     } break;
+                case GGML_OP_ARGSORT:
                 case GGML_OP_TOP_K:
                     {
-                        cur += sizeof(int32_t)*node->src[0]->ne[0]*n_tasks;
+                        cur += sizeof(uint64_t)*(node->src[0]->ne[0] + CACHE_LINE_SIZE_F32)*n_tasks;
                     } break;
                 case GGML_OP_FLASH_ATTN_EXT:
                     {
