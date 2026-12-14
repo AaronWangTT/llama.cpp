@@ -13,10 +13,13 @@
 //             several widths, the other pools masked. The scores are exact by construction and checked bit for bit. Paths:
 //             get_rows + lightning_indexer + TOP_K (T 4: vec kernel, T 16: tile kernel); with GGML_HIP_GFX1103_FAST also
 //             qwen4.qsa_indexer and qwen4.qsa_kcompact + TOP_K (T 4; kcompact from k_table, and warm: from the copies of the pools
-//             in its slot tables) and qwen4.qsa_indexer_topk (T 16, 2048 pools or more), on the CPU in their reference form. The
-//             picks are compared as logical members (pool minus the offset of the sequence), not in the order TOP_K wrote them
+//             in its slot tables, in permuted slots and over a k_table with other keys) and qwen4.qsa_indexer_topk (T 16, 2048 pools
+//             or more), on the CPU in their reference form. The picks are compared as logical members (pool minus the offset of the
+//             sequence), not in the order TOP_K wrote them
 //   mutation: every comparison must see a result with one tied pick moved, a signed zero flipped, a negative NaN for the -inf of
 //             a hidden pool that is not picked or two tied entries swapped
+//   A path or a width that the backend refuses fails: TOP_K, ARGSORT up to 4100 columns, lightning_indexer, and in a
+//   GGML_HIP_GFX1103_FAST build the qwen4.qsa_* ops; the runs of each QSA path must be its fixed number of shapes
 // test-sort-ties [backend] (default CPU); exit code 0 only if every check passes. test-sort-ties BACKEND --bench: times per op
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -186,6 +189,8 @@ static int64_t seg_offset(int64_t ncols, int64_t n, int64_t r) {
     return (r * 131 + 17) % (room + 1);
 }
 
+static constexpr int64_t S_ARGSORT_COLS = 4100; // ARGSORT runs and is checked up to this width (the model sorts whole rows)
+
 struct sort_case {
     seg_gen gen;
     int64_t n;      // segment length
@@ -194,7 +199,7 @@ struct sort_case {
     int64_t k;
 };
 
-// out_topk [k, nrows], out_desc / out_asc [ncols, nrows] (empty when the backend does not take ARGSORT of this width)
+// out_topk [k, nrows], out_desc / out_asc [ncols, nrows] (empty above S_ARGSORT_COLS or when the backend refuses ARGSORT)
 static bool run_sort(const sort_case & sc, const std::vector<float> & x, std::vector<int32_t> & out_topk,
                      std::vector<int32_t> & out_desc, std::vector<int32_t> & out_asc) {
     graph_ctx g(16);
@@ -202,7 +207,7 @@ static bool run_sort(const sort_case & sc, const std::vector<float> & x, std::ve
     ggml_tensor * topk = ggml_top_k(g.ctx, src, (int) sc.k);
     ggml_tensor * desc = ggml_argsort(g.ctx, src, GGML_SORT_ORDER_DESC);
     ggml_tensor * asc  = ggml_argsort(g.ctx, src, GGML_SORT_ORDER_ASC);
-    const bool do_sort = sc.ncols <= 4100 && ggml_backend_dev_supports_op(g_dev, desc) && ggml_backend_dev_supports_op(g_dev, asc);
+    const bool do_sort = sc.ncols <= S_ARGSORT_COLS && ggml_backend_dev_supports_op(g_dev, desc) && ggml_backend_dev_supports_op(g_dev, asc);
     if (!ggml_backend_dev_supports_op(g_dev, topk)) {
         return false;
     }
@@ -287,10 +292,12 @@ static void test_sort() {
                     bad_asc += !std::equal(ma.begin(), ma.end(), asc.begin() + r * sc.ncols);
                 }
             }
-            check(bad_topk == 0 && bad_desc == 0 && bad_asc == 0,
+            const bool sort_want = sc.ncols <= S_ARGSORT_COLS;
+            check(bad_topk == 0 && desc.empty() != sort_want && bad_desc == 0 && bad_asc == 0,
                   "sort %-8s ncols %6lld nrows %2lld: TOP_K set vs model: %lld rows differ; ARGSORT %s: desc %lld, asc %lld rows differ",
-                  SEG_NAME[gen], (long long) sc.ncols, (long long) sc.nrows, (long long) bad_topk, desc.empty() ? "not run" : "vs model",
-                  (long long) bad_desc, (long long) bad_asc);
+                  SEG_NAME[gen], (long long) sc.ncols, (long long) sc.nrows, (long long) bad_topk,
+                  desc.empty() ? (sort_want ? "refused by the backend" : "not run (over 4100 columns)") : "vs model", (long long) bad_desc,
+                  (long long) bad_asc);
         }
         check(live_sets.size() == 1, "sort %-8s: the picks above -inf, as positions in the segment, are one set over %lld shapes and all "
               "offsets (%zu sets)", SEG_NAME[gen], (long long) n_shapes, live_sets.size());
@@ -570,7 +577,9 @@ struct qsa_layout {
 struct qsa_data {
     int64_t T, n_pool, off;
     std::vector<float> q, w;
-    std::vector<uint8_t> k_raw; // Q8_0 [2*Q_D, n_pool], the pooled key in the second half
+    std::vector<uint8_t> k_raw;  // Q8_0 [2*Q_D, n_pool], the pooled key in the second half
+    std::vector<uint8_t> k_warm; // as k_raw with every head dot negated: the k_table of the warm kcompact step, which must not read it
+    std::vector<int32_t> nh;     // [n_pool][Q_H] the head dots of every pool (own and foreign)
     std::vector<int32_t> cells;
     std::vector<ggml_fp16_t> m16;
     std::vector<int32_t> m32;
@@ -588,20 +597,28 @@ static qsa_data make_qsa_data(const qsa_segment & s, const qsa_layout & L, int64
     d.cells.resize(L.n_pool);
     std::iota(d.cells.begin(), d.cells.end(), 0);
     std::shuffle(d.cells.begin(), d.cells.end(), rng);
-    std::vector<float> kf(2 * Q_D * L.n_pool, 0.0f);
+    std::vector<float> kf(2 * Q_D * L.n_pool, 0.0f), kw(kf.size(), 0.0f);
     std::vector<int32_t> foreign(Q_H);
+    d.nh.resize(L.n_pool * Q_H);
     for (int64_t p = 0; p < L.n_pool; ++p) {
         const bool own = p >= L.off && p < L.off + s.n;
         const int32_t * nh = own ? &s.nh[(p - L.off) * Q_H] : foreign.data();
         if (!own) {
             for (int64_t h = 0; h < Q_H; ++h) foreign[h] = any(rng);
         }
+        std::copy(nh, nh + Q_H, d.nh.begin() + p * Q_H);
         float * kr = kf.data() + (size_t) d.cells[p] * 2 * Q_D;
-        for (int64_t b = 0; b < 2 * Q_D / 32; ++b) kr[32 * b + 31] = Q_PIN / 64.0f;
-        for (int64_t h = 0; h < Q_H; ++h) kr[Q_D + h] = nh[h] / 64.0f;
+        float * kv = kw.data() + (size_t) d.cells[p] * 2 * Q_D;
+        for (int64_t b = 0; b < 2 * Q_D / 32; ++b) kr[32 * b + 31] = kv[32 * b + 31] = Q_PIN / 64.0f;
+        for (int64_t h = 0; h < Q_H; ++h) {
+            kr[Q_D + h] = nh[h] / 64.0f;
+            kv[Q_D + h] = -nh[h] / 64.0f;
+        }
     }
     d.k_raw.resize(ggml_row_size(GGML_TYPE_Q8_0, 2 * Q_D) * L.n_pool);
+    d.k_warm.resize(d.k_raw.size());
     ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref(kf.data(), d.k_raw.data(), (int64_t) kf.size());
+    ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref(kw.data(), d.k_warm.data(), (int64_t) kw.size());
     d.q.assign(Q_D * Q_H * T, 0.0f);
     d.w.assign(Q_H * T, Q_W);
     for (int64_t t = 0; t < T; ++t) {
@@ -623,12 +640,52 @@ static qsa_data make_qsa_data(const qsa_segment & s, const qsa_layout & L, int64
     return d;
 }
 
-enum qsa_path { QP_STOCK, QP_VEC, QP_VEC_RANGE, QP_KCMP, QP_KCMP_WARM, QP_CERT, QP_CERT_RANGE };
+enum qsa_path { QP_STOCK, QP_VEC, QP_VEC_RANGE, QP_KCMP, QP_KCMP_WARM, QP_CERT, QP_CERT_RANGE, QP_COUNT };
 static const char * QP_NAME[] = { "get_rows+lightning_indexer+TOP_K", "qwen4.qsa_indexer+TOP_K", "qwen4.qsa_indexer(range)+TOP_K",
                                   "qwen4.qsa_kcompact+TOP_K", "qwen4.qsa_kcompact(warm)+TOP_K", "qwen4.qsa_indexer_topk",
                                   "qwen4.qsa_indexer_topk(range)" };
 
-// 1 = ran, 0 = the backend does not take the op (not a check), -1 = the graph failed
+// the slot of pool p in the warm kcompact step: the groups of 4 slots rotated by one, the slots of every second group reversed. So no
+// pool sits in slot p, and the kernel reads pools as whole groups in slot order and slot by slot
+static int32_t qsa_warm_slot(int64_t p, int64_t n_slot) {
+    const int64_t g = p / 4;
+    const int64_t j = p % 4;
+    return (int32_t) (4 * ((g + 1) % (n_slot / 4)) + (g % 2 ? 3 - j : j));
+}
+
+// the tokens with a visible score that a warm kcompact step would change if it read k_table (the negated keys) or slot p for pool p.
+// A token of the zero segment with the + sign scores +0 on every pool of the sequence, so only the other tokens can see a read of a
+// wrong slot there
+static void qsa_warm_seen(const qsa_data & d, const qsa_segment & s, int64_t & seen_table, int64_t & seen_slot) {
+    const int64_t n_slot = (d.n_pool + 3) / 4 * 4;
+    std::vector<int64_t> pool_in(n_slot, -1);
+    for (int64_t p = 0; p < d.n_pool; ++p) pool_in[qsa_warm_slot(p, n_slot)] = p;
+    seen_table = 0;
+    seen_slot = 0;
+    for (int64_t t = 0; t < d.T; ++t) {
+        bool by_table = false, by_slot = false;
+        for (int64_t p = d.off; p < d.off + qsa_nv(s, t); ++p) {
+            const float ex = d.exact[t * d.n_pool + p];
+            by_table |= !same_bits(qsa_score(&d.nh[p * Q_H], -qsa_sign(t)), ex);
+            // an empty slot is not counted: it may give the same score
+            by_slot |= pool_in[p] >= 0 && !same_bits(qsa_score(&d.nh[pool_in[p] * Q_H], qsa_sign(t)), ex);
+        }
+        seen_table += by_table;
+        seen_slot += by_slot;
+    }
+}
+
+// a path the backend must take: lightning_indexer always, the qwen4.qsa_* ops in a GGML_HIP_GFX1103_FAST build
+static bool qsa_path_required(qsa_path path) {
+#ifdef GGML_HIP_GFX1103_FAST
+    GGML_UNUSED(path);
+    return true;
+#else
+    return path == QP_STOCK;
+#endif
+}
+
+// 1 = ran, 0 = the op was not built or the backend does not take it, -1 = the graph failed
 static int run_qsa(const qsa_data & d, qsa_path path, std::vector<int32_t> & picks, std::vector<float> & score) {
     graph_ctx g(48);
     ggml_tensor * q       = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F32, Q_D, Q_H, d.T, 1);
@@ -638,7 +695,7 @@ static int run_qsa(const qsa_data & d, qsa_path path, std::vector<int32_t> & pic
     ggml_tensor * w       = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F32, Q_H, d.T, 1, 1);
     ggml_tensor * m16     = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, d.n_pool, d.T, 1, 1);
     ggml_tensor * m32     = ggml_new_tensor_4d(g.ctx, GGML_TYPE_I32, 2, d.T, 1, 1);
-    ggml_tensor * t_qs = nullptr, * t_d = nullptr, * slots = nullptr, * slots_c = nullptr, * cold = nullptr;
+    ggml_tensor * t_qs = nullptr, * t_d = nullptr, * slots = nullptr, * slots_c = nullptr, * cold = nullptr, * k_warm = nullptr;
     ggml_tensor * sc = nullptr, * pk = nullptr;
     const int64_t k = std::min<int64_t>(Q_K, d.n_pool);
     switch (path) {
@@ -659,13 +716,17 @@ static int run_qsa(const qsa_data & d, qsa_path path, std::vector<int32_t> & pic
             t_qs  = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I8,  Q_D, n_slot);
             t_d   = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F16, Q_D / 32, n_slot);
             slots = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, d.n_pool);
+            ggml_tensor * k_src = k_pool;
             if (path == QP_KCMP_WARM) {
-                // a cold step first: it reads k_table and copies pool p into slot p; the warm step, scored and selected here, reads them
+                // a cold step first: it reads k_table and copies pool p into slot qsa_warm_slot(p). The warm step, scored and selected
+                // here, reads those slots; its k_table holds the negated keys, so a read of k_table gives other scores
                 slots_c = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, d.n_pool);
                 cold = ggml_qwen4_try_qsa_indexer_kcmp(g.ctx, q, k_pool, cells, w, m16, t_qs, t_d, slots_c);
                 if (cold == nullptr || !ggml_backend_dev_supports_op(g_dev, cold)) return 0;
+                k_warm = ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, 2 * Q_D, d.n_pool);
+                k_src  = ggml_view_2d(g.ctx, k_warm, Q_D, d.n_pool, k_warm->nb[1], ggml_row_size(GGML_TYPE_Q8_0, Q_D));
             }
-            sc = ggml_qwen4_try_qsa_indexer_kcmp(g.ctx, q, k_pool, cells, w, m16, t_qs, t_d, slots);
+            sc = ggml_qwen4_try_qsa_indexer_kcmp(g.ctx, q, k_src, cells, w, m16, t_qs, t_d, slots);
         } break;
         case QP_CERT:
         case QP_CERT_RANGE:
@@ -693,14 +754,17 @@ static int run_qsa(const qsa_data & d, qsa_path path, std::vector<int32_t> & pic
     ggml_backend_tensor_set(w, d.w.data(), 0, ggml_nbytes(w));
     ggml_backend_tensor_set(m16, d.m16.data(), 0, ggml_nbytes(m16));
     ggml_backend_tensor_set(m32, d.m32.data(), 0, ggml_nbytes(m32));
+    if (k_warm) {
+        ggml_backend_tensor_set(k_warm, d.k_warm.data(), 0, ggml_nbytes(k_warm));
+    }
     if (slots) {
-        // kcompact: every pool reads k_table; warm: pool p reads slot p, which the cold step fills (slot -2 - v for v <= -2)
+        // kcompact: every pool reads k_table; warm: pool p reads its slot, which the cold step fills (slot -2 - v for v <= -2)
         std::vector<int32_t> s(d.n_pool, -1);
         if (slots_c) {
             std::vector<int32_t> c(d.n_pool);
             for (int64_t p = 0; p < d.n_pool; ++p) {
-                s[p] = (int32_t) p;
-                c[p] = (int32_t) (-2 - p);
+                s[p] = qsa_warm_slot(p, t_qs->ne[1]);
+                c[p] = -2 - s[p];
             }
             ggml_backend_tensor_set(slots_c, c.data(), 0, ggml_nbytes(slots_c));
         }
@@ -726,6 +790,7 @@ static void test_qsa() {
     const qsa_layout layouts[] = { { 0, 0 }, { 1024, -1 }, { 1025, 1 }, { 2047, -2 }, { 2048, 37 }, { 4100, 3000 }, { 65537, 64000 } };
     const int64_t Ts[] = { 4, 16 };
     bool mut_score = false, mut_set = false, mut_nan = false;
+    int64_t n_tried[QP_COUNT] = {}, n_ran[QP_COUNT] = {};
     for (qsa_seg kind : { QS_BAND, QS_ZERO, QS_QUANT }) {
         const qsa_segment s = make_qsa_segment(kind, 77 + (uint32_t) kind);
         // per token: the expected live set (positions in the segment) and the sets the paths gave
@@ -746,15 +811,13 @@ static void test_qsa() {
                     if ((vec_path && T >= 8) || (cert_path && (T < 8 || L.n_pool < 2048))) continue;
                     std::vector<int32_t> picks;
                     std::vector<float> score;
+                    n_tried[path]++;
                     const int rc = run_qsa(d, path, picks, score);
                     if (rc == 0) {
-                        // a GPU of a GGML_HIP_GFX1103_FAST build must take the qwen4.qsa_* ops
-#ifdef GGML_HIP_GFX1103_FAST
-                        if (path != QP_STOCK && g_gpu) {
+                        if (qsa_path_required(path)) {
                             check(false, "qsa %-5s %s pools %5lld off %5lld T %2lld: the op was refused", QS_NAME[kind], QP_NAME[path],
                                   (long long) L.n_pool, (long long) L.off, (long long) T);
                         }
-#endif
                         continue;
                     }
                     if (rc < 0) {
@@ -763,6 +826,7 @@ static void test_qsa() {
                         continue;
                     }
                     n_runs++;
+                    n_ran[path]++;
                     const int64_t k = std::min<int64_t>(Q_K, d.n_pool);
                     int64_t bad_score = 0, bad_set = 0, plateau_rows = 0;
                     for (int64_t t = 0; t < T; ++t) {
@@ -831,10 +895,19 @@ static void test_qsa() {
                             mut_set = true;
                         }
                     }
-                    check(bad_score == 0 && bad_set == 0, "qsa %-5s %-34s pools %5lld off %5lld T %2lld: scores %s %lld differ; live picks vs "
-                          "model: %lld of %lld tokens differ (%lld tokens with rank %lld on +0)", QS_NAME[kind], QP_NAME[path],
-                          (long long) L.n_pool, (long long) L.off, (long long) T, score.empty() ? "(none)" : "bit for bit:",
-                          (long long) bad_score, (long long) bad_set, (long long) T, (long long) plateau_rows, (long long) k);
+                    // warm: a read of k_table and a read of slot p must each change a visible score of some token
+                    int64_t seen_table = 1, seen_slot = 1;
+                    std::string fixture;
+                    if (path == QP_KCMP_WARM) {
+                        qsa_warm_seen(d, s, seen_table, seen_slot);
+                        fixture = "; tokens that see a read of k_table / of slot p: " + std::to_string(seen_table) + " / " +
+                                  std::to_string(seen_slot) + " of " + std::to_string(T);
+                    }
+                    check(bad_score == 0 && bad_set == 0 && seen_table > 0 && seen_slot > 0, "qsa %-5s %-34s pools %5lld off %5lld T %2lld: "
+                          "scores %s %lld differ; live picks vs model: %lld of %lld tokens differ (%lld tokens with rank %lld on +0)%s",
+                          QS_NAME[kind], QP_NAME[path], (long long) L.n_pool, (long long) L.off, (long long) T,
+                          score.empty() ? "(none)" : "bit for bit:", (long long) bad_score, (long long) bad_set, (long long) T,
+                          (long long) plateau_rows, (long long) k, fixture.c_str());
                 }
             }
         }
@@ -843,6 +916,18 @@ static void test_qsa() {
         check(max_sets == 1, "qsa %-5s: every token has one live set over %lld runs (layouts, T, paths): at most %zu sets", QS_NAME[kind],
               (long long) n_runs, max_sets);
     }
+    // the shapes of each path are a fixed list (3 segments x 7 layouts; T 4 for vec and kcompact, T 16 from 2048 pools for the cert
+    // op): a required path ran all of them, a path that is not built none
+    static const int64_t want_runs[QP_COUNT] = { 42, 21, 21, 21, 21, 9, 9 };
+    bool runs_ok = true;
+    std::string runs;
+    for (int p = 0; p < QP_COUNT; ++p) {
+        const bool req = qsa_path_required((qsa_path) p);
+        runs_ok &= n_tried[p] == want_runs[p] && n_ran[p] == (req ? want_runs[p] : 0);
+        runs += std::string(p ? ", " : "") + QP_NAME[p] + " " + std::to_string(n_ran[p]) + "/" + std::to_string(n_tried[p]) + " (want " +
+                std::to_string(req ? want_runs[p] : 0) + "/" + std::to_string(want_runs[p]) + (req ? ")" : ", not built)");
+    }
+    check(runs_ok, "qsa: runs per path (ran / shapes): %s", runs.c_str());
 }
 
 // --bench: time per op (64 ops per graph on a GPU, 4 on the CPU, median of 15 graphs) of ARGSORT of router rows (256 experts) and of

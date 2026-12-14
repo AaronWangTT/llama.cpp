@@ -40,11 +40,38 @@ struct test_cfg {
 static int g_topk_stats  = 0;
 static int g_topk_hit_s2 = 0;
 
+// the trace lines of the launches of one cert case with qwen4.qsa_topk_stream2 on: P-A of refine2 (SPLIT_STATS kernel=stream2)
+// and the largest boundary band (TOPK_STATS max_band)
+struct s2_pa_stats {
+    int      lines    = 0;
+    unsigned pa_rows  = UINT32_MAX; // the least of the launches
+    unsigned pa_ovf   = 0;          // summed over the launches
+    unsigned pa_few   = 0;
+    unsigned max_band = UINT32_MAX; // the least of the launches
+};
+static s2_pa_stats g_s2_pa;
+static bool        g_s2_pa_check = false; // the trace and qwen4.qsa_topk_stream2 are on: the cert cases with need_pa check g_s2_pa
+
 static void topk_trace_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
     (void) user_data;
-    if (std::strstr(text, "QWEN4_QSA_INDEXER_TOPK_STATS") != nullptr) {
+    if (const char * s = std::strstr(text, "QWEN4_QSA_INDEXER_TOPK_STATS"); s != nullptr) {
         g_topk_stats++;
+        unsigned max_band = 0;
+        const char * b = std::strstr(s, " max_band=");
+        if (b != nullptr && std::sscanf(b, " max_band=%u", &max_band) == 1) {
+            g_s2_pa.max_band = std::min(g_s2_pa.max_band, max_band);
+        }
+    }
+    if (const char * s = std::strstr(text, "QWEN4_QSA_TOPK_SPLIT_STATS"); s != nullptr && std::strstr(s, " kernel=stream2 ") != nullptr) {
+        unsigned pa_rows = 0, pa_ovf = 0, pa_few = 0;
+        const char * a = std::strstr(s, " pa_rows=");
+        if (a != nullptr && std::sscanf(a, " pa_rows=%u pa_ovf=%u pa_few=%u", &pa_rows, &pa_ovf, &pa_few) == 3) {
+            g_s2_pa.lines++;
+            g_s2_pa.pa_rows = std::min(g_s2_pa.pa_rows, pa_rows);
+            g_s2_pa.pa_ovf += pa_ovf;
+            g_s2_pa.pa_few += pa_few;
+        }
     }
     if (std::strstr(text, "QWEN4_QSA_INDEXER_TOPK_HIT") != nullptr && std::strstr(text, " stream2=1") != nullptr) {
         g_topk_hit_s2++;
@@ -309,6 +336,8 @@ enum cert_stress_mode {
     CERT_HUGE_SCORE_OVF,    // |Q|,|K| <= 65504 but dot*w > 65504 -> forces FP16 s_coarse overflow fallback
     CERT_CAUSAL_REAL,       // mirrors real Qwen4 causal ubatch (T=1024, nv = n_pool - 256 + t/4, large-norm real scale)
     CERT_FMA_TIE_1ULP,      // boundary pools 511 vs 512 differ by 1 ULP between FMA and non-FMA head weighting
+    CERT_FMA_TIE_STEPS,     // CERT_FMA_TIE_1ULP, the pools after 512 on distinct F16 steps max(0.25, 2 - j/1024): about 1000 to 1200 pools pass
+                            // the P-A cut of qwen4.qsa_topk_stream2 (with all of them at 0.25, all 8192 do: more than its 2048 candidates)
     CERT_SIGNED_ZERO,       // head weights +-1e-30 / +-1e-7 / 0 per token: stored scores -0, +0 and F16 subnormals of both signs in one group
     CERT_NONFINITE_Q,       // +Inf, NaN, -Inf and 7e4 in Q of 4 tokens (F16 0 in Q_packed, per-token fallback), the other tokens as usual
     CERT_SUBNORMAL_W,       // F32 subnormal head weights (and 0): F32 subnormal scores, stored as +-0
@@ -329,6 +358,8 @@ struct cert_cfg {
     uint32_t         seed;
     bool             range_mask = false;
     bool             spread_ids = false; // stress pools spread over all pool ids, the CERT_NV_LT_K window at the top
+    bool             need_pa    = false; // with the trace of qwen4.qsa_topk_stream2: in every launch P-A of refine2 finishes rows and
+                                         // leaves none (no overflow, no row with fewer than k_top live groups), and a band reaches Phase C
 };
 
 // Raw certified top-k outputs across two processes (two kperf settings of the same build):
@@ -679,7 +710,7 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
                 w_host[r * tc.n_head + h] = w_pat[(r % tc.n_batch) % 4][h % 4];
             }
         }
-    } else if (tc.stress == CERT_FMA_TIE_1ULP) {
+    } else if (tc.stress == CERT_FMA_TIE_1ULP || tc.stress == CERT_FMA_TIE_STEPS) {
         // Craft rank 511 vs 512 pools whose 4-head weighted sum differs by 1 ULP between
         // contracted FMA (lightning_indexer_kernel_tile) and separate mul+add.
         std::fill(q_host.begin(), q_host.end(), 0.0f);
@@ -712,6 +743,8 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
                 kr[0] = 1.0f; kr[1] = 1.0f; kr[2] = 1.0f; kr[3] = 1.0f; // 4-head FMA chain
             } else if (p == tc.k_top) {
                 kr[4] = 1.0f; // 1-head exact target within 0..1 ULP of s_fma
+            } else if (tc.stress == CERT_FMA_TIE_STEPS) {
+                kr[0] = std::max(0.25f, 2.0f - float(p - tc.k_top - 1) / 1024.0f); // exact in F16: no key residual
             } else {
                 kr[0] = 0.25f;
             }
@@ -797,6 +830,7 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     std::vector<int32_t> ref_topk, got_topk;
     std::vector<float>   ref_score, dummy_score;
     if (!run_graph(false, ref_topk, ref_score)) return false;
+    g_s2_pa = {};
     if (!run_graph(true,  got_topk, dummy_score)) return false;
 
     // Compare sorted live top-k sets per row (filtering !(ref_score > -inf) on stock, and p == -1 on certified).
@@ -845,7 +879,16 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     const bool ok = (set_mismatches == 0 && dup_errors == 0 && inv_errors == 0);
     printf("%s %-28s: row_mis=%-4zu dup=%zu inv=%zu (rows=%ld k=%d pool=%ld live=%zu upper half=%zu)\n",
            ok ? "PASS" : "FAIL", tc.name, set_mismatches, dup_errors, inv_errors, long(n_rows), tc.k_top, long(tc.n_pool), n_live, n_live_upper);
-    return raw_topk_check(tc, got_topk, n_rows) && ok && coarse_ok;
+    // the graph launch (unless captured) and the debug launches of cmp_coarse_v3 each give one line of each kind
+    bool pa_ok = true;
+    if (tc.need_pa && g_s2_pa_check) {
+        const s2_pa_stats & st = g_s2_pa;
+        pa_ok = st.lines > 0 && st.pa_rows > 0 && st.pa_ovf == 0 && st.pa_few == 0 && st.max_band != UINT32_MAX && st.max_band >= 2;
+        printf("%s %-28s: P-A of qwen4.qsa_topk_stream2 in %d launches: pa_rows >= %u, pa_ovf %u, pa_few %u, max_band >= %u (Phase C)\n",
+               pa_ok ? "PASS" : "FAIL", tc.name, st.lines, st.lines > 0 ? st.pa_rows : 0u, st.pa_ovf, st.pa_few,
+               st.max_band != UINT32_MAX ? st.max_band : 0u);
+    }
+    return raw_topk_check(tc, got_topk, n_rows) && ok && coarse_ok && pa_ok;
 }
 
 // qwen4.qsa_kcompact: the T < 8 indexer that reads pooled keys from persistent split tables (qs I8 [128, n_slot], d F16 [4, n_slot],
@@ -1665,6 +1708,7 @@ int main(int argc, char ** argv) {
     if (topk_trace) {
         ggml_log_set(topk_trace_cb, nullptr);
     }
+    g_s2_pa_check = topk_trace && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2);
 
     // GGML_KPERF_OFF=qwen4.qsa_kcompact or qwen4.qsa_indexer: only the refusals are checked
     if (!ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
@@ -1748,10 +1792,11 @@ int main(int argc, char ** argv) {
         { "cert_q8_range_subnormal_w",   GGML_TYPE_Q8_0, 4,   64, 1,   8192,  32768, 512, false, CERT_SUBNORMAL_W,     449, true },
         // qwen4.qsa_topk_stream2 (refine2) with 1024 or more groups of 8 pools: the left tiles skipped by every token (p0 >= 256,
         // p0 % 64 >= 8), 2 streams with a range mask, a k_top below 64 that is no power of 2, the 1-ULP FMA tie over 8192 spread pools
+        // (its rows pass P-A, checked with the trace; the tie pools are the band of Phase C in 9 of the 12 rows that see both, 3 need no band)
         { "cert_q8_range_left_8k",       GGML_TYPE_Q8_0, 4,   48, 1,   8192,  32768, 512, false, CERT_RANGE_LEFT,      450, true },
         { "cert_q8_s2_range_16k",        GGML_TYPE_Q8_0, 4,   48, 2,  16384,  65536, 512, false, CERT_NORMAL,          451, true },
         { "cert_q8_range_k17_8k",        GGML_TYPE_Q8_0, 4,   48, 1,   8192,  32768,  17, false, CERT_NORMAL,          452, true },
-        { "cert_f32_fma_tie_8k_spread",  GGML_TYPE_F32,  4,   24, 1,   8192,  32768, 512, false, CERT_FMA_TIE_1ULP,    453, true,  true },
+        { "cert_f32_fma_tie_8k_spread",  GGML_TYPE_F32,  4,   24, 1,   8192,  32768, 512, false, CERT_FMA_TIE_STEPS,   453, true,  true, true },
     };
     if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK)) {
         g_topk_debug = (qsa_topk_debug_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_qwen4_qsa_topk_debug");

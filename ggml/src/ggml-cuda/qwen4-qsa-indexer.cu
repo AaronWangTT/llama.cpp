@@ -23,6 +23,12 @@ constexpr int QSA_CERT_B_CAP  = 2048;
 constexpr int QSA_GM          = 8;    // pools per group maximum written by the coarse kernel for qwen4.qsa_topk_stream2
 static_assert(QSA_GM % 8 == 0, "the top-k stage reads a group with 16 B loads");
 
+// a pool masked with -inf scores -inf whatever its product: an infinite product plus -inf would give NaN, and the sign of a
+// generated NaN decides whether top-k ranks it above the visible pools
+static __device__ __forceinline__ float qsa_mask_join(const float score, const float m_val) {
+    return m_val == -INFINITY ? -INFINITY : score + m_val;
+}
+
 // Exact F32 lane-wise K dequantization shared by qwen4_qsa_indexer_vec, certified boundary refinement
 // (qwen4_qsa_cert_refine), and conditional fallback (qwen4_qsa_indexer_vec_cond) for 0-ULP parity.
 // Sync note: keep in sync with upstream lightning_indexer_kernel_vec and verify with hip-qsa-indexer.
@@ -138,7 +144,7 @@ static __device__ __forceinline__ float qsa_score_tile_exact(
             }
         }
     }
-    return score + m_val;
+    return qsa_mask_join(score, m_val);
 }
 
 static __device__ __forceinline__ uint32_t qsa_float_to_ordered(float value) {
@@ -275,7 +281,7 @@ static __global__ void qwen4_qsa_indexer_vec(
             if (i_kv < n_pool) {
                 const char * m_row   = m_stream + i_batch * nbm1;
                 float      * dst_row = reinterpret_cast<float *>(dst_stream + i_batch * nb1);
-                dst_row[i_kv] = dst_shared[tid] + qsa_mask_val(m_row, range_mask, i_kv);
+                dst_row[i_kv] = qsa_mask_join(dst_shared[tid], qsa_mask_val(m_row, range_mask, i_kv));
             }
         }
         if (i_batch + 1 < n_batch) {
@@ -588,7 +594,7 @@ static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_
                         } else {
                             m_val = qsa_mask_val(m_row, range_mask, p);
                         }
-                        dst_row[p] = score + m_val;
+                        dst_row[p] = qsa_mask_join(score, m_val);
                     }
                 }
             } else {
@@ -615,7 +621,7 @@ static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_
                     for (int j = 0; j < 4; ++j) {
                         const int64_t i_kv = i0 + j;
                         if (i_kv < n_pool) {
-                            dst_row[i_kv] = score_k[j] + qsa_mask_val(m_row, range_mask, int(i_kv));
+                            dst_row[i_kv] = qsa_mask_join(score_k[j], qsa_mask_val(m_row, range_mask, int(i_kv)));
                         }
                     }
                 }
@@ -870,7 +876,7 @@ static __global__ void qwen4_qsa_indexer_wmma(
             for (int tn = 0; tn < TN; ++tn) {
                 const int i_kv = start_kv + (warp_n * TN + tn) * MMA_DIM + k_lane;
                 if (i_kv < n_pool) {
-                    dst_row[i_kv] = score[tn][tm].x[l] + qsa_mask_val(m_row, range_mask, i_kv);
+                    dst_row[i_kv] = qsa_mask_join(score[tn][tm].x[l], qsa_mask_val(m_row, range_mask, i_kv));
                 }
             }
         }
@@ -1259,7 +1265,7 @@ static __device__ __forceinline__ float qsa_score_tile_exact_lds(
         const float qk = qsa_head_dot_tile_exact_lds<TYPE_K>(sh_q + dh * QSA_IDX_EMBD, K_table, cell, n_cells, nbk1);
         score += fmaxf(qk, 0.0f) * sh_w[dh];
     }
-    return score + m_val;
+    return qsa_mask_join(score, m_val);
 }
 
 // Parallel bitonic sort on power-of-2 sort_n (<= 2048) across 256 threads (8 wave32 warps).
@@ -1661,7 +1667,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v2(
                         if (!range_mask && !(mv == -INFINITY) && !isfinite(mv)) {
                             fallback_tok[row] = 1;
                         }
-                        const float sf = score[tn][tm].x[l] + mv;
+                        const float sf = qsa_mask_join(score[tn][tm].x[l], mv);
                         if (sf != -INFINITY && !(fabsf(sf) <= 65504.0f)) {
                             fallback_tok[row] = 1;
                             sh = __float2half(0.0f);
@@ -2180,7 +2186,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                             mv = (tok_ok && in_pool) ? __half2float(m_row[i_kv]) : 0.0f;
                             fb = fb || (in_pool && !(mv == -INFINITY) && !isfinite(mv));
                         }
-                        const float sf  = score[tn].x[l] + mv;
+                        const float sf  = qsa_mask_join(score[tn].x[l], mv);
                         const bool  ovf = sf != -INFINITY && !(fabsf(sf) <= 65504.0f);
                         fb = fb || (in_pool && ovf);
                         const half sh = !in_pool ? __float2half(-INFINITY) : (ovf ? __float2half(0.0f) : __float2half(sf));
@@ -2793,7 +2799,7 @@ static __global__ void qwen4_qsa_stream_topk_refine(
             score += r1 * sh_w_lds[1];
             score += r2 * sh_w_lds[2];
             score += r3 * sh_w_lds[3];
-            const float    s_exact = score + m_val;
+            const float    s_exact = qsa_mask_join(score, m_val);
             const uint32_t ord     = qsa_float_to_ordered(s_exact);
             u.sort_keys[bi] = (uint64_t(ord) << 32) | uint64_t(~uint32_t(p));
         }
@@ -3561,7 +3567,7 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
             score += r1 * sh_w_lds[1];
             score += r2 * sh_w_lds[2];
             score += r3 * sh_w_lds[3];
-            const float    s_exact = score + m_val;
+            const float    s_exact = qsa_mask_join(score, m_val);
             const uint32_t ord     = qsa_float_to_ordered(s_exact);
             sh_keys[bi] = (uint64_t(ord) << 32) | uint64_t(~uint32_t(p));
         }

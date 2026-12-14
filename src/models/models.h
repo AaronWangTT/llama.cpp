@@ -3171,6 +3171,19 @@ struct llama_model_qwen4exp : public llama_model_base {
     uint32_t graph_nodes_ctx(const llama_cparams & cparams) const override;
     bool graph_store_only(const llama_cparams & cparams) const override;
 
+    // the QSA mask of build_qsa_mask without TOP_K_MASK: 0 at the cells of the visible picks and live tail cells of each token,
+    // -inf elsewhere; fill_ninf [n_kv + n_sel] and fill_zero [n_sel] hold -inf and 0 of the mask type (static: tests run it alone)
+    static ggml_tensor * build_qsa_mask_scatter(
+            ggml_context * ctx0,
+            ggml_cgraph  * gf,
+            ggml_tensor  * fill_ninf,
+            ggml_tensor  * fill_zero,
+            ggml_tensor  * top_k,
+            ggml_tensor  * pool_mask,
+            ggml_tensor  * pool_idxs,
+            ggml_tensor  * tail_idxs,
+            int64_t        n_kv);
+
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     protected:

@@ -12706,8 +12706,9 @@ void ggml_compute_forward_lightning_indexer(
                     // ReLU and weights (prescaled)
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
-                // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                // apply mask: a masked key scores -inf, also when its product is infinite or NaN
+                const float mv = GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = mv == -INFINITY ? -INFINITY : score + mv;
             }
         }
     }

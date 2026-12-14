@@ -1218,7 +1218,8 @@ static bool qwen4exp_use_pool_range(
         const int64_t n_tokens,
         const int il_begin,
         const int il_end) {
-    if (!ggml_kperf_on(GGML_KPERF_QWEN4_QSA_POOL_RANGE)) {
+    // the unfused QSA mask reads the visibility of a pick from the dense pool mask
+    if (!ggml_kperf_on(GGML_KPERF_QWEN4_QSA_POOL_RANGE) || !cparams.fused_top_k_mask) {
         return false;
     }
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -1677,7 +1678,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         ggml_tensor *           ref,
         int                     il) {
     const int64_t kpool      = inp_kpool->kpool;
-    const int64_t n_pool     = inp_kpool->pool_cells->ne[0];
     const int64_t n_top_pool = sel_in.top_k->ne[0];
     ggml_tensor * top_k      = sel_in.top_k;
     ggml_tensor * score      = sel_in.score;
@@ -1698,13 +1698,43 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         return sel;
     }
 
+    // the cells of the picked pools and the tail: -inf rows of n_kv + n_sel cells and n_sel zeros
+    const int64_t n_sel = kpool*n_top_pool + inp_kpool->tail_idxs->ne[0];
+    GGML_ASSERT(n_sel == inp_kpool->n_sel);
+    GGML_ASSERT(inp_kpool->pool_mask->type == GGML_TYPE_F16 && "the unfused QSA mask reads the dense pool mask");
+
+    ggml_tensor * fill_ninf = build_fill(ref, type_mask, inp_kpool->n_kv + n_sel, 1, -INFINITY);
+    ggml_tensor * fill_zero = build_fill(ref, type_mask, n_sel, 1, 0.0f);
+
+    ggml_tensor * sel = llama_model_qwen4exp::build_qsa_mask_scatter(ctx0, gf, fill_ninf, fill_zero, top_k,
+            inp_kpool->pool_mask, inp_kpool->pool_idxs, inp_kpool->tail_idxs, inp_kpool->n_kv);
+    cb(sel, "indexer_sel", il);
+
+    return sel;
+}
+
+ggml_tensor * llama_model_qwen4exp::build_qsa_mask_scatter(
+        ggml_context * ctx0,
+        ggml_cgraph  * gf,
+        ggml_tensor  * fill_ninf,
+        ggml_tensor  * fill_zero,
+        ggml_tensor  * top_k,
+        ggml_tensor  * pool_mask,
+        ggml_tensor  * pool_idxs,
+        ggml_tensor  * tail_idxs,
+        int64_t        n_kv) {
+    const int64_t kpool      = pool_idxs->ne[0];
+    const int64_t n_pool     = pool_idxs->ne[1];
+    const int64_t n_top_pool = top_k->ne[0];
+    const int64_t n_tokens   = top_k->ne[1];
+
     // the top blocks, then the incomplete tail with n_kv for missing cells
-    ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
+    ggml_tensor * sel_idx = ggml_get_rows(ctx0, pool_idxs,
             ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
     sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_tokens);
-    sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
+    sel_idx = ggml_concat(ctx0, sel_idx, tail_idxs, 0);
     const int64_t n_sel = sel_idx->ne[0];
-    GGML_ASSERT(n_sel == inp_kpool->n_sel);
+    GGML_ASSERT(fill_ninf->ne[0] == n_kv + n_sel && fill_zero->ne[0] == n_sel);
 
     ggml_build_forward_expand(gf, sel_idx);
 
@@ -1712,25 +1742,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
     // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
     // seeding from sel_idx ties the scatter storage lifetime to this layer
-    const int64_t n_kv = inp_kpool->n_kv;
-
-    ggml_tensor * mask_all = build_fill(ref, type_mask, n_kv + n_sel, 1, -INFINITY);
-    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
+    ggml_tensor * mask_all = ggml_repeat_4d(ctx0, fill_ninf, n_kv + n_sel, n_tokens, 1, 1);
     mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
 
-    ggml_tensor * zeros = build_fill(ref, type_mask, n_sel, 1, 0.0f);
-    zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
+    ggml_tensor * zeros = ggml_repeat_4d(ctx0, fill_zero, n_sel, n_tokens, 1, 1);
     zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
 
     // live slots address disjoint cells, but padded pools and missing tail cells share the n_kv sentinel, and
     // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write
     // some cells from several threads: map every dead slot to its own dump row, idx = dump + live*(idx - dump)
-    // a picked pool is live when visible: a visible score is a rectified sum >= 0, an invisible one is -inf
-    ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
-    ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+    // a picked pool is live when the pool mask shows it (0, else -inf), never by its score: a NaN score clamps to 1 on the CPU
+    // and to 0 on the GPU
+    ggml_tensor * top_vis   = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, pool_mask, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
+    ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_vis, 1.0f, 1.0f), 0.0f, 1.0f);
     live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
     // a tail cell is live unless it is the n_kv sentinel
-    ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
+    ggml_tensor * live_tail = ggml_cast(ctx0, tail_idxs, GGML_TYPE_F32);
     live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
     ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]
 
@@ -1744,7 +1771,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
     sel = ggml_view_2d(ctx0, sel, n_kv, n_tokens, sel->nb[2], 0);
     sel = ggml_cont(ctx0, sel);
-    cb(sel, "indexer_sel", il);
 
     return sel;
 }

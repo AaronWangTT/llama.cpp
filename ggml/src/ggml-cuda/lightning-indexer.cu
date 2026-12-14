@@ -15,6 +15,12 @@
 #define LIGHTNING_INDEXER_TILE_HEADS_PER_PASS 4
 #endif
 
+// a key masked with -inf scores -inf whatever its product: an infinite product (e.g. a key above the half range of the
+// tile staging) plus -inf would give NaN, and a NaN can take a top-k slot of a visible key
+static __device__ __forceinline__ float lightning_indexer_mask(const float score, const half m) {
+    const float mf = __half2float(m);
+    return mf == -INFINITY ? -INFINITY : score + mf;
+}
 
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_mma(
@@ -177,7 +183,7 @@ static __global__ void lightning_indexer_kernel_mma(
         if (i_kv < n_kv) {
             const half  * m_base   = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
             float       * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = score_shared[i_kv_local] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = lightning_indexer_mask(score_shared[i_kv_local], m_base[i_kv]);
         }
     }
 }
@@ -323,7 +329,7 @@ static __global__ void lightning_indexer_kernel_vec(
         if (i_kv < n_kv) {
             const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = dst_shared[tid] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = lightning_indexer_mask(dst_shared[tid], m_base[i_kv]);
         }
     }
 }
@@ -461,7 +467,7 @@ static __global__ void lightning_indexer_kernel_tile(
         }
     }
 
-    // phase 5 - ReLU, weight, add the mask and write, consecutive threads write consecutive keys
+    // phase 5 - ReLU, weight, join the mask and write, consecutive threads write consecutive keys
 
     float score[KEYS_PER_THREAD] = { 0.0f };
 
@@ -485,7 +491,7 @@ static __global__ void lightning_indexer_kernel_tile(
     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
         const int i_kv = start_kv + kl + j*KEY_LANES;
         if (i_kv < n_kv) {
-            dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = lightning_indexer_mask(score[j], m_base[i_kv]);
         }
     }
 }
