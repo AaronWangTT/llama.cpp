@@ -6,7 +6,9 @@
 //
 // The server runs with --sched-invariant when the environment sets LLAMA_ARG_SCHED_INVARIANT=1; without it the chunks, kvfull and
 // verify-full cases fail (the rules of the server before --sched-invariant). The ubatches of the target and of the MTP draft come from
-// LLAMA_BATCH_DEBUG=1 (a draft ubatch carries the h rows of the target as states). n_batch 32, n_ubatch 16, MTP n-max 3, checkpoints at
+// LLAMA_BATCH_DEBUG=1 (a draft ubatch carries the h rows of the target as host states on the CPU; where the abort callbacks of the test
+// are set they bind each call to its context, see bind_call(): on a device the MTP mirror gets the h rows as device rows, which
+// LLAMA_BATCH_DEBUG does not print as states). n_batch 32, n_ubatch 16, MTP n-max 3, checkpoints at
 // 4 + n_ubatch and 4 tokens before the end of a prompt. A draft decode call that finds no memory slot (rc 1) clears an idle slot (one KV
 // cache for all slots) and decodes the same rows again; a draft decode call that fails (rc != 0, also 1 with no idle slot to clear) fails
 // every request with a row in it with "failed to draft" (they are not verified, not drafted again); the other requests go on. The common
@@ -287,6 +289,13 @@
 //           LLAMA_TEST_SCHED_WRITE_ALORA=<path> with LLAMA_TEST_SCHED_ALORA_INV=<t>,<t>... writes the aLoRA of this case for -m and exits
 // A scheduler-only fixture: the output names the condition (the CPU, GGML_DISABLE_CUDA, the model, the switch); it says nothing about a
 // GPU or about a CPU fallback of a running server.
+// LLAMA_TEST_SCHED_GPU=1 (exactly "1", acts only with LLAMA_TEST_FLAG=1, else ignored with a line that says so): the class-F repeat on a
+// gfx1103 device with a real qwen4exp model (-ngl, -fa, -ctk / -ctv of the command line kept, the server contexts are not forced to the
+// CPU, the fit is off as on the CPU); every server of the process then binds the witness and route lines of its contexts
+// (tests/qwen4-gate-lines.h: the on arm, the off arm with GGML_KPERF_OFF=qwen4.qsa_tok), and restore runs its unified layout only
+// (n_stream > 1 is refused under --sched-invariant);
+// only the cases that write no file of the model run (restore-xslot, fail-tail, fail-group: their abort callback acts on a device
+// context through the per-ubatch poll of the library).
 // LLAMA_TEST_SCHED_CASES=name,... runs only these cases; an empty list or an unknown name fails (exit code 2). A case that makes no
 // check fails (FAILED, exit code 1) unless it reported missing evidence (an INVALID line): then it is not judged, the run is INVALID
 // (exit code 2) unless a check failed. reuse and restore run this test again in a process of their own (posix_spawn): where that does
@@ -304,6 +313,8 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-task.h"
+
+#include "qwen4-gate-lines.h"
 
 // the test hook of the qwen4exp memory that refuses every removal (unusable)
 #include "../src/llama-memory-hybrid-idx.h"
@@ -367,6 +378,28 @@ static void invalid(const std::string & what) {
     n_invalid++;
 }
 
+// LLAMA_TEST_SCHED_GPU=1 with LLAMA_TEST_FLAG=1: the server contexts keep the devices of the command line (read once; a value that does
+// not act is named once)
+static bool sched_gpu() {
+    static const bool on = [] {
+        const char * gpu  = getenv("LLAMA_TEST_SCHED_GPU");
+        const char * flag = getenv("LLAMA_TEST_FLAG");
+        if (gpu == nullptr) {
+            return false;
+        }
+        if (strcmp(gpu, "1") != 0) {
+            printf("LLAMA_TEST_SCHED_GPU=%s is ignored: only the value 1 acts\n", gpu);
+            return false;
+        }
+        if (flag == nullptr || strcmp(flag, "1") != 0) {
+            printf("LLAMA_TEST_SCHED_GPU=1 is ignored without LLAMA_TEST_FLAG=1\n");
+            return false;
+        }
+        return true;
+    }();
+    return on;
+}
+
 // setenv / unsetenv (MSVC: _putenv_s, an empty value removes the variable)
 static void set_env(const char * name, const char * value) {
 #ifdef _WIN32
@@ -401,12 +434,16 @@ struct ub_row {
     llama_pos pos;
 };
 
+// the context whose abort callback the library polled in the decode call of a record, see bind_call()
+enum ub_role { UB_ROLE_NONE, UB_ROLE_TARGET, UB_ROLE_DRAFT };
+
 struct ub_rec {
-    bool input  = false; // the input batch of a decode call, not a ubatch
-    bool draft  = false;
-    bool fault  = false; // the input batch of the call that the fault stopped, see arm_fault()
-    bool fault_checked = false;
-    bool failed = false; // an input batch whose call found no memory slot (rc 1): none of its rows was decoded
+    bool    input  = false; // the input batch of a decode call, not a ubatch
+    bool    draft  = false; // a call or ubatch of the draft context: it has host states, or bind_call() bound it to the draft context
+    bool    state  = false; // LLAMA_BATCH_DEBUG prints h rows of the target as host states (embd_state / embd_row)
+    ub_role role   = UB_ROLE_NONE;
+    bool    fault  = false; // the input batch of the call that the fault stopped, see bind_call()
+    bool    failed = false; // an input batch whose call found no memory slot (rc 1): none of its rows was decoded
     std::vector<ub_row> rows;
 };
 
@@ -416,9 +453,19 @@ static std::string         g_log_line;
 
 //
 // fault injection: the abort callbacks of the target and of the draft context stop the decode call whose input batch holds the row
-// (seq, pos) of g_fault. The log callback arms them when the call splits its input batch, before it computes, on the thread of the
-// server. In the same way g_hold_at holds the server in the target call whose input batch holds a row (seq, >= pos) until the test
-// clears g_hold: requests posted meanwhile start in the next step.
+// (seq, pos) of g_fault. In the same way g_hold_at holds the server in the target call whose input batch holds a row (seq, >= pos)
+// until the test releases it with set_hold_at(-1, 0): requests posted meanwhile start in the next step.
+//
+// The callbacks also say which context decoded a call (bind_call()): the library polls the abort callback of a context only inside a
+// decode call of that context, on the thread of the server, after the call logged its input batch and its split (LLAMA_BATCH_DEBUG):
+// a device context polls it before each ubatch, the CPU backend after each node, the update of the memory of the call is inside the
+// call too. So at a poll the last input record and the ubatch records after it are the call of the polled context. The first poll of
+// the call binds them to the role of that context (abort_tgt the target, abort_dft the draft context) and checks the fault and the
+// hold once against the rows of the input batch; every later poll of the call (another ubatch, a split logged again after a retry, a
+// backend that polls per node) finds them bound to the same role. The draft flag of a record does not depend on the form of its h
+// rows: on a device the MTP mirror gets the h rows of the target as device rows, which LLAMA_BATCH_DEBUG does not print as states.
+// A record bound to both roles, a target call with host states, or on the CPU (no device rows) a draft call without them is a
+// conflict, counted in g_bind (the cases that read the binding report it as missing evidence).
 //
 
 struct fault_spec {
@@ -430,38 +477,101 @@ struct fault_spec {
 
 static fault_spec        g_fault;   // under g_log_mutex
 static fault_spec        g_hold_at; // under g_log_mutex
-static std::atomic<bool> g_fire_tgt(false);
-static std::atomic<bool> g_fire_dft(false);
 static std::atomic<int>  g_n_fired(0);
 static std::atomic<bool> g_hold(false);
 static std::atomic<bool> g_holding(false);
 
-// the last input batch is the one of the call that splits it now
-static void arm_fault() {
-    if (g_fault.seq < 0 && g_hold_at.seq < 0) {
-        return;
+// the calls bound by bind_call() since the last take_bind_stats() (under g_log_mutex)
+struct bind_stats {
+    int         n_target    = 0; // input records bound to the target
+    int         n_draft     = 0; // input records bound to the draft context
+    int         n_dev_rows  = 0; // of them: bound to the draft context without host states (h rows on the device)
+    int         n_conflicts = 0;
+    std::string first;           // the first conflict
+    ub_role     fault_role  = UB_ROLE_NONE; // the context of the call that the fault stopped (none: no fault fired)
+    bool        fault_dev   = false;        // that call is a draft call without host states (its h rows on the device)
+};
+static bind_stats g_bind;
+
+static void bind_conflict(const ub_rec & r, const char * what) {
+    g_bind.n_conflicts++;
+    if (g_bind.first.empty()) {
+        g_bind.first = string_format("%s %s with %zu rows", r.input ? "call" : "ubatch", what, r.rows.size());
+        if (!r.rows.empty()) {
+            g_bind.first += string_format(" from s%d:%d", r.rows[0].seq, r.rows[0].pos);
+        }
     }
-    for (auto it = g_ubatches.rbegin(); it != g_ubatches.rend(); ++it) {
-        if (!it->input) {
+}
+
+// a poll of the abort callback of the context of role: binds the call (see above); true if the fault stops this call (on the first
+// poll of the call; the caller returns true at once)
+static bool bind_call(ub_role role) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    size_t i = g_ubatches.size();
+    while (i > 0 && !g_ubatches[i - 1].input) {
+        i--;
+    }
+    if (i == 0) {
+        return false; // the records of the call were taken (take_ubatches()) after it logged its input batch
+    }
+    ub_rec & call = g_ubatches[i - 1];
+    if (call.role == role) {
+        // a later poll of a bound call: only the ubatch records that the call logged after its first poll are new
+        for (size_t j = i; j < g_ubatches.size(); j++) {
+            if (g_ubatches[j].role == UB_ROLE_NONE) {
+                g_ubatches[j].role  = role;
+                g_ubatches[j].draft = g_ubatches[j].draft || role == UB_ROLE_DRAFT;
+            }
+        }
+        return false;
+    }
+    const bool first = call.role == UB_ROLE_NONE;
+    for (size_t j = i - 1; j < g_ubatches.size(); j++) {
+        ub_rec & r = g_ubatches[j];
+        if (r.role != UB_ROLE_NONE) {
+            if (r.role != role) {
+                bind_conflict(r, "polled by the abort callbacks of both contexts");
+            }
             continue;
         }
-        if (it->fault_checked) {
-            return;
+        r.role = role;
+        if (role == UB_ROLE_TARGET && r.state) {
+            bind_conflict(r, "of the target with host states");
         }
-        it->fault_checked = true;
-        for (const auto & r : it->rows) {
-            if (g_fault.seq >= 0 && it->draft == g_fault.draft && r.seq == g_fault.seq && (g_fault.at_least ? r.pos >= g_fault.pos : r.pos == g_fault.pos)) {
-                it->fault = true;
-                (g_fault.draft ? g_fire_dft : g_fire_tgt) = true;
-                g_fault.seq = -1;
-            }
-            if (g_hold_at.seq >= 0 && !it->draft && r.seq == g_hold_at.seq && r.pos >= g_hold_at.pos) {
-                g_hold = true;
-                g_hold_at.seq = -1;
-            }
+        if (role == UB_ROLE_DRAFT && !r.state && !sched_gpu()) {
+            bind_conflict(r, "of the draft context without host states on the CPU");
         }
-        return;
+        r.draft = r.draft || role == UB_ROLE_DRAFT;
     }
+    if (!first) {
+        return false;
+    }
+    (role == UB_ROLE_DRAFT ? g_bind.n_draft : g_bind.n_target)++;
+    g_bind.n_dev_rows += role == UB_ROLE_DRAFT && !call.state;
+    bool fire = false;
+    for (const auto & r : call.rows) {
+        if (g_fault.seq >= 0 && (role == UB_ROLE_DRAFT) == g_fault.draft && r.seq == g_fault.seq && (g_fault.at_least ? r.pos >= g_fault.pos : r.pos == g_fault.pos)) {
+            call.fault  = true;
+            fire        = true;
+            g_fault.seq = -1;
+        }
+        if (g_hold_at.seq >= 0 && role == UB_ROLE_TARGET && r.seq == g_hold_at.seq && r.pos >= g_hold_at.pos) {
+            g_hold = true;
+            g_hold_at.seq = -1;
+        }
+    }
+    if (fire) {
+        g_bind.fault_role = role;
+        g_bind.fault_dev  = role == UB_ROLE_DRAFT && !call.state;
+    }
+    return fire;
+}
+
+static bind_stats take_bind_stats() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    bind_stats res = g_bind;
+    g_bind = bind_stats();
+    return res;
 }
 
 static void hold_point() {
@@ -474,9 +584,11 @@ static void hold_point() {
     }
 }
 
+// bind_call() takes and releases g_log_mutex: the hold waits without it
 static bool abort_tgt(void * /*data*/) {
+    const bool fire = bind_call(UB_ROLE_TARGET);
     hold_point();
-    if (g_fire_tgt.exchange(false)) {
+    if (fire) {
         g_n_fired++;
         return true;
     }
@@ -484,7 +596,7 @@ static bool abort_tgt(void * /*data*/) {
 }
 
 static bool abort_dft(void * /*data*/) {
-    if (g_fire_dft.exchange(false)) {
+    if (bind_call(UB_ROLE_DRAFT)) {
         g_n_fired++;
         return true;
     }
@@ -494,11 +606,11 @@ static bool abort_dft(void * /*data*/) {
 static void set_fault(bool draft, int seq, llama_pos pos, bool at_least = false) {
     std::lock_guard<std::mutex> lock(g_log_mutex);
     g_fault = { draft, seq, pos, at_least };
-    g_fire_tgt = false;
-    g_fire_dft = false;
     g_n_fired  = 0;
 }
 
+// arms the hold (seq >= 0); set_hold_at(-1, 0) releases the server and disarms the hold under the mutex of bind_call(): after a wait
+// that timed out (wait_holding() false) a later target call cannot hold the server with nobody left to release it
 static void set_hold_at(int seq, llama_pos pos) {
     std::lock_guard<std::mutex> lock(g_log_mutex);
     g_hold_at = { false, seq, pos, true };
@@ -513,7 +625,7 @@ static void set_abort_callbacks(server_context & ctx) {
     }
 }
 
-// waits until the server holds in a target call, false after 30 s
+// waits until the server holds in a target call, false after 30 s; the caller releases it with set_hold_at(-1, 0) either way
 static bool wait_holding() {
     for (int i = 0; i < 30000 && !g_holding; i++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -677,7 +789,6 @@ static void log_line(const std::string & line) {
         g_n_pos_err++;
     }
     if (line.find("added ubatch to split") != std::string::npos) {
-        arm_fault();
         g_ubatches.emplace_back();
         return;
     }
@@ -710,7 +821,8 @@ static void log_line(const std::string & line) {
         const size_t p = line.find(key);
         if (p != std::string::npos) {
             const std::string v = line.substr(p + strlen(key));
-            ub.draft = ub.draft || (v.rfind("(nil)", 0) != 0 && v.rfind("0x0\n", 0) != 0 && v.rfind("0\n", 0) != 0);
+            ub.state = ub.state || (v.rfind("(nil)", 0) != 0 && v.rfind("0x0\n", 0) != 0 && v.rfind("0\n", 0) != 0);
+            ub.draft = ub.draft || ub.state;
         }
     }
     const size_t p_pos = line.rfind(", pos = ");
@@ -728,10 +840,14 @@ static void log_line(const std::string & line) {
     }
 }
 
+// LLAMA_TEST_SCHED_GPU: the gate lines of the contexts of this process (under g_log_mutex)
+static qwen4_gate_lines g_gate;
+
 static void log_callback(ggml_log_level level, const char * text, void * /*user_data*/) {
     bool throw_now = false;
     {
         std::lock_guard<std::mutex> lock(g_log_mutex);
+        g_gate.add(text);
         // a message can come in parts (GGML_LOG_LEVEL_CONT), a line ends with a newline
         g_log_line += text;
         size_t p;
@@ -1219,7 +1335,68 @@ static std::vector<size_t> trace_copies(const std::vector<std::string> & lines, 
 // the server
 //
 
+// LLAMA_TEST_SCHED_GPU: the mode of the mtp role of the servers of the running case, as tests/qwen4-gate-lines.h names it: "" an active
+// role (it drafts), ":store-only" (it only mirrors: every request of the case has n_predict <= 2, so the server never drafts - the
+// draft is capped at n_remaining - 1 = 0 - and the MTP context only stores the prompt rows, after the one graph of the load probe:
+// gate_scope::probe)
+static std::string g_gate_mtp_mode;
+
+// LLAMA_TEST_SCHED_GPU: the gate lines of one server, from its creation to the end of its contexts. A member declared before the
+// server context, so its destructor runs after the contexts printed their route lines. The roles: target active (every server of a
+// GPU case gets at least one request, also the one that only reads the vocabulary), mtp as g_gate_mtp_mode - never a blanket allowance
+// for a role without graphs.
+struct gate_scope {
+    size_t begin     = 0;
+    bool   started   = false;
+    bool   has_draft = false;
+    bool   probe     = false; // the load decoded in the draft context (common_context_can_seq_rm): a store-only mtp is "store-only+probe"
+    // the requests of the server (test_server::post() counts them, test_server::note_end() adds the end of each one that the case read):
+    // a "store-only+probe" mtp needs every one of them with a final result that drafted nothing (check mtp.draft.none)
+    qwen4_gate_requests reqs = { 0, {}, false };
+
+    gate_scope() {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        begin = g_gate.lines.size();
+    }
+
+    ~gate_scope() {
+        if (!sched_gpu() || !started) {
+            return;
+        }
+        std::vector<std::string> lines;
+        {
+            std::lock_guard<std::mutex> lock(g_log_mutex);
+            lines.assign(g_gate.lines.begin() + (std::ptrdiff_t) std::min(begin, g_gate.lines.size()), g_gate.lines.end());
+        }
+        const char * off = getenv("GGML_KPERF_OFF");
+        const bool   u25 = off != nullptr && strcmp(off, "qwen4.qsa_tok") == 0;
+        std::vector<std::string> rs = { "target" };
+        if (has_draft) {
+            rs.push_back("mtp" + (probe && g_gate_mtp_mode == ":store-only" ? std::string(":store-only+probe") : g_gate_mtp_mode));
+        }
+        const auto res  = qwen4_gate_bind(lines, u25 ? QWEN4_GATE_ARM_OFF : QWEN4_GATE_ARM_ON, rs, false, {}, &reqs);
+        const int  aggr = qwen4_gate_aggregate(res);
+        for (const auto & r : res) {
+            if (r.verdict != QWEN4_GATE_OK) {
+                printf("gpu gate: %s %s: %s\n", r.name.c_str(), qwen4_gate_verdict_name(r.verdict), r.detail.c_str());
+            }
+        }
+        std::string rnames;
+        for (const auto & r : rs) {
+            rnames += (rnames.empty() ? "" : ", ") + r;
+        }
+        const std::string what = string_format("gpu: the witness and route lines of the server's contexts (%s) bind the %s arm (%zu lines)",
+                rnames.c_str(), u25 ? "off" : "on", lines.size());
+        if (aggr == QWEN4_GATE_INVALID) {
+            invalid(what);
+        } else {
+            check(aggr == QWEN4_GATE_OK, what);
+        }
+    }
+};
+
 struct test_server {
+    gate_scope     gate;
     server_context ctx;
     std::thread    loop;
 
@@ -1234,19 +1411,40 @@ struct test_server {
     bool start(const common_params & params_in, const std::function<void(server_context &)> & before_loop = nullptr) {
         params = params_in;
 
-        // the CPU only, also in a GPU build: no device for the layers, the ops or the draft
-        params.devices                   = { nullptr };
-        params.n_gpu_layers              = 0;
-        params.no_op_offload             = true;
-        params.fit_params                = false;
-        params.speculative.draft.devices = { nullptr };
-        params.speculative.draft.n_gpu_layers = 0;
+        // the CPU only, also in a GPU build: no device for the layers, the ops or the draft (LLAMA_TEST_SCHED_GPU: the command line's)
+        if (!sched_gpu()) {
+            params.devices                   = { nullptr };
+            params.n_gpu_layers              = 0;
+            params.no_op_offload             = true;
+            params.speculative.draft.devices = { nullptr };
+            params.speculative.draft.n_gpu_layers = 0;
+        }
+        // no fit, with LLAMA_TEST_SCHED_GPU too (the fixture gives -ngl): the fit creates a probe context of each role (target, MTP)
+        // whose witness and route lines would reach the gate scope of this server next to the lines of its real contexts
+        params.fit_params = false;
 
         if (!ctx.load_model(params)) {
             return false;
         }
+        gate.started   = true;
+        gate.has_draft = ctx.get_llama_context_dft() != nullptr;
+        // the load of the server asks the draft context whether it removes a part of a sequence (common_context_can_seq_rm): without
+        // recurrent snapshots (n_rs_seq 0, as every draft context: common_speculative_init_result) it decodes 2 tokens there, one
+        // routed graph with an output, also in a server that never drafts
+        gate.probe     = gate.has_draft && llama_n_rs_seq(ctx.get_llama_context_dft()) == 0;
+        // a draft call drafts at least one token without a p-min exit (common/speculative.cpp: p_min 0 and no LLAMA_TEST_DRAFT_PMIN) and
+        // without the drop of a draft below n-min (n_min 0): a request that drafted 0 tokens then had no draft call. The server reads
+        // p_min and n_min of its start only (a request's speculative.p_min is not used by the drafter)
+        gate.reqs.one_token = params.speculative.draft.p_min == 0.0f && params.speculative.draft.n_min == 0 &&
+            getenv("LLAMA_TEST_DRAFT_PMIN") == nullptr;
         vocab          = llama_model_get_vocab(llama_get_model(ctx.get_llama_context()));
         logit_bias_eog = ctx.get_meta().logit_bias_eog;
+        // LLAMA_TEST_SCHED_GPU: the abort callbacks of every server bind its decode calls to their context (bind_call(); on a device
+        // the MTP mirror has no host states, so its records are draft only through them), also of a server of a reference or of the
+        // vocabulary; a case with callbacks of its own sets them in before_loop. On the CPU only the cases that set them bind
+        if (sched_gpu()) {
+            set_abort_callbacks(ctx);
+        }
         if (before_loop) {
             before_loop(ctx);
         }
@@ -1315,6 +1513,7 @@ struct test_server {
         }
 
         rd->post_task(std::move(task));
+        gate.reqs.n_posted++;
         return rd;
     }
 
@@ -1351,6 +1550,7 @@ struct test_server {
             tasks.push_back(std::move(task));
         }
         rds.front()->queue_tasks.post(std::move(tasks));
+        gate.reqs.n_posted += (int64_t) reqs.size();
         return rds;
     }
 
@@ -1536,6 +1736,7 @@ struct test_server {
         int32_t              n_cache = -1; // of the final result
         stop_type            stop    = STOP_TYPE_NONE;
         std::string          stopping_word;
+        int64_t              n_draft = -1; // drafted tokens of the final result (-1: no final result read)
     };
 
     static uint32_t bits(float v) {
@@ -1575,6 +1776,7 @@ struct test_server {
                 res.n_cache       = fin->n_prompt_tokens_cache;
                 res.stop          = fin->stop;
                 res.stopping_word = fin->stopping_word;
+                res.n_draft       = (int64_t) fin->stats.n_draft_tokens;
                 dump_stream(res);
                 return n < 0;
             }
@@ -1638,6 +1840,7 @@ struct test_server {
             if (auto * fin = dynamic_cast<server_task_result_cmpl_final *>(out.get())) {
                 r.ok      = true;
                 r.n_cache = fin->n_prompt_tokens_cache;
+                r.n_draft = (int64_t) fin->stats.n_draft_tokens;
                 n_done++;
             }
         }
@@ -1682,6 +1885,17 @@ struct test_server {
 
     static result wait(server_response_reader & rd) {
         return wait(rd, result());
+    }
+
+    // LLAMA_TEST_SCHED_GPU: the end of a request of this server as the case read it, for the gate of a "store-only+probe" mtp role (a
+    // case with such a role brings every request it posted here once): the drafted tokens of its successful final result, else -1 (an
+    // error or no result: no n_draft, never read as 0)
+    void note_end(const result & r) {
+        gate.reqs.n_draft.push_back(r.ok ? r.n_draft : -1);
+    }
+
+    void note_end(const stream_result & r) {
+        gate.reqs.n_draft.push_back(r.ok ? r.n_draft : -1);
     }
 };
 
@@ -2698,10 +2912,16 @@ struct fail_run {
 // FAIL_MIRROR_LAST: the MTP mirror of the call with the last prompt row of B (its target call is done)
 enum fail_fault { FAIL_NONE, FAIL_TARGET, FAIL_MIRROR, FAIL_MIRROR_LAST };
 
-static fail_run run_fail_case(const common_params & params, const fail_cfg & cfg, bool with_b, fail_fault fault, const char * name) {
+// run: the name of the run in the case tag (fail-tail, fail-group); the trace file and the dump name it 'fail-tail: <run>' in both cases,
+// the lines that the run prints name it '<tag>: <run>'
+static fail_run run_fail_case(const common_params & params, const fail_cfg & cfg, bool with_b, fail_fault fault, const char * tag,
+        const std::string & run) {
     const int fail_seq_b  = cfg.seq_b;
     const int fail_seq_c2 = cfg.seq_c2;
     const int fail_seq_c1 = cfg.seq_c1;
+
+    const std::string name  = "fail-tail: " + run;
+    const std::string label = std::string(tag) + ": " + run;
 
     fail_run res;
 
@@ -2734,6 +2954,7 @@ static fail_run run_fail_case(const common_params & params, const fail_cfg & cfg
     // hold the server in the target call of C1 at position 24, post B and C2, then let it go on: B and C2 start in the next step
     set_hold_at(fail_seq_c1, 24);
     take_ubatches();
+    take_bind_stats();
     auto rd_c1 = srv.post(fail_seq_c1, make_tokens(20, 21, n_vocab), data_c1);
     res.held = wait_holding();
 
@@ -2745,7 +2966,7 @@ static fail_run run_fail_case(const common_params & params, const fail_cfg & cfg
         reqs.emplace_back(fail_seq_b, make_tokens(fail_n_b, 23, n_vocab), data_b);
     }
     auto rds = srv.post_together(reqs);
-    g_hold = false;
+    set_hold_at(-1, 0);
 
     test_server::read_stream(*rds.front(), res.rc2);
     test_server::read_stream(*rd_c1, res.rc1);
@@ -2763,8 +2984,30 @@ static fail_run run_fail_case(const common_params & params, const fail_cfg & cfg
     // the loop thread is joined before the records and the states are read
     srv.stop();
     res.trace   = trace.finish();
-    res.recs    = take_ubatches(name, true);
+    res.recs    = take_ubatches(name.c_str(), true);
     res.n_fired = g_n_fired;
+    // the records name the context of each call only when the abort callbacks bound every decode call of the run (bind_call()); the
+    // checks of run_fail_tail() read every input batch as a call that decoded its rows, so a call that found no memory slot (rc 1: none
+    // of its rows was decoded) leaves them without evidence too
+    {
+        const bind_stats b = take_bind_stats();
+        int n_unbound = 0;
+        int n_failed  = 0;
+        for (const auto & r : res.recs) {
+            n_unbound += r.input && !r.failed && r.role == UB_ROLE_NONE;
+            n_failed  += r.input && r.failed;
+        }
+        const char * fault_call = b.fault_role == UB_ROLE_NONE ? "none" : b.fault_role == UB_ROLE_TARGET ? "target" :
+                                  b.fault_dev ? "draft, h rows on the device: yes" : "draft, h rows on the device: no";
+        printf("%s: the decode calls bound to their context by its abort callback: target %d, draft %d (%d with the h rows on the device), "
+                "%d conflicts, %d not bound, %d without a memory slot; the call that the fault stopped: %s\n", label.c_str(), b.n_target,
+                b.n_draft, b.n_dev_rows, b.n_conflicts, n_unbound, n_failed, fault_call);
+        if (b.n_conflicts > 0 || n_unbound > 0 || n_failed > 0) {
+            invalid(string_format("%s: the records do not name the context of every call (%d conflicts%s, %d calls not bound, %d calls "
+                    "without a memory slot)", label.c_str(), b.n_conflicts, b.first.empty() ? "" : (", first: " + b.first).c_str(), n_unbound,
+                    n_failed));
+        }
+    }
     for (int sq = fail_seq_b; with_b && sq < fail_seq_b + cfg.n_cmpl; sq++) {
         res.pos_max_tgt = std::max(res.pos_max_tgt, llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), sq));
         res.pos_max_dft = std::max(res.pos_max_dft, ctx_dft ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft), sq) : -2);
@@ -2793,6 +3036,19 @@ static void check_tag(const char * tag, bool ok, const std::string & what) {
     check(ok, std::string(tag) + what.substr(what.find(':')));
 }
 
+// a message of the server in the output lines of fail-tail and fail-group: the two these cases expect by name (the checks compare the
+// text), any other one as it is. The output of a run on a device is scanned for crash words, and "Decode aborted." (the answer of the
+// server when the abort callback stopped a decode call) is not a crash
+static std::string fail_msg_str(const std::string & msg) {
+    if (msg == "Decode aborted.") {
+        return "the decode abort";
+    }
+    if (msg == "failed to process speculative batch") {
+        return "the speculative batch failure";
+    }
+    return msg;
+}
+
 static void run_fail_tail(const common_params & params_in, const fail_cfg & cfg, const char * tag) {
     common_params params = base_params(params_in);
     params.n_parallel = cfg.seq_c1 + 1;
@@ -2802,9 +3058,9 @@ static void run_fail_tail(const common_params & params_in, const fail_cfg & cfg,
     const int fail_seq_c2 = cfg.seq_c2;
 
     // without B twice (the runs are deterministic), and with B without a fault (the arrangement of the calls of B)
-    const auto ref  = run_fail_case(params, cfg, false, FAIL_NONE, "fail-tail: C1 and C2 without B");
-    const auto ref2 = run_fail_case(params, cfg, false, FAIL_NONE, "fail-tail: C1 and C2 without B, again");
-    const auto ctl  = run_fail_case(params, cfg, true,  FAIL_NONE, "fail-tail: B, C1 and C2, no fault");
+    const auto ref  = run_fail_case(params, cfg, false, FAIL_NONE, tag, "C1 and C2 without B");
+    const auto ref2 = run_fail_case(params, cfg, false, FAIL_NONE, tag, "C1 and C2 without B, again");
+    const auto ctl  = run_fail_case(params, cfg, true,  FAIL_NONE, tag, "B, C1 and C2, no fault");
 
     check_tag(tag, ref.started && ref2.started && ctl.started, "fail-tail: the server contexts load the model");
     check_tag(tag, ref.held && ref2.held && ctl.held, "fail-tail: the server was held in a target call of C1 while the requests were posted");
@@ -2836,7 +3092,7 @@ static void run_fail_tail(const common_params & params_in, const fail_cfg & cfg,
     auto members_str = [](const fail_run & r) {
         std::string res;
         for (const auto & m : r.members) {
-            res += string_format(" task %d: %d errors (%s), %d tokens, %d finals;", m.id_task, m.n_err, m.err.c_str(), m.n_tokens, m.n_final);
+            res += string_format(" task %d: %d errors (%s), %d tokens, %d finals;", m.id_task, m.n_err, fail_msg_str(m.err).c_str(), m.n_tokens, m.n_final);
         }
         return res;
     };
@@ -2855,7 +3111,7 @@ static void run_fail_tail(const common_params & params_in, const fail_cfg & cfg,
 
     for (const fail_fault fault : { FAIL_TARGET, FAIL_MIRROR, FAIL_MIRROR_LAST }) {
         const char * arm = fault == FAIL_TARGET ? "target abort" : fault == FAIL_MIRROR ? "mirror abort" : "mirror abort of the last prompt row";
-        const auto r = run_fail_case(params, cfg, true, fault, string_format("fail-tail: %s", arm).c_str());
+        const auto r = run_fail_case(params, cfg, true, fault, tag, arm);
         const bool is_last = fault == FAIL_MIRROR_LAST;
 
         check_tag(tag, r.started && r.held, string_format("fail-tail: %s: the server context loads the model and was held", arm));
@@ -2863,9 +3119,11 @@ static void run_fail_tail(const common_params & params_in, const fail_cfg & cfg,
 
         const std::string err = fault == FAIL_TARGET ? "Decode aborted." : "failed to process speculative batch";
         printf("fail-tail: %s: B %s, C1 %s (%zu tokens), C2 %s (%zu tokens), B pos_max target %d draft %d\n", arm,
-                r.rb.ok ? "ok" : r.rb.err.c_str(), r.rc1.ok ? "ok" : r.rc1.err.c_str(), r.rc1.toks.size(),
-                r.rc2.ok ? "ok" : r.rc2.err.c_str(), r.rc2.toks.size(), r.pos_max_tgt, r.pos_max_dft);
-        check_tag(tag, !r.rb.ok && r.rb.err == err, string_format("fail-tail: %s: B fails with \"%s\"", arm, err.c_str()));
+                r.rb.ok ? "ok" : fail_msg_str(r.rb.err).c_str(), r.rc1.ok ? "ok" : fail_msg_str(r.rc1.err).c_str(), r.rc1.toks.size(),
+                r.rc2.ok ? "ok" : fail_msg_str(r.rc2.err).c_str(), r.rc2.toks.size(), r.pos_max_tgt, r.pos_max_dft);
+        const bool b_err = !r.rb.ok && r.rb.err == err;
+        check_tag(tag, b_err, string_format("fail-tail: %s: B fails with %s (message match %s)", arm, fail_msg_str(err).c_str(),
+                b_err ? "ok" : r.rb.ok ? "no, B completed" : ("no, B: " + fail_msg_str(r.rb.err)).c_str()));
 
         // the faulted call: the first 16 rows of B alone, or the rows up to its last prompt row
         size_t k = r.recs.size();
@@ -3000,7 +3258,7 @@ static void run_fork(const common_params & params_in) {
         data_p["seed"] = 51;
         data_p["n_cmpl"] = 2;
         auto rdp = std::move(srv.post_together({ { 0, fork_prompt(n_vocab), data_p } }).front());
-        g_hold = false;
+        set_hold_at(-1, 0);
 
         std::vector<test_server::stream_result> rp(2);
         test_server::read_streams(*rdp, rp);
@@ -3338,7 +3596,7 @@ static void run_fail_gen(const common_params & params_in) {
         if (with_b) {
             // the next target call of B: the generated call of the next step, before the prompt of C2 in the same batch
             set_fault(false, 0, 0, true);
-            g_hold = false;
+            set_hold_at(-1, 0);
             test_server::read_stream(*rdb, rb);
         }
         test_server::read_stream(*rdc, rc2);
@@ -3505,7 +3763,7 @@ static fdone_run run_fail_done_case(const common_params & params, const std::str
         rd_u = srv.post(0, make_tokens(30, 142, n_vocab), data_u);
         // the next target call of the child is aborted
         set_fault(false, 1, 10 + 25, true);
-        g_hold = false;
+        set_hold_at(-1, 0);
     }
     while ((res.parent.n_final + res.parent.n_err == 0 || res.child.n_final + res.child.n_err == 0) && recv(2)) {
     }
@@ -3734,6 +3992,7 @@ static seq_run run_seq(const common_params & params, const std::vector<seq_req> 
         auto rd = srv.post(reqs[i].id_slot, reqs[i].prompt, reqs[i].data);
         res.res.emplace_back();
         test_server::read_stream(*rd, res.res.back());
+        srv.note_end(res.res.back());
     }
     const auto ubs = take_ubatches(name);
     if (save >= 0) {
@@ -3814,7 +4073,7 @@ static std::string              g_self; // the path of this executable
 
 // the cases that run this test again in a process of their own (posix_spawn); without it they are not supported on the platform and
 // are not run (Linux runs them always)
-static const std::vector<std::string> ref_cases = { "reuse", "restore" };
+static const std::vector<std::string> ref_cases = { "reuse", "restore", "restore-xslot" };
 #if defined(_WIN32)
 static const bool ref_supported = false;
 #else
@@ -4037,6 +4296,13 @@ static ref_result run_ref(const std::string & id) {
     }
     env_s.push_back("LLAMA_TEST_SCHED_REF=" + id);
     env_s.push_back("LLAMA_TEST_SCHED_REF_OUT=" + out);
+    if (sched_gpu()) {
+        // the reference runs as this process: the same command line and the switches of the device run, its own log file
+        const auto env_of = [](const char * name) { const char * v = getenv(name); return std::string(v ? v : "(unset)"); };
+        printf("reference %s: the command line of this process (%zu arguments), LLAMA_TEST_SCHED_GPU=%s LLAMA_TEST_FLAG=%s LLAMA_ARG_SCHED_INVARIANT=%s "
+                "GGML_KPERF_OFF=%s, log %s.log\n", id.c_str(), g_argv.size(), env_of("LLAMA_TEST_SCHED_GPU").c_str(), env_of("LLAMA_TEST_FLAG").c_str(),
+                env_of("LLAMA_ARG_SCHED_INVARIANT").c_str(), env_of("GGML_KPERF_OFF").c_str(), out.c_str());
+    }
     std::vector<char *> envp;
     for (auto & e : env_s) {
         envp.push_back(const_cast<char *>(e.c_str()));
@@ -4237,6 +4503,10 @@ static int run_ref_child(const common_params & params_in, const std::string & id
     const llama_token t1 = f.size() > 3 ? atoi(f[3].c_str()) : LLAMA_TOKEN_NULL;
 
     common_params p = f[0] == "reuse" ? reuse_params(params_in, unified) : restore_params(params_in, unified);
+    // LLAMA_TEST_SCHED_GPU: the requests of a restore reference have n_predict <= 2 (data_prompt, the fixture): mirror-only MTP contexts
+    if (f[0] == "restore") {
+        g_gate_mtp_mode = ":store-only";
+    }
     int n_vocab = 0;
     {
         test_server srv0;
@@ -4245,7 +4515,7 @@ static int run_ref_child(const common_params & params_in, const std::string & id
         }
         n_vocab = llama_vocab_n_tokens(srv0.vocab);
         auto rd = srv0.post(0, make_tokens(4, 120, n_vocab), data_prompt);
-        test_server::wait(*rd);
+        srv0.note_end(test_server::wait(*rd));
         srv0.stop();
     }
 
@@ -5065,23 +5335,37 @@ static void print_fail_states(const char * tag, const char * arm, const fail_run
 // draft state (attention, recurrent, indexer) that ends elsewhere, is not restored:
 // SLOT_RESTORE fails with its reason and C starts at 0. A server without speculative decoding restores its own slot file (no draft
 // section), and refuses the slot file of X (a draft state that it does not keep) and its own file with a draft section that does not parse.
-static void run_restore(const common_params & params_in) {
+// xslot_only (case restore-xslot, run only when named): the unified layout, X and the reference in processes of their own, and the
+// prompt cache into another slot with its checks - nothing else (no other arm, no other architecture, no file of the model written)
+static void run_restore(const common_params & params_in, bool xslot_only = false) {
+    // LLAMA_TEST_SCHED_GPU: every request of restore has n_predict <= 2: the MTP context of each server only mirrors
+    g_gate_mtp_mode = ":store-only";
+    struct mode_reset {
+        ~mode_reset() { g_gate_mtp_mode.clear(); }
+    } mode_reset_at_end;
     int n_vocab = 0;
     {
         test_server srv0;
-        if (!srv0.start(restore_params(params_in, false))) {
+        // LLAMA_TEST_SCHED_GPU / xslot_only: the unified layout (one KV stream per slot is refused under --sched-invariant on gfx1103)
+        if (!srv0.start(restore_params(params_in, sched_gpu() || xslot_only))) {
             check(false, "restore: the server context loads the model");
             return;
         }
         n_vocab = llama_vocab_n_tokens(srv0.vocab);
         // a request makes sure that the loop of the server runs before it is stopped
         auto rd = srv0.post(0, make_tokens(4, 130, n_vocab), data_prompt);
-        test_server::wait(*rd);
+        srv0.note_end(test_server::wait(*rd));
         srv0.stop();
     }
     const restore_fixture fx(n_vocab);
 
     for (const bool unified : { false, true }) {
+        // LLAMA_TEST_SCHED_GPU: one KV stream per slot is refused under --sched-invariant on gfx1103 (n_stream > 1), only unified runs
+        if ((sched_gpu() || xslot_only) && !unified) {
+            printf("restore: a KV stream per slot: not run (%s)\n", xslot_only ? "restore-xslot runs the unified layout" :
+                    "LLAMA_TEST_SCHED_GPU: n_stream > 1 is refused under --sched-invariant");
+            continue;
+        }
         const common_params p = restore_params(params_in, unified);
         const char * lay = unified ? "unified KV" : "a KV stream per slot";
         const std::string lid = unified ? "unified" : "split";
@@ -5107,7 +5391,7 @@ static void run_restore(const common_params & params_in) {
 
         // the state of X as its slot saves it: X in slot 1 here, X in slot 0 in its own process, by layer and position (the sequence of each
         // row is its slot)
-        {
+        if (!xslot_only) {
             const auto r = run_seq(p, { { 1, fx.px, fx.data_x } }, string_format("restore: %s, X in slot 1", lay).c_str(), "", 1);
             std::string d;
             const bool ok = all_completed(r, 1) && same_slot_rows(r.sf, rx.sf, 1, 0, n_state, d);
@@ -5186,7 +5470,7 @@ static void run_restore(const common_params & params_in) {
         };
 
         // the prompt cache
-        {
+        if (!xslot_only) {
             const auto r = run_seq(p, { { 0, fx.px, fx.data_x }, { 0, fx.pz, fx.data_z }, { 0, pc, fx.data_c } }, string_format("restore: %s, prompt cache", lay).c_str(), "", 0, 2);
             check(r.loaded.find(string_format("loaded cached prompt into slot 0: %d tokens", n_state)) != std::string::npos,
                     string_format("restore: %s, prompt cache: the server loads the state of X from the prompt cache into slot 0", lay));
@@ -5221,7 +5505,7 @@ static void run_restore(const common_params & params_in) {
             // from the arm in more than the cell order (no prompt cache, the history of Z, the erase). Its checks show that it holds what it
             // must: C reuses the 81 tokens of the live state, decodes only the row 81 as in the arm, starts from the start state of the arm,
             // and the row 81 is the first cell. Its tokens and state against the arm and the reference are printed, not checked
-            if (unified) {
+            if (unified && !xslot_only) {
                 const auto ro = run_ref(string_format("restore:%s:order:%d", lid.c_str(), t1));
                 const auto first_pos = [](const slot_file & f) {
                     const auto v = parse_seq_state(f.tgt, 0, true);
@@ -5252,6 +5536,10 @@ static void run_restore(const common_params & params_in) {
                         "(-2: a side without tokens); its state after C against the arm by layer and position: %s%s\n", lay, d_arm, d_ref, rows_eq ? "equal" : "DIFFERS",
                         d_order.c_str());
             }
+        }
+
+        if (xslot_only) {
+            continue;
         }
 
         // the slot file of the process of X
@@ -5691,6 +5979,10 @@ static void run_restore(const common_params & params_in) {
         }
     }
 
+    if (xslot_only) {
+        return;
+    }
+
     // --sched-invariant on qwen4exp: the only draft model is the MTP draft, whose rows end where the target rows end (the rule of the
     // restore above); a draft model without the MTP type, or another draft type (EAGLE3 defers its last row), is refused at start with
     // its reason (the target model loads first, its architecture decides). Another architecture (the model of the environment variable
@@ -5713,7 +6005,7 @@ static void run_restore(const common_params & params_in) {
                         *n_vocab = n;
                     }
                     auto rd = srv.post(0, make_tokens(4, 140, n), data_prompt);
-                    test_server::wait(*rd);
+                    srv.note_end(test_server::wait(*rd));
                 }
                 srv.stop();
             }
@@ -9681,8 +9973,12 @@ int main(int argc, char ** argv) {
         const char * out = getenv("LLAMA_TEST_SCHED_REF_OUT");
         llama_backend_init();
         llama_log_set(log_callback, nullptr);
-        const int rc = out ? run_ref_child(params, ref, out) : 2;
+        int rc = out ? run_ref_child(params, ref, out) : 2;
         llama_backend_free();
+        // LLAMA_TEST_SCHED_GPU: the gate lines of the servers of the reference bind too; a failed or missing binding fails the reference
+        if (rc == 0 && sched_gpu() && (n_fail > 0 || n_invalid > 0)) {
+            rc = n_fail > 0 ? 1 : 2;
+        }
         return rc;
     }
 
@@ -9691,9 +9987,15 @@ int main(int argc, char ** argv) {
 
     // the server contexts of this test run on the CPU (test_server::start()): a fixture of the scheduler, not a production path
     const char * no_cuda = getenv("GGML_DISABLE_CUDA");
-    printf("fixture: scheduler only, the server contexts on the CPU, GGML_DISABLE_CUDA = %s, model %s, --sched-invariant %s (as parsed): no "
-            "result here is a result of a GPU or of a production CPU path\n", no_cuda ? no_cuda : "(unset)", params.model.path.c_str(),
-            params.sched_invariant ? "on" : "off");
+    if (sched_gpu()) {
+        printf("fixture: LLAMA_TEST_SCHED_GPU, the server contexts on the devices of the command line (-ngl %d), GGML_DISABLE_CUDA = %s, model "
+                "%s, --sched-invariant %s (as parsed): the class of each context is in its witness line\n", params.n_gpu_layers,
+                no_cuda ? no_cuda : "(unset)", params.model.path.c_str(), params.sched_invariant ? "on" : "off");
+    } else {
+        printf("fixture: scheduler only, the server contexts on the CPU, GGML_DISABLE_CUDA = %s, model %s, --sched-invariant %s (as parsed): no "
+                "result here is a result of a GPU or of a production CPU path\n", no_cuda ? no_cuda : "(unset)", params.model.path.c_str(),
+                params.sched_invariant ? "on" : "off");
+    }
 
     const std::vector<std::pair<std::string, std::function<void()>>> all_cases = {
         { "units",       [&]() { run_units(); } },
@@ -9710,6 +10012,7 @@ int main(int argc, char ** argv) {
         { "o5",          [&]() { run_o5(params); } },
         { "reuse",       [&]() { run_reuse(params); } },
         { "restore",     [&]() { run_restore(params); } },
+        { "restore-xslot", [&]() { run_restore(params, true); } },
         { "gen",              [&]() { run_gen(params); } },
         { "fail-ub",          [&]() { run_fail_ub(params); } },
         { "fail-draft",       [&]() { run_fail_draft(params, true); } },
@@ -9776,9 +10079,29 @@ int main(int argc, char ** argv) {
         }
     } else {
         for (const auto & c : all_cases) {
-            if (!unsupported(c.first)) {
+            // restore-xslot is a part of restore: only when named
+            if (!unsupported(c.first) && c.first != "restore-xslot") {
                 want.push_back(c.first);
             }
+        }
+    }
+
+    // LLAMA_TEST_SCHED_GPU runs the real model files: only the named cases that write none of them (restore-xslot; fail-tail and
+    // fail-group, whose faults reach a device context through the per-ubatch poll of the abort callback); the full restore case writes
+    // a relabeled copy of the model (relabel_arch)
+    if (sched_gpu()) {
+        static const std::vector<std::string> gpu_cases = { "restore-xslot", "fail-tail", "fail-group" };
+        bool ok = getenv("LLAMA_TEST_SCHED_CASES") != nullptr && !want.empty();
+        for (const auto & name : want) {
+            ok = ok && std::find(gpu_cases.begin(), gpu_cases.end(), name) != gpu_cases.end();
+        }
+        if (!ok) {
+            printf("LLAMA_TEST_SCHED_GPU runs only the cases named in LLAMA_TEST_SCHED_CASES from:");
+            for (const auto & name : gpu_cases) {
+                printf(" %s", name.c_str());
+            }
+            printf("\nFAILED\n");
+            return 2;
         }
     }
 

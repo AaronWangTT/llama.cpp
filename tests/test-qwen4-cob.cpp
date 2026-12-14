@@ -3,11 +3,13 @@
 //   test-qwen4-cob -m MODEL --corpus FILE [--depth N] [--depth-other N] [--ctx N] [--shortlist FILE --shortlist-n N]
 //                  [--no-kv-unified] [--no-sched-invariant] [--temp-b T[,T]] [--variants LIST] [--arms LIST]
 //                  [--states DIR | --write-states DIR] [--fresh-pair [--dump-dir DIR]] [--dump FILE]
-//                  [--scope contract|split] [--expect-diff] [--pmin N[,N]]
-//   test-qwen4-cob [--temp-b T[,T]] [--variants LIST] [--arms LIST] [--refs LIST] --judge [--arms LIST] FILE... [--arms LIST FILE...]...
+//                  [--scope contract|split] [--expect-diff] [--pmin N[,N]] [--u25-off]
+//   test-qwen4-cob [--temp-b T[,T]] [--variants LIST] [--arms LIST] [--refs LIST] [--u25-off] --judge [--arms LIST] FILE... [--arms LIST FILE...]...
 //                                       compares the dumps of several processes (no model, no GPU); each dump must hold exactly the arms
 //                                       planned for it: these options (defaults as for a run), a --arms in the list for the dumps after it;
-//                                       --refs: the reference arms per temperature (default ref,ref2,refnx; ref,ref2 for older dumps)
+//                                       --refs: the reference arms per temperature (default ref,ref2,refnx; ref,ref2 for older dumps);
+//                                       --u25-off: the dumps are planned as dumps of the U25 arm (a dump of the other arm is left out,
+//                                       and without the option a dump of the U25 arm)
 //   test-qwen4-cob --self-test          checks the comparator and the state parser on built records (no model, no GPU)
 //   --cpu: runs on the CPU (a generated model) to check the harness itself; never a result for the GPU
 //   --plant-fault count|pos: the positive controls of the state check (count: B loses its last draft cell after the restores of the
@@ -17,6 +19,22 @@
 //   (qwen4-cob-streams: --no-kv-unified, "n_stream > 1"): PASS (rc 0) only on that refusal, FAIL (rc 1) when the contexts are made
 //   --check-states: also checks the cells of a sequence after every removal of rows, and B again after the removals of a step (an
 //   observation arm: reading a state resolves a pending recurrent replay early, so the run differs from the default arms, its control)
+//   --u25-off: the U25 arm, the fail-before of the per-token attention qwen4.qsa_tok: the U25 switch of the library turns qwen4.qsa_tok
+//   (and qwen4.qsa_tok_body, which needs it) off in every qwen4exp context of the process, so every graph is class U; the same contract
+//   checks with the same expected results (EQ) as the default arm, so a check that differs under class U is a FAIL of this arm (the
+//   fail-before; the CPU harness is class U in every arm). The switch is the environment, read once per process (not an arm of
+//   --arms): the arm needs exactly LLAMA_TEST_FLAG=1 GGML_KPERF_OFF=qwen4.qsa_tok and no LLAMA_TEST_KPOOL_FORCE, and every other arm
+//   no U25 entry off and no mode force (else the process is another arm: INVALID). Its witness lines must show the switch acting
+//   (u25=acts class=U qsa_tok=off qsa_tok_body=off): a switch that does not act is a FAIL at the creation. It reads the states of the
+//   producer of the default arm (the same start bytes; the states are produced without the switch: refused with --write-states, and a
+//   model run of the arm needs --states: it never prefills), and it is refused with --expect-diff, --expect-refusal, --pmin and
+//   --plant-fault (arms of their own). Its runs and dumps carry "u25_off" in their configuration.
+// Route lines: the default arm and the U25 arm (contract or split scope) keep the route lines of qwen4.qsa_tok that each
+//   context prints when it is freed, free their contexts at the end (also a --ref-only child), print them as "ROUTE <line>" and bind
+//   them per role (target, mtp) to the counts of the arm (route_verdict): the default arm on the GPU class F (HIT > 0, MISS 0), the U25
+//   arm HIT 0 and MISS of reason u25 only, the CPU harness the scheduler-only fixture (HIT 0, MISS of reason sched_only only); the parent
+//   also binds the "ROUTES process" line of each fresh process. A count off the arm is a FAIL, missing or unreadable lines INVALID.
+//   The other arms do not bind them (nothing printed).
 //
 // The contexts are those of the server preset: 4 sequences in a unified q8_0 KV cache (one KV stream per sequence with --no-kv-unified),
 // n_batch 2048, n_ubatch 1024, flash attention, the MTP draft context (n-max 3, probabilistic drafts, p-min 0), the output limits of the
@@ -61,7 +79,9 @@
 // (one draft call of all, or each alone), s1.verify (the sampled token and the draft of each sequence; ONE target call of all
 // sequences = the outer verify call of the server, or one call per sequence; then the MTP catch-up, the acceptance of each sequence by
 // rejection with the target logits and the draft candidates (common_sampler_sample_and_accept_n_rejection, a target sampler per
-// sequence), the rejected rows removed after all calls of the step, common_speculative_accept), the states of every sequence, then
+// sequence), the rejected rows removed after all calls of the step, common_speculative_accept), the states of every sequence, the draft
+// memory made again from the draft states in sequence order (each must be in position order and read back the same: the removed rows
+// left holes that s2.next would fill in the order of each arm's calls, i.e. in another cell order per arm), then
 // s2.next (the next draft of all, or each alone). Records per sequence S<s>/...: the draft (length + tokens) and candidates, the logits and
 // h_nextn rows of the verify rows by row, the accepted tokens, the target / draft / speculative state, the next draft. Every draft
 // must show the locked exits (the proposal length and the draws of draft-mtp per sequence, common_speculative_test_draws: k + 1 for an
@@ -74,6 +94,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "llama.h"
+#include "qwen4-gate-lines.h"
 #include "sampling.h"
 #include "speculative.h"
 
@@ -730,6 +751,64 @@ static std::string override_request_why(bool requested, bool needed) {
         " the split override (LLAMA_TEST_FLAG=1 LLAMA_TEST_ONE_SEQ_OFF=1), the arm " + (needed ? "needs it" : "does not") + "; ";
 }
 
+// the request of the U25 switch is the environment of the process too (the rule of the library, llama_qwen4_u25_of: the kperf entries
+// qwen4.qsa_tok and qwen4.qsa_tok_body off in GGML_KPERF_OFF and the mode force LLAMA_TEST_KPOOL_FORCE, each acting only with
+// LLAMA_TEST_FLAG=1). The list is read as ggml reads it: names separated by ',' or blanks, any case, an entry also off through its family
+// (qwen4) or all. The U25 arm (needed) takes exactly LLAMA_TEST_FLAG=1 GGML_KPERF_OFF=qwen4.qsa_tok and no mode force; another arm none
+// of these entries and no mode force, with or without the flag (without it the witness says u25=ignored: also not the arm's
+// environment). "" when the request is the arm's, else the reason (the run is another arm)
+static std::string u25_request_why(const char * test_flag, const char * kperf_off, const char * force, bool needed) {
+    const bool flag1 = test_flag != nullptr && strcmp(test_flag, "1") == 0;
+    const bool forced = force != nullptr && *force != '\0';
+    std::string list = kperf_off != nullptr ? kperf_off : "";
+    for (char & c : list) {
+        c = c == ',' ? ' ' : (char) tolower((unsigned char) c);
+    }
+    std::istringstream in(list);
+    bool named = false;
+    for (std::string w; in >> w; ) {
+        named = named || w == "qwen4.qsa_tok" || w == "qwen4.qsa_tok_body" || w == "qwen4" || w == "all";
+    }
+    if (needed) {
+        if (flag1 && kperf_off != nullptr && strcmp(kperf_off, "qwen4.qsa_tok") == 0 && !forced) {
+            return "";
+        }
+        return "the environment (LLAMA_TEST_FLAG=" + std::string(test_flag ? test_flag : "") + " GGML_KPERF_OFF=" + (kperf_off ? kperf_off : "") +
+            (forced ? std::string(" LLAMA_TEST_KPOOL_FORCE=") + force : "") +
+            ") is not the U25 switch as the arm needs it (LLAMA_TEST_FLAG=1 GGML_KPERF_OFF=qwen4.qsa_tok, no mode force); ";
+    }
+    if (!named && !forced) {
+        return "";
+    }
+    return "the environment requests the U25 switch (GGML_KPERF_OFF=" + std::string(kperf_off ? kperf_off : "") +
+        (forced ? std::string(" LLAMA_TEST_KPOOL_FORCE=") + force : "") + "), the arm does not (the U25 arm is --u25-off); ";
+}
+
+// the options of a model run of the U25 arm (not --judge): it reads the states of the default arm's producer (--states: the common class-F
+// start; it never prefills) and is none of the arms of their own. "" when the options are the arm's, else the usage text
+static std::string u25_usage_why(bool u25_off, bool states, bool states_out, bool expect_diff, bool expect_refusal, bool pmin, bool planted) {
+    if (!u25_off) {
+        return "";
+    }
+    if (states_out || expect_diff || expect_refusal || pmin || planted) {
+        return "--u25-off takes none of --write-states, --expect-diff, --expect-refusal, --pmin, --plant-fault";
+    }
+    if (!states) {
+        return "--u25-off needs --states DIR (the states of the default arm's producer: the arm never prefills)";
+    }
+    return "";
+}
+
+// the fields of the witness lock that the U25 switch sets (both roles): the U25 arm the switch acting (qwen4.qsa_tok off, and
+// qwen4.qsa_tok_body that needs it): every graph class U; another arm the switch idle, class F where a graph of the context can be F
+// (no configuration reason, not the scheduler-only arm: class_f)
+static void u25_lock(std::map<std::string, std::string> & w, bool u25_off, bool class_f) {
+    w["u25"]          = u25_off ? "acts" : "idle";
+    w["class"]        = class_f && !u25_off ? "F" : "U";
+    w["qsa_tok"]      = u25_off ? "off" : "on";
+    w["qsa_tok_body"] = u25_off ? "off" : "on";
+}
+
 // every field of a parsed witness line against its locked value: a missing field adds to invalid, a mismatch to fail (an effective
 // value) or to invalid (an environment echo)
 static void witness_compare(const std::map<std::string, std::string> & f, const std::map<std::string, std::string> & want,
@@ -866,7 +945,256 @@ static std::string expected_cfg_u(bool cpu, int n_stream) {
     return r.empty() ? "none" : r;
 }
 
+// the route lines of qwen4.qsa_tok that each qwen4exp context prints when it is freed (src/llama-qsa-tok-route.h), bound per
+// role (target, mtp) to the counts of the arm:
+//   f           the default arm on the GPU (class F): HIT = inspected > 0, MISS 0 (all, u25, other, every id), no WARN line
+//   u25         the U25 arm on the GPU: HIT 0, MISS all = u25 = inspected > 0, other 0, every id 0, one WARN line of reason u25
+//   sched-only  the CPU harness, both arms (the scheduler-only fixture: class U whatever the switch does): HIT 0, MISS all =
+//               other = sched_only = inspected > 0, u25 0, every other id 0, one WARN line of reason sched_only
+// Each role needs its HIT line, one MISS line per reason, its ATTEMPT line with failed 0, the same inspected on each, no DROP line and
+// (mtp) the two STORE_ONLY lines, with 0 attention nodes in the mirror graphs. A missing, repeated or unreadable line, a DROP line,
+// failed > 0 or inspected 0 (no evidence) is INVALID; a count off the arm is a FAIL (a ubatch of another class or reason, attention in a
+// mirror graph). out: the ROUTES lines; returns 0, 1 (FAIL) or 2 (INVALID)
+enum route_arm { ROUTE_NONE, ROUTE_F, ROUTE_U25, ROUTE_SCHED_ONLY };
+static const char * ROUTE_ARM_NAME[] = { "none", "f", "u25", "sched-only" };
+static const char * VERDICT_NAME[] = { "ok", "FAIL", "INVALID" };
+
+static int verdict_fold(int a, int b) {
+    return a == 1 || b == 1 ? 1 : a == 2 || b == 2 ? 2 : 0;
+}
+
+static int route_verdict(const std::vector<std::string> & lines, route_arm arm, std::vector<std::string> & out) {
+    struct role_t {
+        int n_hit = 0, n_att = 0, n_drop = 0, n_so_st = 0, n_so_at = 0;
+        std::map<std::string, int> n_miss;
+        std::map<std::string, int64_t> miss;
+        int64_t hit = -1, failed = -1, so_attn = -1;
+        std::set<int64_t> insp;
+        std::string bad;
+    };
+    std::map<std::string, role_t> R = { { "target", {} }, { "mtp", {} } };
+    std::vector<std::string> reasons = { "all", "u25", "other" };
+    for (int id = 0; id < QWEN4_GATE_N_REASON_IDS; id++) {
+        reasons.push_back(QWEN4_GATE_REASON_IDS[id]);
+    }
+    const std::string warn_pre = "QWEN4_QSA_TOK_WARN ";
+    int n_warn = 0;
+    std::string warn_reasons, other_bad;
+    out.clear();
+    for (const auto & l : lines) {
+        if (l.rfind(warn_pre, 0) == 0) {
+            // QWEN4_QSA_TOK_WARN ctx=<target|mtp> class U: <id>[,<id>...]
+            n_warn++;
+            const size_t c = l.find(" class U: ");
+            const std::string ctx = c == std::string::npos ? "" : l.substr(warn_pre.size(), c - warn_pre.size());
+            if (ctx != "ctx=target" && ctx != "ctx=mtp") {
+                other_bad += "a WARN line that does not parse; ";
+            } else {
+                warn_reasons += (warn_reasons.empty() ? "" : "|") + l.substr(c + 10);
+            }
+            continue;
+        }
+        const bool is_hit  = l.rfind("QWEN4_QSA_TOK_HIT ", 0) == 0;
+        const bool is_miss = l.rfind("QWEN4_QSA_TOK_MISS ", 0) == 0;
+        const bool is_att  = l.rfind("QWEN4_QSA_TOK_ATTEMPT ", 0) == 0;
+        const bool is_drop = l.rfind("QWEN4_QSA_TOK_DROP ", 0) == 0;
+        const bool is_so   = l.rfind("QWEN4_QSA_STORE_ONLY ", 0) == 0;
+        if (!is_hit && !is_miss && !is_att && !is_drop && !is_so) {
+            continue; // the witness and the other information lines are not route lines
+        }
+        std::map<std::string, std::string> f;
+        if (!qwen4_gate_fields(l, f) || !f.count("ctx") || !R.count(f.at("ctx"))) {
+            other_bad += "a route line that does not parse or of another role: " + l + "; ";
+            continue;
+        }
+        role_t & r = R[f.at("ctx")];
+        int64_t n = 0, m = 0;
+        if (is_drop) {
+            r.n_drop++;
+        } else if (is_att) {
+            r.n_att++;
+            if (!qwen4_gate_count(f, "failed", r.failed)) {
+                r.bad += "an ATTEMPT line without failed; ";
+            }
+        } else if (is_so) {
+            const std::string what = f.count("what") ? f.at("what") : "";
+            if (what == "stores") {
+                r.n_so_st++;
+            } else if (what == "attention_nodes") {
+                r.n_so_at++;
+                if (!qwen4_gate_count(f, "count", r.so_attn)) {
+                    r.bad += "a STORE_ONLY line without a count; ";
+                }
+            } else {
+                r.bad += "a STORE_ONLY line of what=" + what + "; ";
+            }
+        } else if (!qwen4_gate_count(f, "count", n) || !qwen4_gate_count(f, "inspected", m) || (is_hit && !f.count("kind")) ||
+                (is_miss && !f.count("reason"))) {
+            r.bad += "a HIT / MISS line without kind, reason, count or inspected; ";
+        } else {
+            r.insp.insert(m);
+            if (is_hit) {
+                r.n_hit++;
+                r.hit = n;
+            } else {
+                r.n_miss[f.at("reason")]++;
+                r.miss[f.at("reason")] = n;
+            }
+        }
+    }
+    int v_all = other_bad.empty() ? 0 : 2;
+    for (auto & [role, r] : R) {
+        std::string inv = r.bad, fail;
+        if (r.n_hit != 1) {
+            inv += std::to_string(r.n_hit) + " HIT lines; ";
+        }
+        for (const auto & rs : reasons) {
+            if (r.n_miss[rs] != 1) {
+                inv += std::to_string(r.n_miss[rs]) + " MISS lines of reason " + rs + "; ";
+            }
+        }
+        for (const auto & [rs, n] : r.n_miss) {
+            if (std::find(reasons.begin(), reasons.end(), rs) == reasons.end()) {
+                inv += "a MISS line of the unknown reason " + rs + "; ";
+            }
+        }
+        if (r.n_att != 1) {
+            inv += std::to_string(r.n_att) + " ATTEMPT lines; ";
+        }
+        if (r.n_drop > 0) {
+            inv += std::to_string(r.n_drop) + " DROP lines (a log of the route lines failed); ";
+        }
+        const int n_so = role == "mtp" ? 1 : 0;
+        if (r.n_so_st != n_so || r.n_so_at != n_so) {
+            inv += std::to_string(r.n_so_st) + " / " + std::to_string(r.n_so_at) + " STORE_ONLY lines (stores / attention_nodes); ";
+        }
+        if (r.insp.size() > 1) {
+            inv += "inspected not the same on every line; ";
+        }
+        const int64_t insp = r.insp.size() == 1 ? *r.insp.begin() : -1;
+        auto M = [&](const char * k) { return r.miss.count(k) ? r.miss.at(k) : (int64_t) -1; };
+        int64_t ids = 0, ids_off = 0;
+        std::string ids_s;
+        for (int id = 0; id < QWEN4_GATE_N_REASON_IDS; id++) {
+            const int64_t c = M(QWEN4_GATE_REASON_IDS[id]);
+            if (c > 0) {
+                ids += c;
+                ids_off += arm == ROUTE_SCHED_ONLY && strcmp(QWEN4_GATE_REASON_IDS[id], "sched_only") == 0 ? 0 : c;
+                ids_s += (ids_s.empty() ? "" : ",") + std::string(QWEN4_GATE_REASON_IDS[id]) + ":" + std::to_string(c);
+            }
+        }
+        if (inv.empty()) {
+            // the counts are readable: they must add up, show evidence, and be the arm's
+            if (r.hit + M("all") != insp || M("u25") + M("other") != M("all")) {
+                inv += "the counts do not add up (HIT + MISS all = inspected, u25 + other = all); ";
+            }
+            if (insp == 0) {
+                inv += "no ubatch inspected (no evidence); ";
+            }
+            if (r.failed > 0) {
+                inv += "failed=" + std::to_string(r.failed) + " (a staged ubatch that did not settle: its class is unknown); ";
+            }
+            if (arm == ROUTE_F && M("all") > 0) {
+                fail += "MISS all=" + std::to_string(M("all")) + " (class-U ubatches in the class-F arm); ";
+            }
+            if (arm != ROUTE_F && r.hit > 0) {
+                fail += "HIT=" + std::to_string(r.hit) + " (class-F ubatches: the arm is class U in every ubatch); ";
+            }
+            if (arm == ROUTE_U25 && (M("other") > 0 || ids > 0)) {
+                fail += "MISS other=" + std::to_string(M("other")) + " ids=" + (ids_s.empty() ? "none" : ids_s) + " (a reason other than u25); ";
+            }
+            if (arm == ROUTE_SCHED_ONLY && (M("u25") > 0 || ids_off > 0 || M("sched_only") != M("all"))) {
+                fail += "MISS u25=" + std::to_string(M("u25")) + " ids=" + (ids_s.empty() ? "none" : ids_s) + " (a reason other than sched_only); ";
+            }
+            if (role == "mtp" && r.so_attn > 0) {
+                fail += "attention_nodes=" + std::to_string(r.so_attn) + " in the mirror graphs (expected 0); ";
+            }
+        }
+        const int v = !fail.empty() ? 1 : !inv.empty() ? 2 : 0;
+        v_all = verdict_fold(v_all, v);
+        std::string why = fail + inv;
+        while (!why.empty() && (why.back() == ' ' || why.back() == ';')) {
+            why.pop_back();
+        }
+        char buf[256];
+        snprintf(buf, sizeof(buf), " hit=%" PRId64 " miss_all=%" PRId64 " miss_u25=%" PRId64 " miss_other=%" PRId64 " ids=%s inspected=%" PRId64
+                " failed=%" PRId64, r.hit, M("all"), M("u25"), M("other"), ids_s.empty() ? "none" : ids_s.c_str(), insp, r.failed);
+        out.push_back("ROUTES ctx=" + role + " arm=" + ROUTE_ARM_NAME[arm] + " verdict=" + VERDICT_NAME[v] + buf +
+                (role == "mtp" ? " mirror_attn=" + std::to_string(r.so_attn) : std::string()) + (why.empty() ? "" : " why=" + why));
+    }
+    // one WARN line per process for a class-U arm (its first class-U ubatch), with the arm's reason; none for the class-F arm
+    const std::string warn_want = arm == ROUTE_U25 ? "u25" : arm == ROUTE_SCHED_ONLY ? "sched_only" : "";
+    int vw = 0;
+    std::string ww;
+    if (arm == ROUTE_F && n_warn > 0) {
+        vw = 1;
+        ww = "a WARN line in the class-F arm";
+    } else if (arm != ROUTE_F && n_warn != 1) {
+        vw = 2;
+        ww = std::to_string(n_warn) + " WARN lines (expected 1 per process)";
+    } else if (arm != ROUTE_F && warn_reasons != warn_want) {
+        vw = 1;
+        ww = "reason " + warn_reasons + " (expected " + warn_want + ")";
+    }
+    v_all = verdict_fold(v_all, vw);
+    out.push_back("ROUTES warn arm=" + std::string(ROUTE_ARM_NAME[arm]) + " verdict=" + VERDICT_NAME[vw] + " lines=" + std::to_string(n_warn) +
+            " reasons=" + (warn_reasons.empty() ? "none" : warn_reasons) + (ww.empty() ? "" : " why=" + ww));
+    while (!other_bad.empty() && (other_bad.back() == ' ' || other_bad.back() == ';')) {
+        other_bad.pop_back();
+    }
+    out.push_back("ROUTES process arm=" + std::string(ROUTE_ARM_NAME[arm]) + " verdict=" + VERDICT_NAME[v_all] +
+            (other_bad.empty() ? "" : " why=" + other_bad));
+    return v_all;
+}
+
+// the route verdict of a fresh process from its log text: its one "ROUTES process arm=<arm> verdict=<v>" line; -1 when it has none (it
+// stopped before it bound its lines), INVALID (2) when the line is repeated or of another arm
+static int child_route_verdict(const std::string & text, route_arm arm, std::string & why) {
+    const std::string pre = "ROUTES process arm=" + std::string(ROUTE_ARM_NAME[arm]) + " verdict=";
+    int n = 0, n_any = 0, v = 2;
+    std::istringstream in(text);
+    for (std::string l; std::getline(in, l); ) {
+        n_any += l.rfind("ROUTES process ", 0) == 0;
+        if (l.rfind(pre, 0) == 0) {
+            n++;
+            const std::string w = l.substr(pre.size(), l.find(' ', pre.size()) - pre.size());
+            v = w == "ok" ? 0 : w == "FAIL" ? 1 : 2;
+        }
+    }
+    if (n != 1 || n_any != 1) {
+        why = std::to_string(n_any) + " ROUTES process lines, " + std::to_string(n) + " of the arm " + ROUTE_ARM_NAME[arm] + " (expected 1)";
+        return n_any == 0 ? -1 : 2;
+    }
+    why = "";
+    return v;
+}
+
+// the route verdicts of a run (this process, the fresh processes; -1: not bound, the run stopped before) folded with the line of the
+// summary: a FAIL first, then missing evidence
+static int route_fold(route_arm arm, int self, const std::vector<int> & child, std::string & line) {
+    auto name = [](int v) { return v < 0 ? "not bound (the run stopped before)" : VERDICT_NAME[v]; };
+    int v = self < 0 ? 2 : self;
+    line = "arm " + std::string(ROUTE_ARM_NAME[arm]) + ": this process " + name(self);
+    for (size_t i = 0; i < child.size(); i++) {
+        v = verdict_fold(v, child[i] < 0 ? 2 : child[i]);
+        line += ", fresh " + std::to_string(i + 1) + " " + name(child[i]);
+    }
+    return v;
+}
+
+// the routes of this run: the arm (ROUTE_NONE: not bound), this process and the fresh processes
+struct route_res {
+    route_arm        arm  = ROUTE_NONE;
+    int              self = -1;
+    std::vector<int> child;
+};
+static route_res g_route;
+
+// the witness and route lines of the contexts of this process (INFO lines: kept here, bound by route_verdict)
+static qwen4_gate_lines g_gate;
+
 static void log_cb(ggml_log_level level, const char * text, void *) {
+    g_gate.add(text);
     if (strstr(text, "layers to GPU") != nullptr) {
         g_log_offload = text;
     }
@@ -1776,6 +2104,7 @@ static bool pm_run(const std::string & name, int n, int rot, bool cob, float tem
     if (ok) {
         llama_synchronize(E.ctx);
     }
+    std::vector<bytes> dft(n);
     for (llama_seq_id s = 0; s < n && ok; s++) {
         const std::string pre = "S" + std::to_string(s) + "/end/";
         for (int part = 0; part < 2 && ok; part++) {
@@ -1793,6 +2122,8 @@ static bool pm_run(const std::string & name, int n, int rot, bool cob, float tem
                     fault({ name + ": after the verify", s, is_dft, fault_of(pr) }, e);
                 }
                 ok = false;
+            } else if (is_dft) {
+                dft[s] = b;
             }
         }
         bytes sp;
@@ -1802,6 +2133,22 @@ static bool pm_run(const std::string & name, int n, int rot, bool cob, float tem
         }
         if (ok) {
             rec(R, pre + "spec", sp.data(), sp.size());
+        }
+    }
+    // the same draft layout in both arms for s2.next: the attention of a class-U context adds in cell order
+    if (ok) {
+        llama_memory_clear(llama_get_memory(E.ctx_dft), true);
+    }
+    for (llama_seq_id s = 0; s < n && ok; s++) {
+        seq_state st;
+        std::string e;
+        bytes b;
+        if (!parse_state(dft[s], s, st, e) || !std::is_sorted(st.attn.pos.begin(), st.attn.pos.end())) {
+            harness_error(name + ": the draft state of seq " + std::to_string(s) + " is not in position order" + (e.empty() ? "" : ": " + e));
+            ok = false;
+        } else if (!state_set(E.ctx_dft, s, dft[s]) || !state_get(E.ctx_dft, s, b) || b != dft[s]) {
+            fault({ name + ": the draft memory made again for s2.next", s, true, F_RESTORE }, "the draft state does not read back the same");
+            ok = false;
         }
     }
     if (ok) {
@@ -1961,6 +2308,13 @@ static int finish(const std::vector<bool> & judged) {
         }
     }
     printf("  harness errors %d\n", n_harness_err);
+    // the route lines of this process and of the fresh ones, in a bound arm
+    int rv = 0;
+    if (g_route.arm != ROUTE_NONE) {
+        std::string line;
+        rv = route_fold(g_route.arm, g_route.self, g_route.child, line);
+        printf("  routes     %s\n", line.c_str());
+    }
     if (g_planted) {
         // --plant-fault: PASS iff the planted fault was injected and the state check saw exactly that fault, and nothing else
         const bool injected = g_plant_done;
@@ -1972,11 +2326,12 @@ static int finish(const std::vector<bool> & judged) {
         printf("RESULT %s%s\n", v == 0 ? "PASS" : v == 1 ? "FAIL" : "INVALID", g_result_tag);
         return v;
     }
-    if (n_bad > 0) {
-        printf("RESULT FAIL%s%s\n", g_result_tag, n_harness_err > 0 ? " (the FAIL stands; other parts of the run are missing)" : "");
+    if (n_bad > 0 || rv == 1) {
+        printf("RESULT FAIL%s%s%s\n", g_result_tag, rv == 1 ? " (the route lines are off the arm)" : "",
+                n_harness_err > 0 || rv == 2 ? " (the FAIL stands; other parts of the run are missing)" : "");
         return 1;
     }
-    if (n_harness_err > 0 || n_all == 0) {
+    if (n_harness_err > 0 || n_all == 0 || rv == 2) {
         printf("RESULT INVALID%s\n", g_result_tag);
         return 2;
     }
@@ -2101,9 +2456,10 @@ static bool roster_ok(const std::map<std::string, rowset> & dump, const std::set
 
 //
 // --judge: the dumps of several processes of the same configuration (one per fresh process), each with exactly the arms planned for it
-// (--temp-b, --variants, --arms, --refs; a --arms among the dumps plans the dumps after it). A dump that does not read, has another configuration
-// than the first one that reads or other arms than planned is INVALID and left out; the others are still judged (a FAIL among them stays a
-// FAIL). The first dump judged is the anchor:
+// (--temp-b, --variants, --arms, --refs; a --arms among the dumps plans the dumps after it; --u25-off plans them as dumps of the U25 arm).
+// A dump that does not read, has other arms than planned, is of the U25 arm where the other one is planned or the other way round, or has
+// another configuration than the first one that reads as planned is INVALID and left out; the others are still judged (a FAIL among them
+// stays a FAIL). The first dump judged is the anchor:
 //   ctl-fresh  ref of each dump vs ref of the anchor                         EQ
 //   repeat     each other arm that both planned (ref2, refnx, cob, sep, cob2) vs the anchor   EQ
 //   split, dstate  cob vs sep in each dump                                   EQ
@@ -2115,10 +2471,26 @@ static bool roster_ok(const std::map<std::string, rowset> & dump, const std::set
 struct judge_unit {
     std::string name;
     std::set<std::string> want; // the planned arms
+    bool u25 = false;           // planned as a dump of the U25 arm (--u25-off)
     bool read = false;
     std::string config;
     std::map<std::string, rowset> arms;
 };
+
+// a configuration of the U25 arm: the word u25_off after its sched_invariant= field (main puts the flags of the arm there)
+static bool config_u25(const std::string & c) {
+    const size_t at = c.rfind(" sched_invariant=");
+    if (at == std::string::npos) {
+        return false;
+    }
+    std::istringstream in(c.substr(at + 1));
+    for (std::string w; in >> w; ) {
+        if (w == "u25_off") {
+            return true;
+        }
+    }
+    return false;
+}
 
 static void judge_units(const std::vector<judge_unit> & units) {
     // the configuration of the run: that of the first dump that reads with its planned arms
@@ -2130,6 +2502,8 @@ static void judge_units(const std::vector<judge_unit> & units) {
             why[i] = "does not read";
         } else if (!roster_ok(u.arms, u.want, why[i])) {
             why[i] = "has not the planned arms: " + why[i];
+        } else if (config_u25(u.config) != u.u25) {
+            why[i] = u.u25 ? "is not a dump of the U25 arm, planned as one" : "is a dump of the U25 arm, not planned as one";
         } else if (config0 == nullptr) {
             config0 = &u.config;
         }
@@ -2344,6 +2718,7 @@ static int self_test() {
         expect(!matrix_ok({ 0.6f }, { "v1", "v1" }, arms, why), "matrix: the variant v1 twice: refused");
         expect(!matrix_ok({ 0.6f }, { "v9" }, arms, why), "matrix: an unknown variant: refused");
         expect(!matrix_ok({ 0.6f }, {}, { "cob", "sep", "cob2", "cob2" }, why), "matrix: the arm cob2 twice: refused");
+        expect(!matrix_ok({ 0.6f }, {}, { "cob", "sep", "u25" }, why), "matrix: an arm u25 (the U25 arm is --u25-off, a process arm): refused");
     }
     // --judge over dumps built here: the verdict of the checks of judge_units (0 PASS, 1 FAIL, 2 INVALID) and its ctl-fresh checks
     {
@@ -2416,6 +2791,26 @@ static int self_test() {
         auto us_miss = us;
         us_miss[7].arms.erase("T0.6/v3/cob2");
         expect(run_judge(us_miss, n_fresh) == 2 && n_fresh == 14, "judge: 16 dumps, u8 without its planned cob2: INVALID, u8 left out");
+        // the U25 arm: its dumps carry u25_off after sched_invariant= in their configuration; judged only where planned (--u25-off)
+        expect(config_u25("model=/m corpus=/c sched_invariant=1 u25_off") && config_u25("model=/m sched_invariant=1 one_seq_off check-states u25_off"),
+                "judge: u25_off after sched_invariant=: a configuration of the U25 arm");
+        expect(!config_u25("model=/m sched_invariant=1") && !config_u25("model=/x u25_off corpus=/c sched_invariant=1") && !config_u25("c"),
+                "judge: no u25_off after sched_invariant= (also one in a path before it): not a configuration of the U25 arm");
+        judge_unit fu = full, fu2 = full;
+        fu.config = fu2.config = "c sched_invariant=1 u25_off";
+        fu.u25 = fu2.u25 = true;
+        expect(run_judge({ fu, fu2 }, n_fresh) == 0 && n_fresh == 1, "judge: two dumps of the U25 arm, planned as such: PASS, the two compared");
+        judge_unit fu_bad = fu2;
+        fu_bad.arms["T0.6/v3/sep"]["B/s1.decode/p10/L"][0] ^= 1;
+        expect(run_judge({ fu, fu_bad }, n_fresh) == 1, "judge: two dumps of the U25 arm, a split DIFF in one: FAIL");
+        judge_unit fu_unplanned = fu;
+        fu_unplanned.u25 = false;
+        expect(run_judge({ fu_unplanned, full }, n_fresh) == 2 && n_fresh == 0,
+                "judge: a dump of the U25 arm where the default arm is planned: INVALID, left out (the default dump judged alone)");
+        judge_unit full_u = full;
+        full_u.u25 = true;
+        expect(run_judge({ full_u, fu }, n_fresh) == 2 && n_fresh == 0,
+                "judge: a dump of the default arm where the U25 arm is planned: INVALID, left out (the U25 dump judged alone)");
     }
     // numbers of the command line
     {
@@ -2622,6 +3017,150 @@ static int self_test() {
         expect(refusal_verdict(true, false, "", false, 0, "", why) == 2, "refusal: failed without a refusal line: INVALID");
         expect(refusal_verdict(true, false, "n_stream > 1", true, 1, "", why) == 1, "refusal: a wrong value in the witness: FAIL");
         expect(refusal_verdict(false, false, "", false, 2, "", why) == 2, "refusal: no model: INVALID");
+        // the U25 switch: its request is the environment (exactly the locked form in the U25 arm, none of it in another arm)
+        expect(u25_request_why("1", "qwen4.qsa_tok", nullptr, true).empty() && u25_request_why("1", "qwen4.qsa_tok", "", true).empty(),
+                "u25 request: LLAMA_TEST_FLAG=1 GGML_KPERF_OFF=qwen4.qsa_tok, no mode force, in the U25 arm: no reason");
+        expect(!u25_request_why(nullptr, "qwen4.qsa_tok", nullptr, true).empty() && !u25_request_why("1", nullptr, nullptr, true).empty() &&
+                !u25_request_why("1", "qwen4.qsa_tok,qwen4.qsa_ws_alloc", nullptr, true).empty() &&
+                !u25_request_why("1", "qwen4", nullptr, true).empty() && !u25_request_why("1", "qwen4.qsa_tok", "scored", true).empty(),
+                "u25 request: the U25 arm without the flag, without the entry, with another list or with a mode force: another arm");
+        expect(u25_request_why(nullptr, nullptr, nullptr, false).empty() && u25_request_why("1", "qwen4.qsa_ws_alloc", nullptr, false).empty() &&
+                u25_request_why("1", "none", nullptr, false).empty(),
+                "u25 request: another arm with no U25 entry off (nothing, another entry, none): no reason");
+        expect(!u25_request_why("1", "qwen4.qsa_tok", nullptr, false).empty() && !u25_request_why("1", "QWEN4.QSA_TOK", nullptr, false).empty() &&
+                !u25_request_why("1", "qwen4.qsa_ws_alloc qwen4.qsa_tok_body", nullptr, false).empty() &&
+                !u25_request_why("1", "qwen4", nullptr, false).empty() && !u25_request_why("1", "all", nullptr, false).empty() &&
+                !u25_request_why(nullptr, "qwen4.qsa_tok", nullptr, false).empty() && !u25_request_why("1", nullptr, "scored", false).empty(),
+                "u25 request: another arm with a U25 entry off (any case, its family, all, without the flag) or a mode force: another arm");
+        // the witness of the U25 arm: the switch acting, judged as effective values
+        std::map<std::string, std::string> lu = lock, lf = lock, ld = lock;
+        u25_lock(lu, true, true);
+        u25_lock(lf, false, true);
+        u25_lock(ld, false, false);
+        expect(lu["u25"] == "acts" && lu["class"] == "U" && lu["qsa_tok"] == "off" && lu["qsa_tok_body"] == "off" && lf["u25"] == "idle" &&
+                lf["class"] == "F" && lf["qsa_tok"] == "on" && lf["qsa_tok_body"] == "on" && ld["class"] == "U",
+                "u25 lock: the U25 arm acts / U / off / off; another arm idle / on / on, F where a graph can be F, else U");
+        auto want_u = want;
+        for (auto & r : want_u) {
+            u25_lock(r.second, true, true);
+        }
+        const std::map<std::string, std::string> acts  = { { "u25", "acts" }, { "class", "U" }, { "qsa_tok", "off" }, { "qsa_tok_body", "off" } };
+        const std::map<std::string, std::string> idle  = { { "u25", "idle" }, { "class", "F" }, { "qsa_tok", "on" }, { "qsa_tok_body", "on" } };
+        const std::map<std::string, std::string> body  = { { "u25", "body" }, { "class", "F" }, { "qsa_tok", "on" }, { "qsa_tok_body", "off" } };
+        const std::string env_u = u25_request_why("1", "qwen4.qsa_tok", nullptr, true);
+        expect(witness_verdict({ line("target", acts), line("mtp", acts) }, roles, want_u, w, SIZE_MAX, env_u) == 0,
+                "witness: the U25 arm, its environment, the switch acting on both roles: 0");
+        expect(witness_verdict({ line("target", idle), line("mtp", idle) }, roles, want_u, w, SIZE_MAX, env_u) == 1 &&
+                w.find("u25=idle") != std::string::npos, "witness: the U25 arm, its environment, the switch not acting (u25=idle, class F): FAIL");
+        expect(witness_verdict({ line("target", acts), line("mtp", body) }, roles, want_u, w, SIZE_MAX, env_u) == 1,
+                "witness: the U25 arm, its environment, the switch acting on the target only (mtp u25=body): FAIL");
+        expect(witness_verdict({ line("target", idle), line("mtp", idle) }, roles, want_u, w, SIZE_MAX,
+                u25_request_why(nullptr, nullptr, nullptr, true)) == 2, "witness: the U25 arm without its environment: INVALID (another arm)");
+        auto want_f = want;
+        for (auto & r : want_f) {
+            u25_lock(r.second, false, true);
+        }
+        expect(witness_verdict({ line("target", acts), line("mtp", acts) }, roles, want_f, w, SIZE_MAX,
+                u25_request_why("1", "qwen4.qsa_tok", nullptr, false)) == 2,
+                "witness: the default arm in the environment of the U25 arm, the switch acting: INVALID (another arm, not a FAIL)");
+        expect(witness_verdict({ line("target", acts), line("mtp", acts) }, roles, want_f, w, SIZE_MAX,
+                u25_request_why("1", nullptr, nullptr, false)) == 1,
+                "witness: the default arm, the switch acting without its request: FAIL");
+    }
+    {
+        // the options of a model run of the U25 arm: --states needed (it never prefills), the arms of their own refused
+        expect(u25_usage_why(true, true, false, false, false, false, false).empty() && u25_usage_why(false, false, false, false, false, false, false).empty(),
+                "u25 usage: --u25-off with --states, or another arm without it: accepted");
+        expect(u25_usage_why(true, false, false, false, false, false, false).find("needs --states") != std::string::npos,
+                "u25 usage: --u25-off without --states (it would prefill its own start): refused");
+        expect(u25_usage_why(true, false, true, false, false, false, false).find("takes none of") != std::string::npos &&
+                u25_usage_why(true, true, false, true, false, false, false).find("takes none of") != std::string::npos &&
+                u25_usage_why(true, true, false, false, false, true, false).find("takes none of") != std::string::npos,
+                "u25 usage: --u25-off with --write-states, --expect-diff or --pmin: refused");
+
+        // the route lines of a role as the library prints them (inspected = HIT + MISS all), the MISS ids given by name
+        auto routes = [](const std::string & role, int64_t hit, int64_t u25, int64_t other, const std::map<std::string, int64_t> & ids,
+                int64_t failed = 0, int64_t mirror_attn = 0) {
+            std::vector<std::string> l;
+            const std::string c = " ctx=" + role, insp = " inspected=" + std::to_string(hit + u25 + other);
+            l.push_back("QWEN4_QSA_TOK_HIT" + c + " kind=" + (role == "mtp" ? "draft_q8_0" : "target") + " count=" + std::to_string(hit) + insp);
+            l.push_back("QWEN4_QSA_TOK_MISS" + c + " reason=all count=" + std::to_string(u25 + other) + insp);
+            l.push_back("QWEN4_QSA_TOK_MISS" + c + " reason=u25 count=" + std::to_string(u25) + insp);
+            l.push_back("QWEN4_QSA_TOK_MISS" + c + " reason=other count=" + std::to_string(other) + insp);
+            for (int id = 0; id < QWEN4_GATE_N_REASON_IDS; id++) {
+                const auto it = ids.find(QWEN4_GATE_REASON_IDS[id]);
+                l.push_back("QWEN4_QSA_TOK_MISS" + c + " reason=" + QWEN4_GATE_REASON_IDS[id] + " count=" + std::to_string(it == ids.end() ? 0 : it->second) + insp);
+            }
+            if (role == "mtp") {
+                l.push_back("QWEN4_QSA_STORE_ONLY ctx=mtp what=stores count=40 inspected=4");
+                l.push_back("QWEN4_QSA_STORE_ONLY ctx=mtp what=attention_nodes count=" + std::to_string(mirror_attn) + " inspected=4");
+            }
+            l.push_back("QWEN4_QSA_TOK_ATTEMPT" + c + " staged=9 computed=9 failed=" + std::to_string(failed) + " zero_output=0 zero_output_f=0");
+            return l;
+        };
+        auto join = [](std::vector<std::vector<std::string>> parts) {
+            std::vector<std::string> res;
+            for (auto & p : parts) {
+                res.insert(res.end(), p.begin(), p.end());
+            }
+            return res;
+        };
+        std::vector<std::string> ro;
+        const std::vector<std::string> warn_u25 = { "QWEN4_QSA_TOK_WARN ctx=target class U: u25" };
+        const std::vector<std::string> warn_so  = { "QWEN4_QSA_TOK_WARN ctx=target class U: sched_only" };
+        const auto f_ok   = join({ routes("target", 120, 0, 0, {}), routes("mtp", 30, 0, 0, {}) });
+        const auto u_ok   = join({ routes("target", 0, 120, 0, {}), routes("mtp", 0, 30, 0, {}), warn_u25 });
+        const auto so_ok  = join({ routes("target", 0, 0, 120, { { "sched_only", 120 } }), routes("mtp", 0, 0, 30, { { "sched_only", 30 } }), warn_so });
+        expect(route_verdict({}, ROUTE_U25, ro) == 2 && route_verdict({}, ROUTE_F, ro) == 2,
+                "routes: no route lines (the log callback dropped the INFO lines): INVALID, not as the arm");
+        expect(route_verdict(f_ok, ROUTE_F, ro) == 0 && ro.size() == 4 && ro[0].find("ROUTES ctx=mtp arm=f verdict=ok hit=30 miss_all=0") == 0 &&
+                ro[3] == "ROUTES process arm=f verdict=ok", "routes: class F, HIT = inspected > 0 on both roles, no WARN: ok (the F control)");
+        expect(route_verdict(join({ routes("target", 119, 0, 1, { { "multi_seq", 1 } }), routes("mtp", 30, 0, 0, {}) }), ROUTE_F, ro) == 1,
+                "routes: class F arm, one target ubatch class U (multi_seq): FAIL");
+        expect(route_verdict(join({ routes("target", 120, 0, 0, {}), routes("mtp", 0, 0, 0, {}) }), ROUTE_F, ro) == 2,
+                "routes: class F arm, the mtp role inspected 0: INVALID (0 over 0 is no evidence)");
+        expect(route_verdict(join({ f_ok, warn_u25 }), ROUTE_F, ro) == 1, "routes: class F arm with a WARN line: FAIL");
+        expect(route_verdict(u_ok, ROUTE_U25, ro) == 0 && ro[1].find("ROUTES ctx=target arm=u25 verdict=ok hit=0 miss_all=120 miss_u25=120 miss_other=0 ids=none") == 0 &&
+                ro[2] == "ROUTES warn arm=u25 verdict=ok lines=1 reasons=u25", "routes: U25 arm, HIT 0, MISS all = u25 = inspected > 0 per role, one WARN u25: ok");
+        expect(route_verdict(f_ok, ROUTE_U25, ro) == 1, "routes: U25 arm with the lines of class F (the switch did not act at run time): FAIL");
+        expect(route_verdict(join({ routes("target", 1, 119, 0, {}), routes("mtp", 0, 30, 0, {}), warn_u25 }), ROUTE_U25, ro) == 1,
+                "routes: U25 arm, one target ubatch HIT: FAIL");
+        expect(route_verdict(join({ routes("target", 0, 120, 0, {}), routes("mtp", 0, 29, 1, { { "multi_seq", 1 } }), warn_u25 }), ROUTE_U25, ro) == 1,
+                "routes: U25 arm, an mtp MISS of reason multi_seq: FAIL (a reason other than u25)");
+        expect(route_verdict(join({ routes("target", 0, 120, 0, { { "device", 120 } }), routes("mtp", 0, 30, 0, {}), warn_u25 }), ROUTE_U25, ro) == 1,
+                "routes: U25 arm, MISS u25 with a configuration id (device): FAIL");
+        expect(route_verdict(join({ routes("target", 0, 120, 0, {}), warn_u25 }), ROUTE_U25, ro) == 2, "routes: U25 arm, no mtp lines: INVALID");
+        expect(route_verdict(join({ routes("target", 0, 120, 0, {}), routes("mtp", 0, 30, 0, {}) }), ROUTE_U25, ro) == 2,
+                "routes: U25 arm without its WARN line: INVALID");
+        expect(route_verdict(join({ routes("target", 0, 120, 0, {}), routes("mtp", 0, 30, 0, {}), warn_so }), ROUTE_U25, ro) == 1,
+                "routes: U25 arm, a WARN line of another reason: FAIL");
+        expect(route_verdict(join({ u_ok, { "QWEN4_QSA_TOK_DROP ctx=mtp what=lines" } }), ROUTE_U25, ro) == 2, "routes: U25 arm with a DROP line: INVALID");
+        expect(route_verdict(join({ u_ok, { "QWEN4_QSA_TOK_MISS ctx=target reason=u25 count=120 inspected=120" } }), ROUTE_U25, ro) == 2,
+                "routes: U25 arm, a MISS line repeated: INVALID");
+        auto u_insp = u_ok;
+        u_insp[0] = "QWEN4_QSA_TOK_HIT ctx=target kind=target count=0 inspected=121";
+        expect(route_verdict(u_insp, ROUTE_U25, ro) == 2, "routes: U25 arm, inspected not the same on every line: INVALID");
+        expect(route_verdict(join({ routes("target", 0, 120, 0, {}, 1), routes("mtp", 0, 30, 0, {}), warn_u25 }), ROUTE_U25, ro) == 2,
+                "routes: U25 arm, ATTEMPT failed=1: INVALID");
+        expect(route_verdict(join({ routes("target", 0, 120, 0, {}), routes("mtp", 0, 30, 0, {}, 0, 2), warn_u25 }), ROUTE_U25, ro) == 1,
+                "routes: U25 arm, attention nodes in the mirror graphs: FAIL");
+        expect(route_verdict(join({ u_ok, { "QWEN4_QSA_TOK_HIT ctx=draft kind=target count=0 inspected=0" } }), ROUTE_U25, ro) == 2,
+                "routes: a route line of another role: INVALID");
+        expect(route_verdict(so_ok, ROUTE_SCHED_ONLY, ro) == 0 && route_verdict(so_ok, ROUTE_U25, ro) == 1 && route_verdict(u_ok, ROUTE_SCHED_ONLY, ro) == 1,
+                "routes: the CPU fixture (MISS sched_only only, WARN sched_only): ok there, FAIL as the U25 arm; the U25 lines FAIL as the fixture");
+        // a fresh process: its ROUTES process line, bound by the parent
+        std::string rw;
+        expect(child_route_verdict("x\nROUTES process arm=u25 verdict=ok\nRESULT PASS\n", ROUTE_U25, rw) == 0 &&
+                child_route_verdict("ROUTES process arm=u25 verdict=FAIL\n", ROUTE_U25, rw) == 1 &&
+                child_route_verdict("ROUTES process arm=u25 verdict=INVALID why=x\n", ROUTE_U25, rw) == 2,
+                "routes, fresh process: its ROUTES process line ok / FAIL / INVALID");
+        expect(child_route_verdict("RESULT PASS\n", ROUTE_U25, rw) == -1 && child_route_verdict("ROUTES process arm=f verdict=ok\n", ROUTE_U25, rw) == 2 &&
+                child_route_verdict("ROUTES process arm=u25 verdict=ok\nROUTES process arm=u25 verdict=ok\n", ROUTE_U25, rw) == 2,
+                "routes, fresh process: no line (not bound), a line of another arm or two lines: not ok");
+        std::string rl;
+        expect(route_fold(ROUTE_U25, 0, { 0, 0 }, rl) == 0 && rl == "arm u25: this process ok, fresh 1 ok, fresh 2 ok" &&
+                route_fold(ROUTE_U25, 0, { 0, 1 }, rl) == 1 && route_fold(ROUTE_U25, 0, { -1, 0 }, rl) == 2 && route_fold(ROUTE_F, -1, {}, rl) == 2 &&
+                route_fold(ROUTE_F, 1, { 2, -1 }, rl) == 1, "routes, the run: this process and both fresh ones folded (FAIL first, not bound = INVALID)");
     }
     printf("self-test: %d cases, %d failed\n", n_case, n_fail);
     printf("RESULT %s (host check of the comparator, the state parser and the verdicts, no model)\n", n_fail == 0 ? "PASS" : "FAIL");
@@ -2671,6 +3210,8 @@ int main(int argc, char ** argv) {
     std::string temps_s = "0.6,1.0", variants_s, arms_s = "cob,sep", refs_s, expect_refusal, pmin_s;
     int depth = 8192, depth_other = 8192, n_ctx = 0, shortlist_n = 0;
     bool expect_diff = false, sched_inv = true, unified = true, fresh_pair = false, ref_only = false, cpu = false;
+    // the U25 arm (--u25-off): the switch acts in this process, every graph class U
+    bool u25_off = false;
     // the locked device set of the attention layers of each role, as the witness line prints it (the CPU harness: CPU)
     std::string expect_devs;
     std::vector<std::pair<std::string, std::string>> judge_files; // a dump and the --arms list in force where it was named ("": --arms)
@@ -2730,6 +3271,7 @@ int main(int argc, char ** argv) {
         else if (a == "--cpu")                { cpu         = true; }
         else if (a == "--expect-attn-devs" && i + 1 < argc) { expect_devs = argv[++i]; }
         else if (a == "--check-states")       { g_check_states = true; }
+        else if (a == "--u25-off")            { u25_off     = true; }
         else if (a == "--plant-fault")        {
             const std::string k = next();
             g_plant = k == "count" ? PLANT_COUNT : k == "pos" ? PLANT_POS : PLANT_NONE;
@@ -2788,6 +3330,7 @@ int main(int argc, char ** argv) {
             judge_unit u;
             u.name = f;
             u.want = arm_roster(temps, vsel, arms_f, refs);
+            u.u25  = u25_off;
             units.push_back(std::move(u));
         }
         return judge(units);
@@ -2805,6 +3348,12 @@ int main(int argc, char ** argv) {
     }
     if (!matrix_good) {
         fprintf(stderr, "%s\n", matrix_why.c_str());
+        return 2;
+    }
+    // the U25 arm runs the contract (or its split scope) on the states of the default arm's producer; the other modes are arms of their own
+    const std::string u25_why = u25_usage_why(u25_off, !states.empty(), !states_out.empty(), expect_diff, !expect_refusal.empty(), pmin, g_planted);
+    if (!u25_why.empty()) {
+        fprintf(stderr, "%s\n", u25_why.c_str());
         return 2;
     }
     if (model.empty() || corpus.empty() || !refs_s.empty() || (scope != "contract" && scope != "split") ||
@@ -2826,6 +3375,11 @@ int main(int argc, char ** argv) {
     if (pmin) {
         judged[G_CTL_NX] = judged[G_ALONE] = false;
     }
+    // the route lines are bound in the default arm and the U25 arm of the contract and the split scope (the GPU: class F or the U25
+    // switch; the CPU harness: the scheduler-only fixture); the other arms leave them unbound
+    const bool route_bound = sched_inv && !expect_diff && !pmin && states_out.empty() && expect_refusal.empty() && !g_check_states && !g_planted;
+    g_route.arm = !route_bound ? ROUTE_NONE : cpu ? ROUTE_SCHED_ONLY : u25_off ? ROUTE_U25 : ROUTE_F;
+    g_route.child.assign(route_bound && fresh_pair ? 2 : 0, -1);
 
     // --pmin: the forced exits are a test hook of common (refused there without the flag): no run without it
     if (pmin) {
@@ -2853,7 +3407,7 @@ int main(int argc, char ** argv) {
     const char * test_flag_env   = getenv("LLAMA_TEST_FLAG");
     const bool one_seq_off = one_seq_off_env && strcmp(one_seq_off_env, "1") == 0 && test_flag_env && strcmp(test_flag_env, "1") == 0;
     const std::string config = states_config + " sched_invariant=" + std::to_string((int) sched_inv) + (one_seq_off ? " one_seq_off" : "") +
-        (g_check_states ? " check-states" : "");
+        (g_check_states ? " check-states" : "") + (u25_off ? " u25_off" : "");
 
     // B alone twice in fresh processes, before this process uses the GPU
     std::string fresh[2];
@@ -2870,6 +3424,18 @@ int main(int argc, char ** argv) {
         for (int i = 0; i < 2; i++) {
             fresh[i] = dump_dir + "/fresh" + std::to_string(i + 1) + ".bin";
             const int rc = dump_dir.empty() ? -1 : run_child(child_args, fresh[i]);
+            if (g_route.arm != ROUTE_NONE && rc >= 0) {
+                // the route lines of the child, bound there: its ROUTES process line
+                bytes lb;
+                std::string rwhy;
+                const int cv = file_rw(fresh[i] + ".log", lb, false) ? child_route_verdict(std::string(lb.begin(), lb.end()), g_route.arm, rwhy) : -1;
+                g_route.child[i] = cv;
+                printf("ROUTES fresh process %d: %s%s%s\n", i + 1, cv < 0 ? "not bound" : VERDICT_NAME[cv], rwhy.empty() ? "" : " - ", rwhy.c_str());
+                if ((rc == 1 && cv == 1) || (rc == 2 && cv == 2)) {
+                    // the child bound its route lines and its result is theirs (a route FAIL or INVALID, not a check of its own)
+                    return finish(judged);
+                }
+            }
             if (rc == 1) {
                 // the child saw a FAIL (B alone judges only its state checks): it stays a FAIL here, not missing evidence
                 g_faults.push_back({ "fresh process " + std::to_string(i + 1) + " (B alone): see " + fresh[i] + ".log", -1, false, F_CHILD });
@@ -2978,15 +3544,16 @@ int main(int argc, char ** argv) {
             printf("WITNESS %s\n", w.c_str());
         }
         // one role: the target (the draft is never made when the target is refused)
-        std::string wwhy;
-        const int wv = witness_verdict(g_log_witness, { "target" }, { { "target", {
+        std::map<std::string, std::string> wv_target = {
                 { "arch", "qwen4exp" }, { "ctx", "target" }, { "attn_devs", cpu ? "CPU" : expect_devs }, { "sched_invariant", "1" },
                 { "ubatch_one_seq", "1 (sched_invariant)" }, { "override", "off" }, { "flash_attn", "1" }, { "trace", tr && *tr ? tr : "none" },
-                { "test_flag", flag1 ? "1" : "0" }, { "u25", "idle" },
-                { "class", expected_cfg_u(cpu, n_stream) == "none" && std::string(arm) != "sched-only" ? "F" : "U" },
-                { "cfg_u", expected_cfg_u(cpu, n_stream) },
-                { "qsa_tok", "on" }, { "qsa_tok_body", "on" }, { "mode_force", "off" }, { "test_arm", arm },
-                { "check", E.ctx ? "passed" : "refused: " + reasons } } } }, wwhy);
+                { "test_flag", flag1 ? "1" : "0" }, { "cfg_u", expected_cfg_u(cpu, n_stream) }, { "mode_force", "off" }, { "test_arm", arm },
+                { "check", E.ctx ? "passed" : "refused: " + reasons } };
+        // never the U25 arm here (--u25-off refuses --expect-refusal): the switch idle, and not requested by the environment
+        u25_lock(wv_target, false, expected_cfg_u(cpu, n_stream) == "none" && std::string(arm) != "sched-only");
+        std::string wwhy;
+        const int wv = witness_verdict(g_log_witness, { "target" }, { { "target", wv_target } }, wwhy, SIZE_MAX,
+                u25_request_why(tf, getenv("GGML_KPERF_OFF"), getenv("LLAMA_TEST_KPOOL_FORCE"), false));
         std::string why;
         const int v = refusal_verdict(E.model != nullptr, E.ctx != nullptr, reasons, has_reason, wv, wwhy, why);
         GGML_ASSERT(v != 0 || refused);
@@ -3013,6 +3580,29 @@ int main(int argc, char ** argv) {
         spec_init = common_speculative_init_from_params(pd, E.model, E.ctx);
         E.ctx_dft = spec_init ? spec_init->context() : nullptr;
     }
+    // the route lines of a bound arm: the draft and the target context freed (each prints its lines then), the lines echoed and bound
+    auto bind_routes = [&]() {
+        if (g_route.arm == ROUTE_NONE) {
+            return;
+        }
+        p.speculative.draft.ctx_tgt = nullptr;
+        p.speculative.draft.ctx_dft = nullptr;
+        E.ctx_dft = nullptr;
+        spec_init.reset();
+        E.ctx   = nullptr;
+        E.model = nullptr;
+        init.reset();
+        for (const auto & l : g_gate.lines) {
+            if (l.rfind("QWEN4_QSA_", 0) == 0) {
+                printf("ROUTE %s\n", l.c_str());
+            }
+        }
+        std::vector<std::string> out;
+        g_route.self = route_verdict(g_gate.lines, g_route.arm, out);
+        for (const auto & l : out) {
+            printf("%s\n", l.c_str());
+        }
+    };
     {
         // the configuration of this arm as the library runs it: the switch, the KV streams and the split of the target and the draft
         // context (from their creation lines); the split must be the one the arm needs
@@ -3041,17 +3631,17 @@ int main(int argc, char ** argv) {
             printf("WITNESS %s\n", w.c_str());
         }
         // the same locked values for both roles (the arms lock one device set: one gfx1103 device, or the CPU harness); the override
-        // requested by the environment (else another arm: INVALID) and applied by the library (else a FAIL)
-        const std::string env_why = override_request_why(one_seq_off, expect_diff);
+        // and the U25 switch requested by the environment exactly where the arm needs them (else another arm: INVALID) and applied by
+        // the library (else a FAIL)
+        const std::string env_why = override_request_why(one_seq_off, expect_diff) +
+            u25_request_why(tf, getenv("GGML_KPERF_OFF"), getenv("LLAMA_TEST_KPOOL_FORCE"), u25_off);
         std::map<std::string, std::string> wv_role = {
             { "arch", "qwen4exp" }, { "attn_devs", cpu ? "CPU" : expect_devs }, { "sched_invariant", sched_inv ? "1" : "0" },
             { "ubatch_one_seq", std::string(expect_diff ? "0" : "1") + " (" + why_locked + ")" },
             { "override", expect_diff ? "on" : "off" }, { "flash_attn", "1" }, { "trace", tr && *tr ? tr : "none" },
-            { "test_flag", flag1 ? "1" : "0" }, { "u25", "idle" },
-            { "class", expected_cfg_u(cpu, n_stream) == "none" && !(sched_inv && std::string(arm) == "sched-only") ? "F" : "U" },
-            { "cfg_u", expected_cfg_u(cpu, n_stream) },
-            { "qsa_tok", "on" }, { "qsa_tok_body", "on" }, { "mode_force", "off" }, { "test_arm", arm },
+            { "test_flag", flag1 ? "1" : "0" }, { "cfg_u", expected_cfg_u(cpu, n_stream) }, { "mode_force", "off" }, { "test_arm", arm },
             { "check", sched_inv ? "passed" : "n/a" } };
+        u25_lock(wv_role, u25_off, expected_cfg_u(cpu, n_stream) == "none" && !(sched_inv && std::string(arm) == "sched-only"));
         auto wv_target = wv_role, wv_mtp = wv_role;
         wv_target["ctx"] = "target";
         wv_mtp["ctx"]    = "mtp";
@@ -3260,9 +3850,13 @@ int main(int argc, char ** argv) {
         harness_error("could not write " + dump);
     }
     if (ref_only) {
-        printf("RESULT %s%s\n", n_harness_err == 0 ? "PASS" : "INVALID", g_result_tag);
+        // a fresh process: its route lines bound here (the parent reads its ROUTES process line)
+        bind_routes();
+        const int rv = g_route.arm == ROUTE_NONE ? 0 : g_route.self;
+        const int v  = rv == 1 ? 1 : n_harness_err > 0 || rv == 2 ? 2 : 0;
+        printf("RESULT %s%s\n", v == 0 ? "PASS" : v == 1 ? "FAIL" : "INVALID", g_result_tag);
         llama_backend_free();
-        return n_harness_err == 0 ? 0 : 2;
+        return v;
     }
 
     // the fresh pair
@@ -3316,6 +3910,7 @@ int main(int argc, char ** argv) {
         }
     }
 
+    bind_routes();
     const int rc = finish(judged);
     llama_backend_free();
     return rc;

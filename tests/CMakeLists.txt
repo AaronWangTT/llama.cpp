@@ -355,6 +355,12 @@ set_tests_properties(test-generate-models PROPERTIES
 # the GPU runtime is not started; the same for the CPU tests of these models below
 set_property(TEST test-generate-models APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
+# the abort callback of a context with a device backend that does not poll it: decode polls it before each ubatch (a fake device)
+llama_build_and_test(test-abort-poll.cpp LABEL behavior ARGS -m "${MODEL_DIR}/llama-dense.gguf")
+target_include_directories(test-abort-poll PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+set_tests_properties(test-abort-poll PROPERTIES FIXTURES_REQUIRED generate-models)
+set_property(TEST test-abort-poll APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
@@ -762,6 +768,22 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                         ARGS $<TARGET_FILE:${hip_fixture}> $<TARGET_FILE:ggml-hip>)
                 endif()
             endforeach()
+            # T-A10: the content-dependent dispatch switches of the class-F path cross for an earlier row when only later rows change;
+            # one process per case (the sensitivity build of the library sets TA10_SENS to the case and passes --sens)
+            add_executable(hip-qwen4-ta10 hip-qwen4-ta10.cpp)
+            target_compile_features(hip-qwen4-ta10 PRIVATE cxx_std_17)
+            target_include_directories(hip-qwen4-ta10 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+            target_link_libraries(hip-qwen4-ta10 PRIVATE ggml ggml-base)
+            add_dependencies(hip-qwen4-ta10 ggml-hip)
+            if (LLAMA_CTEST_HIP_GFX1103)
+                foreach(ta10_case S1 S3 S4 S5a S5b S6)
+                    llama_test(hip-qwen4-ta10 NAME hip-qwen4-ta10-${ta10_case} LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip> --case ${ta10_case})
+                    set_tests_properties(hip-qwen4-ta10-${ta10_case} PROPERTIES ENVIRONMENT
+                        "GGML_KPERF_TRACE=qwen35moe.exptail,qwen35moe.mmids,qwen35moe.ffnm,qwen4.qsa_indexer_topk,qwen4.qsa_topk_stream2")
+                endforeach()
+                # the streaming refine alone (its capture overflow and rescan)
+                set_property(TEST hip-qwen4-ta10-S5a APPEND PROPERTY ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_topk_stream2")
+            endif()
             # the host part of hip-qsa-tok-body (no device): the reader of the kernel log, the lists of the cases, unique check names
             llama_test(hip-qsa-tok-body NAME hip-qsa-tok-body-self LABEL behavior ARGS --self-check)
             # the host part of hip-qsa-tok-d0 (no device): its inputs and the host model of the dz list against the oracle
@@ -788,6 +810,12 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
             target_compile_features(hip-qwen4-kcmp PRIVATE cxx_std_17)
             target_include_directories(hip-qwen4-kcmp PRIVATE ${PROJECT_SOURCE_DIR}/src)
             target_link_libraries(hip-qwen4-kcmp PRIVATE llama ggml)
+            # qwen4.qsa_ws_alloc with the per-sequence split (within the reserve) and with its test override (a graph with more pools
+            # than the reserve): libllama internals and the model of LLAMA_KCMP_MODEL
+            add_executable(hip-qwen4-ws-grow hip-qwen4-ws-grow.cpp)
+            target_compile_features(hip-qwen4-ws-grow PRIVATE cxx_std_17)
+            target_include_directories(hip-qwen4-ws-grow PRIVATE ${PROJECT_SOURCE_DIR}/src)
+            target_link_libraries(hip-qwen4-ws-grow PRIVATE llama ggml)
             if (LLAMA_CTEST_HIP_GFX1103)
                 llama_test(test-lightning-indexer-mask NAME test-lightning-indexer-mask-hip LABEL hip-gfx1103 ARGS ROCm0)
                 llama_test(test-qwen4-qsa-mask NAME test-qwen4-qsa-mask-hip LABEL hip-gfx1103 ARGS ROCm0)
@@ -825,6 +853,11 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 # skipped (77) without the model of LLAMA_KCMP_MODEL: ctest lists it as not run, not as passed
                 llama_test(hip-qwen4-kcmp LABEL hip-gfx1103)
                 set_tests_properties(hip-qwen4-kcmp PROPERTIES SKIP_RETURN_CODE 77)
+                # the same hashes with qwen4.qsa_ws_alloc on (traced) and off; skipped (77) without the model of LLAMA_KCMP_MODEL
+                # runs about 7 minutes: own label, ctest -L hip-ws-grow (no hip-gfx1103 in the name, so -L hip-gfx1103 does not run it)
+                llama_test_cmd(${CMAKE_CURRENT_SOURCE_DIR}/hip-qwen4-ws-grow-ab.sh NAME hip-qwen4-ws-grow LABEL hip-ws-grow
+                    ARGS $<TARGET_FILE:hip-qwen4-ws-grow>)
+                set_tests_properties(hip-qwen4-ws-grow PROPERTIES SKIP_RETURN_CODE 77)
                 # the loop of qwen4.qsa_pfattn for Q8_0 K/V (the reference of qwen4.qsa_pfattn_pipe), also 0-ULP vs hip.sparse_wmma
                 llama_test(hip-qsa-pfattn NAME hip-qsa-pfattn-pipe-off LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 set_tests_properties(hip-qsa-pfattn-pipe-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_pfattn_pipe")
@@ -869,6 +902,9 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
             # test-qwen4-cob: the rows of a request co-batched with other requests vs in calls of their own, on Qwen4 with an MTP head
             # (registered only with the model and the corpus; the test fails, it does not skip, when the model, the corpus or the GPU is missing)
             llama_build(test-qwen4-cob.cpp)
+            # test-qwen4-isoc: the X12 checkpoint and ISO-ROUTE-1 p-min contract checks on Qwen4 with an MTP head (a model run on the GPU,
+            # not registered: requires a model and test inputs)
+            llama_build(test-qwen4-isoc.cpp)
             set(LLAMA_CTEST_HIP_QWEN4_MTP_MODEL "" CACHE FILEPATH "Qwen4-35B-A3B GGUF with an MTP head (first shard) for test-qwen4-cob and test-speculative-shortlist-mtp (each not registered without it)")
             set(LLAMA_CTEST_HIP_QWEN4_SHORTLIST "" CACHE FILEPATH "MTP draft shortlist of the Qwen4 preset for test-qwen4-cob (the full draft head without it)")
             set(LLAMA_CTEST_HIP_QWEN4_SHORTLIST_N "32768" CACHE STRING "rows of LLAMA_CTEST_HIP_QWEN4_SHORTLIST that test-qwen4-cob uses")
@@ -950,6 +986,23 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                         ARGS ${COB_ARGS} --no-kv-unified --expect-refusal "n_stream > 1")
                     set_tests_properties(qwen4-cob qwen4-cob-split qwen4-cob-split-checked qwen4-cob-planted qwen4-cob-planted-pos qwen4-cob-off
                         qwen4-cob-forced PROPERTIES FIXTURES_REQUIRED qwen4-cob-states)
+                endif()
+                # the class-F repeat of the prompt cache loaded into another slot (restore-xslot of test-server-sched, LLAMA_TEST_SCHED_GPU):
+                # C must now equal the reference; every server binds its witness and route lines; no file of the model is written
+                if (TARGET test-server-sched AND LLAMA_CTEST_HIP_QWEN4_MTP_MODEL)
+                    set(SCHED_GPU_ARGS -m "${LLAMA_CTEST_HIP_QWEN4_MTP_MODEL}" -ngl 999 -fa on -ctk q8_0 -ctv q8_0)
+                    set(SCHED_GPU_ENV "LLAMA_TEST_FLAG=1" "LLAMA_TEST_SCHED_GPU=1" "LLAMA_ARG_SCHED_INVARIANT=1" "LLAMA_TEST_SCHED_CASES=restore-xslot")
+                    llama_test(test-server-sched NAME test-server-sched-gpu-xslot LABEL hip-gfx1103-model ARGS ${SCHED_GPU_ARGS})
+                    set_property(TEST test-server-sched-gpu-xslot APPEND PROPERTY ENVIRONMENT ${SCHED_GPU_ENV})
+                    # the same with qwen4.qsa_tok off (class U on the device): a recorded calibration, its own label (not a gate count)
+                    llama_test(test-server-sched NAME test-server-sched-gpu-xslot-u25off LABEL hip-gfx1103-calib ARGS ${SCHED_GPU_ARGS})
+                    set_property(TEST test-server-sched-gpu-xslot-u25off APPEND PROPERTY ENVIRONMENT ${SCHED_GPU_ENV} "GGML_KPERF_OFF=qwen4.qsa_tok")
+                    # O2 on the device: the faults of fail-tail and fail-group stop a call of a device context at a ubatch boundary
+                    set(SCHED_GPU_O2_ENV "LLAMA_TEST_FLAG=1" "LLAMA_TEST_SCHED_GPU=1" "LLAMA_ARG_SCHED_INVARIANT=1" "LLAMA_TEST_SCHED_CASES=fail-tail,fail-group")
+                    llama_test(test-server-sched NAME test-server-sched-gpu-o2 LABEL hip-gfx1103-model ARGS ${SCHED_GPU_ARGS})
+                    set_property(TEST test-server-sched-gpu-o2 APPEND PROPERTY ENVIRONMENT ${SCHED_GPU_O2_ENV})
+                    llama_test(test-server-sched NAME test-server-sched-gpu-o2-u25off LABEL hip-gfx1103-calib ARGS ${SCHED_GPU_ARGS})
+                    set_property(TEST test-server-sched-gpu-o2-u25off APPEND PROPERTY ENVIRONMENT ${SCHED_GPU_O2_ENV} "GGML_KPERF_OFF=qwen4.qsa_tok")
                 endif()
                 # the fixtures that keep the results of a reference run in files write them to TMPDIR (q35moe-hip-pfplanar about 2.4 GB):
                 # a directory of the build, not /tmp (often a tmpfs in RAM)
@@ -1123,4 +1176,49 @@ llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
+endif()
+
+# qwen4-dvd: the shape-matched verify check of Qwen4 with its MTP head; qwen4-gate-lines.h: the witness and route lines it binds.
+# The host parts run in every build. The model arms only with LLAMA_CTEST_HIP_GFX1103 and LLAMA_CTEST_HIP_QWEN4_MTP_MODEL on a HIP build:
+# without the model they are not registered, a registered arm without the model or the GPU fails (it never skips).
+llama_build_and_test(test-qwen4-gate-lines.cpp LABEL behavior)
+llama_build(qwen4-dvd.cpp)
+llama_test(qwen4-dvd NAME qwen4-dvd-self LABEL behavior ARGS --self-test)
+if (TARGET ggml-hip AND LLAMA_CTEST_HIP_GFX1103 AND LLAMA_CTEST_HIP_QWEN4_MTP_MODEL)
+    set(QWEN4_DVD_ARGS -m "${LLAMA_CTEST_HIP_QWEN4_MTP_MODEL}" -ngl 999 -fa on -ctk q8_0 -ctv q8_0)
+    # class F: every taken row, state and next draft equal with the rolled back drafts replaced
+    llama_test(qwen4-dvd LABEL hip-gfx1103-model ARGS --arm on ${QWEN4_DVD_ARGS})
+    set_property(TEST qwen4-dvd APPEND PROPERTY ENVIRONMENT "LLAMA_TEST_FLAG=1")
+    # the fail-before: qwen4.qsa_tok off (class U) differs as the record of the driver says
+    llama_test(qwen4-dvd NAME qwen4-dvd-off LABEL hip-gfx1103-model ARGS --arm off ${QWEN4_DVD_ARGS})
+    set_property(TEST qwen4-dvd-off APPEND PROPERTY ENVIRONMENT "LLAMA_TEST_FLAG=1" "GGML_KPERF_OFF=qwen4.qsa_tok")
+endif()
+
+# qwen4-iso: the isolation driver of Qwen4 with its MTP head (the pinned driver qwen4-iso8 with its case lines), on the real per-token
+# attention and the real one-owner split, the gate lines bound per role (qwen4-gate-lines.h). Built in every build; the arms only with
+# LLAMA_CTEST_HIP_GFX1103, the model, the corpus and the MTP shortlist on a HIP build (unset: not registered, never a skip).
+llama_build(qwen4-iso.cpp)
+# the verdict of a fail-before arm (exit 1 with the locked differences, controls equal, gate and input bound); its host cases everywhere
+if (NOT WIN32)
+    llama_build_and_test(qwen4-iso-judge.cpp LABEL behavior ARGS --self-test)
+endif()
+if (TARGET ggml-hip AND LLAMA_CTEST_HIP_GFX1103 AND LLAMA_CTEST_HIP_QWEN4_MTP_MODEL AND LLAMA_CTEST_HIP_CORPUS AND LLAMA_CTEST_HIP_QWEN4_SHORTLIST)
+    set(QWEN4_ISO_ARGS -m "${LLAMA_CTEST_HIP_QWEN4_MTP_MODEL}" --corpus "${LLAMA_CTEST_HIP_CORPUS}" --shortlist "${LLAMA_CTEST_HIP_QWEN4_SHORTLIST}")
+    set(QWEN4_ISO_OLD  --groups cut,frag,deep,ckpt,cob)
+    set(QWEN4_ISO_SPEC --batched --groups spec,a5)
+    set(QWEN4_ISO_PMIN --batched --groups pmin --pmin 0.6)
+    # class F with the one-owner split: every counted check equal, the gate lines of the on arm
+    llama_test(qwen4-iso NAME qwen4-iso-old  LABEL hip-gfx1103-model ARGS ${QWEN4_ISO_ARGS} --arm on ${QWEN4_ISO_OLD})
+    llama_test(qwen4-iso NAME qwen4-iso-spec LABEL hip-gfx1103-model ARGS ${QWEN4_ISO_ARGS} --arm on ${QWEN4_ISO_SPEC})
+    llama_test(qwen4-iso NAME qwen4-iso-pmin LABEL hip-gfx1103-model ARGS ${QWEN4_ISO_ARGS} --arm on ${QWEN4_ISO_PMIN})
+    # the calibrations of the fail-before arms: recorded, not gate counts (their verdict with the locked differences comes after them)
+    llama_test(qwen4-iso NAME qwen4-iso-old-u25off-cal  LABEL hip-gfx1103-calib ARGS ${QWEN4_ISO_ARGS} --arm u25-off ${QWEN4_ISO_OLD})
+    llama_test(qwen4-iso NAME qwen4-iso-spec-split-cal  LABEL hip-gfx1103-calib ARGS ${QWEN4_ISO_ARGS} --arm split-off ${QWEN4_ISO_SPEC})
+    llama_test(qwen4-iso NAME qwen4-iso-pmin-split-cal  LABEL hip-gfx1103-calib ARGS ${QWEN4_ISO_ARGS} --arm split-off ${QWEN4_ISO_PMIN})
+    foreach(t qwen4-iso-old qwen4-iso-spec qwen4-iso-pmin qwen4-iso-old-u25off-cal qwen4-iso-spec-split-cal qwen4-iso-pmin-split-cal)
+        set_tests_properties(${t} PROPERTIES TIMEOUT 1200)
+        set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT "LLAMA_TEST_FLAG=1")
+    endforeach()
+    set_property(TEST qwen4-iso-old-u25off-cal APPEND PROPERTY ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_tok")
+    set_property(TEST qwen4-iso-spec-split-cal qwen4-iso-pmin-split-cal APPEND PROPERTY ENVIRONMENT "LLAMA_TEST_ONE_SEQ_OFF=1")
 endif()
