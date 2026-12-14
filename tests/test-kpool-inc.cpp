@@ -752,9 +752,13 @@ int run_child(bool inc, bool persist, int fd) {
     for (const char * v : { "GGML_KPERF_OFF", "GGML_KPERF_TRACE" }) {
         unsetenv(v);
     }
-    const std::string off = std::string(inc ? "" : "qwen4.kpool_inc,") + (persist ? "" : "qwen4.kpool_persist");
-    if (!off.empty()) {
-        setenv("GGML_KPERF_OFF", off.c_str(), 1);
+    // the entries that the path has off, a literal per path
+    if (!inc && !persist) {
+        setenv("GGML_KPERF_OFF", "qwen4.kpool_inc,qwen4.kpool_persist", 1);
+    } else if (!inc) {
+        setenv("GGML_KPERF_OFF", "qwen4.kpool_inc", 1);
+    } else if (!persist) {
+        setenv("GGML_KPERF_OFF", "qwen4.kpool_persist", 1);
     }
     setenv("GGML_KPERF_TRACE", "qwen4.kpool_inc,qwen4.kpool_persist", 1);
 

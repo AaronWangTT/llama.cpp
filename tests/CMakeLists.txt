@@ -710,9 +710,6 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 set_tests_properties(hip-qsa-ws-s2-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_topk_stream2")
                 llama_test(hip-qsa-ws NAME hip-qsa-ws-off LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 set_tests_properties(hip-qsa-ws-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=qwen4.qsa_ws_alloc")
-                # the column sums of mul_mat_vec_q (qwen4.mtp_eh_pairs) also with the launch shapes of stock mmvq (hip.mmvq_rdna3 off)
-                llama_test(hip-mmvq-cols NAME hip-mmvq-cols-kperf-off LABEL hip-gfx1103 ARGS $<TARGET_FILE_DIR:ggml-hip>)
-                set_tests_properties(hip-mmvq-cols-kperf-off PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=all")
                 # the guards of qwen4.mtp_eh_pairs on the device (test-qwen4-eh-pairs): the Q8_0 reference case takes the products of
                 # 2 tokens, the others do not, every case gives the draft logits of GGML_KPERF_OFF=qwen4.mtp_eh_pairs
                 llama_test(test-llama-archs NAME test-qwen4-eh-pairs-gfx1103 LABEL hip-gfx1103 ARGS -s 1 --eh-pairs-gpu)

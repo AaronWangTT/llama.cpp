@@ -169,9 +169,11 @@ int main(int argc, char ** argv) {
     const bool ref = argc == 4;
     if (!ref) {
         setenv("GGML_KPERF_TRACE", "qwen35moe.fa4valu", 1);
-        // qwen35moe.fa4pipe off, next to what the caller has turned off
+        // qwen35moe.fa4pipe off; the fixture sets the whole list (a literal), so a list of the caller is refused, not dropped (the
+        // reference run sets its own list too)
         const char * off = getenv("GGML_KPERF_OFF");
-        setenv("GGML_KPERF_OFF", (std::string(off && off[0] ? off : "") + (off && off[0] ? "," : "") + "qwen35moe.fa4pipe").c_str(), 1);
+        check(off == nullptr || off[0] == '\0', "GGML_KPERF_OFF is set: this fixture sets its own (qwen35moe.fa4pipe off)");
+        setenv("GGML_KPERF_OFF", "qwen35moe.fa4pipe", 1);
     }
     check(ggml_kperf_on(GGML_KPERF_QWEN35MOE_FAGQA4), "qwen35moe.fagqa4 is off (GGML_KPERF_OFF)");
     check(!ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA4PIPE), "qwen35moe.fa4pipe must be off in both runs");

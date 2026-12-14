@@ -247,7 +247,11 @@ int main(int argc, char ** argv) {
     // off, and with the FA entries off
     std::vector<FILE *> refs;
     for (const char * mode : { "entry", "fa-ref" }) {
-        setenv("GGML_KPERF_OFF", std::strcmp(mode, "fa-ref") == 0 ? FA_REF_OFF : "qwen35.pfqpre,qwen35moe.pfqpre", 1);
+        if (std::strcmp(mode, "fa-ref") == 0) {
+            fa_ref_set_off();
+        } else {
+            setenv("GGML_KPERF_OFF", "qwen35.pfqpre,qwen35moe.pfqpre", 1);
+        }
         FILE * f = nullptr;
         const int rc = fa_ref_run("qwen35-hip-pfqpre", argv[1], mode, &f);
         if (rc != 0) {

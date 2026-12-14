@@ -234,11 +234,10 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // Parent initializes ROCm with hip.mmq_dense_pipe ON (the caller's GGML_KPERF_OFF, if any) and trace enabled.
+    // Parent initializes ROCm with hip.mmq_dense_pipe ON (the caller's GGML_KPERF_OFF, if any: the setenv above was in the child, so the
+    // parent still has the caller's value) and trace enabled.
     if (off_caller.empty()) {
         unsetenv("GGML_KPERF_OFF");
-    } else {
-        setenv("GGML_KPERF_OFF", off_caller.c_str(), 1);
     }
     setenv("GGML_KPERF_TRACE", "hip.mmq_dense_pipe", 1);
     ggml_log_set(pipe_log_cb, nullptr);

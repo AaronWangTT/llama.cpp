@@ -425,6 +425,31 @@ const char * run_name(int r) {
     return r == 0 ? "default" : r == 1 ? "fa-ref" : RUNS[r];
 }
 
+// sets GGML_KPERF_OFF of the run r (unset for run 0): each value is written out here (FA_REF_OFF through fa_ref_set_off of hip-fa-ref.h),
+// so the source shows every value that a run can have. False if the variable then does not hold RUNS[r].
+bool set_run_off(const int r) {
+    switch (r) {
+        case 0:  unsetenv("GGML_KPERF_OFF");                       break;
+        case 1:  fa_ref_set_off();                                  break;
+        case 2:  setenv("GGML_KPERF_OFF", "hip.fa_rows_f16", 1);   break;
+        case 3:  setenv("GGML_KPERF_OFF", "qwen35moe.fa8q8", 1);   break;
+        case 4:  setenv("GGML_KPERF_OFF", "qwen35moe.fagqa", 1);   break;
+        case 5:  setenv("GGML_KPERF_OFF", "qwen35moe.fagqa4", 1);  break;
+        case 6:  setenv("GGML_KPERF_OFF", "qwen35moe.fa4valu", 1); break;
+        case 7:  setenv("GGML_KPERF_OFF", "qwen35moe.fa4pipe", 1); break;
+        case 8:  setenv("GGML_KPERF_OFF", "qwen35.fagqa", 1);      break;
+        case 9:  setenv("GGML_KPERF_OFF", "qwen35.fagqa4", 1);     break;
+        case 10: setenv("GGML_KPERF_OFF", "qwen35moe.pfslice", 1); break;
+        case 11: setenv("GGML_KPERF_OFF", "qwen35moe.pfkeep", 1);  break;
+        case 12: setenv("GGML_KPERF_OFF", "qwen35moe.pfvalu", 1);  break;
+        case 13: setenv("GGML_KPERF_OFF", "qwen35.pfqpre", 1);     break;
+        case 14: setenv("GGML_KPERF_OFF", "qwen35.pfvalu", 1);     break;
+        default: return false;
+    }
+    const char * off = std::getenv("GGML_KPERF_OFF");
+    return off == nullptr ? RUNS[r] == nullptr : RUNS[r] != nullptr && std::strcmp(off, RUNS[r]) == 0;
+}
+
 // the record of a case that a run sends to the parent
 struct case_record {
     uint64_t run;
@@ -475,10 +500,10 @@ ssize_t read_full(int fd, void * p, size_t n) {
 // a child: the cases with the environment of the run r; per case one line and its record to the pipe
 [[noreturn]] void run_child(const char * libdir, const int r, int fd) {
     const char * kperf_off = RUNS[r];
-    if (kperf_off) {
-        setenv("GGML_KPERF_OFF", kperf_off, 1);
-    } else {
-        unsetenv("GGML_KPERF_OFF");
+    if (!set_run_off(r)) {
+        std::printf("INVALID setup: the run %s could not set GGML_KPERF_OFF to its value\n", run_name(r));
+        std::fflush(stdout);
+        std::_Exit(2);
     }
     setenv("GGML_KPERF_TRACE", FA_REF_OFF, 1);
     if (kperf_off == RUNS[1] && !fa_ref_preflight(case_scopes())) {

@@ -37,6 +37,20 @@ static void check(bool ok, const char * what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
 }
 
+// GGML_KPERF_OFF for the reference run name, which it inherits: the entry that the run has off, a literal per run (false for another name)
+static bool set_ref_off(const char * name) {
+    if (std::strcmp(name, "before") == 0) {
+        return setenv("GGML_KPERF_OFF", "qwen35moe.fa4pipe", 1) == 0;
+    }
+    if (std::strcmp(name, "stock") == 0) {
+        return setenv("GGML_KPERF_OFF", "qwen35moe.fagqa4", 1) == 0;
+    }
+    if (std::strcmp(name, "novalu") == 0) {
+        return setenv("GGML_KPERF_OFF", "qwen35moe.fa4valu", 1) == 0;
+    }
+    return false;
+}
+
 static int g_hits   = 0; // Q35MOE_FA4PIPE_HIT lines
 static int g_valu   = 0; // Q35MOE_FA4VALU_HIT lines
 static int g_unused = 0; // "qwen35moe.fagqa4 is not used" lines
@@ -386,7 +400,6 @@ int main(int argc, char ** argv) {
     std::vector<int> ref_valu[NR];           // Q35MOE_FA4VALU_HIT lines of each case
     int ref_counts[NR][2];                   // all hits, fagqa4 warnings
     const char * ref_name[NR] = { "before", "stock", "novalu" };
-    const char * ref_off[NR]  = { "qwen35moe.fa4pipe", "qwen35moe.fagqa4", "qwen35moe.fa4valu" };
     for (int ir = 0; ir < NR; ++ir) {
         // mkstemp in TMPDIR (default /tmp)
         const char * tmpdir = std::getenv("TMPDIR");
@@ -394,7 +407,7 @@ int main(int argc, char ** argv) {
         const int fd = mkstemp(path.data());
         check(fd >= 0, "temporary file");
         close(fd);
-        setenv("GGML_KPERF_OFF", ref_off[ir], 1);
+        check(set_ref_off(ref_name[ir]), "GGML_KPERF_OFF of a reference run");
         const std::string cmd = std::string("'") + exe + "' '" + argv[1] + "' --ref " + ref_name[ir] + " '" + path + "'";
         check(std::system(cmd.c_str()) == 0, "reference run");
         FILE * f = std::fopen(path.c_str(), "rb");

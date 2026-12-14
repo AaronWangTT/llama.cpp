@@ -59,6 +59,30 @@ static void check(bool ok, const char * what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
 }
 
+// GGML_KPERF_OFF for the reference run of mode, which it inherits: a literal per mode (FA_REF_OFF through fa_ref_set_off of hip-fa-ref.h),
+// false for another mode or if setenv fails
+static bool set_ref_off(const char * mode) {
+    if (std::strcmp(mode, "planar") == 0) {
+        return setenv("GGML_KPERF_OFF", "qwen35moe.pfplanar,hip.fa_rows_f16", 1) == 0;
+    }
+    if (std::strcmp(mode, "keep") == 0) {
+        return setenv("GGML_KPERF_OFF", "qwen35moe.pfkeep", 1) == 0;
+    }
+    if (std::strcmp(mode, "qpre") == 0) {
+        return setenv("GGML_KPERF_OFF", "qwen35moe.pfqpre", 1) == 0;
+    }
+    if (std::strcmp(mode, "fa-ref") == 0) {
+        return fa_ref_set_off();
+    }
+    if (std::strcmp(mode, "offset") == 0) {
+        return setenv("GGML_KPERF_OFF", "qwen35moe.pfoffset", 1) == 0;
+    }
+    if (std::strcmp(mode, "rows") == 0) {
+        return setenv("GGML_KPERF_OFF", "hip.fa_rows_f16", 1) == 0;
+    }
+    return false;
+}
+
 static int g_planar = 0; // Q35MOE_PFPLANAR_HIT lines
 static int g_valu   = 0; // Q35MOE_PFVALU_HIT lines: a prefill kernel of the 8 x 8 instance from pfvalu on takes the op
 static int g_q8     = 0; // Q35MOE_FA8Q8_HIT lines: of these ops, the ones whose kernel reads the Q8_0 rows and asks for no copy
@@ -654,11 +678,13 @@ int main(int argc, char ** argv) {
 
     // the reference runs first: their files are read case by case
     constexpr int N_REF = 6;
-    const char * modes[N_REF]    = { "planar", "keep", "qpre", "fa-ref", "offset", "rows" };
-    const char * off_list[N_REF] = { "qwen35moe.pfplanar,hip.fa_rows_f16", "qwen35moe.pfkeep", "qwen35moe.pfqpre", FA_REF_OFF, "qwen35moe.pfoffset", "hip.fa_rows_f16" };
+    const char * modes[N_REF] = { "planar", "keep", "qpre", "fa-ref", "offset", "rows" };
     std::vector<FILE *> refs;
     for (int r = 0; r < N_REF; ++r) {
-        setenv("GGML_KPERF_OFF", off_list[r], 1);
+        if (!set_ref_off(modes[r])) {
+            std::printf("INVALID setup: GGML_KPERF_OFF of the reference run %s is not set\n", modes[r]);
+            return 2;
+        }
         FILE * f = nullptr;
         const int rc = fa_ref_run("q35moe-hip-pfplanar", argv[1], modes[r], &f);
         if (rc != 0) {

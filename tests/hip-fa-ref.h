@@ -69,10 +69,16 @@ static bool fa_ref_preflight(const std::vector<std::string> & scopes) {
     return n_on == 0;
 }
 
+// GGML_KPERF_OFF=FA_REF_OFF in this process and in the processes that it starts after this call (a fixture sets it before it starts
+// its fa-ref run); the value is a literal of this file. False if setenv fails.
+static bool fa_ref_set_off() {
+    return setenv("GGML_KPERF_OFF", FA_REF_OFF, 1) == 0;
+}
+
 // the reference setting of this process: GGML_KPERF_OFF=FA_REF_OFF whatever it inherited, then fa_ref_preflight. The kperf settings are
 // read once per process: call it after the other GGML_KPERF_* variables are set and before any other kperf query.
 static bool fa_ref_setup(const std::vector<std::string> & scopes) {
-    setenv("GGML_KPERF_OFF", FA_REF_OFF, 1);
+    fa_ref_set_off();
     return fa_ref_preflight(scopes);
 }
 
