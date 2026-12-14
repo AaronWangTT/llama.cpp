@@ -2013,15 +2013,18 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
     this->abort_callback      = abort_callback;
     this->abort_callback_data = abort_callback_data;
 
+    bool no_proc = false;
     for (auto & backend : backends) {
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
-        if (reg) {
-            auto * set_abort_callback_fn = (ggml_backend_set_abort_callback_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_abort_callback");
-            if (set_abort_callback_fn) {
-                set_abort_callback_fn(backend.get(), this->abort_callback, this->abort_callback_data);
-            }
+        auto * set_abort_callback_fn = reg ? (ggml_backend_set_abort_callback_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_abort_callback") : nullptr;
+        if (set_abort_callback_fn) {
+            set_abort_callback_fn(backend.get(), this->abort_callback, this->abort_callback_data);
+        } else {
+            no_proc = true;
         }
     }
+    // such a backend never polls the callback (a GPU backend): decode() polls it before each ubatch; a CPU-only context is unchanged
+    abort_poll_ubatch = no_proc && abort_callback != nullptr;
 }
 
 void llama_context::set_embeddings(bool value) {
@@ -3604,13 +3607,18 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp) {
         llama_ubatch_owners(ubatch, fail_whole, ubatch_owners);
 
         llm_graph_result * res = nullptr;
-        try {
-            res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
-        } catch (...) {
-            // an exception from process_ubatch (apply, the graph build, an eval callback, the compute) leaves the ubatch as a failure
-            // does; the caller gets the original exception. Not covered: the rest of decode (outputs, samplers) after a ubatch computed
-            fail_owners(ubatch_owners);
-            throw;
+        if (abort_poll_ubatch && abort_callback(abort_callback_data)) {
+            // the abort callback before the ubatch (a backend of this context does not poll it): the aborted path below
+            status = GGML_STATUS_ABORTED;
+        } else {
+            try {
+                res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+            } catch (...) {
+                // an exception from process_ubatch (apply, the graph build, an eval callback, the compute) leaves the ubatch as a failure
+                // does; the caller gets the original exception. Not covered: the rest of decode (outputs, samplers) after a ubatch computed
+                fail_owners(ubatch_owners);
+                throw;
+            }
         }
 
         // a graph that the reserve does not hold grows a compute buffer: name its ubatch

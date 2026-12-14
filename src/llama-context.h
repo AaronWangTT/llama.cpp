@@ -570,6 +570,9 @@ private:
 
     ggml_abort_callback abort_callback      = nullptr;
     void *              abort_callback_data = nullptr;
+    // a backend of this context takes no abort callback (its registry has no ggml_backend_set_abort_callback): decode() polls the
+    // callback on the host before each ubatch
+    bool                abort_poll_ubatch   = false;
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
 
