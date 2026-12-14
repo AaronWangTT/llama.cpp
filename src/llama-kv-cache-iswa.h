@@ -91,6 +91,12 @@ public:
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_swa () const;
 
+    // state_read() for a memory whose state goes on after this one: the cells of other sequences that a sequence restore took in
+    // the SWA cache are kept until state_read_done(), state_read_undo() puts them back (see llama_kv_cache::state_read_sinfo)
+    void state_read_keep(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
+    void state_read_undo();
+    void state_read_done();
+
 private:
     const bool unified;
 

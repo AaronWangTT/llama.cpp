@@ -17,6 +17,11 @@
 #include <map>
 #include <stdexcept>
 
+// the first word of a recurrent state: "RS", the version and the flags. An older state starts with its cell count, which is < 2^16
+static constexpr uint32_t RS_STATE_MAGIC   = 0x52530000;
+static constexpr uint32_t RS_STATE_VERSION = 1;
+static constexpr uint32_t RS_STATE_PEND    = 1; // the cells carry rs_pend and the pending inputs (rs_replay)
+
 //
 // llama_memory_recurrent
 //
@@ -41,6 +46,8 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq  = n_rs_seq;
     this->rs_replay = rs_replay && n_rs_seq > 0;
     rs_idx.assign(n_seq_max, 0);
+
+    rs_word_required = model.arch == LLM_ARCH_QWEN4EXP;
 
     cells.clear();
     cells.resize(mem_size);
@@ -592,11 +599,19 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
 
     bool success = true;
 
-    for (const auto & ubatch : ubatches) {
-        if (!find_slot(ubatch)) {
-            success = false;
-            break;
+    try {
+        for (const auto & ubatch : ubatches) {
+            if (!find_slot(ubatch)) {
+                success = false;
+                break;
+            }
         }
+    } catch (...) {
+        // e.g. an allocation in find_slot: the original state goes back as well (a move, it does not throw)
+        cells = std::move(org_cells);
+        used = org_used;
+        head = org_head;
+        throw;
     }
 
     // restore the original state
@@ -991,6 +1006,8 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     }
     GGML_ASSERT(cell_count == cell_count_check);
 
+    const uint32_t fmt = RS_STATE_MAGIC | RS_STATE_VERSION << 8 | (rs_replay ? RS_STATE_PEND : 0);
+    io.write(&fmt, sizeof(fmt));
     io.write(&cell_count, sizeof(cell_count));
 
     state_write_meta(io, cell_ranges, seq_id);
@@ -1095,20 +1112,48 @@ bool llama_memory_recurrent::rs_replay_ubatch(const llama_ubatch & ubatch) const
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     GGML_UNUSED(flags);
 
+    // the layout of the cells depends on rs_replay: refuse another one before any cell is read. A refused or unreadable header
+    // leaves the destination empty, as a failed read of the cells does below (the sequence, or every cell for seq_id -1)
     uint32_t cell_count;
-    io.read(&cell_count, sizeof(cell_count));
+    try {
+        io.read(&cell_count, sizeof(cell_count));
+        if ((cell_count & 0xffff0000) == RS_STATE_MAGIC) {
+            const uint32_t version = (cell_count >> 8) & 0xff;
+            const uint32_t flags   = cell_count & 0xff;
+            if (version != RS_STATE_VERSION || (flags & ~RS_STATE_PEND) != 0) {
+                throw std::runtime_error(format("recurrent state of an unknown format (version %u, flags 0x%x)", version, flags));
+            }
+            if (((flags & RS_STATE_PEND) != 0) != rs_replay) {
+                throw std::runtime_error(format("the recurrent state was written with rs_replay %s, this context has rs_replay %s",
+                    (flags & RS_STATE_PEND) ? "on" : "off", rs_replay ? "on" : "off"));
+            }
+            io.read(&cell_count, sizeof(cell_count));
+        } else if (rs_word_required) {
+            // a state written before the format word: no migration of the histories of such writers
+            throw std::runtime_error("a qwen4exp state without the recurrent format word comes from an older writer and is refused");
+        } else if (rs_replay) {
+            // a state written before the format word: its cells are read as without rs_replay
+            throw std::runtime_error("a recurrent state without its format word is read only with rs_replay off");
+        }
+    } catch (...) {
+        state_clear(seq_id, 0, 0);
+        throw;
+    }
 
-    bool res = true;
+    bool res = false;
 
     // save the head of the restored cells - could be needed to clear the state
     // the head is valid only when state_read_meta() succeeded
-    const bool meta_read = state_read_meta(io, cell_count, seq_id);
-    const uint32_t cell_head = head;
+    bool     meta_read = false;
+    uint32_t cell_head = 0;
 
-    res = res && meta_read;
-
+    // the metadata is read under the same cleanup as the data: an exception in it (a short state) can come after some cells took
+    // their positions and owners (seq_id -1: after clear(), cell by cell)
     try {
-        res = res && state_read_data(io, cell_count);
+        meta_read = state_read_meta(io, cell_count, seq_id);
+        cell_head = head;
+
+        res = meta_read && state_read_data(io, cell_count);
     } catch (...) {
         res = false;
     }

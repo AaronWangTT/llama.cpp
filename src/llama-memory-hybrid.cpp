@@ -208,13 +208,18 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    mem_attn->state_read(io, seq_id, flags);
-
     try {
+        mem_attn->state_read(io, seq_id, flags);
         mem_recr->state_read(io, seq_id, flags);
     } catch (...) {
-        // a failed restore leaves the sequence empty in both caches
+        // a failed or refused restore, in either part, leaves the sequence empty in both caches (seq_id -1: all of them); the
+        // other sequences keep their cells
         mem_attn->state_clear(seq_id);
+        if (seq_id < 0) {
+            mem_recr->clear(true);
+        } else {
+            mem_recr->seq_rm(seq_id, -1, -1);
+        }
 
         throw;
     }

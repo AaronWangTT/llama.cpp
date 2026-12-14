@@ -6,6 +6,7 @@
 #include "llama-cparams.h"
 
 #include <array>
+#include <limits>
 #include <vector>
 #include <set>
 #include <bitset>
@@ -293,4 +294,7 @@ struct llama_batch_compat {
     // fill an existing llama_batch_ext from a llama_batch (old API)
     // note: this is called directly by the tests, skipping llama_context creation
     static void init(llama_batch_ext & batch_ext, const llama_batch & batch_inp, size_t n_embd_row = 0);
+
+    // the automatic position after p, INT32_MAX at most (no int32 overflow): llama_batch_allocr::init refuses INT32_MAX
+    static llama_pos pos_after(llama_pos p) { return p < std::numeric_limits<llama_pos>::max() ? p + 1 : p; }
 };

@@ -640,11 +640,14 @@ struct runner {
             decode(0, 1);
         }
 
-        // a hole in the middle
-        GGML_ASSERT(mem->seq_rm(0, 40, 47));
-        decode(0, 9);
+        // qwen4exp removes no middle range and no first position: the hole in the middle comes from a jump of the positions
+        const llama_pos p_min = mem->get_mem_attn()->seq_pos_min(0);
+        GGML_ASSERT(!mem->seq_rm(0, 40, 47));
+        GGML_ASSERT(!mem->seq_rm(0, p_min, p_min + 1));
+        batch({ { { 0, text(next_pos(0) + 7, 1) } } });
+        decode(0, 8);
 
-        // the first position goes: the pools regroup and the freed low cells take new tokens, some of them pooled keys
+        // the seq_pos_min of the memory is the position of the recurrent tail here, so the last position goes
         for (int r = 0; r < 4; ++r) {
             const llama_pos p = mem->seq_pos_min(0);
             GGML_ASSERT(mem->seq_rm(0, p, p + 1));
@@ -666,8 +669,10 @@ struct runner {
                 for (int r = 0; r < 10; ++r) {
                     batch({ { { 0, text(next_pos(0), 2) }, { 1, text(next_pos(1), 2) } } });
                 }
-                // whole copy across streams: stream 1 takes the cells of sequence 0 (the buffers follow at the next update),
-                // sequence 1 drops its pools and tables and rebuilds them from the copied cells of its own stream
+                // whole copy across streams into the emptied sequence 1 (order pools take no copy into a sequence with cells):
+                // stream 1 takes the cells of sequence 0 (the buffers follow at the next update), sequence 1 rebuilds its pools
+                // and tables from the copied cells of its own stream
+                GGML_ASSERT(mem->seq_rm(1, -1, -1));
                 mem->seq_cp(0, 1, -1, -1);
                 decode(1, 3);
                 for (int r = 0; r < 4; ++r) {
@@ -726,13 +731,13 @@ struct runner {
         prefill(0, 20, 32);
         decode(0, 10);
 
-        // qwen4.kpool_persist: a state written with an edit pending (a hole in the middle, the pools after it regroup),
+        // qwen4.kpool_persist: a state written with an edit pending (the last 30 positions go, the pools from there regroup),
         // a state written right after a restore, and the tail pool completed after a restore
         if (cfg.n_pos == 4) {
             image(0, 7);
         }
         decode(0, 41);
-        GGML_ASSERT(mem->seq_rm(0, next_pos(0) - 30, next_pos(0) - 21));
+        GGML_ASSERT(mem->seq_rm(0, next_pos(0) - 30, -1));
         state_roundtrip(0);
         decode(0, 9);
         state_roundtrip(0);

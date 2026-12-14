@@ -789,58 +789,80 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     struct state_t {
         slot_info sinfo; // slot info for the ubatch
 
-        std::vector<uint32_t> v_heads_old; // old positions of the heads, before placing the ubatch
+        std::vector<uint32_t> v_heads_old; // old positions of the heads of all streams (by stream id), before placing the ubatch
 
         std::vector<llama_kv_cells> v_cells; // copy of the old cells, before placing the ubatch
+
+        std::vector<cells_purged> purged; // other cells that placing the ubatch took a sequence out of, as they were
     };
 
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
 
+    // iterate backwards and restore the cells to their original state - on every exit, else they keep ubatches that no graph computed
+    const auto restore = [&]() {
+        try {
+            for (auto it = states.rbegin(); it != states.rend(); ++it) {
+                const auto & sinfo = it->sinfo;
+
+                // apply_ubatch took the sequences out of these cells after it placed the ubatch
+                for (auto p = it->purged.rbegin(); p != it->purged.rend(); ++p) {
+                    v_cells[p->strm].set(p->idxs, p->cells);
+                }
+
+                for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+                    auto & cells = v_cells[sinfo.strm[s]];
+                    auto & head  = v_heads[sinfo.strm[s]];
+
+                    cells.set(sinfo.idxs[s], it->v_cells[s]);
+                    head = it->v_heads_old[sinfo.strm[s]];
+                }
+            }
+        } catch (...) {
+            // only a slot that took used cells or purged others (SWA) allocates here: out of memory twice
+            GGML_ABORT("the KV cells cannot be restored");
+        }
+    };
+
     bool success = true;
 
-    for (const auto & ubatch : ubatches) {
-        // only find a suitable slot for the ubatch. don't modify the cells yet
-        const auto sinfo_new = find_slot(ubatch, false);
-        if (sinfo_new.empty()) {
-            success = false;
-            break;
-        }
-
-        // remember the position that we found
-        res.push_back(sinfo_new);
-
-        // store the old state of the cells in the recovery stack
-        {
-            state_t state = { sinfo_new, v_heads, {} };
-
-            for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
-                auto & cells = v_cells[sinfo_new.strm[s]];
-
-                state.v_cells.push_back(cells.cp(sinfo_new.idxs[s]));
+    try {
+        for (const auto & ubatch : ubatches) {
+            // only find a suitable slot for the ubatch. don't modify the cells yet
+            const auto sinfo_new = find_slot(ubatch, false);
+            if (sinfo_new.empty()) {
+                success = false;
+                break;
             }
 
-            states.push_back(std::move(state));
-        }
+            // remember the position that we found
+            res.push_back(sinfo_new);
 
-        // now emplace the ubatch
-        apply_ubatch(sinfo_new, ubatch);
+            // store the old state of the cells in the recovery stack
+            {
+                state_t state = { sinfo_new, v_heads, {}, {} };
+
+                for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
+                    auto & cells = v_cells[sinfo_new.strm[s]];
+
+                    state.v_cells.push_back(cells.cp(sinfo_new.idxs[s]));
+                }
+
+                states.push_back(std::move(state));
+            }
+
+            // now emplace the ubatch
+            apply_ubatch(sinfo_new, ubatch, &states.back().purged);
+        }
+    } catch (...) {
+        // e.g. an allocation: the ubatches placed so far go back as well
+        restore();
+        throw;
     }
 
     GGML_ASSERT(!states.empty() || !success);
 
-    // iterate backwards and restore the cells to their original state
-    for (auto it = states.rbegin(); it != states.rend(); ++it) {
-        const auto & sinfo = it->sinfo;
-
-        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            auto & cells = v_cells[sinfo.strm[s]];
-            auto & head  = v_heads[sinfo.strm[s]];
-
-            cells.set(sinfo.idxs[s], it->v_cells[s]);
-            head = it->v_heads_old[s];
-        }
-    }
+    restore();
 
     if (!success) {
         return {};
@@ -1132,7 +1154,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     return res;
 }
 
-void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
+void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, std::vector<cells_purged> * purged) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -1210,6 +1232,17 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         if (cells.seq_pos_min(s) <= seq_pos_max_rm[s]) {
             LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
                     __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
+
+            if (purged) {
+                // the cells that seq_rm() takes s out of, recorded before it changes any
+                cells_purged rec = { seq_to_stream[s], {}, {} };
+                const auto & sp = cells.seq_pos_get(s);
+                for (auto it = sp.begin(); it != sp.end() && it->first <= seq_pos_max_rm[s]; ++it) {
+                    rec.idxs.push_back(it->second);
+                }
+                rec.cells = cells.cp(rec.idxs);
+                purged->push_back(std::move(rec));
+            }
 
             seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
         }
@@ -2560,6 +2593,86 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     return gf;
 }
 
+namespace {
+
+// the K / V rows of some cells in host memory, in the layout of state_write_data() / state_read_data(); run() makes the tensor copies
+// in one call
+class llama_io_write_rows : public llama_io_write_i {
+public:
+    explicit llama_io_write_rows(std::vector<uint8_t> & buf) : buf(buf) {}
+
+    void write(const void * src, size_t size) override {
+        buf.insert(buf.end(), (const uint8_t *) src, (const uint8_t *) src + size);
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        tensors.push_back(tensor);
+        offsets.push_back(offset);
+        sizes.push_back(size);
+        data_offsets.push_back(buf.size());
+        buf.resize(buf.size() + size);
+    }
+
+    size_t n_bytes() override {
+        return buf.size();
+    }
+
+    void run() {
+        ggml_backend_tensor_get_n(tensors.data(), buf.data(), offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+    }
+
+private:
+    std::vector<uint8_t> & buf;
+
+    std::vector<const ggml_tensor *> tensors;
+    std::vector<size_t> offsets;
+    std::vector<size_t> sizes;
+    std::vector<size_t> data_offsets;
+};
+
+class llama_io_read_rows : public llama_io_read_i {
+public:
+    explicit llama_io_read_rows(const std::vector<uint8_t> & buf) : buf(buf) {}
+
+    void read(void * dst, size_t size) override {
+        if (size > buf.size() - pos) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        memcpy(dst, buf.data() + pos, size);
+        pos += size;
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (size > buf.size() - pos) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        tensors.push_back(tensor);
+        offsets.push_back(offset);
+        sizes.push_back(size);
+        data_offsets.push_back(pos);
+        pos += size;
+    }
+
+    size_t n_bytes() override {
+        return pos;
+    }
+
+    void run() {
+        ggml_backend_tensor_set_n(tensors.data(), buf.data(), offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+    }
+
+private:
+    const std::vector<uint8_t> & buf;
+    size_t pos = 0;
+
+    std::vector<ggml_tensor *> tensors;
+    std::vector<size_t> offsets;
+    std::vector<size_t> sizes;
+    std::vector<size_t> data_offsets;
+};
+
+}
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -2634,6 +2747,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
+
+    // the whole state of this cache is read: nothing to put back any more
+    state_read_done();
 }
 
 void llama_kv_cache::state_read_sinfo(
@@ -2653,6 +2769,9 @@ const slot_info_vec_t *   sinfos_in) {
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+
+    // a new restore: what an earlier one kept for state_read_undo() belongs to a state that was accepted
+    state_read_done();
 
     if (sinfos_out) {
         sinfos_out->assign(n_stream, slot_info{});
@@ -2690,10 +2809,11 @@ const slot_info_vec_t *   sinfos_in) {
 
         slot_info sinfo;
 
-        bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        bool res = false;
 
+        // the metadata is read under the same cleanup as the data: an exception in it can come after the slot was placed
         try {
+            res = state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
             res = res && state_read_data(io, strm, cell_count, sinfo);
         } catch (...) {
             res = false;
@@ -2701,6 +2821,10 @@ const slot_info_vec_t *   sinfos_in) {
 
         if (!res) {
             state_clear(seq_id, strm, sinfo);
+
+            // the cells of other sequences that the slot took get back their cells and rows
+            state_read_undo();
+
             throw std::runtime_error("failed to restore kv cache");
         }
 
@@ -2907,6 +3031,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             ubatch.seq_id[i]   = &dest_seq_id;
         }
 
+        // the cells for the sequence stay local until they can be put back: the caller's cleanup of a failure zeroes the rows of
+        // the cells in sinfo, so a failure before that (a refused layout, the record below running out of memory) must leave sinfo
+        // empty and touch no cell - the slot can hold cells of other sequences
+        slot_info slot;
+
         if (sinfo_in) {
             // this cache mirrors another one, so it takes that cache's layout instead of searching for its own cells
             if (sinfo_in->empty() || sinfo_in->n_stream() != 1 || sinfo_in->idxs[0].size() != cell_count) {
@@ -2915,17 +3044,17 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 return false;
             }
 
-            sinfo = *sinfo_in;
+            slot = *sinfo_in;
 
             // the layout is cell indices, so it means the same in both caches only while their streams line up
-            sinfo.s0 = strm;
-            sinfo.s1 = strm;
-            sinfo.strm[0] = strm;
+            slot.s0 = strm;
+            slot.s1 = strm;
+            slot.strm[0] = strm;
 
             // seq_rm above freed exactly the cells this sequence held
             // anything else in the way is a cache that had already drifted, which this restore must not hide
             for (uint32_t i = 0; i < cell_count; ++i) {
-                const uint32_t idx = sinfo.idxs[0][i];
+                const uint32_t idx = slot.idxs[0][i];
 
                 if (idx >= cells.size() || !cells.is_empty(idx)) {
                     LLAMA_LOG_ERROR("%s: cell %u of the mirrored slot layout is not free\n", __func__, idx);
@@ -2933,17 +3062,56 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 }
             }
         } else {
-            sinfo = find_slot(ubatch, false);
-            if (sinfo.empty()) {
+            slot = find_slot(ubatch, false);
+            if (slot.empty()) {
                 LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
                 return false;
             }
         }
 
+        // SWA: the slot can take cells of other sequences outside their window. Until the memory accepts the whole state, the
+        // slot as it was is kept with the rows of those cells (state_read_undo), recorded before apply_ubatch() changes a cell;
+        // a slot of free cells records nothing
+        state_undo * undo = nullptr;
+        {
+            slot_info::idx_vec_t idxs = slot.idxs[0];
+            std::sort(idxs.begin(), idxs.end());
+
+            slot_info::idx_vec_t taken;
+            for (const uint32_t idx : idxs) {
+                if (!cells.is_empty(idx)) {
+                    taken.push_back(idx);
+                }
+            }
+
+            if (!taken.empty()) {
+                state_undo rec = { strm, head, idxs, cells.cp(idxs), taken, {}, {} };
+
+                cell_ranges_t cr { strm, {} };
+                for (const uint32_t idx : taken) {
+                    if (!cr.data.empty() && cr.data.back().second == idx) {
+                        cr.data.back().second++;
+                    } else {
+                        cr.data.emplace_back(idx, idx + 1);
+                    }
+                }
+
+                llama_io_write_rows io_rows(rec.rows);
+                state_write_data(io_rows, cr);
+                io_rows.run();
+
+                state_undos.push_back(std::move(rec));
+                undo = &state_undos.back();
+            }
+        }
+
+        // from here on state_read_undo() puts back what the slot takes: the cleanup may clear its cells
+        sinfo = std::move(slot);
+
         // note: apply_ubatch() rebuilds llama_kv_cell_ext from the ubatch
         //       only ext.tok and the M-RoPE 2D position round-trip through it
         //       see: https://github.com/ggml-org/llama.cpp/pull/16825#issuecomment-3460868350
-        apply_ubatch(sinfo, ubatch);
+        apply_ubatch(sinfo, ubatch, undo ? &undo->purged : nullptr);
 
         // apply_ubatch() takes the 2D position from the ubatch, and that ubatch is built with this
         // cache's own n_pos_per_embd. a cache that does not use M-RoPE itself but mirrors one that
@@ -3190,6 +3358,45 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     }
 
     return true;
+}
+
+void llama_kv_cache::state_read_undo() {
+    try {
+        for (auto it = state_undos.rbegin(); it != state_undos.rend(); ++it) {
+            // apply_ubatch() took the other sequences out of these cells after it placed the slot
+            for (auto p = it->purged.rbegin(); p != it->purged.rend(); ++p) {
+                v_cells[p->strm].set(p->idxs, p->cells);
+            }
+
+            // the slot: its cells, then the rows of the cells of other sequences (state_clear() may have zeroed them, a reader
+            // that writes at once has overwritten them)
+            v_cells[it->strm].set(it->idxs, it->cells);
+
+            slot_info sinfo;
+            sinfo.s0 = it->strm;
+            sinfo.s1 = it->strm;
+            sinfo.resize(1);
+            sinfo.strm[0] = it->strm;
+            sinfo.idxs[0] = it->taken;
+
+            llama_io_read_rows io_rows(it->rows);
+            if (!state_read_data(io_rows, it->strm, (uint32_t) it->taken.size(), sinfo) || io_rows.n_bytes() != it->rows.size()) {
+                throw std::runtime_error("the kept rows do not match the cache");
+            }
+            io_rows.run();
+
+            v_heads[it->strm] = it->head;
+        }
+    } catch (...) {
+        // only cells that change their positions allocate here: out of memory while a refused restore is undone
+        GGML_ABORT("the KV cells cannot be restored");
+    }
+
+    state_undos.clear();
+}
+
+void llama_kv_cache::state_read_done() {
+    state_undos.clear();
 }
 
 void llama_kv_cache::state_clear(llama_seq_id seq_id) {

@@ -128,6 +128,9 @@ struct llama_memory_i {
             uint32_t n_ubatch,
             bool embd_all) = 0;
 
+    // why the memory cannot take the (checked) batch, nullptr if it can: decode then fails before any state change
+    virtual const char * batch_refusal(const llama_batch & batch) const { GGML_UNUSED(batch); return nullptr; }
+
     // simulate full cache, used for allocating worst-case compute buffers
     virtual llama_memory_context_ptr init_full() = 0;
 

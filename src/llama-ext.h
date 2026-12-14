@@ -174,7 +174,8 @@ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * m
 //
 
 // allocates the pinned staging buffer of the context for LLAMA_STATE_SEQ_FLAGS_STAGED now instead of at its first use
-// returns false if the context has none (no host buffer type, or the allocation failed): staged copies are direct then
+// returns false if the context has none (no host buffer type, or the allocation failed): staged copies are direct then; false on an
+// unusable context (llama_context_usable)
 LLAMA_API bool llama_state_staging_reserve(struct llama_context * ctx);
 
 //

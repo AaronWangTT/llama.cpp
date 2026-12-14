@@ -816,6 +816,8 @@ extern "C" {
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
+    // A memory with order pools (qwen4exp) copies only whole sequences into an empty destination: a copy into a sequence with
+    // cells, also into the source itself, aborts
     LLAMA_API void llama_memory_seq_cp(
             llama_memory_t mem,
               llama_seq_id seq_id_src,
@@ -893,6 +895,8 @@ extern "C" {
 
     // Set the state reading from the specified address
     // Returns the number of bytes read
+    // A memory with a recurrent part (recurrent or hybrid) that fails to read its state, or refuses it, is empty afterwards in all
+    // its parts
     LLAMA_API size_t llama_state_set_data(
             struct llama_context * ctx,
                    const uint8_t * src,
@@ -927,7 +931,8 @@ extern "C" {
     // Copy the sequence data (originally copied with `llama_state_seq_get_data`) into the specified sequence
     // Returns:
     //  - Positive: Ok
-    //  - Zero: Failed to load
+    //  - Zero: Failed to load. A memory with a recurrent part (recurrent or hybrid) that fails to read the sequence, or refuses it,
+    //    leaves the sequence empty in all its parts; the other sequences keep their cells
     LLAMA_API size_t llama_state_seq_set_data(
             struct llama_context * ctx,
                    const uint8_t * src,
@@ -1052,12 +1057,27 @@ extern "C" {
               struct llama_batch   batch),
             "use llama_process with LLAMA_PROCESS_TYPE_ENCODE instead");
 
+    // false once a failed decode call left cells in the memory that no graph computed (see llama_decode): the context cannot be used for
+    // decode, encode or state saves / loads any more; the memory functions on llama_get_memory() still run
+    LLAMA_API bool llama_context_usable(const struct llama_context * ctx);
+
     // Process a batch of tokens.
     // Requires the context to have a memory.
     // For encode-decoder contexts, processes the batch using the decoder.
     // Positive return values does not mean a fatal error, but rather a warning.
     // Upon fatal-error or abort, the ubatches that managed to be been processed will remain in the memory state of the context
     //   To handle this correctly, query the memory state using llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
+    //   A memory with a recurrent state (with layers), or one that cannot remove only the positions of the failed ubatch, removes the
+    //   whole sequences of that ubatch instead; if it refuses that too, the call returns -3 and the context is unusable (llama_context_usable): every later
+    //   decode / encode returns -3 before it runs, and state saves and loads fail. An exception from a ubatch (e.g. from an eval
+    //   callback) takes the same cleanup, a refused removal makes the context unusable the same way, and the original exception goes on
+    //   to the caller. An exception while the memory places the batch, before any ubatch is computed, leaves the memory as it was
+    //   (also the cells an SWA cache would purge); if putting the cells back runs out of memory again, the process aborts.
+    //   Cache positions (the first M-RoPE section) are below INT32_MAX: a batch with the position INT32_MAX is invalid (-1), also when
+    //   the automatic positions of a llama_batch without pos would reach it
+    //   A memory can refuse a batch that it cannot hold exactly (-1 with an error line, before any state change). A qwen4exp memory with
+    //   k-pools takes no token of several sequences, and no token of a sequence at a position <= the last position of a cell that the
+    //   sequence shares with another one (after a whole llama_memory_seq_cp: e.g. M-RoPE embedding rows at the last position)
     // Upon other return values, the memory state is restored to the state before this call
     //    0 - success
     //    1 - could not find a KV slot for the batch (try reducing the size of the batch or increase the context)

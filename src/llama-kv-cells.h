@@ -454,8 +454,9 @@ public:
         assert(pos[i] != -1);
         assert(!seq[i].test(seq_id));
 
-        seq[i].set(seq_id);
+        // the allocations first: an exception leaves the cell as it was (the KV cache restores the cells of a prepare after one)
         seq_pos_inc(seq_id, i);
+        seq[i].set(seq_id);
     }
 
     // return the sequence id of this cell
@@ -631,9 +632,11 @@ public:
         assert(pos[i] == -1);
         assert(seq[i].none());
 
-        pos[i] = p;
-
+        // the insert can throw: before it, so that a failure leaves the cell empty (a restore of the cell, set(), re-inserts only
+        // a cell whose position is -1)
         used.insert(i);
+
+        pos[i] = p;
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -745,11 +748,11 @@ private:
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        seq_pos[s].insert({ pos[i], i });
-
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);
         }
+
+        seq_pos[s].insert({ pos[i], i });
 
         seq_bits[s][i/64] |= 1ull << (i%64);
     }

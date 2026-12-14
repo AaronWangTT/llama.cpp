@@ -167,6 +167,24 @@ struct llama_context {
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
+    // the owners of a failed call leave the memory: each (sequence, position) of owners is trimmed from that position,
+    // and a sequence whose memory refuses the trim, or with a position < 0, is removed as a whole. Every owner is tried, also after one
+    // failed or threw (a removal that threw is not tried again). An owner that is not gone makes the context unusable for good (no
+    // allocation, a later call that removes every owner does not clear it). Returns usable() afterwards - the state of the context, not a
+    // result per owner. A cleanup of a whole outer call (nonfin's fault route) passes every owner of the call as (s, -1).
+    bool fail_owners(const std::vector<std::pair<llama_seq_id, llama_pos>> & owners) noexcept;
+
+    // false once a failed call left cells that no graph computed: every later decode and encode then returns -3 before it runs (also
+    // through llama_decode / llama_encode), every state save and load and the staging reserve fail at their entry (the C functions before
+    // they synchronize) without touching the caller's outputs. The memory API on llama_get_memory() takes no context and still runs
+    bool usable() const noexcept { return !poisoned; }
+
+    // why the context is unusable, "" while it is usable (a constant: no allocation)
+    const char * unusable_reason() const noexcept;
+
+    // logs and returns true when the context is unusable: the entry of every state function (no exception, also when the log throws)
+    bool state_refused(const char * func) const noexcept;
+
     // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
@@ -382,6 +400,12 @@ private:
     };
     reserve_shape get_reserve_shape(uint32_t n_tokens, uint32_t n_seqs) const;
 
+    // throws when the context is unusable (the state functions refuse at their entry first)
+    void throw_if_unusable() const;
+
+    // the error line of a refused entry; a log callback that throws is ignored
+    void log_unusable(const char * func) const noexcept;
+
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
@@ -394,6 +418,11 @@ private:
     //
 
     const llama_model & model;
+
+    bool poisoned = false; // see usable(): set by fail_owners, never cleared
+
+    // the owners of the current ubatch, taken before it changes the memory (fail_owners then allocates nothing in a catch)
+    std::vector<std::pair<llama_seq_id, llama_pos>> ubatch_owners;
 
     llama_cparams cparams;
 

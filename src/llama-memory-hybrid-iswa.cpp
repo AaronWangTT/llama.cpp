@@ -204,8 +204,27 @@ void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id s
 }
 
 void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    mem_attn->state_read(io, seq_id, flags);
-    mem_recr->state_read(io, seq_id, flags);
+    try {
+        mem_attn->state_read_keep(io, seq_id, flags);
+        mem_recr->state_read(io, seq_id, flags);
+    } catch (...) {
+        // as llama_memory_hybrid::state_read: a failed or refused restore, in either part, leaves the sequence empty in both caches
+        // (seq_id -1: all of them); the other sequences keep their cells - also the cells of the SWA cache that the restore took
+        // from them, which get their cells and rows back
+        if (seq_id < 0) {
+            mem_attn->clear(true);
+            mem_recr->clear(true);
+            mem_attn->state_read_done();
+        } else {
+            mem_attn->seq_rm(seq_id, -1, -1);
+            mem_recr->seq_rm(seq_id, -1, -1);
+            mem_attn->state_read_undo();
+        }
+
+        throw;
+    }
+
+    mem_attn->state_read_done();
 }
 
 llama_kv_cache_iswa * llama_memory_hybrid_iswa::get_mem_attn() const {

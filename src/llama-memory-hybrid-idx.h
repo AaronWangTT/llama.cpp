@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -191,6 +192,12 @@ public:
             uint32_t n_ubatch,
             bool embd_all) override;
 
+    // order pools: refuses a batch after which two sequences would have pools with the same rep but other members
+    const char * batch_refusal(const llama_batch & batch) const override;
+
+    // order pools: the first rep (stream, cell) that ends pools of other members in two sequences, as a reason; empty if none
+    std::string shared_rep_conflict() const;
+
     llama_memory_context_ptr init_full() override;
 
     // also the state of a shallow prompt: the dense attention of qwen4.qsa_dense_shallow, its mask at get_kpool_dense_n_kv() cells
@@ -284,6 +291,14 @@ public:
     // test hooks for qwen4.kpool_persist, call after llama_synchronize
     // the pooled half of the rep row of each pool of seq_id in layer il, in pool order (the layout of the last ubatch)
     std::vector<uint8_t> kpool_pooled_rows(llama_seq_id seq_id, int32_t il) const;
+    // the record's valid position for the position pos of the marks and caps and the last position last of the sequence in the indexer
+    // cache (-1 if none): pos if no position after the last one, else last + 1 (no int32 overflow at INT32_MAX)
+    static llama_pos kpool_valid_canon(llama_pos pos, llama_pos last) { return last < pos ? last + 1 : pos; }
+
+    // decode-failure tests: mode 1, every seq_rm returns false and changes nothing (a memory that keeps the cells of a failed call); mode 2,
+    // every seq_rm throws before it changes anything; 0 off. test_seq_rm_calls counts the calls while a mode is on
+    void test_refuse_seq_rm(int mode) { rm_refuse_test = mode; }
+    int  test_seq_rm_calls() const { return rm_test_calls; }
     // the next ubatch re-pools every pool of seq_id, as a restore without a usable record does
     void kpool_repool_all(llama_seq_id seq_id) { mem_idx_stale_set(seq_id, 0); }
 
@@ -308,6 +323,19 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    // qwen4exp: seq_rm takes only a suffix or all of a sequence
+    bool rm_suffix_only = false;
+
+    // test_refuse_seq_rm()
+    int rm_refuse_test = 0;
+    int rm_test_calls  = 0;
+
+    // the last position of seq_id in any of the caches, -1 if none holds it
+    llama_pos seq_pos_last(llama_seq_id seq_id) const;
+
+    // whether any of the caches holds a position of seq_id in [p0, p1)
+    bool seq_holds(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
 
     // qwen4.kpool_persist: a state records up to which position the pooled keys in its idx cache rows are valid, see state_write
     using kpool_valid_t = std::vector<std::pair<llama_seq_id, llama_pos>>;

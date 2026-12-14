@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <type_traits>
@@ -87,6 +88,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     kcmp_init(model, filter_idx);
 
     kv_win_align = get_mem_attn()->get_cell_align(16);
+
+    rm_suffix_only = model.arch == LLM_ARCH_QWEN4EXP;
 
     // a pooled key is rotated to the 2D position of its first member (M-RoPE), which a restore keeps only if the idx cells keep their ext
     kpool_persist = mem_idx != nullptr && get_kpool() > 0 &&
@@ -390,7 +393,140 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
     return p0;
 }
 
+llama_pos llama_memory_hybrid_idx::seq_pos_last(llama_seq_id seq_id) const {
+    llama_pos res = std::max(get_mem_attn()->seq_pos_max(seq_id), get_mem_recr()->seq_pos_max(seq_id));
+    if (mem_idx) {
+        res = std::max(res, mem_idx->seq_pos_max(seq_id));
+    }
+
+    return res;
+}
+
+// The pooled key of an order pool lives in the row of its last member (the rep), one row per cell. Sequences that share cells (a whole
+// seq_cp into an empty sequence) start with the same pools; appending cells and removing a suffix keep the pools of the common cells.
+// Two ways give them other members for one rep: a token of several sequences after their cells differ, and a new cell of a sequence
+// that sorts before one of its common cells (M-RoPE embedding rows at the last position that take a lower free cell). Both are refused;
+// a text call (positions after the last one) is only compared by its positions.
+const char * llama_memory_hybrid_idx::batch_refusal(const llama_batch & batch) const {
+    if (!mem_idx || get_kpool() == 0 || !get_kpool_by_order()) {
+        return nullptr;
+    }
+
+    llama_pos pos_min[LLAMA_MAX_SEQ];
+    std::fill(pos_min, pos_min + LLAMA_MAX_SEQ, std::numeric_limits<llama_pos>::max());
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id[i] > 1) {
+            return "a token of several sequences (order pools need one sequence per token)";
+        }
+        const llama_seq_id s = batch.seq_id[i][0];
+        pos_min[s] = std::min(pos_min[s], batch.pos[i]);
+    }
+
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (pos_min[s] == std::numeric_limits<llama_pos>::max() || pos_min[s] > mem_idx->seq_pos_max(s)) {
+            continue;
+        }
+        // a new cell at pos_min[s] can sort before the cells of s from that position on: none of them may be shared
+        const llama_kv_cells & cells = mem_idx->get_cells(s);
+        const auto & sp = cells.seq_pos_get(s);
+        for (auto it = sp.rbegin(); it != sp.rend() && it->first >= pos_min[s]; ++it) {
+            if (cells.seq_count(it->second) > 1) {
+                return "a sequence that shares cells with another one gets a cell that does not sort after them";
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+// The pools of each sequence as kpool_layout_update() groups them (its cells in (position, cell) order, consecutive groups from the
+// first), keyed by (stream, rep): batch_refusal() keeps two sequences from such a conflict, but a whole state written before it can
+// hold one, and the whole reader puts back every cell with all its owners
+std::string llama_memory_hybrid_idx::shared_rep_conflict() const {
+    if (!mem_idx || get_kpool() == 0 || !get_kpool_by_order()) {
+        return {};
+    }
+
+    const uint32_t kpool = get_kpool();
+
+    std::map<std::pair<uint32_t, uint32_t>, std::pair<llama_seq_id, std::vector<uint32_t>>> pools;
+    std::vector<uint32_t> order;
+
+    for (llama_seq_id s = 0; s < (llama_seq_id) mem_idx->get_n_seq_max(); ++s) {
+        const uint32_t         strm  = mem_idx->get_stream(s);
+        const llama_kv_cells & cells = mem_idx->get_cells(s);
+
+        order.clear();
+        for (const auto & pc : cells.seq_pos_get(s)) {
+            order.push_back(pc.second);
+        }
+
+        for (size_t j = 0; j + kpool <= order.size(); j += kpool) {
+            // only a rep that another sequence holds too can end a pool of that sequence
+            if (cells.seq_count(order[j + kpool - 1]) < 2) {
+                continue;
+            }
+            std::vector<uint32_t> members(order.begin() + j, order.begin() + j + kpool);
+            const auto key = std::make_pair(strm, members.back());
+            const auto it  = pools.find(key);
+            if (it == pools.end()) {
+                pools.emplace(key, std::make_pair(s, std::move(members)));
+            } else if (it->second.second != members) {
+                return format("sequences %d and %d have pools that end on cell %u of stream %u with other members",
+                        it->second.first, s, key.second, key.first);
+            }
+        }
+    }
+
+    return {};
+}
+
+bool llama_memory_hybrid_idx::seq_holds(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    const auto holds = [&](const llama_kv_cache * kv) {
+        const auto & sp = kv->get_cells(seq_id).seq_pos_get(seq_id);
+        const auto it = sp.lower_bound({ p0, 0 });
+        return it != sp.end() && it->first < p1;
+    };
+
+    // the recurrent cache keeps the cell of the last position of a sequence
+    const llama_pos pos_min_recr = get_mem_recr()->seq_pos_min(seq_id);
+    const llama_pos pos_max_recr = get_mem_recr()->seq_pos_max(seq_id);
+    const bool holds_recr = (pos_min_recr >= p0 && pos_min_recr < p1) || (pos_max_recr >= p0 && pos_max_recr < p1);
+
+    return holds(get_mem_attn()) || (mem_idx && holds(mem_idx.get())) || holds_recr;
+}
+
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (rm_refuse_test != 0) {
+        rm_test_calls++;
+        if (rm_refuse_test == 2) {
+            throw std::runtime_error("seq_rm test hook: a removal that throws");
+        }
+        return false;
+    }
+
+    // qwen4exp: only a suffix or all of a sequence can go, checked before any cache changes. The sequences of a seq_cp share
+    // cells and the pooled keys in them, so a middle edit of one re-pools a shared key with other members; the recurrent state
+    // keeps the middle tokens. A range with no position of the sequence (empty, in a hole, or after the last position of a
+    // sequence with cells) removes nothing and changes nothing; an empty sequence still takes the calls below. A suffix still
+    // meets the rollback limits of the recurrent cache below. The recurrent cache refuses seq_id < 0 (no wildcard) and an id
+    // out of range itself
+    if (rm_suffix_only && seq_id >= 0 && (uint32_t) seq_id < get_mem_attn()->get_n_seq_max()) {
+        const llama_pos pos_last = seq_pos_last(seq_id);
+        if (pos_last >= 0 && std::max<llama_pos>(p0, 0) > pos_last) {
+            return true;
+        }
+        if (p1 >= 0 && p1 <= pos_last) {
+            if (!seq_holds(seq_id, std::max<llama_pos>(p0, 0), p1)) {
+                return true;
+            }
+            LLAMA_LOG_ERROR("%s: seq %d [%d, %d) refused: qwen4exp removes only a suffix or the whole sequence (last position %d)\n",
+                    __func__, seq_id, p0, p1, pos_last);
+            return false;
+        }
+    }
+
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
@@ -408,6 +544,10 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
+    // order pools rank the cells of a sequence by position, then by cell: a copy into a sequence with cells of its own gives it
+    // two cells at one position, and the cell index then decides its pools
+    const bool by_order = mem_idx && get_kpool() > 0 && get_kpool_by_order();
+    GGML_ASSERT((!by_order || seq_pos_last(seq_id_dst) < 0) && "seq_cp into a non-empty sequence is not supported with order pools");
 
     llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
 
@@ -514,6 +654,8 @@ private:
 // each ubatch pools the pools it completes, an edit stales the pools from the edited position on until the next ubatch.
 // The position also stops at the first cell that another sequence shares, as its row can carry a pooled key of that sequence's
 // pools, and at the first position that two cells share (M-RoPE images): such cells are grouped by cell index, which a restore can change.
+// A position after the last one of the sequence means every pool, as no pool ends there: it is written as the last position + 1 (0 for
+// an empty sequence), so the record does not depend on what cleared the mark (the first ubatch of any call clears every mark).
 llama_pos llama_memory_hybrid_idx::kpool_valid_pos(llama_seq_id seq_id) const {
     llama_pos res = mem_idx_stale[seq_id];
 
@@ -530,7 +672,7 @@ llama_pos llama_memory_hybrid_idx::kpool_valid_pos(llama_seq_id seq_id) const {
         prev = pos;
     }
 
-    return res;
+    return kpool_valid_canon(res, mem_idx->seq_pos_max(seq_id));
 }
 
 // magic, version, size of the rest, then kpool, key size, row size, order mode, n, and n (sequence, valid position) pairs
@@ -637,6 +779,15 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                     mem_idx->state_read_sinfo(io_idx, seq_id, flags, nullptr, &sinfos_attn);
                 }
             }
+            // a whole state written before batch_refusal() can hold pools of two sequences on one rep with other members: refused
+            // (the catch below leaves the memory empty, as for any failed read)
+            if (seq_id < 0) {
+                const std::string why = shared_rep_conflict();
+                if (!why.empty()) {
+                    throw std::runtime_error("the state is refused: " + why);
+                }
+            }
+
             // a restore that rewrites cells does it behind the pool layout's back
             // (a PARTIAL_ONLY restore reads no cells and leaves sinfos_attn empty)
             if (!sinfos_attn.empty()) {
@@ -708,6 +859,9 @@ struct llama_memory_hybrid_idx::kpool_layout {
 
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
+
+        // the last update grouped the sequence again from scratch while it had a grouping: its pools can hold other cells now
+        bool regrouped = false;
 
         // qwen4.kpool_inc: the input rows of the first tab_cell.size() pools, made when the pool was added
         // a pool keeps its cells while it exists, so these rows stay valid until the pool goes
@@ -859,7 +1013,8 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         // an append (POS_CLEAN) or an edit after pos_min keeps every cell and pool before the stale position
         // speculative decoding edits the end of the sequence on each rejected draft, a full rebuild there costs O(n_ctx) per step
         const llama_pos stale = mem_idx_stale[s];
-        bool keep = !sq.cells.empty() && !sp.empty() && sq.pos_min == sp.begin()->first && stale > sq.pos_min;
+        const bool had  = !sq.cells.empty();
+        bool       keep = had && !sp.empty() && sq.pos_min == sp.begin()->first && stale > sq.pos_min;
         if (keep) {
             if (stale != POS_CLEAN) {
                 const auto cut = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(stale, uint32_t(0)));
@@ -878,12 +1033,17 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         }
 
         // a new sequence, an edit at or before pos_min, or cells that do not match: group the whole sequence again
+        // cells that do not match come without an edit when new cells sort before the last kept one (M-RoPE positions that two
+        // cells share, the new cell with the lower index): the ranks after them move, and a pool can then hold none of the
+        // ubatch's cells, so kpool_build_state re-pools every pool of a sequence grouped again (an edit marks them anyway)
+        sq.regrouped = false;
         if (!keep) {
             sq.cells.assign(sp.begin(), sp.end());
             sq.pools.clear();
             kpool_tab_drop(lay, sq, 0, kpool);
-            sq.j_next  = 0;
-            sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
+            sq.j_next    = 0;
+            sq.pos_min   = sp.empty() ? 0 : sp.begin()->first;
+            sq.regrouped = had && !sp.empty();
         }
 
         // Pools start at the first valid token
@@ -1245,8 +1405,8 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         pool_start[s] = ip;
         ip += (uint32_t) sq.pools.size();
 
-        // A sequence edit invalidates only pools ending after the edited position.
-        const llama_pos stale_from = i_cur == 0 ?
+        // A sequence edit invalidates only pools ending after the edited position; a sequence the layout grouped again re-pools all
+        const llama_pos stale_from = sq.regrouped ? std::numeric_limits<llama_pos>::min() : i_cur == 0 ?
             mem_idx_stale_batch[s] : llama_memory_hybrid_idx::POS_CLEAN;
         if (stale_from == llama_memory_hybrid_idx::POS_CLEAN) {
             continue;

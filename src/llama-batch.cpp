@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 #include <sstream>
 
 llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed) : n_pos_per_embd(n_pos_per_embd), allow_mixed(allow_mixed) {
@@ -196,6 +197,15 @@ bool llama_batch_allocr::init(
                 p = j < 3 ? tok.pos[0] : 0;
             }
             pos[(size_t) j*n_tok + i] = p;
+        }
+    }
+
+    // the largest llama_pos is no cache position: seq_rm(s, p0, -1) removes [p0, INT32_MAX), and the cleanup of a failed decode call takes
+    // it for "none". Section 0 is the cache position (M-RoPE: the other sections are not); a refusal changes no memory, only this scratch
+    for (int32_t i = 0; i < n_tok; ++i) {
+        if (pos[i] == std::numeric_limits<llama_pos>::max()) {
+            LLAMA_LOG_ERROR("%s: token %d has the position %d, the largest llama_pos, which is not allowed\n", __func__, i, pos[i]);
+            return false;
         }
     }
 
@@ -1582,7 +1592,7 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
     // auto-generates positions locally when batch_inp.pos is null, continuing from memory
     std::vector<llama_pos> pos_next(batch_ext->n_seq_max);
     for (llama_seq_id s = 0; s < (llama_seq_id) batch_ext->n_seq_max; ++s) {
-        pos_next[s] = llama_memory_seq_pos_max(batch_ext->mem, s) + 1; // assume next pos
+        pos_next[s] = pos_after(llama_memory_seq_pos_max(batch_ext->mem, s)); // assume next pos
     }
 
     for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
@@ -1609,7 +1619,8 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
             }
         } else {
             // auto-generate position from the first seq_id
-            t.pos[0] = pos_next[sids[0]]++;
+            t.pos[0] = pos_next[sids[0]];
+            pos_next[sids[0]] = pos_after(t.pos[0]);
         }
 
         // token id and/or embeddings

@@ -81,6 +81,10 @@ public:
     // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
     bool rs_replay = false;
 
+    // a state whose recurrent part has no format word (a writer before it) is refused: qwen4exp, whose writers before it also
+    // accepted the inputs that give two sequences' pools one rep with other members, which a state cannot show afterwards
+    bool rs_word_required = false;
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
     // qwen35moe.gdn_replay (ggml_q35moe_try_gdnr): a verification ubatch of one sequence keeps the state before it in the row of slot 0
@@ -189,6 +193,12 @@ private:
 
     // true if no layers - can happen if the layer filter removes all layers
     bool is_empty() const;
+
+public:
+    // false if the layer filter kept no layer (e.g. an MTP draft context): the state is a position only then
+    bool has_layers() const { return !is_empty(); }
+
+private:
 
     size_t total_size() const;
 

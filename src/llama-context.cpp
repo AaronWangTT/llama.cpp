@@ -2019,6 +2019,8 @@ bool llama_context::rs_replay_run(llama_memory_recurrent * mr) {
 }
 
 bool llama_context::rs_replay_resolve(llama_seq_id seq_id, bool fix) {
+    // the state saves call it first: no replay on the memory of an unusable context
+    throw_if_unusable();
 #ifdef GGML_HIP_GFX1103_FAST
     llama_memory_recurrent * mr = rs_mem();
     if (!mr || !mr->gdn_replay) {
@@ -2760,7 +2762,13 @@ void llama_context::dispatch_witness(uint64_t id, const llama_ubatch & ubatch, g
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (!usable()) {
+        log_unusable(__func__);
+        return -3;
+    }
+
     kperf_model_scope kperf_scope(llm_arch_name(model.arch));
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -3012,8 +3020,114 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// the sequences of a ubatch, each with its first position in it (every sequence of a token holds its cell), or with -1 (the whole
+// sequence) if whole, into res
+static void llama_ubatch_owners(const llama_ubatch & ubatch, bool whole, std::vector<std::pair<llama_seq_id, llama_pos>> & res) {
+    llama_pos pos_min[LLAMA_MAX_SEQ];
+    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        pos_min[s] = std::numeric_limits<llama_pos>::max();
+    }
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+            const llama_seq_id seq_id = ubatch.seq_id[i][j];
+
+            pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+        }
+    }
+
+    // the batch refuses the position INT32_MAX (llama_batch_allocr::init), so it means "none" here
+    res.clear();
+    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (pos_min[s] != std::numeric_limits<llama_pos>::max()) {
+            res.emplace_back(s, whole ? -1 : pos_min[s]);
+        }
+    }
+}
+
+// A memory that refuses the trim (a recurrent state cannot go back into its last ubatch) loses the sequence as a whole; decode passes
+// (s, -1) at once for a memory with a recurrent state with layers (see decode). Memories that take the trim keep the ubatches before it.
+bool llama_context::fail_owners(const std::vector<std::pair<llama_seq_id, llama_pos>> & owners) noexcept {
+    llama_seq_id s_failed = -1;
+    for (const auto & [s, p0] : owners) {
+        if (!memory) {
+            break;
+        }
+
+        // every log and every removal in a try of its own: a log callback that throws skips no removal
+        bool done  = false;
+        bool threw = false;
+
+        if (p0 >= 0) {
+            try {
+                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, p0);
+            } catch (...) {
+            }
+
+            try {
+                done = memory->seq_rm(s, p0, -1);
+            } catch (...) {
+                threw = true;
+            }
+
+            if (!done && !threw) {
+                try {
+                    LLAMA_LOG_WARN("%s: the memory cannot remove only pos >= %d of seq_id = %d, removing the whole sequence\n", __func__, p0, s);
+                } catch (...) {
+                }
+            }
+        } else {
+            try {
+                LLAMA_LOG_WARN("%s: removing the whole sequence seq_id = %d\n", __func__, s);
+            } catch (...) {
+            }
+        }
+
+        // after a removal that threw, the state of the sequence is not known: no second removal, the context goes unusable
+        if (!done && !threw) {
+            try {
+                done = memory->seq_rm(s, -1, -1);
+            } catch (...) {
+            }
+        }
+
+        if (!done && s_failed < 0) {
+            s_failed = s;
+        }
+    }
+
+    if (s_failed >= 0) {
+        // for good and without an allocation: a later cleanup that removes every owner does not clear it
+        poisoned = true;
+
+        try {
+            LLAMA_LOG_ERROR("%s: seq_id %d of a failed call could not be removed from the memory: the context is unusable\n", __func__, s_failed);
+        } catch (...) {
+        }
+    }
+
+    return usable();
+}
+
+const char * llama_context::unusable_reason() const noexcept {
+    return poisoned ? "a sequence of a failed call could not be removed from the memory" : "";
+}
+
+void llama_context::log_unusable(const char * func) const noexcept {
+    try {
+        LLAMA_LOG_ERROR("%s: the context is unusable: %s\n", func, unusable_reason());
+    } catch (...) {
+    }
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (!usable()) {
+        log_unusable(__func__);
+        return -3;
+    }
+
     kperf_model_scope kperf_scope(llm_arch_name(model.arch));
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -3093,6 +3207,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    if (const char * why = memory->batch_refusal(balloc->get_batch())) {
+        LLAMA_LOG_ERROR("%s: the memory refuses the batch: %s\n", __func__, why);
+        return -1;
+    }
+
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
@@ -3137,6 +3256,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             return -3;
         }
     }
+
+    // a recurrent state with layers keeps no state from before its last ubatch, and a failed graph may have written a part of it; a
+    // short ubatch whose (M-RoPE) positions repeat could still be rolled back by position: the owners of a failed ubatch go as a whole
+    const llama_memory_recurrent * mr_fail = rs_mem();
+    const bool fail_whole = mr_fail != nullptr && mr_fail->has_layers();
 
     llama_memory_context_ptr mctx;
 
@@ -3252,7 +3376,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        // the owners of the ubatch, before process_ubatch places it in the memory
+        llama_ubatch_owners(ubatch, fail_whole, ubatch_owners);
+
+        llm_graph_result * res = nullptr;
+        try {
+            res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        } catch (...) {
+            // an exception from process_ubatch (apply, the graph build, an eval callback, the compute) leaves the ubatch as a failure
+            // does; the caller gets the original exception. Not covered: the rest of decode (outputs, samplers) after a ubatch computed
+            fail_owners(ubatch_owners);
+            throw;
+        }
 
         // a graph that the reserve does not hold grows a compute buffer: name its ubatch
         if (res && !model.no_alloc()) {
@@ -3269,26 +3404,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         if (!res) {
-            // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
-            llama_pos pos_min[LLAMA_MAX_SEQ];
-            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                pos_min[s] = std::numeric_limits<llama_pos>::max();
-            }
-
-            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                const auto & seq_id = ubatch.seq_id[i][0];
-
-                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
-            }
-
-            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
-                    continue;
-                }
-
-                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
-
-                memory->seq_rm(s, pos_min[s], -1);
+            // the last ubatch failed or was aborted: its owners leave the memory from its positions on; a memory that keeps cells of
+            // it makes the call (and every later one) fail with -3, whatever the status of the ubatch
+            if (!fail_owners(ubatch_owners)) {
+                return -3;
             }
 
             switch (status) {
@@ -5033,6 +5152,10 @@ private:
 };
 
 size_t llama_context::state_get_size() {
+    if (state_refused(__func__)) {
+        return 0;
+    }
+
     llama_io_write_dummy io(false);
     try {
         return state_write_data(io);
@@ -5043,6 +5166,10 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
+    if (state_refused(__func__)) {
+        return 0;
+    }
+
     llama_io_write_host io(dst, size);
     try {
         if (!rs_replay_resolve(-1, false)) {
@@ -5057,6 +5184,10 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 }
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
+    if (state_refused(__func__)) {
+        return 0;
+    }
+
     llama_io_read_host io(src, size);
     try {
         return state_read_data(io);
@@ -5070,6 +5201,10 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (state_refused(__func__)) {
+        return 0;
+    }
+
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
     try {
         io.write(&io_magic, sizeof(io_magic));
@@ -5105,6 +5240,10 @@ uint8_t * llama_context::state_staging() {
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    if (state_refused(__func__)) {
+        return 0;
+    }
+
     if ((flags & LLAMA_STATE_SEQ_FLAGS_STAGED) && !(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
         uint8_t * const blocks[1] = { dst };
         return state_seq_get_data_blocks(seq_id, blocks, std::max<size_t>(size, 1), size, flags);
@@ -5134,6 +5273,10 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_get_data_blocks(llama_seq_id seq_id, uint8_t * const * blocks, size_t block_size, size_t size, llama_state_seq_flags flags) {
+    if (state_refused(__func__)) {
+        return 0;
+    }
+
     if ((flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) || block_size == 0) {
         LLAMA_LOG_ERROR("%s: a state in blocks needs host memory and a block size\n", __func__);
         return 0;
@@ -5160,6 +5303,10 @@ size_t llama_context::state_seq_get_data_blocks(llama_seq_id seq_id, uint8_t * c
 }
 
 size_t llama_context::state_seq_set_data_blocks(llama_seq_id seq_id, const uint8_t * const * blocks, size_t block_size, size_t size, llama_state_seq_flags flags) {
+    if (state_refused(__func__)) {
+        return 0;
+    }
+
     if ((flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) || block_size == 0) {
         LLAMA_LOG_ERROR("%s: a state in blocks needs host memory and a block size\n", __func__);
         return 0;
@@ -5188,14 +5335,21 @@ size_t llama_context::state_seq_set_data_blocks(llama_seq_id seq_id, const uint8
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+    if (state_refused(__func__)) {
+        return 0;
+    }
+
     if ((flags & LLAMA_STATE_SEQ_FLAGS_STAGED) && !(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
         const uint8_t * const blocks[1] = { src };
         return state_seq_set_data_blocks(seq_id, blocks, std::max<size_t>(size, 1), size, flags);
     }
 
-    std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
+    std::unique_ptr<llama_io_read_i> io;
 
     try {
+        // made inside the try: a failed allocation returns 0 like any other failed read
+        io = std::make_unique<llama_io_read_host>(src, size);
+
         if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
             // read the magic and the src seq_id with the host io, then switch to the device io
             uint32_t magic_read;
@@ -5227,12 +5381,18 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
         return state_seq_read_data(*io, seq_id, flags);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
-        io->discard();
+        if (io) {
+            io->discard();
+        }
         return 0;
     }
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    if (state_refused(__func__)) {
+        return false;
+    }
+
     llama_file file(filepath, "rb");
 
     // sanity checks
@@ -5276,6 +5436,10 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    if (state_refused(__func__)) {
+        return false;
+    }
+
     if (!rs_replay_resolve(-1, false)) {
         LLAMA_LOG_ERROR("%s: the replay of kept tokens failed\n", __func__);
         return false;
@@ -5298,6 +5462,10 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
 }
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    if (state_refused(__func__)) {
+        return 0;
+    }
+
     llama_file file(filepath, "rb");
 
     // version checks
@@ -5353,6 +5521,10 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    if (state_refused(__func__)) {
+        return 0;
+    }
+
     if (!rs_replay_resolve(seq_id, false)) {
         LLAMA_LOG_ERROR("%s: the replay of kept tokens failed\n", __func__);
         return 0;
@@ -5378,7 +5550,25 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     return res;
 }
 
+void llama_context::throw_if_unusable() const {
+    if (!usable()) {
+        throw std::runtime_error(std::string("the context is unusable: ") + unusable_reason());
+    }
+}
+
+bool llama_context::state_refused(const char * func) const noexcept {
+    if (usable()) {
+        return false;
+    }
+
+    log_unusable(func);
+
+    return true;
+}
+
 size_t llama_context::state_write_data(llama_io_write_i & io) {
+    throw_if_unusable();
+
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
     // write model info
@@ -5399,6 +5589,8 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
+    throw_if_unusable();
+
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
     // read model info
@@ -5425,6 +5617,8 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    throw_if_unusable();
+
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
@@ -5433,6 +5627,8 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    throw_if_unusable();
+
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -6339,6 +6535,11 @@ size_t llama_state_get_size(llama_context * ctx) {
 }
 
 size_t llama_state_get_data(llama_context * ctx, uint8_t * dst, size_t size) {
+    // before synchronize: an unusable context does no work
+    if (ctx->state_refused(__func__)) {
+        return 0;
+    }
+
     ctx->synchronize();
 
     return ctx->state_get_data(dst, size);
@@ -6346,12 +6547,20 @@ size_t llama_state_get_data(llama_context * ctx, uint8_t * dst, size_t size) {
 
 // Sets the state reading from the specified source address
 size_t llama_state_set_data(llama_context * ctx, const uint8_t * src, size_t size) {
+    if (ctx->state_refused(__func__)) {
+        return 0;
+    }
+
     ctx->synchronize();
 
     return ctx->state_set_data(src, size);
 }
 
 bool llama_state_load_file(llama_context * ctx, const char * path_session, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    if (ctx->state_refused(__func__)) {
+        return false;
+    }
+
     ctx->synchronize();
 
     try {
@@ -6363,6 +6572,10 @@ bool llama_state_load_file(llama_context * ctx, const char * path_session, llama
 }
 
 bool llama_state_save_file(llama_context * ctx, const char * path_session, const llama_token * tokens, size_t n_token_count) {
+    if (ctx->state_refused(__func__)) {
+        return false;
+    }
+
     ctx->synchronize();
 
     try {
@@ -6390,33 +6603,53 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
 }
 
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (ctx->state_refused(__func__)) {
+        return 0;
+    }
+
     ctx->synchronize();
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
 }
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (ctx->state_refused(__func__)) {
+        return 0;
+    }
+
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
 }
 
 size_t llama_state_seq_get_data_blocks(llama_context * ctx, uint8_t * const * blocks, size_t block_size, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (ctx->state_refused(__func__)) {
+        return 0;
+    }
+
     ctx->synchronize();
 
     return ctx->state_seq_get_data_blocks(seq_id, blocks, block_size, size, flags);
 }
 
 size_t llama_state_seq_set_data_blocks(llama_context * ctx, const uint8_t * const * blocks, size_t block_size, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (ctx->state_refused(__func__)) {
+        return 0;
+    }
+
     ctx->synchronize();
 
     return ctx->state_seq_set_data_blocks(seq_id, blocks, block_size, size, flags);
 }
 
 bool llama_state_staging_reserve(llama_context * ctx) {
-    return ctx != nullptr && ctx->state_staging_reserve();
+    return ctx != nullptr && !ctx->state_refused(__func__) && ctx->state_staging_reserve();
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
+    if (ctx->state_refused(__func__)) {
+        return 0;
+    }
+
     ctx->synchronize();
 
     try {
@@ -6428,6 +6661,10 @@ size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, lla
 }
 
 size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    if (ctx->state_refused(__func__)) {
+        return 0;
+    }
+
     ctx->synchronize();
 
     try {
@@ -6441,11 +6678,23 @@ size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, lla
 // compat: llama_batch -> llama_batch_ext -> encode/decode
 
 int llama_context::encode(const llama_batch & batch_inp) {
+    // before the conversion reads the memory
+    if (!usable()) {
+        log_unusable(__func__);
+        return -3;
+    }
+
     llama_batch_compat compat(this, batch_inp, model.hparams.n_embd_inp_enc());
     return encode(*compat.batch_ext);
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    // before the conversion reads the memory
+    if (!usable()) {
+        log_unusable(__func__);
+        return -3;
+    }
+
     llama_batch_compat compat(this, batch_inp);
     return decode(*compat.batch_ext);
 }
@@ -6461,6 +6710,10 @@ int32_t llama_encode(
     }
 
     return ret;
+}
+
+bool llama_context_usable(const llama_context * ctx) {
+    return ctx->usable();
 }
 
 int32_t llama_decode(

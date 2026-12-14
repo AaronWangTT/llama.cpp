@@ -264,8 +264,23 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    kv_base->state_read(io, seq_id, flags);
-    kv_swa ->state_read(io, seq_id, flags);
+    state_read_keep(io, seq_id, flags);
+    state_read_done();
+}
+
+void llama_kv_cache_iswa::state_read_keep(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    kv_base->state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
+    kv_swa ->state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
+}
+
+void llama_kv_cache_iswa::state_read_undo() {
+    kv_swa ->state_read_undo();
+    kv_base->state_read_undo();
+}
+
+void llama_kv_cache_iswa::state_read_done() {
+    kv_base->state_read_done();
+    kv_swa ->state_read_done();
 }
 
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {

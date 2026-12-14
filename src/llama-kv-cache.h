@@ -182,6 +182,9 @@ public:
     // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
     //   sinfos_out: if set, filled with the layout used; a stream with no cells leaves an empty entry
     //   sinfos_in : if set, the layout to use instead of searching. one entry per stream, cell count must match the blob
+    // a sequence restore into an SWA cache can place the sequence in cells of other sequences outside their window, as a decode does;
+    // their cells and rows are kept until state_read_done() (state_read() calls it), so that a memory whose state goes on after this
+    // cache can put them back with state_read_undo() when it refuses the rest. A refusal in this cache puts them back itself
     void state_read_sinfo(
             llama_io_read_i & io,
                llama_seq_id   seq_id,
@@ -191,6 +194,14 @@ public:
 
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
+
+    // after a sequence restore by state_read_sinfo() that the memory refuses: the cells it placed the sequence in, and the cells of
+    // other sequences that it took (with their K / V rows) or that it removed from them below those (SWA), get back what they held,
+    // as does the search head of the stream. Aborts if that cannot be done (out of memory)
+    void state_read_undo();
+
+    // the memory accepted the restore: drop what state_read_undo() would put back
+    void state_read_done();
 
     //
     // graph_build API
@@ -236,8 +247,17 @@ public:
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
+    // cells of a sequence that apply_ubatch() takes the sequence out of besides the slot (SWA: the positions below an overwritten one),
+    // as they were before
+    struct cells_purged {
+        uint32_t             strm;
+        slot_info::idx_vec_t idxs;
+        llama_kv_cells       cells;
+    };
+
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
-    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+    // with purged, each set of cells that it takes a sequence out of is first appended there (prepare() puts them back)
+    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, std::vector<cells_purged> * purged = nullptr);
 
     //
     // input API
@@ -397,6 +417,19 @@ private:
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
+
+    // a sequence restore whose slot took cells of other sequences: the slot as it was (see state_read_undo)
+    struct state_undo {
+        uint32_t                  strm;
+        uint32_t                  head;   // the search head of strm before the restore
+        slot_info::idx_vec_t      idxs;   // the cells of the slot, ascending
+        llama_kv_cells            cells;  // those cells as they were
+        slot_info::idx_vec_t      taken;  // the cells among them that held another sequence, ascending
+        std::vector<uint8_t>      rows;   // their K / V rows, as state_write_data() writes them
+        std::vector<cells_purged> purged; // the cells apply_ubatch() took those sequences out of, as they were
+    };
+
+    std::vector<state_undo> state_undos;
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {
