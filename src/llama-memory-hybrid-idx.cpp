@@ -849,6 +849,23 @@ static std::vector<uint32_t> llama_memory_hybrid_idx_ns(const llama_kv_cache::sl
     return res;
 }
 
+// per ubatch the global cell of the indexer cache that cpy_k writes for its first token: row 0 of the k_idxs that
+// llama_kv_cache::set_input_k_idxs fills, token 0 of the first stream of the slot info
+static std::vector<int64_t> llama_memory_hybrid_idx_cell0(const llama_kv_cache * idx, const llama_kv_cache::slot_info_vec_t & sinfos) {
+    std::vector<int64_t> res;
+    if (idx == nullptr) {
+        return res;
+    }
+    res.reserve(sinfos.size());
+
+    for (const auto & sinfo : sinfos) {
+        res.push_back(sinfo.strm.empty() || sinfo.idxs.empty() || sinfo.idxs[0].empty() ? -1 :
+            (int64_t) sinfo.strm[0]*idx->get_size() + sinfo.idxs[0][0]);
+    }
+
+    return res;
+}
+
 // Which cells of a sequence make up which pool, for the whole cache.
 struct llama_memory_hybrid_idx::kpool_layout {
     struct seq {
@@ -896,7 +913,8 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_real = 0;
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
     uint32_t n_new       = 0;
-    uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+    uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps unless the cache is (nearly) full
+    std::vector<int64_t> pad; // the empty global cell of each padded entry, n_new_g - n_new of them
     bool     strict_pos_ub = false; // every sequence in ubatch has strictly increasing 1D positions
 
     // qwen4.qsa_kv_window: the window of the cells of the ubatch's sequences, win_n 0 when it is not narrower than n_kv
@@ -1223,6 +1241,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     llama_memory_hybrid_context(mem, std::move(sinfos_attn), ubatches),
     mem(mem),
     ns_ubatch(llama_memory_hybrid_idx_ns(sinfos_idx)),
+    cell0_ubatch(llama_memory_hybrid_idx_cell0(mem->get_mem_idx(), sinfos_idx)),
     sinfos_kpool(mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && mem->get_kpool_by_order() ? sinfos_idx : slot_info_vec_t()),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx(), std::move(sinfos_idx), ubatches)) {
@@ -1509,6 +1528,41 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t n_pool_max = kpool_n_pool_cells(idx, kpool);
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+
+    // A padded entry re-pools no pool: it gathers a cell of the ubatch (set_input_kpool), and the scatter writes the pooled half of the row
+    // of its cell. Each padded entry takes an empty cell of its own (entries sharing one would write it from several threads in the
+    // scatter): a row of no sequence is in no state (state_write skips empty cells), no pool reads it (the layout holds the cells of the
+    // sequences), and cpy_k writes the whole row (key | zero pooled half) before a token uses the cell. A cell of a sequence is never a
+    // pad cell, also not one of this ubatch: the rows of a sequence hold what its own tokens and pools wrote, whatever it was computed
+    // with. With fewer empty cells than the bound asks for, the list has fewer padded entries (a graph of another shape); with no new
+    // pool and no empty cell (a full cache) it is empty and the graph re-pools nothing.
+    st.pad.clear();
+    if (st.n_new_g > st.n_new) {
+        const uint32_t n_want = st.n_new_g - st.n_new;
+
+        std::vector<const llama_kv_cells *> strm_cells(idx->get_n_stream(), nullptr);
+        for (llama_seq_id s = 0; s < (llama_seq_id) idx->get_n_seq_max(); ++s) {
+            strm_cells[idx->get_stream(s)] = &idx->get_cells(s);
+        }
+        // per stream the cells past the last used one, then the holes below it
+        for (uint32_t strm = 0; strm < strm_cells.size() && st.pad.size() < n_want; ++strm) {
+            const llama_kv_cells * cells = strm_cells[strm];
+            if (cells == nullptr) {
+                continue;
+            }
+            const uint32_t c_end = cells->used_max_p1();
+            for (uint32_t c = c_end; c < kv_size && st.pad.size() < n_want; ++c) {
+                st.pad.push_back((int64_t) strm*kv_size + c);
+            }
+            for (uint32_t c = 0; c < c_end && st.pad.size() < n_want; ++c) {
+                if (cells->is_empty(c)) {
+                    st.pad.push_back((int64_t) strm*kv_size + c);
+                }
+            }
+        }
+
+        st.n_new_g = st.n_new + (uint32_t) st.pad.size();
+    }
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -1593,14 +1647,21 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
         GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     }
-    GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
-    GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
-    // the graph always scatters the fresh pooled keys back into the cache, see build_qsa_sel
-    GGML_ASSERT(new_pool_rep != nullptr && ggml_backend_buffer_is_host(new_pool_rep->buffer));
-    GGML_ASSERT(new_pool_rep->ne[0] == (int64_t) n_new_g);
-    if (new_pool_pos != nullptr) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_pos->buffer));
-        GGML_ASSERT(new_pool_pos->ne[0] == 4*(int64_t) n_new_g);
+    // the graph scatters the fresh pooled keys back into the cache, see build_qsa_sel; a list of no entry (a full cache) has no
+    // tensors (or empty ones)
+    if (n_new_g > 0) {
+        GGML_ASSERT(new_pool_idxs != nullptr && ggml_backend_buffer_is_host(new_pool_idxs->buffer));
+        GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
+        GGML_ASSERT(new_pool_rep != nullptr && ggml_backend_buffer_is_host(new_pool_rep->buffer));
+        GGML_ASSERT(new_pool_rep->ne[0] == (int64_t) n_new_g);
+        if (new_pool_pos != nullptr) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_pos->buffer));
+            GGML_ASSERT(new_pool_pos->ne[0] == 4*(int64_t) n_new_g);
+        }
+    } else {
+        for (const ggml_tensor * t : { (const ggml_tensor *) new_pool_idxs, (const ggml_tensor *) new_pool_rep, (const ggml_tensor *) new_pool_pos }) {
+            GGML_ASSERT(t == nullptr || ggml_nelements(t) == 0);
+        }
     }
 
     const uint32_t kv_size = mem->get_mem_idx()->get_size();
@@ -1618,14 +1679,17 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 
-    // a cell of this ubatch, written before any read, so the padded pools read a finite K row
+    // the cell cpy_k writes for token 0 of this ubatch (row 0 of its k_idxs), so the padded pools and the padded new-pool entries read
+    // a row this graph writes before the read. Not the first cell of the sequence at the position of token 0: positions repeat (M-RoPE
+    // images, embeddings that start at the last position), and that cell can be one an earlier ubatch wrote.
     int64_t dummy_cell = 0;
     {
-        const llama_seq_id s = ubatch->seq_id[0][0];
-        const auto & sq = lay.seqs[s];
-        auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(ubatch->pos[0], 0u));
-        GGML_ASSERT(it != sq.cells.end() && it->first == ubatch->pos[0]);
-        dummy_cell = gcell(sq, it->second);
+        GGML_ASSERT(i_cur < cell0_ubatch.size() && cell0_ubatch[i_cur] >= 0);
+        dummy_cell = cell0_ubatch[i_cur];
+        // it is a cell of the sequence of token 0 in the layout, at its position
+        const auto & sq = lay.seqs[ubatch->seq_id[0][0]];
+        const int64_t c = dummy_cell - (int64_t) sq.strm*kv_size;
+        GGML_ASSERT(c >= 0 && c < (int64_t) kv_size && kpool_rank(sq.cells, ubatch->pos[0], (uint32_t) c) >= 0);
     }
 
     // in order mode a token sees the pools and the tail up to its own rank in the sequence, which its cell pins down
@@ -1668,9 +1732,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     int32_t * pcell = store_only ? nullptr : (int32_t *) pool_cells->data;
     int32_t * pidx  = store_only ? nullptr : (int32_t *) pool_idxs->data;
-    int32_t * nidx  = (int32_t *) new_pool_idxs->data;
-    int64_t * nrep  = (int64_t *) new_pool_rep->data;
-    int32_t * npos  = new_pool_pos != nullptr ? (int32_t *) new_pool_pos->data : nullptr;
+    int32_t * nidx  = n_new_g > 0 ? (int32_t *) new_pool_idxs->data : nullptr;
+    int64_t * nrep  = n_new_g > 0 ? (int64_t *) new_pool_rep->data  : nullptr;
+    int32_t * npos  = n_new_g > 0 && new_pool_pos != nullptr ? (int32_t *) new_pool_pos->data : nullptr;
 
     // qwen4.qsa_kcompact: the code of each scored pool, see llama_kpool_cmp_state
     llama_kpool_cmp_state * kst = mem->kcmp_state();
@@ -1693,10 +1757,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         return npos[(size_t) 4*i0 + (size_t) sec*nc + (i - i0)];
     };
 
-    // the reps of all pools, the padded new entries must not write them
-    // qwen4.kpool_inc counts them in rep_cnt of the layout instead
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> is_rep(!st.inc && n_new_g > n_new ? n_cells : 0, 0);
 
     uint32_t i_new  = 0;
     uint32_t ip_all = 0;
@@ -1759,9 +1820,6 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
             // The pooled key lives in the last member's row.
             const uint32_t rep = sq.cells[j + kpool - 1].second;
-            if (!is_rep.empty()) {
-                is_rep[gcell(sq, rep)] = 1;
-            }
 
             if (st.is_new[ip_all] == st.generation) {
                 GGML_ASSERT(i_new < n_new);
@@ -1803,20 +1861,15 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     GGML_ASSERT(i_new == n_new);
     GGML_ASSERT(ip_all == st.n_pool_real && (store_only || n_pool_seen == st.n_pool_ub));
 
-    // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
-    // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
-    if (n_new_g > n_new) {
-        int64_t pad_cell = 0;
-        for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (pad_cell < n_cells && (st.inc ? lay.rep_cnt[pad_cell] != 0 : is_rep[pad_cell] != 0)) {
-                ++pad_cell;
-            }
-            GGML_ASSERT(pad_cell < n_cells);
-            for (uint32_t k = 0; k < kpool; ++k) {
-                nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
-            }
-            nrep[i] = pad_cell;
+    // the padded entries: each writes an empty cell of its own, chosen in kpool_build_state, and gathers its members from dummy_cell. Not
+    // from the empty cell: it holds what its last occupant left there (seq_rm and clear(false) do not clear rows), which can be
+    // non-finite and would make the pooled key of the entry non-finite (glm5-next: the softmax of the gates)
+    GGML_ASSERT(st.pad.size() == (size_t) (n_new_g - n_new));
+    for (uint32_t i = n_new; i < n_new_g; ++i) {
+        for (uint32_t k = 0; k < kpool; ++k) {
+            nidx[(size_t) i*kpool + k] = (int32_t) dummy_cell;
         }
+        nrep[i] = st.pad[i - n_new];
     }
 
     // every graph writes the rows of its tokens (cpy_k) and the rep rows of the pools it re-pools (scatter, pad rows included)

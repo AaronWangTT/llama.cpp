@@ -14,6 +14,14 @@
 // another k-pool, an empty record (the pools re-pool), a record of 2 MiB and a state cut inside the record (the restore throws and
 // drops the sequence from all caches), a state with the record read with the entry off (skipped), the state of an empty sequence,
 // and the state of one sequence read into another one. A model without PLE and without M-RoPE keeps no ext: the entry is off there.
+// pad-full: the padded entries of the new-pool list take empty cells only, never a cell of a sequence (also not one of the ubatch), and
+// no entry starts with its rep cell (self 0: a padded entry gathers a cell of the ubatch, not the empty cell it writes): one ubatch of n
+// one-token sequences (no complete pool, a bound of n/kpool + n entries) next to sequence 0, which leaves f cells free; the list has
+// min(bound, f) entries, none in a full cache. pad-mixed: a full cache, the ubatch also completes a pool of sequence 0: the list keeps
+// that real entry and has no padded one. pad-shared: a full cache after a copy of sequence 0: no padded entry.
+// pad source: in every call the padded entries gather the cell that cpy_k writes for token 0 of the ubatch (row 0 of its k_idxs).
+// pad-src: 9 text tokens, then one batch of an image of 12 tokens at one position in 3 ubatches of 4: in ubatches 2 and 3 the
+// position of token 0 is also that of lower cells of the sequence, which ubatch 1 wrote; the padded entries take token 0's cell still.
 
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -69,6 +77,13 @@ const config configs[] = {
     { "noext-order-unified", true,  true,  2, 1, false, false },
     { "draft-order-streams", true,  false, 2, 4, true  },
 };
+
+// pad-full: order pools (qwen4exp) and position pools (glm5-next), a unified cache of 1 + 8 sequences; (one-token sequences, free cells)
+const config pad_configs[] = {
+    { "order-unified-9", true,  true, 9, 4, false },
+    { "pos-unified-9",   false, true, 9, 1, false },
+};
+const std::pair<uint32_t, uint32_t> pad_full_cases[] = { { 4, 0 }, { 4, 2 }, { 4, 16 }, { 8, 0 }, { 8, 3 } };
 
 struct tok {
     llama_pos p, y, x;
@@ -197,6 +212,9 @@ struct io_read : llama_io_read_i {
 
 int n_calls    = 0;
 int n_pad_skip = 0;
+int n_pad_src     = 0; // padded entries of all calls
+int n_pad_src_bad = 0; // of them, entries that gather another cell than the one cpy_k writes for token 0 of the ubatch
+int n_pad_src_rep = 0; // of them, entries of a ubatch whose token 0 shares its position with a lower cell of its sequence
 int n_chunk_ok  = 0;
 int n_chunk_bad = 0;
 int n_chunk_one = 0; // chunked layouts whose last chunk holds one pool
@@ -227,6 +245,14 @@ struct runner {
 
     uint64_t n_written = 0;
 
+    // the new-pool entries of the last ubatch (variant 0)
+    std::vector<int32_t> last_nidx;
+    std::vector<int64_t> last_nrep;
+
+    // pad-src: the name of its lines while its batch runs, and the ubatch of that batch
+    std::string pad_src_name;
+    int         pad_src_ub = 0;
+
     runner(const config & cfg, llama_model & model, FILE * out) : cfg(cfg), model(model), out(out), kpool(model.hparams.indexer_kpool) {
         mem.reset(new llama_memory_hybrid_idx(model, false, GGML_TYPE_F16, GGML_TYPE_F16, false, kv_size, 0, LLAMA_SWA_TYPE_NONE,
             GGML_TYPE_F32, GGML_TYPE_F32, std::max(1u, cfg.n_seq), cfg.n_seq, 0, false, false, cfg.unified,
@@ -253,6 +279,14 @@ struct runner {
         std::vector<int64_t> nrep(n_new_g);
         std::vector<int32_t> npos((size_t) 4*n_new_g);
 
+        // the cell cpy_k writes for token 0 (row 0 of the k_idxs of the ubatch), and the lowest cell of its sequence at its position
+        const int64_t w0 = (int64_t) sinfo.strm[0]*kv_size + sinfo.idxs[0][0];
+        const llama_seq_id s0 = ub.seq_id[0][0];
+        const auto & sp0 = mem->get_mem_idx()->get_cells(s0).seq_pos_get(s0);
+        const auto it0 = sp0.lower_bound({ ub.pos[0], 0u });
+        GGML_ASSERT(it0 != sp0.end() && it0->first == ub.pos[0]);
+        const int64_t low0 = (int64_t) sinfo.strm[0]*kv_size + it0->second;
+
         for (int variant = 0; variant < 3; ++variant) {
             ggml_init_params ip = { ggml_tensor_overhead()*16, nullptr, true };
             ggml_context_ptr gctx(ggml_init(ip));
@@ -272,20 +306,24 @@ struct runner {
             if (variant == 1) {
                 sel_mask = ggml_new_tensor_4d(c, GGML_TYPE_F32, n_sel, 1, 1, n_t);
             }
-            ggml_tensor * new_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, kpool, n_new_g);
-            ggml_tensor * new_rep  = ggml_new_tensor_1d(c, GGML_TYPE_I64, n_new_g);
-            ggml_tensor * new_pos  = variant == 1 ? nullptr : ggml_new_tensor_1d(c, GGML_TYPE_I32, 4*n_new_g);
+            // a full cache can give a list of no entry: no tensors then, as the graph builds none
+            ggml_tensor * new_idxs = n_new_g == 0 ? nullptr : ggml_new_tensor_2d(c, GGML_TYPE_I32, kpool, n_new_g);
+            ggml_tensor * new_rep  = n_new_g == 0 ? nullptr : ggml_new_tensor_1d(c, GGML_TYPE_I64, n_new_g);
+            ggml_tensor * new_pos  = n_new_g == 0 || variant == 1 ? nullptr : ggml_new_tensor_1d(c, GGML_TYPE_I32, 4*n_new_g);
 
-            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(c, ggml_backend_cpu_buffer_type()));
-            GGML_ASSERT(buf);
-            ggml_backend_buffer_clear(buf.get(), 0x5a);
+            ggml_backend_buffer_ptr buf;
+            if (ggml_get_first_tensor(c) != nullptr) {
+                buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(c, ggml_backend_cpu_buffer_type()));
+                GGML_ASSERT(buf);
+                ggml_backend_buffer_clear(buf.get(), 0x5a);
+            }
 
             ctx.set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_idxs, new_rep, &ub, new_pos);
             ++n_calls;
 
-            // padded new entries re-pool one cell; past cell 0 they skipped the reps of pools
-            const int32_t * ni = (const int32_t *) new_idxs->data;
-            const int64_t * nr = (const int64_t *) new_rep->data;
+            // padded new entries re-pool one empty cell; past cell 0 they skipped the cells of sequences
+            const int32_t * ni = new_idxs ? (const int32_t *) new_idxs->data : nullptr;
+            const int64_t * nr = new_rep  ? (const int64_t *) new_rep->data  : nullptr;
             int64_t n_pad = 0;
             for (uint32_t i = 0; i < n_new_g; ++i) {
                 bool pad = true;
@@ -295,6 +333,10 @@ struct runner {
                 if (pad) {
                     n_pad_skip += nr[i] > n_pad;
                     ++n_pad;
+                    // the members of a padded entry: the cell of token 0
+                    ++n_pad_src;
+                    n_pad_src_bad += ni[i*kpool] != w0;
+                    n_pad_src_rep += low0 != w0;
                 }
             }
 
@@ -306,10 +348,32 @@ struct runner {
 
             if (variant == 0) {
                 memcpy(pcell.data(), pool_cells->data, ggml_nbytes(pool_cells));
-                memcpy(nidx.data(),  new_idxs->data,   ggml_nbytes(new_idxs));
-                memcpy(nrep.data(),  new_rep->data,    ggml_nbytes(new_rep));
-                memcpy(npos.data(),  new_pos->data,    ggml_nbytes(new_pos));
+                if (n_new_g > 0) {
+                    memcpy(nidx.data(), new_idxs->data, ggml_nbytes(new_idxs));
+                    memcpy(nrep.data(), new_rep->data,  ggml_nbytes(new_rep));
+                    memcpy(npos.data(), new_pos->data,  ggml_nbytes(new_pos));
+                }
             }
+        }
+        last_nidx = nidx;
+        last_nrep = nrep;
+
+        // pad-src: token 0's cell, the lowest cell at its position, the padded entries and the cell(s) they gather
+        if (!pad_src_name.empty()) {
+            std::string gather;
+            uint32_t n_pad = 0;
+            for (uint32_t i = 0; i < n_new_g; ++i) {
+                bool pad = true;
+                for (uint32_t k = 1; k < kpool; ++k) {
+                    pad = pad && nidx[i*kpool + k] == nidx[i*kpool];
+                }
+                if (pad) {
+                    ++n_pad;
+                    gather += " " + std::to_string(nidx[i*kpool]);
+                }
+            }
+            fprintf(out, "%s ub %d token0 %lld low %lld pads %u gather%s\n", pad_src_name.c_str(), pad_src_ub++, (long long) w0, (long long) low0,
+                n_pad, gather.empty() ? " none" : gather.c_str());
         }
 
         graph(ub, sinfo, pcell, ctx.get_n_kpool_ub(), nidx, nrep, npos, n_new_g);
@@ -320,6 +384,9 @@ struct runner {
     // contiguous views): against the one-chunk layout, the same pools, reps and positions; chunk n_new_g - 1 gives the last
     // chunk one pool (as n_new = 16385 does at chunk 16384), chunk n_new_g and above give the one-chunk layout itself
     void pos_chunks(const llama_memory_hybrid_idx_context & ctx, const llama_ubatch & ub, uint32_t n_new_g) {
+        if (n_new_g == 0) {
+            return;
+        }
         const uint32_t chunks[] = { 0, 1, std::max(1u, n_new_g - 1), std::max(1u, (n_new_g + 1)/2), n_new_g, n_new_g + 3 };
         std::vector<uint8_t> ref_idx, ref_rep;
         std::vector<int32_t> ref_pos;
@@ -624,6 +691,97 @@ struct runner {
         }
     }
 
+    // the last ubatch's list: its entries, those of them whose first member is their rep cell (a real pool has kpool cells and the rep is
+    // the last; a padded entry that would gather the empty cell it writes), the padded ones (all members one cell) and those of them on a
+    // cell of any sequence; and the empty cells after the ubatch
+    void pad_line(const char * what) {
+        const auto & cells = mem->get_mem_idx()->get_cells(0);
+        uint32_t n_free = 0;
+        for (uint32_t c = 0; c < kv_size; ++c) {
+            n_free += cells.is_empty(c);
+        }
+        uint32_t n_self   = 0;
+        uint32_t n_pad    = 0;
+        uint32_t n_on_seq = 0;
+        for (size_t i = 0; i < last_nrep.size(); ++i) {
+            n_self += last_nidx[i*kpool] == last_nrep[i];
+            bool pad = true;
+            for (uint32_t k = 0; k < kpool; ++k) {
+                pad = pad && last_nidx[i*kpool + k] == last_nidx[i*kpool];
+            }
+            if (pad) {
+                ++n_pad;
+                n_on_seq += !cells.is_empty((uint32_t) last_nrep[i]);
+            }
+        }
+        fprintf(out, "%s new_g %zu self %u pads %u on_seq %u free %u\n", what, last_nrep.size(), n_self, n_pad, n_on_seq, n_free);
+    }
+
+    // a unified cache of kv_size cells: sequence 0 in all of them but n + f, then one ubatch of n one-token sequences 1 .. n
+    void pad_full(uint32_t n, uint32_t f) {
+        GGML_ASSERT(cfg.unified && cfg.n_seq > n);
+        mem->clear(true);
+        prefill(0, kv_size - n - f, 256);
+        std::vector<group> g;
+        for (uint32_t s = 1; s <= n; ++s) {
+            g.push_back({ (llama_seq_id) s, text(0, 1) });
+        }
+        batch({ g });
+        pad_line(("pad-full " + std::string(cfg.name) + " n " + std::to_string(n) + " f " + std::to_string(f)).c_str());
+        mem->clear(true);
+    }
+
+    // a full cache: sequence 0 in 1019 cells, then its token that completes a pool next to 4 one-token sequences
+    void pad_mixed() {
+        GGML_ASSERT(cfg.unified && cfg.n_seq > 4);
+        mem->clear(true);
+        prefill(0, kv_size - 5, 256);
+        std::vector<group> g = { { 0, text(next_pos(0), 1) } };
+        for (llama_seq_id s = 1; s <= 4; ++s) {
+            g.push_back({ s, text(0, 1) });
+        }
+        batch({ g });
+        pad_line(("pad-mixed " + std::string(cfg.name)).c_str());
+        mem->clear(true);
+    }
+
+    // a full cache: sequence 0 in 1020 cells, copied to sequence 1, then a token of sequence 1 next to 3 one-token sequences
+    void pad_shared() {
+        GGML_ASSERT(cfg.unified && cfg.n_seq > 4);
+        mem->clear(true);
+        prefill(0, kv_size - 4, 256);
+        mem->seq_cp(0, 1, -1, -1);
+        std::vector<group> g = { { 1, text(next_pos(1), 1) } };
+        for (llama_seq_id s = 2; s <= 4; ++s) {
+            g.push_back({ s, text(0, 1) });
+        }
+        batch({ g });
+        pad_line(("pad-shared " + std::string(cfg.name)).c_str());
+        mem->clear(true);
+    }
+
+    // pad-src: 9 text tokens of sequence 0, then one batch of an image of 12 tokens at one position in 3 ubatches of 4 (the position
+    // pools take the same repeated position, as embeddings that start at the last position give it); every ubatch pads
+    void pad_src() {
+        mem->clear(true);
+        prefill(0, 9, 16);
+        const llama_pos p = next_pos(0);
+        std::vector<std::vector<group>> ubg;
+        for (uint32_t u = 0; u < 3; ++u) {
+            std::vector<tok> t;
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t k = 4*u + i;
+                t.push_back({ p, p + (llama_pos) (k / 4), p + (llama_pos) (k % 4) });
+            }
+            ubg.push_back({ { 0, t } });
+        }
+        pad_src_name = "pad-src " + std::string(cfg.name);
+        pad_src_ub   = 0;
+        batch(ubg);
+        pad_src_name.clear();
+        mem->clear(true);
+    }
+
     void run() {
         prefill(0, 37, 16);
         decode(0, 290);
@@ -784,10 +942,7 @@ int run_child(bool inc, bool persist, int fd) {
 
     FILE * out = fdopen(fd, "w");
 
-    for (const auto & cfg : configs) {
-        const int hits_persist0 = hits_persist;
-        const int miss_persist0 = miss_persist;
-
+    const auto make_model = [](const config & cfg) {
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
         auto & hp = model->hparams;
         hp = {};
@@ -811,14 +966,33 @@ int run_child(bool inc, bool persist, int fd) {
             hp.ple_n_heads = cfg.ext ? 1 : 0;
         }
         model->layers.resize(hp.n_layer_all);
+        return model;
+    };
 
+    for (const auto & cfg : configs) {
+        const int hits_persist0 = hits_persist;
+        const int miss_persist0 = miss_persist;
+
+        std::unique_ptr<llama_model> model = make_model(cfg);
         runner r(cfg, *model, out);
         r.run();
         fprintf(out, "%s steps %d persist restores %d misses %d\n", cfg.name, r.step, hits_persist - hits_persist0, miss_persist - miss_persist0);
     }
 
+    for (const auto & cfg : pad_configs) {
+        std::unique_ptr<llama_model> model = make_model(cfg);
+        runner r(cfg, *model, out);
+        for (const auto & [n, f] : pad_full_cases) {
+            r.pad_full(n, f);
+        }
+        r.pad_mixed();
+        r.pad_shared();
+        r.pad_src();
+    }
+
     // the fast path ran for every set_input_kpool call, the reference for none: the line is the same for both
     fprintf(out, "calls %d pad_skip %d trace %s\n", n_calls, n_pad_skip, hits == (inc ? n_calls : 0) ? "as expected" : "WRONG");
+    fprintf(out, "pad_src %d rep %d bad %d\n", n_pad_src, n_pad_src_rep, n_pad_src_bad);
     fprintf(out, "persist restores %d\n", hits_persist);
     fprintf(out, "pos chunks %d bad %d one-pool tails %d\n", n_chunk_ok + n_chunk_bad, n_chunk_bad, n_chunk_one);
     fprintf(out, "restored sequences %d with other idx cells %d\n", n_ext_seq, n_ext_bad);
@@ -904,8 +1078,79 @@ int main() {
         return 1;
     }
 
+    // pad lines: the padded entries on empty cells only, min(bound, free) of them; pad-shared: its count of real entries is printed
+    {
+        const auto line_of = [&](const std::string & head) {
+            const size_t at = ref.find(head + " new_g ");
+            return at == std::string::npos ? std::string("no line") : ref.substr(at, ref.find('\n', at) - at);
+        };
+        bool pad_ok = true;
+        for (const auto & cfg : pad_configs) {
+            const std::string name = cfg.name;
+            std::vector<std::pair<std::string, std::string>> want;
+            for (const auto & [n, f] : pad_full_cases) {
+                const uint32_t g = std::min(n/4 + n, f);
+                want.emplace_back("pad-full " + name + " n " + std::to_string(n) + " f " + std::to_string(f),
+                    "new_g " + std::to_string(g) + " self 0 pads " + std::to_string(g) + " on_seq 0 free " + std::to_string(f));
+            }
+            want.emplace_back("pad-mixed " + name, "new_g 1 self 0 pads 0 on_seq 0 free 0");
+            want.emplace_back("pad-shared " + name, "");
+            for (const auto & [head, tail] : want) {
+                const std::string got = line_of(head);
+                const bool ok = tail.empty() ? got.find(" pads 0 on_seq 0 free 0") != std::string::npos && got.size() == got.find(" pads 0 on_seq 0 free 0") + 23
+                                             : got == head + " " + tail;
+                printf("%s %s\n", ok ? "OK  " : "FAIL", got.c_str());
+                if (!ok) {
+                    fprintf(stderr, "FAIL: %s: want '%s'\n", got.c_str(), tail.empty() ? "... pads 0 on_seq 0 free 0" : (head + " " + tail).c_str());
+                    pad_ok = false;
+                }
+            }
+        }
+        if (!pad_ok) {
+            return 1;
+        }
+    }
+
+    // pad source: every padded entry gathers token 0's cell; pad-src: ubatch 1 pads at the lowest cell of its position, ubatches 2 and
+    // 3 at token 0's cell above that lowest cell (a cell ubatch 1 wrote)
+    {
+        int n_src = -1, n_rep = -1, n_bad = -1;
+        const size_t at = ref.find("\npad_src ");
+        const bool count_ok = at != std::string::npos && sscanf(ref.c_str() + at + 1, "pad_src %d rep %d bad %d", &n_src, &n_rep, &n_bad) == 3 &&
+            n_src > 0 && n_rep > 0 && n_bad == 0;
+        printf("%s pad_src %d rep %d bad %d\n", count_ok ? "OK  " : "FAIL", n_src, n_rep, n_bad);
+        bool src_ok = count_ok;
+        for (const auto & cfg : pad_configs) {
+            for (int u = 0; u < 3; ++u) {
+                const std::string head = "pad-src " + std::string(cfg.name) + " ub " + std::to_string(u) + " ";
+                const size_t a = ref.find(head);
+                const std::string got = a == std::string::npos ? head + "no line" : ref.substr(a, ref.find('\n', a) - a);
+                long long w0 = -1, low = -1;
+                unsigned n_pad = 0;
+                int n_read = 0;
+                bool ok = a != std::string::npos && sscanf(got.c_str() + head.size(), "token0 %lld low %lld pads %u gather%n", &w0, &low, &n_pad, &n_read) == 3 &&
+                    n_read > 0 && n_pad > 0 && (u == 0 ? low == w0 : low < w0);
+                // every gathered cell is token 0's
+                const char * g = got.c_str() + head.size() + n_read;
+                for (unsigned k = 0; ok && k < n_pad; ++k) {
+                    long long c = -1;
+                    int n = 0;
+                    ok = sscanf(g, " %lld%n", &c, &n) == 1 && c == w0;
+                    g += n;
+                }
+                ok = ok && *g == '\0';
+                printf("%s %s\n", ok ? "OK  " : "FAIL", got.c_str());
+                src_ok = src_ok && ok;
+            }
+        }
+        if (!src_ok) {
+            fprintf(stderr, "FAIL: a padded new entry gathers another cell than the one cpy_k writes for token 0 of its ubatch\n");
+            return 1;
+        }
+    }
+
     if (ref.find(" pad_skip 0 ") != std::string::npos) {
-        fprintf(stderr, "FAIL: no padded new entry had to skip a pooled key\n");
+        fprintf(stderr, "FAIL: no padded new entry had to skip a cell of a sequence\n");
         return 1;
     }
     if (ref.find(" bad 0 ") == std::string::npos || ref.find(" one-pool tails 0\n") != std::string::npos) {

@@ -1123,7 +1123,7 @@ public:
     const bool track_dense_shallow;
     const bool dense_shallow;
     const bool pool_range;
-    uint32_t n_new = 0; // padded to a stable bound, never below 1
+    uint32_t n_new = 0; // padded to a stable bound with empty cells, 0 in a full cache with no new block (no list tensors)
     uint32_t n_chunk = 0; // new blocks per re-pool chunk, also the chunk of the new_pool_pos layout (set_input_kpool)
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0; // cells of the attention views (the window of qwen4.qsa_kv_window, else the n_kv of the cache)
@@ -1396,6 +1396,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
 
+    // no block to re-pool (a full cache, see kpool_build_state): no list, build_qsa_store writes only the keys of the tokens
+    if (inp->n_new == 0) {
+        return (llm_graph_input_kpool *) res->add_input(std::move(inp));
+    }
+
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
     // one view for all layers: each view of a host input is a separate upload
@@ -1449,6 +1454,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_store(
 
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+
+    // nothing to re-pool: the readers get the pooled slots as they are
+    if (n_new == 0) {
+        return kpool_cache.get_pooled();
+    }
 
     // pool only the blocks this ubatch completes or regroups, at most n_chunk of them at a time: a restore or an edit
     // re-pools every pool of a sequence (the graph reserve sizes for all pools of the cells), and in one piece the F32

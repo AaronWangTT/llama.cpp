@@ -490,6 +490,12 @@ if (NOT WIN32)
     llama_test(test-llama-archs NAME test-qwen4-sched-check LABEL behavior ARGS -s 1 --sched-check)
     set_property(TEST test-qwen4-sched-check APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
+# a qwen4exp request after a prior occupant of its cells == the request on fresh cells, poisoned leftovers unread (CPU)
+llama_test(test-llama-archs NAME test-qwen4-h13 LABEL behavior ARGS -s 1 --kpool-h13)
+set_property(TEST test-qwen4-h13 APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+# the padded new pools of a qwen4exp call take empty cells only, also next to another sequence, and no non-rep pooled slot feeds a request (CPU)
+llama_test(test-llama-archs NAME test-qwen4-pad1 LABEL behavior ARGS -s 1 --kpool-pad1)
+set_property(TEST test-qwen4-pad1 APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 # a visible non-finite indexer score fails its decode call and leaves no state of it (CPU)
 llama_test(test-llama-archs NAME test-qwen4-qsa-checks LABEL behavior ARGS -s 1 --qsa-checks)
 set_property(TEST test-qwen4-qsa-checks APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
@@ -500,6 +506,13 @@ set_property(TEST test-qwen4-qsa-checks-poison APPEND PROPERTY ENVIRONMENT "GGML
 # has a place by its bits)
 llama_test(test-llama-archs NAME test-qwen4-qsa-checks-nan LABEL behavior ARGS -s 1 --qsa-checks-nan)
 set_property(TEST test-qwen4-qsa-checks-nan APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+# the padded new pools of a qwen4exp / glm5-next call take empty cells only: a full cache pads none, no row of a sequence changes (CPU)
+llama_test(test-llama-archs NAME test-qwen4-kpool-pad-full LABEL behavior ARGS -s 1 --kpool-pad-full)
+set_property(TEST test-qwen4-kpool-pad-full APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1" "GGML_KPERF_TRACE=qwen4.kpool_inc")
+# a padded new pool of a glm5-next / qwen4exp call gathers no row of the released cell it writes: NaN left there by a released sequence
+# does not reach its pooled key (CPU)
+llama_test(test-llama-archs NAME test-kpool-pad-residual LABEL behavior ARGS -s 1 --kpool-pad-residual)
+set_property(TEST test-kpool-pad-residual APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
 if (NOT WIN32)
     # host.ckpt_staged: context checkpoints in pageable memory are copied with LLAMA_STATE_SEQ_FLAGS_STAGED, pinned ones without it; the
@@ -754,6 +767,10 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 # the guards of qwen4.mtp_eh_pairs on the device (test-qwen4-eh-pairs): the Q8_0 reference case takes the products of
                 # 2 tokens, the others do not, every case gives the draft logits of GGML_KPERF_OFF=qwen4.mtp_eh_pairs
                 llama_test(test-llama-archs NAME test-qwen4-eh-pairs-gfx1103 LABEL hip-gfx1103 ARGS -s 1 --eh-pairs-gpu)
+                # the padded new-pool lists of test-qwen4-kpool-pad-full on the device (one ubatch: 0 in a full cache, 5 with free cells;
+                # per sequence: 1, 1, 1, 0 and 1, 1, 1, 1), every qwen4exp indexer K cache in a device buffer
+                llama_test(test-llama-archs NAME test-qwen4-kpool-pad-full-gfx1103 LABEL hip-gfx1103 ARGS -s 1 --kpool-pad-full-gpu)
+                set_tests_properties(test-qwen4-kpool-pad-full-gfx1103 PROPERTIES ENVIRONMENT "GGML_KPERF_TRACE=qwen4.kpool_inc")
             endif()
             # Standalone fixtures of the shared Qwen3.5 / Qwen3.6 kernels (q35moe-hip-*, qwen35-hip-*): built and registered like the hip-* fixtures,
             # ctest -L hip-gfx1103-shared. Each one gets the directory of the backend libraries.

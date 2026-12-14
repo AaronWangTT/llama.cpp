@@ -424,7 +424,7 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_ub () const; // Unpadded total complete pools across sequences present in the current ubatch.
-    uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded with empty cells to a stable bound; less in a full cache, 0 with no new pool there.
     bool     kpool_ub_strict_pos() const; // True when every sequence in the current ubatch has strictly increasing 1D positions.
     uint32_t get_kpool_dense_n_kv() const; // see llama_memory_hybrid_idx::get_kpool_dense_n_kv
     // qwen4.qsa_kv_window: the cells from c0 to c0 + n_kv hold every cell of the sequences of the current ubatch (a unified
@@ -455,6 +455,10 @@ private:
     // streams per ubatch, read from the slot infos before ctx_idx takes them
     // declared first, so it is initialised while sinfos_idx is still intact
     const std::vector<uint32_t> ns_ubatch;
+
+    // per ubatch the global indexer cell that cpy_k writes for its first token (row 0 of its k_idxs), read from the slot infos
+    // before ctx_idx takes them: the padded pools and the padded new-pool entries of set_input_kpool read it
+    const std::vector<int64_t> cell0_ubatch;
 
     // the indexer cells of each ubatch, kept for pools in cache order (qwen4exp): token s*n + i of ubatch u
     // sits in cell idxs[s][i] of stream strm[s] of sinfos_kpool[u], and several cells can share a position

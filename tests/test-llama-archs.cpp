@@ -229,6 +229,9 @@ static void usage(char ** argv) {
     LOG("  --qsa-checks             Check that a visible non-finite qwen4exp indexer score fails its decode call (CPU only)\n");
     LOG("  --qsa-checks-nan         Same, with a NaN in the scores that the unfused selection reads (CPU only)\n");
     LOG("  --qsa-checks-poison      Check that a failed qwen4exp score check whose removal fails leaves the context unusable (CPU only)\n");
+    LOG("  --kpool-pad-full         Check that the padded new pools of a qwen4exp / glm5-next call write no row of a sequence (CPU only)\n");
+    LOG("  --kpool-pad-full-gpu     The same on the ROCm device, with every qwen4exp indexer K cache in a device buffer\n");
+    LOG("  --kpool-pad-residual     Check that a padded new pool of a glm5-next / qwen4exp call reads no row of the empty cell it writes (CPU only)\n");
     LOG("  --ckpt-staged            Check the copies of context checkpoints with host.ckpt_staged (CPU only)\n");
     LOG("  --prewarm                Check the full-ubatch warm-up of host.prewarm against the default one (CPU only)\n");
     LOG("  --eh-pairs               Check that the guards of qwen4.mtp_eh_pairs keep the MTP eh_proj per token (CPU)\n");
@@ -236,6 +239,8 @@ static void usage(char ** argv) {
     LOG("  --one-seq-rows           Check the output rows of a qwen4exp call split per sequence (ubatch_one_seq) by batch index (CPU only)\n");
     LOG("  --one-seq-split          Check when a qwen4exp context splits its calls per sequence: forced, requested, the test override (CPU only)\n");
     LOG("  --sched-check            Check the creation check of a qwen4exp context under sched_invariant and its test arms (CPU only)\n");
+    LOG("  --kpool-h13              Check a qwen4exp request after a prior occupant of its cells against the request on fresh cells (CPU only)\n");
+    LOG("  --kpool-pad1             Check that the padded new pools of a qwen4exp call take empty cells only and that no non-rep pooled slot feeds a request (CPU only)\n");
     LOG("  --one-owner              Check that a qwen4exp context under sched_invariant refuses a token of two sequences and a repeated position (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
@@ -4526,6 +4531,422 @@ static int test_qsa_checks_nan(const size_t seed, const float stdev) {
     return n_failed == 0 && n_checks > 0 ? 0 : 1;
 }
 
+// --kpool-pad-full: the list of new pools of a ubatch is padded to a stable bound (tokens / kpool + sequences) with entries that re-pool one
+// cell each, and such an entry writes the pooled half of that cell's row. A padded entry takes an empty cell only, never a cell of a
+// sequence (also not one of the call). A call of 4 one-token sequences (no complete pool, a bound of 5) after 252 tokens of sequence 0:
+// in a full cache (256 cells) the list is empty and the call computes; with free cells (512) it keeps its bound of 5. In both, sequence 0
+// keeps the same state bytes, and the rows of the 4 sequences hold their keys with a zero pooled half, as cpy_k writes them (they have
+// no complete pool). qwen4exp: the list size from the trace line of qwen4.kpool_inc (GGML_KPERF_TRACE, set by ctest) and the rows of
+// every indexer K cache (key | pooled key, F16); glm5-next (rows key | gate | pooled): the call and the state of sequence 0. qwen4exp runs
+// the call in two shapes, the same on the CPU and on the device: in one ubatch with flash attention off (no forced split on any device),
+// and per sequence with ubatch_one_seq (the shape of a gfx1103 context with flash attention: 4 ubatches with a bound of 1/4 + 1 = 1; in
+// the full cache 1, 1, 1, 0, as the cells of the later ubatches of the call are still empty when a ubatch is placed). Each arm checks its
+// split (the ubatch_one_seq line of the context, the trace lines per ubatch). With gpu the models are on the ROCm device (the hip-gfx1103
+// ctest) and every qwen4exp indexer K cache must be in a device buffer.
+struct kpool_pad_log {
+    std::vector<std::string> hits;
+    std::string one_seq; // the ubatch_one_seq line of the last context made
+};
+
+static void kpool_pad_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    if (strstr(text, "QWEN4_KPOOL_INC_HIT") != nullptr) {
+        static_cast<kpool_pad_log *>(user_data)->hits.emplace_back(text, strcspn(text, "\n"));
+    }
+    if (const char * p = strstr(text, "ubatch_one_seq        = ")) {
+        static_cast<kpool_pad_log *>(user_data)->one_seq.assign(p, strcspn(p, "\n"));
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+static int test_kpool_pad_full(const size_t seed, const float stdev, const bool gpu) {
+    kpool_pad_log pl;
+    llama_log_set(kpool_pad_log_cb, &pl);
+
+    int n_checks = 0;
+    int n_failed = 0;
+    auto check = [&](bool ok, const std::string & what) {
+        n_checks++;
+        n_failed += ok ? 0 : 1;
+        LOG("%s %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    };
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (gpu) {
+        for (size_t i = 0; i < ggml_backend_dev_count() && devs.empty(); i++) {
+            // a ROCm device of any type: the gfx1103 of an APU is an IGPU
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0) {
+                devs.push_back(dev);
+            }
+        }
+        check(!devs.empty(), "a ROCm device");
+        if (devs.empty()) {
+            LOG("k-pool pad, full cache: checks: %d executed, %d failed\n", n_checks, n_failed);
+            llama_log_set(nullptr, nullptr);
+            return 1;
+        }
+    }
+
+    const uint32_t n_ub   = 64;
+    const uint32_t n_one  = 4;            // one-token sequences 1 .. n_one
+    const uint32_t n_fill = 256 - n_one;  // tokens of sequence 0
+
+    for (const llm_arch arch : { LLM_ARCH_QWEN4EXP, LLM_ARCH_GLM5_NEXT }) {
+        const bool q4 = arch == LLM_ARCH_QWEN4EXP;
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, q4 || moe_mandatory(arch));
+        if (q4) {
+            gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+        }
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::vector<llama_token> tokens = get_tokens(256, n_vocab, seed);
+
+        // (n_ctx, split per sequence); the trace lines of the call in one ubatch, by n_ctx
+        std::vector<std::pair<uint32_t, bool>> shapes = { { 256u, false }, { 512u, false } };
+        if (q4) {
+            shapes.push_back({ 256u, true });
+            shapes.push_back({ 512u, true });
+        }
+        std::map<uint32_t, size_t> n_hits_one;
+        for (const auto & [n_ctx, per_seq] : shapes) {
+            const bool full = n_ctx == 256;
+            const std::string arm = std::string(llm_arch_name(arch)) + (!q4 ? "" : per_seq ? ", per sequence" : ", one ubatch") +
+                (full ? ", full cache" : ", free cells");
+
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = n_ctx;
+            cparams.n_batch         = n_ub;
+            cparams.n_ubatch        = n_ub;
+            cparams.n_seq_max       = n_one + 1;
+            cparams.kv_unified      = true;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            cparams.type_k          = GGML_TYPE_F16;
+            if (q4) {
+                cparams.flash_attn_type = per_seq ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                cparams.ubatch_one_seq  = per_seq;
+            }
+            pl.one_seq.clear();
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            if (!ctx) {
+                check(false, arm + ": the context is created");
+                continue;
+            }
+            common_batch batch(ctx.get());
+            if (q4) {
+                const std::string want = std::string("ubatch_one_seq        = ") + (per_seq ? "true" : "false");
+                check(pl.one_seq.rfind(want, 0) == 0, arm + ": the context " + (per_seq ? "splits a call per sequence" : "does not split a call") +
+                    " ('" + pl.one_seq + "')");
+            }
+
+            if (gpu && q4) {
+                int64_t n_idx = 0, n_dev = 0;
+                for (ggml_tensor * t : llama_memory_get_tensors(llama_get_memory(ctx.get()))) {
+                    if (strncmp(t->name, "cache_idx_k_l", 13) == 0) {
+                        n_idx++;
+                        n_dev += t->buffer != nullptr && !ggml_backend_buffer_is_host(t->buffer);
+                    }
+                }
+                check(n_idx > 0 && n_dev == n_idx, arm + ": the " + std::to_string(n_idx) + " indexer K caches are in device buffers (" +
+                    std::to_string(n_dev) + ")");
+            }
+
+            bool fill_ok = true;
+            for (uint32_t i0 = 0; i0 < n_fill; i0 += n_ub) {
+                batch.clear();
+                for (uint32_t i = i0; i < std::min(i0 + n_ub, n_fill); i++) {
+                    batch.add(tokens[i], (llama_pos) i, 0, i + 1 == n_fill);
+                }
+                fill_ok = fill_ok && llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            }
+            check(fill_ok, arm + ": sequence 0 takes " + std::to_string(n_fill) + " tokens");
+
+            auto seq0_state = [&]() {
+                std::vector<uint8_t> st(llama_state_seq_get_size(ctx.get(), 0));
+                st.resize(llama_state_seq_get_data(ctx.get(), st.data(), st.size(), 0));
+                return st;
+            };
+            // the rows of the indexer K caches
+            auto idx_rows = [&]() {
+                std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> res;
+                for (ggml_tensor * t : llama_memory_get_tensors(llama_get_memory(ctx.get()))) {
+                    if (strncmp(t->name, "cache_idx_k_l", 13) == 0) {
+                        res.emplace_back(t, std::vector<uint8_t>(ggml_nbytes(t)));
+                        ggml_backend_tensor_get(t, res.back().second.data(), 0, ggml_nbytes(t));
+                    }
+                }
+                return res;
+            };
+            const std::vector<uint8_t> st0_before = seq0_state();
+            const auto rows_before = idx_rows();
+
+            batch.clear();
+            for (uint32_t s = 1; s <= n_one; s++) {
+                batch.add(tokens[n_fill + s - 1], 0, (llama_seq_id) s, true);
+            }
+            pl.hits.clear();
+            const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            const std::vector<std::string> hits = pl.hits;
+
+            if (q4) {
+                // the list size of each ubatch of the call: its bound (tokens / kpool + sequences: 4/4 + 4 in one ubatch, 1/4 + 1 per
+                // sequence) as far as empty cells are left once the ubatch is placed
+                const uint32_t n_ub_call = per_seq ? n_one : 1;
+                const size_t   per_ub    = hits.size() / n_ub_call;
+                bool hits_ok = per_ub > 0 && hits.size() == per_ub*n_ub_call;
+                std::string want, got;
+                for (size_t i = 0; i < hits.size(); i++) {
+                    const uint32_t k     = per_ub > 0 ? (uint32_t) (i / per_ub) : 0;
+                    const uint32_t empty = n_ctx - n_fill - (per_seq ? k + 1 : n_one);
+                    const std::string w  = " n_new 0 n_new_g " + std::to_string(std::min(per_seq ? 1u : n_one + n_one/4, empty));
+                    const size_t p = hits[i].rfind(" n_new ");
+                    hits_ok = hits_ok && p != std::string::npos && hits[i].substr(p) == w;
+                    want += (i ? "," : "") + w.substr(w.rfind(' ') + 1);
+                    got  += (i ? "," : "") + hits[i].substr(hits[i].rfind(' ') + 1);
+                }
+                check(hits_ok, arm + ": the new-pool lists of the " + std::to_string(n_ub_call) + " ubatch(es) of the call of " +
+                    std::to_string(n_one) + " one-token sequences, n_new 0, n_new_g " + (want.empty() ? "?" : want) + " (" +
+                    std::to_string(hits.size()) + " trace lines: " +
+                    (hits.empty() ? std::string("none; GGML_KPERF_TRACE=qwen4.kpool_inc is set by ctest") : got) + ")");
+                if (!per_seq) {
+                    n_hits_one[n_ctx] = hits.size();
+                } else {
+                    check(n_hits_one.count(n_ctx) && hits.size() == n_one*n_hits_one[n_ctx], arm + ": the call gives " +
+                        std::to_string(n_one) + " times the trace lines of the call in one ubatch (" + std::to_string(hits.size()) + ")");
+                }
+            }
+            check(rc == 0, arm + ": the call returns 0 (" + std::to_string(rc) + ")");
+
+            bool finite = rc == 0;
+            for (int32_t i = 0; i < (int32_t) n_one && finite; i++) {
+                const float * l = llama_get_logits_ith(ctx.get(), i);
+                finite = l != nullptr && std::all_of(l, l + n_vocab, [](float v) { return std::isfinite(v); });
+            }
+            check(finite, arm + ": the " + std::to_string(n_one) + " rows of the call have finite logits");
+
+            const std::vector<uint8_t> st0_after = seq0_state();
+            size_t n_diff = st0_before.size() == st0_after.size() ? 0 : SIZE_MAX;
+            for (size_t i = 0; n_diff != SIZE_MAX && i < st0_before.size(); i++) {
+                n_diff += st0_before[i] != st0_after[i];
+            }
+            check(!st0_before.empty() && n_diff == 0, arm + ": the state of sequence 0, outside the call, is the same " +
+                std::to_string(st0_before.size()) + " bytes after it (" +
+                (n_diff == SIZE_MAX ? std::string("other size") : std::to_string(n_diff) + " bytes differ") + ")");
+
+            if (q4) {
+                // per row: the key half changed (a token of the call), its pooled half then all zero; the pooled half changed alone
+                const auto rows_after = idx_rows();
+                int64_t n_tensors = 0, n_bad_format = 0, n_key = 0, n_key_pooled = 0, n_pooled_only = 0;
+                for (size_t it = 0; it < rows_before.size() && it < rows_after.size(); it++) {
+                    const ggml_tensor * t = rows_before[it].first;
+                    if (t->type != GGML_TYPE_F16 || t->ne[0] % 2 != 0 || t->nb[1] != ggml_row_size(t->type, t->ne[0])) {
+                        n_bad_format++;
+                        continue;
+                    }
+                    n_tensors++;
+                    const size_t half = t->nb[1]/2;
+                    for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                        const uint8_t * was = rows_before[it].second.data() + r*t->nb[1];
+                        const uint8_t * now = rows_after[it].second.data()  + r*t->nb[1];
+                        const bool key    = memcmp(was, now, half) != 0;
+                        const bool pooled = memcmp(was + half, now + half, half) != 0;
+                        n_key         += key;
+                        n_key_pooled  += key && std::any_of(now + half, now + 2*half, [](uint8_t b) { return b != 0; });
+                        n_pooled_only += !key && pooled && r < 256;
+                    }
+                }
+                check(n_tensors > 0 && n_bad_format == 0 && rows_after.size() == rows_before.size() && n_key == (int64_t) n_one*n_tensors &&
+                    n_key_pooled == 0, arm + ": in the " + std::to_string(n_tensors) + " indexer K caches the call writes the keys of " +
+                    std::to_string(n_key) + " rows (4 per cache), " + std::to_string(n_key_pooled) + " of them with a pooled half that is not zero");
+                check(n_pooled_only == 0, arm + ": no row of the first 256 cells changes in its pooled half alone (" +
+                    std::to_string(n_pooled_only) + " rows)");
+            }
+
+            if (full) {
+                // no cell is left: one more token of sequence 1 finds no slot
+                batch.clear();
+                batch.add(tokens[0], 1, 1, true);
+                const int rc_more = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                check(rc_more == 1, arm + ": the cache is full, one more token of sequence 1 finds no memory slot (" + std::to_string(rc_more) + ")");
+            }
+        }
+    }
+
+    LOG("k-pool pad, full cache: checks: %d executed, %d failed\n", n_checks, n_failed);
+    llama_log_set(nullptr, nullptr);
+    return n_failed == 0 && n_checks > 0 ? 0 : 1;
+}
+
+// --kpool-pad-residual: a padded new-pool entry re-pools no pool, its scatter writes the pooled part of an empty cell (see --kpool-pad-full).
+// The rows it gathers must not be that cell's: an empty cell keeps the bytes of its last occupant (seq_rm and clear(false) release the
+// cells, they do not clear the rows), and a non-finite value there makes the pooled key of the padded entry non-finite (glm5-next: a gate
+// through the softmax of the pool, which the CPU soft_max asserts on without NDEBUG; qwen4exp: a key through the mean). Per arch (rows
+// glm5-next key | gate | pooled, qwen4exp key | pooled, F16) and per release (seq_rm of sequence 0, clear(false)): sequence 0 takes 64
+// tokens; in every indexer cache the rows of its cells get a NaN gate (glm5-next) or key (qwen4exp), a finite key otherwise and the
+// pooled part 100; the cells are released; then two calls of sequence 1: one token (no complete pool, a bound of 1) and 16 tokens (4
+// complete pools, a bound of 5), one padded entry each, on the released cells past the call's own. The rows of a padded entry are the
+// rows whose pooled part changes and the rest does not: one per call, a released cell, its pooled part finite (CPU only).
+static int test_kpool_pad_residual(const size_t seed, const float stdev) {
+    int n_checks = 0;
+    int n_failed = 0;
+    auto check = [&](bool ok, const std::string & what) {
+        n_checks++;
+        n_failed += ok ? 0 : 1;
+        LOG("%s %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    };
+
+    const uint32_t n_fill = 64;
+
+    for (const llm_arch arch : { LLM_ARCH_GLM5_NEXT, LLM_ARCH_QWEN4EXP }) {
+        const bool q4 = arch == LLM_ARCH_QWEN4EXP;
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, q4 || moe_mandatory(arch));
+        if (q4) {
+            gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+        }
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::vector<llama_token> tokens = get_tokens(n_fill + 17, n_vocab, seed);
+        // the row parts: [0, n_tok) per token (key, glm5-next key | gate), [n_tok, ne0) pooled; the poisoned part and its width
+        const int64_t n_part = q4 ? 2 : 3;
+
+        for (const bool by_clear : { false, true }) {
+            const std::string arm = std::string(llm_arch_name(arch)) + (by_clear ? ", clear(false)" : ", seq_rm");
+
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = 256;
+            cparams.n_batch         = 64;
+            cparams.n_ubatch        = 64;
+            cparams.n_seq_max       = 2;
+            cparams.kv_unified      = true;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            cparams.type_k          = GGML_TYPE_F16;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            auto * mem = ctx ? dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get())) : nullptr;
+            if (mem == nullptr || mem->get_mem_idx() == nullptr) {
+                check(false, arm + ": a context with a hybrid-idx memory");
+                continue;
+            }
+            const llama_kv_cache * idx = mem->get_mem_idx();
+            common_batch batch(ctx.get());
+
+            batch.clear();
+            for (uint32_t i = 0; i < n_fill; i++) {
+                batch.add(tokens[i], (llama_pos) i, 0, i + 1 == n_fill);
+            }
+            const bool fill_ok = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            llama_synchronize(ctx.get());
+            std::vector<uint32_t> released;
+            for (const auto & pc : idx->get_cells(0).seq_pos_get(0)) {
+                released.push_back(pc.second);
+            }
+            std::sort(released.begin(), released.end());
+            check(fill_ok && released.size() == n_fill, arm + ": sequence 0 takes " + std::to_string(released.size()) + " cells");
+
+            // the indexer caches, F16 rows of n_part equal parts
+            std::vector<ggml_tensor *> caches;
+            bool format_ok = true;
+            for (const uint32_t il : idx->get_layer_ids()) {
+                ggml_tensor * k = idx->get_k_storage((int32_t) il);
+                format_ok = format_ok && k->type == GGML_TYPE_F16 && k->ne[0] % n_part == 0 && k->nb[1] == ggml_row_size(k->type, k->ne[0]);
+                caches.push_back(k);
+            }
+            check(!caches.empty() && format_ok, arm + ": " + std::to_string(caches.size()) + " indexer caches with F16 rows of " +
+                std::to_string(n_part) + " parts");
+            if (caches.empty() || !format_ok) {
+                continue;
+            }
+
+            // the poison: NaN in the gate (glm5-next) or the key (qwen4exp), 1 in the rest of the per-token part, 100 in the pooled part
+            const ggml_fp16_t h_nan = ggml_fp32_to_fp16(NAN), h_one = ggml_fp32_to_fp16(1.0f), h_100 = ggml_fp32_to_fp16(100.0f);
+            for (ggml_tensor * k : caches) {
+                const int64_t n_embd = k->ne[0]/n_part;
+                std::vector<ggml_fp16_t> row(k->ne[0]);
+                for (int64_t i = 0; i < k->ne[0]; i++) {
+                    const int64_t part = i / n_embd;
+                    row[i] = part == n_part - 1 ? h_100 : part == n_part - 2 ? h_nan : h_one;
+                }
+                for (const uint32_t c : released) {
+                    ggml_backend_tensor_set(k, row.data(), (size_t) c*k->nb[1], k->nb[1]);
+                }
+            }
+            mem->kcmp_invalidate();
+
+            const bool rel_ok = by_clear ? (llama_memory_clear(llama_get_memory(ctx.get()), false), true) :
+                llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
+            llama_synchronize(ctx.get());
+            size_t n_empty = 0;
+            for (const uint32_t c : released) {
+                n_empty += idx->get_cells(0).is_empty(c);
+            }
+            check(rel_ok && n_empty == released.size(), arm + ": the " + std::to_string(released.size()) + " cells of sequence 0 are released (" +
+                std::to_string(n_empty) + " empty)");
+
+            auto rows_of = [&]() {
+                std::vector<std::vector<uint8_t>> res;
+                llama_synchronize(ctx.get());
+                for (ggml_tensor * k : caches) {
+                    res.emplace_back(ggml_nbytes(k));
+                    ggml_backend_tensor_get(k, res.back().data(), 0, ggml_nbytes(k));
+                }
+                return res;
+            };
+
+            // call 1: one token at position 0; call 2: 16 tokens at positions 1 to 16
+            const uint32_t n_call[2] = { 1, 16 };
+            uint32_t i_tok = n_fill;
+            llama_pos pos = 0;
+            for (int ic = 0; ic < 2; ic++) {
+                const std::string call = arm + ", call " + std::to_string(ic + 1) + " (" + std::to_string(n_call[ic]) + " tokens of sequence 1)";
+                const auto before = rows_of();
+                batch.clear();
+                for (uint32_t i = 0; i < n_call[ic]; i++) {
+                    batch.add(tokens[i_tok++], pos++, 1, i + 1 == n_call[ic]);
+                }
+                const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                const auto after = rows_of();
+                const float * l = rc == 0 ? llama_get_logits_ith(ctx.get(), -1) : nullptr;
+                check(rc == 0 && l != nullptr && std::all_of(l, l + n_vocab, [](float v) { return std::isfinite(v); }),
+                    call + ": returns 0 (" + std::to_string(rc) + ") with finite logits");
+
+                // per cache: the rows whose pooled part changed alone (the padded entry), on a released cell, with a finite pooled part
+                std::string pads;
+                int64_t n_pad = 0, n_released = 0, n_finite = 0;
+                for (size_t it = 0; it < caches.size(); it++) {
+                    const ggml_tensor * k = caches[it];
+                    const size_t n_tok_b = ggml_row_size(k->type, k->ne[0] - k->ne[0]/n_part);
+                    const int64_t n_embd = k->ne[0]/n_part;
+                    for (int64_t r = 0; r < ggml_nrows(k); r++) {
+                        const uint8_t * was = before[it].data() + r*k->nb[1];
+                        const uint8_t * now = after[it].data()  + r*k->nb[1];
+                        if (memcmp(was, now, n_tok_b) != 0 || memcmp(was + n_tok_b, now + n_tok_b, k->nb[1] - n_tok_b) == 0) {
+                            continue;
+                        }
+                        n_pad++;
+                        n_released += std::binary_search(released.begin(), released.end(), (uint32_t) r);
+                        const ggml_fp16_t * p = (const ggml_fp16_t *) (now + n_tok_b);
+                        n_finite += std::all_of(p, p + n_embd, [](ggml_fp16_t h) { return std::isfinite(ggml_fp16_to_fp32(h)); });
+                        if (it == 0) {
+                            pads += (pads.empty() ? "" : " ") + std::to_string(r);
+                        }
+                    }
+                }
+                const int64_t n_want = (int64_t) caches.size();
+                check(n_pad == n_want && n_released == n_want, call + ": one padded row per cache (" + std::to_string(n_pad) + " in " +
+                    std::to_string(caches.size()) + " caches, " + std::to_string(n_released) + " on a released cell; cell " +
+                    (pads.empty() ? std::string("none") : pads) + " in the first)");
+                check(n_pad > 0 && n_finite == n_pad, call + ": the pooled part of the padded rows is finite (" + std::to_string(n_finite) +
+                    " of " + std::to_string(n_pad) + " rows)");
+            }
+        }
+    }
+
+    LOG("k-pool pad, released rows: checks: %d executed, %d failed\n", n_checks, n_failed);
+    return n_failed == 0 && n_checks > 0 ? 0 : 1;
+}
+
 // --spec-draft-target-io: a qwen4exp MTP draft model loaded with no_tok_embd_output has no token embedding and no output head and
 // takes those of the model of ctx_other; the context constructor refuses what it cannot take (no MTP context, no ctx_other, a model
 // of another n_embd or vocabulary, a model without them) with an error, before the graphs are reserved; --fit measures such a draft
@@ -6394,6 +6815,504 @@ static size_t poolshare_untrust(llama_context * ctx, llama_seq_id seq) {
     // a write outside a graph drops the compact copies
     mem->kcmp_invalidate();
     return n;
+}
+
+// The stale-state channels of a prior occupant on the CPU (class U). One schedule for the request B: 96 prompt tokens in
+// 6 calls of 16, then 4 single-token steps, the logits of the last token of each call. The model's indexer top-k is 64 (16 pools of
+// kpool 4), so a call of B whose sequence has more than 16 pools runs the SCORED pool path (the lightning indexer reads the pooled keys
+// of the pools, then TOP_K, TOP_K_MASK and the attention over the picked pools); the calls before run the dense shallow path: calls
+// 5 to 10 are SCORED. Poison: a finite value (100) that a read would show, written into rows of the caches outside a graph.
+static constexpr uint32_t PRIOR_N_A = 112, PRIOR_N_B = 96, PRIOR_STEPS = 4, PRIOR_CALLS = PRIOR_N_B/16 + PRIOR_STEPS;
+static constexpr size_t   PRIOR_TOK_B = 256; // B's tokens start here in the token list (A's at 0)
+
+// the (position, cell) pairs of seq in the indexer cache
+static std::vector<std::pair<llama_pos, uint32_t>> prior_cells(llama_context * ctx, llama_seq_id seq) {
+    llama_synchronize(ctx);
+    const llama_kv_cache * idx = poolshare_mem(ctx)->get_mem_idx();
+    const auto & pc = idx->get_cells(seq).seq_pos_get(seq);
+    return std::vector<std::pair<llama_pos, uint32_t>>(pc.begin(), pc.end());
+}
+
+// the empty cells of the stream of seq
+static std::vector<uint32_t> prior_free_cells(llama_context * ctx, llama_seq_id seq) {
+    llama_synchronize(ctx);
+    const llama_kv_cache * idx = poolshare_mem(ctx)->get_mem_idx();
+    const llama_kv_cells & cells = idx->get_cells(seq);
+    std::vector<uint32_t> res;
+    for (uint32_t i = 0; i < cells.size(); i++) {
+        if (cells.is_empty(i)) {
+            res.push_back(i);
+        }
+    }
+    return res;
+}
+
+// the poison into the rows of cells (stream of seq): the attention K of every attention layer, and the indexer rows (raw key | pooled
+// key) whole or the pooled half only
+enum prior_part { PRIOR_ATTN_K = 1, PRIOR_IDX_ROW = 2, PRIOR_IDX_POOLED = 4 };
+
+static void prior_poison(llama_context * ctx, llama_seq_id seq, const std::vector<uint32_t> & cells, int parts) {
+    llama_synchronize(ctx);
+    llama_memory_hybrid_idx * mem = poolshare_mem(ctx);
+    const auto put = [](ggml_tensor * t, size_t row, size_t off, size_t n) {
+        std::vector<uint8_t> b(n, 0x3c);
+        if (t->type == GGML_TYPE_F16) {
+            const ggml_fp16_t h = ggml_fp32_to_fp16(100.0f);
+            for (size_t i = 0; i + 2 <= n; i += 2) memcpy(&b[i], &h, 2);
+        } else if (t->type == GGML_TYPE_F32) {
+            const float f = 100.0f;
+            for (size_t i = 0; i + 4 <= n; i += 4) memcpy(&b[i], &f, 4);
+        }
+        ggml_backend_tensor_set(t, b.data(), row*t->nb[1] + off, n);
+    };
+    const auto do_cache = [&](const llama_kv_cache * kv, bool pooled_only) {
+        const size_t row0 = (size_t) kv->get_stream(seq)*kv->get_size();
+        for (const uint32_t il : kv->get_layer_ids()) {
+            ggml_tensor * k = kv->get_k_storage((int32_t) il);
+            const size_t half = ggml_row_size(k->type, k->ne[0]/2);
+            for (const uint32_t c : cells) {
+                if (pooled_only) {
+                    put(k, row0 + c, half, half); // qwen4exp indexer rows: the key, then the pooled key of the same size
+                } else {
+                    put(k, row0 + c, 0, ggml_row_size(k->type, k->ne[0]));
+                }
+            }
+        }
+    };
+    if (parts & PRIOR_ATTN_K) {
+        do_cache(mem->get_mem_attn(), false);
+    }
+    if (parts & (PRIOR_IDX_ROW | PRIOR_IDX_POOLED)) {
+        do_cache(mem->get_mem_idx(), !(parts & PRIOR_IDX_ROW));
+    }
+    // a write outside a graph drops the compact copies
+    mem->kcmp_invalidate();
+}
+
+// n tokens of tokens[i0..] of seq at positions pos0.. in calls of at most 16
+static bool prior_prompt(llama_context * ctx, const std::vector<llama_token> & tokens, llama_seq_id s, size_t i0, uint32_t n, llama_pos pos0) {
+    for (uint32_t i = 0; i < n; i += 16) {
+        if (!poolshare_decode(ctx, tokens, s, i0 + i, std::min(16u, n - i), pos0 + (llama_pos) i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the calls of B on seq s from position 0, before(call) first and after(call) once it returned; the logits of each call (empty on a
+// failed call)
+static std::vector<std::vector<float>> prior_run_b(llama_context * ctx, const std::vector<llama_token> & tokens, llama_seq_id s,
+        const std::function<void(uint32_t)> & before, const std::function<void(uint32_t)> & after = {}) {
+    std::vector<std::vector<float>> res;
+    for (uint32_t c = 0; c < PRIOR_CALLS; c++) {
+        before(c);
+        const uint32_t n = c < PRIOR_N_B/16 ? 16 : 1;
+        const llama_pos pos = c < PRIOR_N_B/16 ? (llama_pos) (16*c) : (llama_pos) (PRIOR_N_B + c - PRIOR_N_B/16);
+        if (!poolshare_decode(ctx, tokens, s, PRIOR_TOK_B + (size_t) pos, n, pos)) {
+            return {};
+        }
+        res.push_back(poolshare_logits(ctx));
+        if (after) {
+            after(c);
+        }
+    }
+    return res;
+}
+
+// the calls whose logits differ in bits, "-" for none; a run without every call is "incomplete"
+static std::string prior_diff(const std::vector<std::vector<float>> & a, const std::vector<std::vector<float>> & b, uint32_t c0 = 0,
+        uint32_t c1 = PRIOR_CALLS) {
+    if (a.size() != PRIOR_CALLS || b.size() != PRIOR_CALLS) {
+        return "incomplete";
+    }
+    std::string res;
+    for (uint32_t c = c0; c < c1; c++) {
+        if (!poolshare_same_bits(a[c], b[c])) {
+            res += (res.empty() ? "" : ",") + std::to_string(c + 1);
+        }
+    }
+    return res.empty() ? "-" : res;
+}
+
+static llama_model_ptr prior_model(const size_t seed, const float stdev) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+    return get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+}
+
+// --kpool-h13: B after a prior occupant A on the same cells == B on fresh cells (the CPU class-U arm; the class-F arm
+// and the kcompact copies run on gfx1103 only). Arms (unified F16 cache of 256 cells, 2 sequences, flash attention):
+//   F  B alone in a fresh context;
+//   S  A (114 tokens) on the same sequence, then A removed whole, the empty cells (A's) poisoned in the attention K and
+//      the indexer rows, then B: the logits of every call == F, B's cells those of F and every one a cell of A (reclaim-reuse), and B
+//      past the top-k (more than 16 pools, the SCORED calls 5 to 10);
+//   N  A (112 prompt tokens, then one call of 4) on the other sequence, the last 2 positions of that call removed (a suffix, as a
+//      rejected draft), the empty cells poisoned, then B; R  A's 112 prompt tokens and one call of the 2 kept tokens, then B (the same
+//      logical start): N == R, the same cells for B, 2 of them A's removed cells;
+//   C  the control of S: the attention K rows of B's 96 prompt cells poisoned after its prompt (an injected stale member that B reads):
+//      calls 1 to 6 == F, call 7 differs.
+static int test_kpool_h13(const size_t seed, const float stdev) {
+    poolshare_log pl;
+    llama_log_set(poolshare_log_cb, &pl);
+    const llama_model_ptr model = prior_model(seed, stdev);
+    const std::vector<llama_token> tokens = get_tokens(512, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+    const poolshare_cfg cfg = poolshare_cfgs[0];
+    int n_pass = 0, n_fail = 0;
+    const auto check = [&](bool ok, const std::string & what, const std::string & detail) {
+        LOG("%s kpool-h13 %s: %s\n", ok ? "PASS" : "FAIL", what.c_str(), detail.c_str());
+        (ok ? n_pass : n_fail)++;
+    };
+    const auto none = [](uint32_t) {};
+    const auto cells_of = [](const std::vector<std::pair<llama_pos, uint32_t>> & pc) {
+        std::vector<uint32_t> c;
+        for (const auto & p : pc) c.push_back(p.second);
+        std::sort(c.begin(), c.end());
+        return c;
+    };
+
+    std::vector<std::vector<float>> rf;
+    std::vector<uint32_t> cells_f;
+    {
+        llama_context_ptr ctx = poolshare_ctx(model.get(), cfg);
+        rf = prior_run_b(ctx.get(), tokens, 0, none);
+        cells_f = cells_of(prior_cells(ctx.get(), 0));
+    }
+
+    // S: A removed whole, B on A's cells
+    {
+        llama_context_ptr ctx = poolshare_ctx(model.get(), cfg);
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        bool ok = prior_prompt(ctx.get(), tokens, 0, 0, PRIOR_N_A + 2, 0);
+        const std::vector<uint32_t> cells_a = cells_of(prior_cells(ctx.get(), 0));
+        ok = ok && llama_memory_seq_rm(mem, 0, -1, -1);
+        const std::vector<uint32_t> empty = prior_free_cells(ctx.get(), 0);
+        prior_poison(ctx.get(), 0, empty, PRIOR_ATTN_K | PRIOR_IDX_ROW);
+        const auto rs = ok ? prior_run_b(ctx.get(), tokens, 0, none) : std::vector<std::vector<float>>();
+        const std::vector<uint32_t> cells_s = cells_of(prior_cells(ctx.get(), 0));
+        size_t n_reuse = 0;
+        for (const uint32_t c : cells_s) n_reuse += std::binary_search(cells_a.begin(), cells_a.end(), c);
+        check(ok && prior_diff(rs, rf) == "-", "same-cells", "A " + std::to_string(cells_a.size()) + " cells removed whole, " +
+            std::to_string(empty.size()) + " empty cells poisoned; calls of B that differ from B alone: " + (ok ? prior_diff(rs, rf) : "A not placed or removed"));
+        check(cells_s == cells_f && n_reuse == cells_s.size() && cells_s.size() == PRIOR_N_B + PRIOR_STEPS, "same-cells-reuse",
+            std::to_string(n_reuse) + " of B's " + std::to_string(cells_s.size()) + " cells were A's, the cells of B alone: " + (cells_s == cells_f ? "yes" : "no"));
+        const uint32_t n_top_pools = 64/4;
+        check(cells_s.size()/4 > n_top_pools && (PRIOR_N_B - 16)/4 > n_top_pools && (PRIOR_N_B - 32)/4 <= n_top_pools, "same-cells-scored",
+            std::to_string(cells_s.size()/4) + " pools of B at the end, more than the 16 of the top-k from call 5 on");
+    }
+
+    // N: A on the other sequence, the last 2 of its last call removed; R: A without them
+    {
+        std::vector<std::vector<float>> rn, rr;
+        std::vector<uint32_t> cells_n, cells_r, freed;
+        bool ok = true;
+        {
+            llama_context_ptr ctx = poolshare_ctx(model.get(), cfg);
+            ok = prior_prompt(ctx.get(), tokens, 1, 0, PRIOR_N_A, 0) && poolshare_decode(ctx.get(), tokens, 1, PRIOR_N_A, 4, (llama_pos) PRIOR_N_A);
+            for (const auto & [pos, cell] : prior_cells(ctx.get(), 1)) {
+                if (pos >= (llama_pos) PRIOR_N_A + 2) freed.push_back(cell);
+            }
+            ok = ok && llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, (llama_pos) PRIOR_N_A + 2, -1);
+            prior_poison(ctx.get(), 0, prior_free_cells(ctx.get(), 0), PRIOR_ATTN_K | PRIOR_IDX_ROW);
+            if (ok) rn = prior_run_b(ctx.get(), tokens, 0, none);
+            cells_n = cells_of(prior_cells(ctx.get(), 0));
+        }
+        {
+            llama_context_ptr ctx = poolshare_ctx(model.get(), cfg);
+            if (prior_prompt(ctx.get(), tokens, 1, 0, PRIOR_N_A, 0) && poolshare_decode(ctx.get(), tokens, 1, PRIOR_N_A, 2, (llama_pos) PRIOR_N_A)) {
+                rr = prior_run_b(ctx.get(), tokens, 0, none);
+            }
+            cells_r = cells_of(prior_cells(ctx.get(), 0));
+        }
+        std::sort(freed.begin(), freed.end());
+        size_t n_reuse = 0;
+        for (const uint32_t c : cells_n) n_reuse += std::binary_search(freed.begin(), freed.end(), c);
+        check(ok && prior_diff(rn, rr) == "-", "neighbor", std::string("A's suffix of 2 removed, the empty cells poisoned; calls of B that differ from ") +
+            "B after A without them: " + (ok ? prior_diff(rn, rr) : "A not placed or its suffix not removed"));
+        check(cells_n == cells_r && n_reuse == 2 && freed.size() == 2, "neighbor-reuse", std::to_string(n_reuse) + " of B's cells were A's removed cells (of " +
+            std::to_string(freed.size()) + "), the cells of the reference: " + (cells_n == cells_r ? "yes" : "no"));
+    }
+
+    // C: the control, a stale value in members B reads
+    {
+        llama_context_ptr ctx = poolshare_ctx(model.get(), cfg);
+        bool ok = prior_prompt(ctx.get(), tokens, 0, 0, PRIOR_N_A + 2, 0) && llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
+        llama_context * c = ctx.get();
+        const auto rc = ok ? prior_run_b(c, tokens, 0, [&](uint32_t call) {
+            if (call == PRIOR_N_B/16) {
+                prior_poison(c, 0, cells_of(prior_cells(c, 0)), PRIOR_ATTN_K);
+            }
+        }) : std::vector<std::vector<float>>();
+        const std::string before = prior_diff(rc, rf, 0, PRIOR_N_B/16), at = prior_diff(rc, rf, PRIOR_N_B/16, PRIOR_N_B/16 + 1);
+        check(ok && before == "-" && at == std::to_string(PRIOR_N_B/16 + 1), "control-stale-member",
+            "calls 1 to 6 that differ from B alone: " + before + "; call 7 after the K rows of B's prompt were poisoned differs: " + (at == "-" ? "no" : "yes"));
+    }
+
+    llama_log_set(nullptr, nullptr);
+    LOG("qwen4exp kpool h13: %d checks, %d failed\n", n_pass + n_fail, n_fail);
+    return n_fail == 0 ? 0 : 1;
+}
+
+// the cells of the stream of seq that are the rep of no pool of a live sequence (the last member of a complete pool: one cell per
+// position from 0, so the positions 3, 7, ... of each sequence), and the reps of seq
+static std::vector<uint32_t> prior_non_rep(llama_context * ctx, llama_seq_id seq, std::vector<uint32_t> * reps_of_seq = nullptr) {
+    llama_synchronize(ctx);
+    llama_memory_hybrid_idx * mem = poolshare_mem(ctx);
+    const llama_kv_cache * idx = mem->get_mem_idx();
+    const llama_kv_cells & cells = idx->get_cells(seq);
+    const uint32_t kpool = mem->get_kpool();
+    std::vector<uint8_t> rep(cells.size(), 0);
+    for (llama_seq_id s = 0; s < (llama_seq_id) idx->get_n_seq_max(); s++) {
+        llama_pos pos_next = 0;
+        for (const auto & [pos, cell] : idx->get_cells(s).seq_pos_get(s)) {
+            if (pos != pos_next++) {
+                throw std::runtime_error("the reps need one cell per position from 0");
+            }
+            if ((pos + 1) % (llama_pos) kpool == 0) {
+                rep[cell] = 1;
+                if (reps_of_seq != nullptr && s == seq) reps_of_seq->push_back(cell);
+            }
+        }
+    }
+    std::vector<uint32_t> res;
+    for (uint32_t i = 0; i < cells.size(); i++) {
+        if (!rep[i]) res.push_back(i);
+    }
+    return res;
+}
+
+// The new-pool scatters of the calls of B as they run: the eval callback stops at every set_rows of the fresh pooled keys
+// (indexer_pool_k_new) and reads its rep cells (new_pool_rep: the pools the call completes first, then the padded entries) together
+// with the owner of each of those cells in the indexer cache at that moment. One list per scatter (every QSA layer scatters the list).
+struct pad1_rep {
+    int64_t   cell;
+    int32_t   n_owner; // the sequences that hold the cell, 0 for an empty cell
+    int32_t   seq;     // the first of them, -1 for none
+    llama_pos pos;     // its position, -1 for an empty cell
+};
+
+struct pad1_scatters {
+    llama_context * ctx = nullptr;
+    std::vector<std::vector<pad1_rep>> lists;
+};
+
+// the owner of cell c of the one stream of the unified indexer cache, as the scatter of a call finds it
+static pad1_rep pad1_owner(llama_context * ctx, int64_t c) {
+    const llama_kv_cache * idx = poolshare_mem(ctx)->get_mem_idx();
+    const llama_kv_cells & kc  = idx->get_cells(0);
+    pad1_rep r = { c, -1, -1, -1 };
+    if (c >= 0 && c < (int64_t) kc.size()) {
+        r.n_owner = kc.is_empty((uint32_t) c) ? 0 : kc.seq_count((uint32_t) c);
+        for (llama_seq_id s = 0; s < (llama_seq_id) idx->get_n_seq_max() && r.n_owner > 0 && r.seq < 0; s++) {
+            if (kc.seq_has((uint32_t) c, s)) {
+                r.seq = s;
+            }
+        }
+        r.pos = r.n_owner > 0 ? kc.pos_get((uint32_t) c) : -1;
+    }
+    return r;
+}
+
+static bool pad1_scatter_cb(ggml_tensor * t, bool ask, void * user_data) {
+    const bool scatter = t->op == GGML_OP_SET_ROWS && t->src[0] != nullptr && t->src[1] != nullptr &&
+        strncmp(t->src[0]->name, "indexer_pool_k_new", strlen("indexer_pool_k_new")) == 0;
+    if (ask) {
+        return scatter;
+    }
+    if (!scatter) {
+        return true;
+    }
+    auto * ps = (pad1_scatters *) user_data;
+    const ggml_tensor * idxs = t->src[1];
+    std::vector<int64_t> cells(ggml_nelements(idxs), -1);
+    if (idxs->type == GGML_TYPE_I64) {
+        ggml_backend_tensor_get(idxs, cells.data(), 0, ggml_nbytes(idxs));
+    }
+    std::vector<pad1_rep> list;
+    for (const int64_t c : cells) {
+        list.push_back(pad1_owner(ps->ctx, c));
+    }
+    ps->lists.push_back(std::move(list));
+    return true;
+}
+
+// The binding of the scatters of one run of B (prior_run_b, its after hook): per call every scatter has the same list, the list starts
+// with the reps of the pools the call completes (B's cells at the positions 3, 7, ... of the call, in that order), and the padded
+// entries after them take empty cells, each its own.
+struct pad1_binding {
+    uint32_t n_calls = 0, n_calls_scatter = 0, n_same = 0, n_real_ok = 0;
+    uint32_t n_pad = 0, n_pad_empty = 0, n_pad_own = 0, n_pad_other = 0, n_pad_bad = 0, n_pad_dup = 0;
+    std::string pads; // per call the padded cells: cell (empty) / cell (seq s pos p)
+
+    void add(llama_context * ctx, const pad1_scatters & ps, llama_seq_id s_b, uint32_t call) {
+        n_calls++;
+        if (ps.lists.empty()) {
+            pads += " c" + std::to_string(call + 1) + ": no scatter;";
+            return;
+        }
+        n_calls_scatter++;
+        const auto & l = ps.lists[0];
+        bool same = true;
+        for (const auto & o : ps.lists) {
+            same = same && o.size() == l.size() && std::equal(o.begin(), o.end(), l.begin(), [](const pad1_rep & a, const pad1_rep & b) {
+                return a.cell == b.cell;
+            });
+        }
+        n_same += same;
+        // the call's positions (prior_run_b) and the cells of B at its pool ends
+        const uint32_t n = call < PRIOR_N_B/16 ? 16 : 1;
+        const llama_pos p0 = call < PRIOR_N_B/16 ? (llama_pos) (16*call) : (llama_pos) (PRIOR_N_B + call - PRIOR_N_B/16);
+        const uint32_t kpool = poolshare_mem(ctx)->get_kpool();
+        std::vector<int64_t> real;
+        for (const auto & [pos, cell] : prior_cells(ctx, s_b)) {
+            if (pos >= p0 && pos < p0 + (llama_pos) n && (pos + 1) % (llama_pos) kpool == 0) {
+                real.push_back(cell);
+            }
+        }
+        bool real_ok = l.size() >= real.size();
+        for (size_t i = 0; real_ok && i < real.size(); i++) {
+            real_ok = l[i].cell == real[i] && l[i].n_owner == 1 && l[i].seq == s_b;
+        }
+        n_real_ok += real_ok;
+        pads += " c" + std::to_string(call + 1) + ":";
+        std::vector<int64_t> seen;
+        for (size_t i = real.size(); i < l.size(); i++) {
+            const pad1_rep & r = l[i];
+            n_pad++;
+            n_pad_empty += r.n_owner == 0;
+            n_pad_own   += r.n_owner > 0 && r.seq == s_b;
+            n_pad_other += r.n_owner > 0 && r.seq != s_b;
+            n_pad_bad   += r.n_owner < 0;
+            n_pad_dup   += std::find(seen.begin(), seen.end(), r.cell) != seen.end();
+            seen.push_back(r.cell);
+            pads += " " + std::to_string(r.cell) + (r.n_owner == 0 ? " (empty)" : r.n_owner < 0 ? " (outside the stream)" :
+                " (seq " + std::to_string(r.seq) + " pos " + std::to_string(r.pos) + ")");
+        }
+        pads += real_ok ? ";" : " [the real entries are not B's completed pools];";
+    }
+};
+
+// --kpool-pad1: PAD-1, the model part on the CPU (class U; the class-F arm and the device mutants run on gfx1103). The re-pool
+// of a call pads its list of new pools to a stable bound with entries that re-pool no pool; the scatter of such an entry writes the
+// pooled half of its cell. A padded entry takes an empty cell of its own (past the last used cell, then the holes), never a cell of a
+// sequence: B's pads do not land in B's cells nor in A's, also not in non-rep cells. Binding: the eval callback reads the rep cells of
+// every new-pool scatter of B's calls where it runs (pad1_scatters) and the owner of each of those cells at that moment; the padded
+// entries (after the reps of the pools the call completes) must be empty cells, each its own. The judge has a control: a list of B's
+// last call with padded entries put on a live cell of A and of B must count them there.
+// Output experiment (no binding: cpy_k and the scatter of a call can overwrite a poisoned slot before the selection reads it): before
+// every call of B (the schedule of --kpool-h13) the pooled half of every non-rep cell of the stream is poisoned (100), A's and B's live
+// non-rep cells and the empty cells, so a read of one of them that survives the call's own writes would show in B's logits. Arms
+// (unified F16, 2 sequences, the scatter callback in every context):
+//   P0 B alone, no poison;  P1 B alone, poisoned;  P2 A (112 tokens) on the other sequence first, then B poisoned;
+//   PA A alone, then one step of A; P2 then that step of A (A reads its pools after B's calls and the poison of its non-rep cells);
+//   PC the control of the experiment: B alone, the pooled half of B's reps poisoned before each SCORED call (5 to 10).
+// Checks: P1 == P0 and P2 == P0 at all 10 calls; the binding in P1 and P2: 10 calls, each with one list in all its scatters that starts
+// with B's completed pools, 9 padded entries (calls 1 to 6: 4 complete pools, a bound of 16/4 + 1 = 5, one pad; calls 7 to 9: none
+// complete, a bound of 1, one pad; call 10: one complete pool, no pad), every one an empty cell, none on a cell of A; the judge control;
+// A's step in P2 == PA; PC: calls 1 to 4 == P0 and at least one SCORED call differs.
+static int test_kpool_pad1(const size_t seed, const float stdev) {
+    poolshare_log pl;
+    llama_log_set(poolshare_log_cb, &pl);
+    const llama_model_ptr model = prior_model(seed, stdev);
+    const std::vector<llama_token> tokens = get_tokens(512, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+    const poolshare_cfg cfg = poolshare_cfgs[0];
+    int n_pass = 0, n_fail = 0;
+    const auto check = [&](bool ok, const std::string & what, const std::string & detail) {
+        LOG("%s kpool-pad1 %s: %s\n", ok ? "PASS" : "FAIL", what.c_str(), detail.c_str());
+        (ok ? n_pass : n_fail)++;
+    };
+    pad1_scatters ps;
+    const auto ctx_cb = [&]() {
+        llama_context_ptr ctx = poolshare_ctx(model.get(), cfg, 16, pad1_scatter_cb, &ps);
+        ps.ctx = ctx.get();
+        ps.lists.clear();
+        return ctx;
+    };
+    const uint32_t n_pad_want = 9;
+
+    std::vector<std::vector<float>> r0, r1, r2, rc;
+    pad1_binding b1, b2, bctl;
+    std::vector<float> a2, aa;
+    {
+        llama_context_ptr ctx = ctx_cb();
+        r0 = prior_run_b(ctx.get(), tokens, 0, [](uint32_t) {});
+    }
+    {
+        llama_context_ptr ctx = ctx_cb();
+        llama_context * c = ctx.get();
+        r1 = prior_run_b(c, tokens, 0, [&](uint32_t) { prior_poison(c, 0, prior_non_rep(c, 0), PRIOR_IDX_POOLED); ps.lists.clear(); },
+            [&](uint32_t call) { b1.add(c, ps, 0, call); });
+    }
+    {
+        llama_context_ptr ctx = ctx_cb();
+        llama_context * c = ctx.get();
+        if (prior_prompt(c, tokens, 1, 0, PRIOR_N_A, 0)) {
+            r2 = prior_run_b(c, tokens, 0, [&](uint32_t) { prior_poison(c, 0, prior_non_rep(c, 0), PRIOR_IDX_POOLED); ps.lists.clear(); },
+                [&](uint32_t call) { b2.add(c, ps, 0, call); });
+            // the control of the judge: the list of B's last call (its one completed pool) with two padded entries put on live cells,
+            // A's position 0 and B's position 0; the judge must count one on a cell of A and one on a cell of B
+            if (!r2.empty()) {
+                pad1_scatters ctl;
+                ctl.ctx = c;
+                std::vector<pad1_rep> l;
+                for (const auto & [pos, cell] : prior_cells(c, 0)) {
+                    if (pos == (llama_pos) (PRIOR_N_B + PRIOR_STEPS - 1)) l.push_back(pad1_owner(c, cell));
+                }
+                for (const llama_seq_id s : { 1, 0 }) {
+                    for (const auto & [pos, cell] : prior_cells(c, s)) {
+                        if (pos == 0) l.push_back(pad1_owner(c, cell));
+                    }
+                }
+                ctl.lists.push_back(l);
+                bctl.add(c, ctl, 0, PRIOR_CALLS - 1);
+            }
+            if (poolshare_decode(c, tokens, 1, PRIOR_N_A, 1, (llama_pos) PRIOR_N_A)) a2 = poolshare_logits(c);
+        }
+    }
+    {
+        llama_context_ptr ctx = ctx_cb();
+        llama_context * c = ctx.get();
+        if (prior_prompt(c, tokens, 1, 0, PRIOR_N_A, 0) && poolshare_decode(c, tokens, 1, PRIOR_N_A, 1, (llama_pos) PRIOR_N_A)) {
+            aa = poolshare_logits(c);
+        }
+    }
+    {
+        llama_context_ptr ctx = ctx_cb();
+        llama_context * c = ctx.get();
+        rc = prior_run_b(c, tokens, 0, [&](uint32_t call) {
+            if (call >= 4) {
+                std::vector<uint32_t> reps;
+                prior_non_rep(c, 0, &reps);
+                prior_poison(c, 0, reps, PRIOR_IDX_POOLED);
+            }
+        });
+    }
+    check(prior_diff(r1, r0) == "-", "alone", "calls of B (non-rep pooled slots poisoned before each call) that differ from B unpoisoned: " + prior_diff(r1, r0));
+    check(prior_diff(r2, r0) == "-", "after-a", "calls of B after A (A's and B's non-rep pooled slots and the empty cells poisoned) that differ from B alone: " + prior_diff(r2, r0));
+    for (const auto & [arm, b] : { std::make_pair(std::string("alone"), &b1), std::make_pair(std::string("after-a"), &b2) }) {
+        check(b->n_calls == PRIOR_CALLS && b->n_calls_scatter == PRIOR_CALLS && b->n_same == PRIOR_CALLS && b->n_real_ok == PRIOR_CALLS,
+            "scatter-" + arm, std::to_string(b->n_calls) + " calls of B, " + std::to_string(b->n_calls_scatter) + " with a new-pool scatter, " +
+            std::to_string(b->n_same) + " with one list in all its scatters, " + std::to_string(b->n_real_ok) + " whose list starts with B's completed pools");
+        check(b->n_pad == n_pad_want && b->n_pad_empty == b->n_pad && b->n_pad_own == 0 && b->n_pad_bad == 0 && b->n_pad_dup == 0,
+            "pads-empty-" + arm, std::to_string(b->n_pad) + " padded entries (want " + std::to_string(n_pad_want) + "): " +
+            std::to_string(b->n_pad_empty) + " on an empty cell, " + std::to_string(b->n_pad_own) + " on a live cell of B, " +
+            std::to_string(b->n_pad_other) + " on a live cell of A, " + std::to_string(b->n_pad_bad) + " outside the stream, " +
+            std::to_string(b->n_pad_dup) + " repeated;" + b->pads);
+    }
+    check(bctl.n_real_ok == 1 && bctl.n_pad == 2 && bctl.n_pad_other == 1 && bctl.n_pad_own == 1 && bctl.n_pad_empty == 0, "judge-control",
+        "a list of B's last call with its padded entries put on A's and B's cells at position 0: " + std::to_string(bctl.n_pad_other) +
+        " counted on a live cell of A, " + std::to_string(bctl.n_pad_own) + " on a live cell of B, " + std::to_string(bctl.n_pad_empty) +
+        " on an empty cell;" + bctl.pads);
+    check(b2.n_pad > 0 && b2.n_pad_other == 0, "pads-not-in-a", "padded entries of B's calls on a live cell of A: " + std::to_string(b2.n_pad_other) +
+        " of " + std::to_string(b2.n_pad));
+    check(!a2.empty() && poolshare_same_bits(a2, aa), "a-after-b", std::string("A's step after B's calls (and the poison of A's non-rep pooled slots) == A's step without B: ") +
+        (a2.empty() || aa.empty() ? "not run" : poolshare_same_bits(a2, aa) ? "yes" : "no"));
+    const std::string dense = prior_diff(rc, r0, 0, 4), scored = prior_diff(rc, r0, 4, PRIOR_CALLS);
+    check(dense == "-" && scored != "-" && scored != "incomplete", "control-rep", "B's rep pooled slots poisoned before calls 5 to 10: calls 1 to 4 that differ: " + dense +
+        ", SCORED calls that differ: " + scored);
+
+    llama_log_set(nullptr, nullptr);
+    LOG("qwen4exp kpool pad1: %d checks, %d failed\n", n_pass + n_fail, n_fail);
+    return n_fail == 0 ? 0 : 1;
 }
 
 static llama_context * poolshare_cp_ctx = nullptr;
@@ -8683,9 +9602,13 @@ int main(int argc, char ** argv) {
     bool one_seq_split = false;
     bool one_owner = false;
     bool sched_chk = false;
+    bool kpool_h13 = false;
+    bool kpool_pad1 = false;
     bool qsa_checks = false;
     bool qsa_checks_nan = false;
     bool qsa_checks_poison = false;
+    int  kpool_pad_full = 0; // 1: CPU, 2: the ROCm device
+    bool kpool_pad_residual = false;
     bool ckpt_staged = false;
     int  ckpt_staged_child_fd = -1;
     bool prewarm = false;
@@ -8825,10 +9748,20 @@ int main(int argc, char ** argv) {
             one_owner = true;
         } else if (strcmp(argv[i], "--sched-check") == 0) {
             sched_chk = true;
+        } else if (strcmp(argv[i], "--kpool-h13") == 0) {
+            kpool_h13 = true;
+        } else if (strcmp(argv[i], "--kpool-pad1") == 0) {
+            kpool_pad1 = true;
         } else if (strcmp(argv[i], "--qsa-checks") == 0) {
             qsa_checks = true;
         } else if (strcmp(argv[i], "--qsa-checks-nan") == 0) {
             qsa_checks_nan = true;
+        } else if (strcmp(argv[i], "--kpool-pad-full") == 0) {
+            kpool_pad_full = 1;
+        } else if (strcmp(argv[i], "--kpool-pad-full-gpu") == 0) {
+            kpool_pad_full = 2;
+        } else if (strcmp(argv[i], "--kpool-pad-residual") == 0) {
+            kpool_pad_residual = true;
         } else if (strcmp(argv[i], "--qsa-checks-poison") == 0) {
             qsa_checks_poison = true;
         } else if (strcmp(argv[i], "--ckpt-staged") == 0) {
@@ -8937,6 +9870,12 @@ int main(int argc, char ** argv) {
         if (one_owner) {
             return test_one_owner(seed, stdev);
         }
+        if (kpool_h13) {
+            return test_kpool_h13(seed, stdev);
+        }
+        if (kpool_pad1) {
+            return test_kpool_pad1(seed, stdev);
+        }
 #ifndef _WIN32
         if (sched_chk) {
             return test_sched_check(seed, stdev);
@@ -8953,6 +9892,12 @@ int main(int argc, char ** argv) {
         }
         if (qsa_checks_poison) {
             return test_qsa_checks_poison(seed, stdev);
+        }
+        if (kpool_pad_full > 0) {
+            return test_kpool_pad_full(seed, stdev, kpool_pad_full == 2);
+        }
+        if (kpool_pad_residual) {
+            return test_kpool_pad_residual(seed, stdev);
         }
         if (ckpt_staged_child_fd >= 0) {
             return test_ckpt_staged_child(seed, stdev, ckpt_staged_child_fd);
