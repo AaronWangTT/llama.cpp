@@ -1035,6 +1035,10 @@ target_include_directories(test-score-check-sum PRIVATE ${PROJECT_SOURCE_DIR}/gg
 llama_build_and_test(test-cuda-region-filter.cpp LABEL behavior LINK ggml)
 target_include_directories(test-cuda-region-filter PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 set_property(TEST test-cuda-region-filter APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+# the CUDA graph choices of the CUDA / HIP backend (a host header): direct run, capture or replay per key, and no executable update on HIP
+# while hip.graph_reinst is on; on the CPU
+llama_build_and_test(test-cuda-graph-exec.cpp LABEL behavior LINK ggml-base)
+target_include_directories(test-cuda-graph-exec PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 # the score checks of the lightning indexer op, on the CPU backend
 llama_build_and_test(test-lightning-indexer-checks.cpp LABEL behavior LINK ggml)
 # the locked counts of its device arms against a host model of the scores (no backend computes; the device arms run on gfx1103 only)

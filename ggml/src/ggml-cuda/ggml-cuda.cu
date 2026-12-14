@@ -6,6 +6,7 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/gfx1103-id.h"
 #include "ggml-cuda/graph.cuh"
+#include "ggml-cuda/graph-exec.h"
 #include "ggml-cuda/concurrent-region.h"
 #include "ggml-cuda/score-checks.h"
 #include "ggml-cuda/acc.cuh"
@@ -3824,7 +3825,8 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
-static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+// returns false when the executable was instantiated again instead (cluster dims changed, or the update failed)
+static bool ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
     if (instance.clusters != clusters) {
@@ -3834,7 +3836,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
         instance.clusters = std::move(clusters);
-        return;
+        return false;
     }
 #else
     GGML_UNUSED(device);
@@ -3860,9 +3862,10 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         instance.handle = nullptr;
         CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-    } else {
-        GGML_ASSERT(stat == cudaSuccess);
+        return false;
     }
+    GGML_ASSERT(stat == cudaSuccess);
+    return true;
 }
 
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
@@ -3874,24 +3877,61 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
-// end the capture of chunk `idx`, update or create its executable and launch it
+// end the capture of chunk `idx`, create, update or replace its executable (ggml-cuda/graph-exec.h) and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
-    if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
-    } else {
-        GGML_ASSERT(idx == graph->instances.size());
-        graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+#ifdef GGML_USE_HIP
+    // hip.graph_reinst: no hipGraphExecUpdate, an executable of an earlier capture is replaced (GGML_KPERF_OFF: the update)
+    const bool update_allowed = ggml_cuda_graph_exec_update_allowed(true, ggml_kperf_on(GGML_KPERF_HIP_GRAPH_REINST));
+    const bool trace          = ggml_kperf_trace(GGML_KPERF_HIP_GRAPH_REINST);
+#else
+    const bool update_allowed = ggml_cuda_graph_exec_update_allowed(false, false);
+    const bool trace          = false;
+#endif // GGML_USE_HIP
+    const int64_t t_start = trace ? ggml_time_us() : 0;
+
+    const ggml_cuda_graph_exec_action action = ggml_cuda_graph_exec_choose(idx < graph->instances.size(), update_allowed);
+    bool updated = false;
+    switch (action) {
+        case GGML_CUDA_GRAPH_EXEC_NEW:
+            GGML_ASSERT(idx == graph->instances.size());
+            graph->instances.emplace_back();
+            CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+            break;
+        case GGML_CUDA_GRAPH_EXEC_UPDATE:
+            updated = ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+            break;
+        case GGML_CUDA_GRAPH_EXEC_REPLACE:
+            // the last launch of this executable may still be queued; the caller need not wait for prior successful launches before
+            // dropping the handle, the executable is freed when that launch completes: CUDA documents this for cudaGraphExecDestroy,
+            // and the HIP runtime of ROCm 10.1 (rocm-systems 7da43026) takes a reference per launch that the completion callback of the
+            // launch drops, while hipGraphExecDestroy only drops the reference of the handle. The destroy after a failed update and the
+            // drop of left-over chunks in graph_compute rely on the same.
+            CUDA_CHECK(cudaGraphExecDestroy(graph->instances[idx]));
+            graph->instances[idx].handle = nullptr;
+            CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+            break;
+    }
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+    if (action != GGML_CUDA_GRAPH_EXEC_UPDATE) {
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
+    }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+    const int64_t t_us = trace ? ggml_time_us() - t_start : 0;
+    size_t n_graph_nodes = 0;
+    if (trace) {
+        CUDA_CHECK(cudaGraphGetNodes(cuda_graph, nullptr, &n_graph_nodes));
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+
+    // after the launch, and a log callback that throws cannot leave here (the chunk would stay unlaunched, see graph-exec.h)
+    if (trace) {
+        ggml_cuda_graph_exec_trace(action, updated, idx, n_graph_nodes, t_us);
+    }
 }
 #endif // USE_CUDA_GRAPH
 
@@ -6467,30 +6507,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
-                // Warmup: need at least 2 calls with no property change on the 2nd call
-                if (!properties_changed) {
-                    graph->warmup_complete = true;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
-                    }
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = true;
-                }
-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
-            } else {
-                // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
-                    }
-                } else {
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = graph->instances.empty();
-                }
+            // warmup: 2 calls with no property change on the 2nd; a change after the warmup resets it (ggml-cuda/graph-exec.h)
+            const ggml_cuda_graph_step step = ggml_cuda_graph_next_step(graph->warmup_complete, properties_changed, !graph->instances.empty());
+            if (step.warmup_complete != graph->warmup_complete && ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: CUDA graph warmup %s\n", __func__, step.warmup_complete ? "complete" : "reset");
             }
+            graph->warmup_complete     = step.warmup_complete;
+            use_cuda_graph             = step.use_graph;
+            cuda_graph_update_required = step.capture;
         }
     }
 #endif // USE_CUDA_GRAPH
