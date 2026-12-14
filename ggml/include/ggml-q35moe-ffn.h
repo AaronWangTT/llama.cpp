@@ -85,6 +85,19 @@ static inline bool ggml_q35moe_fuse_marked_no_res(const ggml_tensor * node) {
     return node->op_params[ggml_q35moe_fuse_slot] == ggml_q35moe_fuse_tag_no_res;
 }
 
+// A SUM_ROWS node with this mark adds the values of a row in one order for any number of rows (ggml-cuda: the block size follows the
+// row length only), so a row gets the same bits in any batch. Every build may set it; only the native gfx1103 HIP build reads it
+// (sumrows.cu, and qwen4.ple_query to match that order). It does not allow a fusion, so a graph may set it also with an eval callback.
+constexpr int32_t ggml_q35moe_fuse_tag_fixed_order = 0x51384657;
+
+static inline void ggml_q35moe_mark_fixed_order(ggml_tensor * node) {
+    node->op_params[ggml_q35moe_fuse_slot] = ggml_q35moe_fuse_tag_fixed_order;
+}
+
+static inline bool ggml_q35moe_fixed_order(const ggml_tensor * node) {
+    return node->op_params[ggml_q35moe_fuse_slot] == ggml_q35moe_fuse_tag_fixed_order;
+}
+
 // A kernel that takes the nodes of more than one model reads the entry (ggml_kperf) of the model that marked the node from the word before.
 constexpr int ggml_q35moe_fuse_entry_slot = ggml_q35moe_fuse_slot - 1;
 

@@ -10,8 +10,10 @@
 //   2. qwen4.ple_conv:
 //      - direct dilated causal depthwise conv1d + SiLU replacing concat/im2col/mul_mat/permute/cont/silu.
 
+#include "ggml-q35moe-ffn.h"
 #include "ggml-qwen4-qsa.h"
 #include "q35moe-common.cuh"
+#include "sumrows.cuh"
 
 static bool qwen4_hc_device(ggml_backend_cuda_context & ctx) {
     const auto & info = ggml_cuda_info().devices[ctx.device];
@@ -437,9 +439,10 @@ static int qwen4_ple_query_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
     const int64_t n_embd = post->ne[0];
     const int64_t hc     = post->ne[1];
     const int64_t nt     = post->ne[2];
-    // the row sum of reduce_rows_f32 runs with 128 threads when nrows / nsm >= 2 (sumrows.cu)
+    // the kernel sums a row in the order of the stock SUM_ROWS with 128 threads, so it runs only where that node takes 128 threads
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
-    if (n_embd != 2048 || nt < q35moe_pfq8_min_tokens || (hc * nt) / nsm < 2) {
+    if (n_embd != 2048 || nt < q35moe_pfq8_min_tokens ||
+            ggml_cuda_sum_rows_block_size(n_embd, hc * nt, nsm, ggml_q35moe_fixed_order(srow)) != 128) {
         return 0;
     }
     for (const ggml_tensor * t : { norm, qry, prod, key }) {

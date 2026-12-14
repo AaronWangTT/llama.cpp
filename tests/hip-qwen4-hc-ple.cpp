@@ -6,6 +6,9 @@
 //   3. qwen4_ple_conv (has_state=true and false; F16, BF16, F32 weights; n_seqs=1,2; T=1,4,16,64)
 //      -> bit-exact vs im2col + mul_mat(GGML_PREC_F32) + permute + cont + silu at T > 8
 //         (within 1-2 F32 ULPs at T <= 8 vs mmvf pairwise F32; avoids RDNA3 CUBLAS_COMPUTE_16F on F16 weights).
+//   4. the PLE query SUM_ROWS with ggml_q35moe_mark_fixed_order (test_ple_query_rows, test_sum_rows_order): a token gets the same bits
+//      at every token count, T = 1 .. 1024. The controls without the mark take the row count at which the stock SUM_ROWS of this
+//      device leaves 512 threads (2 * nsm), measured first (test_sum_rows_stock), not the SM count of one GPU.
 // Usage:
 //   hip-qwen4-hc-ple ABS_LIBDIR
 #include "ggml.h"
@@ -915,7 +918,7 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
     ok &= bit_exact(tag, fm, rm);
     // the norm output over x: the 5-node form only through qwen4.hc_nof32_alias (nof32 form); over post: never
     const bool alias_on  = ggml_kperf_on(GGML_KPERF_QWEN4_HC_NOF32_ALIAS);
-    const int want_down  = (!sc_is_output && mark_gate) ? 1 : 0;
+    const int want_down  = (!sc_is_output && mark_gate && hc <= 16) ? 1 : 0; // hc_down_q8 takes at most 16 streams
     const int want_nf32  = (with_post_nof32 && mark_gate && (alias == 0 || (alias == 1 && alias_on))) ? 1 : 0;
     const int want_alias = (alias == 1 && want_nf32) ? 1 : 0;
     if (g_down_q8_hits != want_down || g_up_pre_loq8_hits != want_down || g_post_nof32_hits != want_nf32 || g_up_pre_inorm_hits != want_nf32 ||
@@ -1148,6 +1151,395 @@ static bool test_ple_query(ggml_backend_t rocm, ggml_backend_t cpu, int n_tok, b
     }
     if (ok) {
         printf("PASS ple_query(T=%d, alias=%d, self=%d) bit-exact (hits=%d tmp=%d)\n", n_tok, (int) alias, (int) self_key, hits, tmp);
+    }
+    return ok;
+}
+
+// The stock SUM_ROWS rule (sumrows.cu) takes 512 threads while nrows / nsm < 2, else 32 or 128 by the row length: the switch is at
+// 2 * nsm rows, a property of the device. test_sum_rows_stock sets it: the first row count without the mark that takes 128 threads
+// at 2048 columns, 0 if none up to its limit, -1 if not measured.
+static int g_stock_switch = -1;
+
+// 1 if the stock SUM_ROWS of nrows rows takes 512 threads on this device, 0 if not, -1 if not measured
+static int stock_takes_512(int nrows) {
+    if (g_stock_switch < 0) {
+        return -1;
+    }
+    return g_stock_switch == 0 || nrows < g_stock_switch ? 1 : 0;
+}
+
+// the number of the first n values of a and b with other bits (signed zero included)
+static int count_bit_diffs(const std::vector<float> & a, const std::vector<float> & b, size_t n) {
+    GGML_ASSERT(a.size() >= n && b.size() >= n);
+    int diffs = 0;
+    for (size_t i = 0; i < n; ++i) {
+        diffs += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+    }
+    return diffs;
+}
+
+// The PLE query chain of test_ple_query with the SUM_ROWS marked as qwen4exp marks it (ggml_q35moe_mark_fixed_order), at many token
+// counts. The inputs of a token depend on its index only, so each token must get the same bits at every count: through the stock
+// chain below 64 tokens and through qwen4.ple_query from 64 tokens. Control: without the mark the stock SUM_ROWS of 1 or 2 tokens
+// (4 or 8 rows) takes 512 threads where the device has more than 2 or 4 SMs (g_stock_switch), another order, and the case must see
+// that; where the stock rule takes 128 threads there, the sums must be the marked ones.
+static bool test_ple_query_rows(ggml_backend_t rocm, ggml_backend_t cpu) {
+    const int64_t n_embd = 2048;
+    const int64_t hc     = 4;
+    const int64_t hc_dim = hc * n_embd;
+    const int     t_ref  = 1024;
+    const int     t_pf   = 64; // q35moe_pfq8_min_tokens: qwen4.ple_query takes the chain from here
+
+    std::vector<float> h_x(n_embd * t_ref), h_res(hc_dim * t_ref), h_inj(260 * t_ref), h_k(hc_dim * t_ref), h_wq(hc_dim);
+    fill_rand(h_x,   911, 0.5f);
+    fill_rand(h_res, 912, 0.5f);
+    fill_rand(h_inj, 913, 0.8f);
+    fill_rand(h_k,   914, 1.0f);
+    fill_rand(h_wq,  915, 1.0f);
+
+    ggml_context * wctx = ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true });
+    ggml_tensor * twq = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, n_embd, hc);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, rocm);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(twq, h_wq.data(), 0, ggml_nbytes(twq));
+
+    // the first n_tok tokens of the inputs; returns the launches of qwen4.ple_query, -1 if the SUM_ROWS did not run on the device
+    auto run_one = [&](int n_tok, bool mark_order, std::vector<float> & y_post, std::vector<float> & y_s) {
+        ggml_context * ictx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * tx   = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_tensor * tres = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
+        ggml_tensor * tli  = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, 260, n_tok);
+        ggml_tensor * tk   = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, hc, n_tok);
+        ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, rocm);
+        ggml_backend_tensor_set(tx,   h_x.data(),   0, ggml_nbytes(tx));
+        ggml_backend_tensor_set(tres, h_res.data(), 0, ggml_nbytes(tres));
+        ggml_backend_tensor_set(tli,  h_inj.data(), 0, ggml_nbytes(tli));
+        ggml_backend_tensor_set(tk,   h_k.data(),   0, ggml_nbytes(tk));
+
+        ggml_context * gctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_tensor * inj  = ggml_view_2d(gctx, tli, hc, n_tok, tli->nb[1], 256 * sizeof(float));
+        ggml_tensor * sig  = ggml_sigmoid(gctx, inj);
+        ggml_q35moe_fuse_mark_entry(sig, GGML_KPERF_QWEN4_HC_FUSE);
+        ggml_tensor * sc   = ggml_scale(gctx, sig, 2.0f);
+        ggml_tensor * post = ggml_dsv4_hc_post(gctx, tx, tres, sc, nullptr);
+        ggml_set_output(post);
+        ggml_tensor * qry  = ggml_mul(gctx, ggml_rms_norm(gctx, ggml_reshape_3d(gctx, post, n_embd, hc, n_tok), 1e-6f), twq);
+        ggml_tensor * s    = ggml_sum_rows(gctx, ggml_mul(gctx, tk, qry));
+        if (mark_order) {
+            ggml_q35moe_mark_fixed_order(s);
+        }
+        ggml_set_output(s);
+        ggml_build_forward_expand(gf, s);
+        ggml_build_forward_expand(gf, post);
+
+        ggml_backend_t backends[2] = { rocm, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
+        y_post.assign(ggml_nelements(post), NAN);
+        y_s.assign(ggml_nelements(s), NAN);
+        int ret = -2;
+        if (ggml_backend_sched_alloc_graph(sched, gf)) {
+            const bool on_dev = ggml_backend_sched_get_tensor_backend(sched, s) == rocm;
+            const int hits0 = g_ple_query_hits;
+            if (ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS) {
+                ggml_backend_tensor_get(post, y_post.data(), 0, ggml_nbytes(post));
+                ggml_backend_tensor_get(s,    y_s.data(),    0, ggml_nbytes(s));
+                ret = on_dev ? g_ple_query_hits - hits0 : -1;
+            }
+        }
+        if (ret == -2) {
+            printf("FAIL ple_query_rows(T=%d): the graph was not allocated or not computed\n", n_tok);
+        }
+
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(ibuf);
+        ggml_free(ictx);
+        return ret;
+    };
+
+    const int want_ref = ggml_kperf_on(GGML_KPERF_QWEN4_PLE_QUERY) ? 1 : 0;
+    std::vector<float> ref_post, ref_s;
+    const int ref_hits = run_one(t_ref, true, ref_post, ref_s);
+    bool ok = ref_hits == want_ref;
+    printf("%s ple_query_rows(T=%d): reference, qwen4.ple_query launches %d (want %d)\n", ref_hits == want_ref ? "PASS" : "FAIL", t_ref, ref_hits, want_ref);
+
+    for (int t : { 1, 2, 3, 4, 5, 8, 9, 11, 12, 13, 16, 31, 63, 64, 65, 128, 512 }) {
+        std::vector<float> post, s;
+        const int hits   = run_one(t, true, post, s);
+        const int want   = t >= t_pf ? want_ref : 0;
+        const int d_s    = count_bit_diffs(s, ref_s, hc * t);
+        const int d_post = count_bit_diffs(post, ref_post, hc_dim * t);
+        const bool t_ok  = d_s == 0 && d_post == 0 && hits == want;
+        printf("%s ple_query_rows(T=%d): s %d of %lld values with other bits than at T=%d, post %d, qwen4.ple_query launches %d (want %d)\n",
+               t_ok ? "PASS" : "FAIL", t, d_s, (long long) (hc * t), t_ref, d_post, hits, want);
+        ok &= t_ok;
+    }
+
+    for (int t : { 1, 2 }) {
+        std::vector<float> post, s;
+        const bool ctl_dev = run_one(t, false, post, s) == 0;
+        const int  d_ctl   = count_bit_diffs(s, ref_s, hc * t);
+        const int  s512    = stock_takes_512((int) (hc * t));
+        const bool ctl_ok  = ctl_dev && s512 >= 0 && (s512 == 1 ? d_ctl > 0 : d_ctl == 0);
+        printf("%s ple_query_rows control(T=%d): without the mark %d of %lld values with other bits (want %s: the stock SUM_ROWS of %lld rows takes %s threads here), on the device %d\n",
+               ctl_ok ? "PASS" : "FAIL", t, d_ctl, (long long) (hc * t), s512 == 1 ? "> 0" : "0", (long long) (hc * t),
+               s512 < 0 ? "an unmeasured number of" : s512 == 1 ? "512" : "128", (int) ctl_dev);
+        ok &= ctl_ok;
+    }
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    return ok;
+}
+
+// The order of reduce_row_f32 (reduce_rows.cuh) with `block` threads and waves of 32, on the host: 8 partial sums per thread over
+// the columns col + k * block, added in turn, then an xor butterfly in each wave and, above 32 threads, one over the wave sums (0 for
+// the missing ones). An oracle of the order that does not run the kernel.
+static float sum_row_order(const float * x, int ncols, int block) {
+    std::vector<float> v(block);
+    for (int t = 0; t < block; ++t) {
+        float part[8] = { 0.0f };
+        for (int i = t; i < ncols;) {
+            float tmp[8];
+            for (int j = 0; j < 8; ++j) {
+                tmp[j] = i < ncols ? x[i] : 0.0f;
+                i += block;
+            }
+            for (int j = 0; j < 8; ++j) {
+                part[j] += tmp[j];
+            }
+        }
+        float sum = 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            sum += part[j];
+        }
+        v[t] = sum;
+    }
+    auto wave = [](float * a) {
+        for (int off = 16; off > 0; off >>= 1) {
+            float b[32];
+            for (int l = 0; l < 32; ++l) {
+                b[l] = a[l] + a[l ^ off];
+            }
+            std::copy(b, b + 32, a);
+        }
+    };
+    for (int w = 0; w < block / 32; ++w) {
+        wave(v.data() + 32 * w);
+    }
+    if (block <= 32) {
+        return v[0];
+    }
+    float u[32] = { 0.0f };
+    for (int w = 0; w < block / 32; ++w) {
+        u[w] = v[32 * w];
+    }
+    wave(u);
+    return u[0];
+}
+
+// The block of the stock SUM_ROWS at each row count, measured: every row has 2048 columns with x[0] = 2^25, x[128] = 1,
+// x[512] = -2^25 and 0 elsewhere, whose sum is 0 in the order of 128 threads (2^25 + 1 rounds to 2^25) and 1 in the order of 512
+// threads (the host oracle checks both). One row takes 512 threads without the mark on every device (1 / nsm < 2) and 128 with it.
+// Without the mark the rows of 1 .. n_max counts must give 1 up to a switch and 0 from it; the switch (2 * nsm) is g_stock_switch.
+static bool test_sum_rows_stock(ggml_backend_t rocm, ggml_backend_t cpu) {
+    const int64_t ncols = 2048;
+    const int     n_max = 64;
+    std::vector<float> x(ncols * n_max, 0.0f);
+    for (int r = 0; r < n_max; ++r) {
+        x[r * ncols + 0]   = 33554432.0f;
+        x[r * ncols + 128] = 1.0f;
+        x[r * ncols + 512] = -33554432.0f;
+    }
+    const float w128 = sum_row_order(x.data(), (int) ncols, 128);
+    const float w512 = sum_row_order(x.data(), (int) ncols, 512);
+    if (w128 != 0.0f || w512 != 1.0f) {
+        printf("FAIL sum_rows_stock: the host oracle gives %g with 128 and %g with 512 threads (want 0 and 1)\n", w128, w512);
+        return false;
+    }
+
+    // the sums of the first nrows rows; false if the SUM_ROWS did not run on the device or the graph failed
+    auto run_one = [&](int nrows, bool mark_order, std::vector<float> & y) {
+        ggml_context * ictx = ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * tx = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, ncols, nrows);
+        ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, rocm);
+        if (!ibuf) {
+            printf("sum_rows_stock: no device buffer for the input of %d rows\n", nrows);
+            ggml_free(ictx);
+            y.assign(nrows, NAN);
+            return false;
+        }
+        ggml_backend_tensor_set(tx, x.data(), 0, ggml_nbytes(tx));
+
+        ggml_context * gctx = ggml_init({ 1024 * 1024, nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_tensor * s = ggml_sum_rows(gctx, tx);
+        if (mark_order) {
+            ggml_q35moe_mark_fixed_order(s);
+        }
+        ggml_set_output(s);
+        ggml_build_forward_expand(gf, s);
+
+        ggml_backend_t backends[2] = { rocm, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
+        y.assign(nrows, NAN);
+        bool ok = ggml_backend_sched_alloc_graph(sched, gf);
+        ok = ok && ggml_backend_sched_get_tensor_backend(sched, s) == rocm;
+        ok = ok && ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
+        if (ok) {
+            ggml_backend_tensor_get(s, y.data(), 0, ggml_nbytes(s));
+        }
+
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(ibuf);
+        ggml_free(ictx);
+        return ok;
+    };
+    // 1 if every row is 1, 0 if every row is +0, -1 otherwise
+    auto kind = [](const std::vector<float> & y) {
+        const bool all1 = std::all_of(y.begin(), y.end(), [](float v) { return v == 1.0f; });
+        const bool all0 = std::all_of(y.begin(), y.end(), [](float v) { return v == 0.0f && !std::signbit(v); });
+        return all1 ? 1 : all0 ? 0 : -1;
+    };
+
+    std::vector<float> y_mark, y_stock;
+    const bool dev_mark  = run_one(1, true, y_mark);
+    const bool dev_stock = run_one(1, false, y_stock);
+    const bool ok1 = dev_mark && dev_stock && kind(y_mark) == 0 && kind(y_stock) == 1;
+    printf("%s sum_rows_stock: 1 row of 2048 columns: with the mark %g (want 0, 128 threads), without %g (want 1, 512 threads), on the device %d %d\n",
+           ok1 ? "PASS" : "FAIL", y_mark[0], y_stock[0], (int) dev_mark, (int) dev_stock);
+
+    int  n_switch = 0;
+    bool scan_ok  = true;
+    for (int n = 1; n <= n_max && scan_ok; ++n) {
+        std::vector<float> y;
+        const int k = run_one(n, false, y) ? kind(y) : -1;
+        if (k < 0 || (n_switch > 0 && k == 1)) {
+            printf("FAIL sum_rows_stock: without the mark %d rows give %s\n", n, k < 0 ? "neither all 1 nor all +0 (or no device run)" : "1 after the switch");
+            scan_ok = false;
+        } else if (k == 0 && n_switch == 0) {
+            n_switch = n;
+        }
+    }
+    scan_ok = scan_ok && n_switch != 1 && n_switch % 2 == 0;
+    printf("%s sum_rows_stock: without the mark 512 threads up to %d rows, 128 from %d rows (want an even switch above 1: 2 * nsm, nsm %d; 0 = none up to %d rows)\n",
+           scan_ok ? "PASS" : "FAIL", n_switch > 0 ? n_switch - 1 : n_max, n_switch, n_switch / 2, n_max);
+    g_stock_switch = scan_ok && ok1 ? n_switch : -1;
+    return ok1 && scan_ok;
+}
+
+// SUM_ROWS with ggml_q35moe_mark_fixed_order: each row gets the same bits at every row count, the bits of the host order oracle with
+// 32 threads below 1024 columns and 128 from 1024; also from rows with padding (the strided kernel), which must give the bits of the
+// same rows packed. Control for 512 or more columns: without the mark 8 rows take 512 threads where the device has more than 4 SMs
+// (g_stock_switch), the order of the oracle with 512 threads, and differ from the marked sums; else they take the block of the mark
+// and give the oracle with it.
+static bool test_sum_rows_order(ggml_backend_t rocm, ggml_backend_t cpu, int64_t ncols, bool strided) {
+    const int64_t row   = ncols + (strided ? 64 : 0);
+    const int     r_ref = 64;
+    const int     block = ncols < 1024 ? 32 : 128;
+
+    std::vector<float> h(row * r_ref);
+    fill_rand(h, 931 + (uint32_t) ncols, 1.0f);
+    // the logical rows, packed
+    std::vector<float> hp(ncols * r_ref);
+    for (int r = 0; r < r_ref; ++r) {
+        std::copy(h.begin() + r * row, h.begin() + r * row + ncols, hp.begin() + r * ncols);
+    }
+
+    // the sums of the first nrows rows; returns false if the SUM_ROWS did not run on the device or the graph failed
+    auto run_one = [&](int nrows, bool mark_order, bool padded, std::vector<float> & y) {
+        const int64_t rlen = padded ? row : ncols;
+        ggml_context * ictx = ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * tx = ggml_new_tensor_2d(ictx, GGML_TYPE_F32, rlen, nrows);
+        ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, rocm);
+        if (!ibuf) {
+            printf("sum_rows_order: no device buffer for the input of %d rows\n", nrows);
+            ggml_free(ictx);
+            y.assign(nrows, NAN);
+            return false;
+        }
+        ggml_backend_tensor_set(tx, padded ? h.data() : hp.data(), 0, ggml_nbytes(tx));
+
+        ggml_context * gctx = ggml_init({ 1024 * 1024, nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_tensor * src = padded && row != ncols ? ggml_view_2d(gctx, tx, ncols, nrows, tx->nb[1], 0) : tx;
+        ggml_tensor * s = ggml_sum_rows(gctx, src);
+        if (mark_order) {
+            ggml_q35moe_mark_fixed_order(s);
+        }
+        ggml_set_output(s);
+        ggml_build_forward_expand(gf, s);
+
+        ggml_backend_t backends[2] = { rocm, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
+        y.assign(nrows, NAN);
+        bool ok = ggml_backend_sched_alloc_graph(sched, gf);
+        // one row is contiguous also with padding
+        ok = ok && ggml_backend_sched_get_tensor_backend(sched, s) == rocm && ggml_is_contiguous(src) == (row == ncols || !padded || nrows == 1);
+        ok = ok && ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
+        if (ok) {
+            ggml_backend_tensor_get(s, y.data(), 0, ggml_nbytes(s));
+        }
+
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(ibuf);
+        ggml_free(ictx);
+        return ok;
+    };
+
+    // the oracle sums of the logical rows with n threads
+    auto oracle = [&](int n_thr) {
+        std::vector<float> y(r_ref);
+        for (int r = 0; r < r_ref; ++r) {
+            y[r] = sum_row_order(hp.data() + r * ncols, (int) ncols, n_thr);
+        }
+        return y;
+    };
+    const std::vector<float> want = oracle(block);
+
+    std::vector<float> ref;
+    const bool ref_dev = run_one(r_ref, true, strided, ref);
+    const int  d_ref   = count_bit_diffs(ref, want, r_ref);
+    bool ok = ref_dev && d_ref == 0;
+    printf("%s sum_rows_order(ncols=%lld, strided=%d): %d rows, %d of %d sums with other bits than the oracle with %d threads, on the device %d\n",
+           ok ? "PASS" : "FAIL", (long long) ncols, (int) strided, r_ref, d_ref, r_ref, block, (int) ref_dev);
+    for (int n : { 1, 2, 3, 4, 8, 11, 12, 13, 16, 32 }) {
+        std::vector<float> y;
+        const bool on_dev = run_one(n, true, strided, y);
+        const int  d      = count_bit_diffs(y, ref, n);
+        printf("%s sum_rows_order(ncols=%lld, strided=%d, rows=%d): %d of %d sums with other bits than with %d rows, on the device %d\n",
+               d == 0 && on_dev ? "PASS" : "FAIL", (long long) ncols, (int) strided, n, d, n, r_ref, (int) on_dev);
+        ok &= d == 0 && on_dev;
+    }
+    if (strided) {
+        for (int n : { 1, 3, 8 }) {
+            std::vector<float> y, yp;
+            // both arms run; the sums are compared only when both ran on the device
+            const bool dev_padded = run_one(n, true, true, y);
+            const bool dev_packed = run_one(n, true, false, yp);
+            const bool on_dev     = dev_padded && dev_packed;
+            const int  d          = on_dev ? count_bit_diffs(y, yp, n) : -1;
+            printf("%s sum_rows_order(ncols=%lld, rows=%d) packed control: %d of %d sums of the padded rows with other bits than the same rows packed, on the device: padded %d, packed %d\n",
+                   d == 0 && on_dev ? "PASS" : "FAIL", (long long) ncols, n, d, n, (int) dev_padded, (int) dev_packed);
+            ok &= d == 0 && on_dev;
+        }
+    }
+    if (ncols >= 512) {
+        std::vector<float> y;
+        const bool on_dev = run_one(8, false, strided, y);
+        const int  d      = count_bit_diffs(y, ref, 8);
+        const int  d512   = count_bit_diffs(y, oracle(512), 8);
+        const int  dblk   = count_bit_diffs(y, want, 8);
+        const int  s512   = stock_takes_512(8);
+        const bool c_ok   = on_dev && s512 >= 0 && (s512 == 1 ? d > 0 && d512 == 0 : dblk == 0);
+        printf("%s sum_rows_order(ncols=%lld, strided=%d) control: without the mark 8 rows give %d of 8 sums with other bits, %d other than the oracle with 512 threads, %d other than the oracle with %d threads (the stock rule takes %s threads here: want %s), on the device %d\n",
+               c_ok ? "PASS" : "FAIL", (long long) ncols, (int) strided, d, d512, dblk, block,
+               s512 < 0 ? "an unmeasured number of" : s512 == 1 ? "512" : "the block of the mark",
+               s512 == 1 ? "> 0, 0, any" : "any, any, 0", (int) on_dev);
+        ok &= c_ok;
     }
     return ok;
 }
@@ -1440,8 +1832,9 @@ int main(int argc, char ** argv) {
         ok &= test_hc_down_q8(rocm, cpu, 256, t, true, false, 4, true, 2); // the norm output over post: no 5-node form
     }
     // qwen4.hc_up_occ case by case: hc 12 with the norm inline (the norm_lds copy takes 2 rounds, 32*hc > 256) and a partial last
-    // tile of tokens takes it when the entry is on; n_lo 128 and 512 (no pin_y) never take it. The other guard of the entry (the LDS
-    // of the norm beyond the limit) needs hc > 50, more streams than these kernels take.
+    // tile of tokens takes it when the entry is on; n_lo 128 and 512 (no pin_y) never take it. The other guard of the entry: the LDS
+    // of the norm (640 bytes per stream) next to the 27,648 bytes of the kernel must fit in the 65,536 bytes of a block of gfx1103,
+    // so hc 59 takes it and hc 60 does not (both above the 16 streams of hc_down_q8: these runs quantize lo apart).
     {
         const bool occ_want = ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_OCC);
         const auto occ_case = [&](bool hit_want, const std::string & what, const std::function<bool()> & run) {
@@ -1458,6 +1851,12 @@ int main(int argc, char ** argv) {
             ok &= occ_case(false, "up_pre n_lo " + std::to_string(n_lo), [&] { return test_hc_up_pre(rocm, cpu, n_lo, 128, true); });
         }
         ok &= occ_case(false, "down_q8 n_lo 128", [&] { return test_hc_down_q8(rocm, cpu, 128, 128, true, false); });
+        const bool inorm_on = ggml_kperf_on(GGML_KPERF_QWEN4_HC_POST_NOF32); // off: no norm in LDS, so hc 60 takes it too
+        for (int64_t hc : { 59, 60 }) {
+            const int64_t lds = 27648 + 640 * hc;
+            ok &= occ_case(occ_want && (!inorm_on || lds <= 65536), "hc " + std::to_string(hc) + ", norm inline, LDS " + std::to_string(lds) + " bytes",
+                           [&] { return test_hc_down_q8(rocm, cpu, 256, 90, true, false, hc); });
+        }
     }
     for (int t : { 64, 65, 300, 1024 }) {
         ok &= test_ple_tail(rocm, cpu, t, true);
@@ -1473,6 +1872,13 @@ int main(int argc, char ** argv) {
     ok &= test_ple_query(rocm, cpu, 1024, true);
     ok &= test_ple_query(rocm, cpu, 65, true);
     ok &= test_ple_query(rocm, cpu, 128, false, true); // query * query: declined
+    ok &= test_sum_rows_stock(rocm, cpu); // first: the controls below take its row count switch
+    ok &= test_ple_query_rows(rocm, cpu);
+    for (int64_t ncols : { 8, 512, 1023, 1024, 1025, 2048 }) {
+        ok &= test_sum_rows_order(rocm, cpu, ncols, false);
+    }
+    ok &= test_sum_rows_order(rocm, cpu, 1023, true);
+    ok &= test_sum_rows_order(rocm, cpu, 2048, true);
     for (ggml_type wt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 }) {
         ok &= test_ple_conv(rocm, cpu, wt, 1,  1, false);
         ok &= test_ple_conv(rocm, cpu, wt, 4,  1, false);

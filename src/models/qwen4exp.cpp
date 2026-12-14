@@ -3,9 +3,9 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "ggml-kperf.h"
+#include "ggml-q35moe-ffn.h"
 
 #ifdef GGML_HIP_GFX1103_FAST
-#include "ggml-q35moe-ffn.h"
 #include "ggml-qwen35-convpf.h"
 #include "ggml-qwen35-decode.h"
 #include "ggml-qwen4-qsa.h"
@@ -2718,6 +2718,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     // per-stream dot product, then a signed square root before the sigmoid
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, key, query));
+    // a token's sum must not depend on the number of tokens in the ubatch
+    ggml_q35moe_mark_fixed_order(s);
     s = ggml_scale(ctx0, s, 1.0f / sqrtf((float) n_embd));
 
     ggml_tensor * mag  = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, s), 1e-6f, INFINITY));

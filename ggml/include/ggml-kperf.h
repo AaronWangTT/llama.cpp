@@ -35,6 +35,7 @@
 //   vecdotq.cuh: unaligned 32-bit/64-bit loads in get_int_b1/b2 and vec_dot_{q8_0,q6_K}_q8_1 on __gfx1103__ && GGML_HIP_GFX1103_FAST
 //   mmq-vec-dot.cuh: the rolled k01 loop of Q8_0 at J 32 on RDNA3 and RDNA3.5
 //   fattn.cu: the kernel choice for K/V row lists on WMMA, WMMA from 7 columns for D <= 128 (gpt-oss)
+//   sumrows.cu: a SUM_ROWS node with ggml_q35moe_mark_fixed_order (the qwen4exp PLE query) takes the block size of its row length at every row count
 //   GGML_KPERF_OFF=all | none | <list>     turn entries off for A/B runs
 //   GGML_KPERF_ON=all | none | <list>      turn on the device-validated entries without a gfx1103 HIP device; GGML_KPERF_OFF wins, a lossy entry named here aborts (its variable turns it on)
 //   GGML_KPERF_TRACE=all | <list>          log lines when a path runs (for fixtures)

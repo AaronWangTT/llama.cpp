@@ -11,6 +11,7 @@
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
 #include "ggml-kperf.h"
+#include "ggml-q35moe-ffn.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -208,6 +209,7 @@ static void usage(char ** argv) {
     LOG("  --ple-mlock              Check the lock of the qwen4exp PLE table in RAM (qwen4.ple_mlock, CPU only, Linux)\n");
     LOG("  --mtp-reserve            Check that the compute buffers of an MTP draft and its target do not grow (CPU only)\n");
     LOG("  --qsa-window             Check that a qwen4exp request gives the same logits alone and next to another sequence (CPU only)\n");
+    LOG("  --ple-order              Check that qwen4exp marks the SUM_ROWS of its PLE query for one summation order (CPU only)\n");
     LOG("  --ckpt-staged            Check the copies of context checkpoints with host.ckpt_staged (CPU only)\n");
     LOG("  --prewarm                Check the full-ubatch warm-up of host.prewarm against the default one (CPU only)\n");
     LOG("  --eh-pairs               Check that the guards of qwen4.mtp_eh_pairs keep the MTP eh_proj per token (CPU)\n");
@@ -2442,6 +2444,84 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
     return ok ? 0 : 1;
 }
 
+// qwen4exp marks the SUM_ROWS of its PLE query with ggml_q35moe_mark_fixed_order, so that a device that reads the mark adds the row of
+// a token in one order at every token count. The check reads the graphs the model builds: an eval callback sees every node, and the
+// SUM_ROWS nodes that each ple_gate-<il> node is computed from (its sources up to 6 levels) must be one node with the mark. Batches of 1, 2,
+// 3, 4 and 64 tokens on the CPU.
+struct ple_order_data {
+    int n_gate   = 0; // ple_gate nodes
+    int n_marked = 0; // of them, computed from one marked SUM_ROWS
+};
+
+static bool ple_order_cb(ggml_tensor * t, bool ask, void * user_data) {
+    if (!ask || strncmp(t->name, "ple_gate-", 9) != 0) {
+        return false;
+    }
+    auto * d = (ple_order_data *) user_data;
+    std::vector<const ggml_tensor *> sums;
+    std::vector<const ggml_tensor *> level = { t };
+    for (int depth = 0; depth < 6 && !level.empty(); depth++) {
+        std::vector<const ggml_tensor *> next;
+        for (const ggml_tensor * n : level) {
+            for (const ggml_tensor * src : n->src) {
+                if (src == nullptr) {
+                    continue;
+                }
+                if (src->op == GGML_OP_SUM_ROWS) {
+                    if (std::find(sums.begin(), sums.end(), src) == sums.end()) {
+                        sums.push_back(src);
+                    }
+                } else {
+                    next.push_back(src);
+                }
+            }
+        }
+        level = std::move(next);
+    }
+    d->n_gate++;
+    d->n_marked += sums.size() == 1 && ggml_q35moe_fixed_order(sums[0]);
+    return false;
+}
+
+static int test_ple_order(const size_t seed, const float stdev) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(256, n_vocab, seed);
+
+    ple_order_data data;
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx              = 256;
+    cparams.n_batch            = 64;
+    cparams.n_ubatch           = 64;
+    cparams.n_threads          = 4;
+    cparams.n_threads_batch    = 4;
+    cparams.cb_eval            = ple_order_cb;
+    cparams.cb_eval_user_data  = &data;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    if (!ctx) {
+        throw std::runtime_error("failed to create the llama context");
+    }
+
+    bool ok = true;
+    common_batch batch(ctx.get());
+    llama_pos pos = 0;
+    for (const uint32_t n : { 1u, 2u, 3u, 4u, 64u }) {
+        batch.clear();
+        for (uint32_t i = 0; i < n; i++) {
+            batch.add(tokens[pos], pos, 0, i + 1 == n);
+            pos++;
+        }
+        data = {};
+        const int ret = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const bool this_ok = ret == 0 && data.n_gate > 0 && data.n_marked == data.n_gate;
+        LOG("qwen4exp: ple order, a batch of %u tokens: decode %d, %d ple_gate nodes, %d of them from one marked SUM_ROWS: %s\n", n, ret,
+            data.n_gate, data.n_marked, this_ok ? "OK" : "FAIL");
+        ok = ok && this_ok;
+    }
+    return ok ? 0 : 1;
+}
+
 // qwen4.qsa_kv_window: a request (sequence 1) in a unified cache gives the same logits, bit for bit, alone and next to another
 // sequence (sequence 0, filled first): the sparse QSA attention spans the window of the cells of the ubatch's sequences, not all
 // the cells of the cache, so neither the kernel nor its launch (the split of the flash attention of one token over the threads of
@@ -4089,6 +4169,7 @@ int main(int argc, char ** argv) {
     bool ple_mlock = false;
     bool mtp_reserve = false;
     bool qsa_window = false;
+    bool ple_order = false;
     bool ckpt_staged = false;
     int  ckpt_staged_child_fd = -1;
     bool prewarm = false;
@@ -4189,6 +4270,8 @@ int main(int argc, char ** argv) {
             mtp_reserve = true;
         } else if (strcmp(argv[i], "--qsa-window") == 0) {
             qsa_window = true;
+        } else if (strcmp(argv[i], "--ple-order") == 0) {
+            ple_order = true;
         } else if (strcmp(argv[i], "--ckpt-staged") == 0) {
             ckpt_staged = true;
         } else if (strcmp(argv[i], "--ckpt-staged-child") == 0) {
@@ -4270,6 +4353,9 @@ int main(int argc, char ** argv) {
         }
         if (qsa_window) {
             return test_qsa_window(seed, stdev);
+        }
+        if (ple_order) {
+            return test_ple_order(seed, stdev);
         }
         if (ckpt_staged_child_fd >= 0) {
             return test_ckpt_staged_child(seed, stdev, ckpt_staged_child_fd);
