@@ -321,6 +321,8 @@ set_property(TEST test-generate-recurrent-rollback-model APPEND PROPERTY ENVIRON
 llama_build_and_test(test-recurrent-rollback.cpp LINK llama ARGS
     -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf")
 set_tests_properties(test-recurrent-rollback PROPERTIES FIXTURES_REQUIRED recurrent-rollback-model)
+# CPU only: the test asks for no device, the GPU backend is not registered either
+set_property(TEST test-recurrent-rollback APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
 # host.graph_cache on the generated recurrent models of qwen35moe and qwen4exp
 if (TARGET test-graph-cache)
@@ -416,6 +418,8 @@ set_tests_properties(test-llama-context PROPERTIES
     FIXTURES_REQUIRED generate-models
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
+# CPU only, as test-recurrent-rollback: in a CUDA or HIP build the GPU backend is not registered
+set_property(TEST test-llama-context APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
 if (NOT WIN32)
     # host.prewarm in llama-server: the server asks for the staging buffers of its state copies at load (prompt cache without context
