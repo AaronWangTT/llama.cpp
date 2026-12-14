@@ -836,6 +836,7 @@ llama_context::llama_context(
             if (llama_test_flag()) {
                 cparams.ubatch_one_seq     = false;
                 cparams.ubatch_one_seq_why = "off: test override LLAMA_TEST_ONE_SEQ_OFF";
+                split_override             = true;
             } else {
                 LLAMA_LOG_WARN("%s: LLAMA_TEST_ONE_SEQ_OFF is ignored without LLAMA_TEST_FLAG=1\n", __func__);
             }
@@ -909,14 +910,12 @@ llama_context::~llama_context() {
 void llama_context::log_witness(uint32_t cfg_u) const {
     const bool q4 = model.arch == LLM_ARCH_QWEN4EXP;
     const char * trace = getenv("GGML_KPERF_TRACE");
-    const char * one_seq_off = getenv("LLAMA_TEST_ONE_SEQ_OFF");
-    const bool override_on = one_seq_off && std::strcmp(one_seq_off, "1") == 0 && llama_test_flag();
     const std::string cfg = cfg_u == 0 ? "none" : llama_qwen4_cfg_u_str(cfg_u);
     LLAMA_LOG_INFO("LLAMA_CTX_WITNESS arch=%s ctx=%s attn_devs=%s sched_invariant=%d ubatch_one_seq=%d (%s) override=%s flash_attn=%d trace=%s "
             "test_flag=%d class=%s cfg_u=%s qsa_tok=%s qsa_tok_body=%s mode_force=%s test_arm=%s check=%s\n",
             llm_arch_name(model.arch), cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "mtp" : "target", attn_devs.empty() ? "none" : attn_devs.c_str(),
             (int) cparams.sched_invariant,
-            (int) cparams.ubatch_one_seq, cparams.ubatch_one_seq_why.c_str(), q4 ? (override_on ? "on" : "off") : "n/a",
+            (int) cparams.ubatch_one_seq, cparams.ubatch_one_seq_why.c_str(), q4 ? (split_override ? "on" : "off") : "n/a",
             (int) cparams.flash_attn, trace && *trace ? trace : "none", (int) llama_test_flag(), q4 ? "U (qsa_tok not built)" : "n/a",
             q4 ? cfg.c_str() : "n/a", q4 ? "absent" : "n/a", q4 ? "absent" : "n/a", q4 ? "absent" : "n/a",
             q4 && cparams.sched_invariant ? sched_arm.c_str() : "n/a", q4 && cparams.sched_invariant ? sched_check.c_str() : "n/a");

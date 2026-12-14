@@ -27,11 +27,14 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
 #include <exception>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <filesystem>
 #include <random>
 #include <utility>
@@ -139,27 +142,6 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     return result;
 }
 
-// the draft model of another type than the MTP draft (a draft context of its own, with its state in a slot file), empty if none
-// the MTP draft and the n-gram drafts (no draft context) are not listed
-static std::string spec_other_draft(const common_params_speculative & sp) {
-    for (const auto type : sp.types) {
-        switch (type) {
-            case COMMON_SPECULATIVE_TYPE_NONE:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
-            case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
-            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
-            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
-            case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
-            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
-                break;
-            default:
-                return common_speculative_type_to_str(type);
-        }
-    }
-    const bool mtp = std::find(sp.types.begin(), sp.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != sp.types.end();
-    return sp.has_dft() && !mtp ? "a draft model" : "";
-}
-
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
     SLOT_STATE_IDLE,
@@ -195,9 +177,6 @@ struct server_batch {
     // embedding entries, they can be mixed with tokens if the context supports it
     std::vector<float> embd; // n_embd per row
 
-    float  alora_scale       = -1.0f;
-    size_t alora_disabled_id = 0;
-
     void init(llama_context * ctx, int32_t n_tokens_alloc, int32_t n_embd) {
         this->n_tokens_alloc = n_tokens_alloc;
         this->n_embd = n_embd;
@@ -232,9 +211,7 @@ struct server_batch {
         tokens.clear();
         embd.clear();
         view.clear();
-        slot_batched      = nullptr;
-        alora_scale       = -1.0f;
-        alora_disabled_id = 0;
+        slot_batched = nullptr;
     }
 
     int32_t size() const {
@@ -331,6 +308,9 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+
+    // a draft decode call of this request failed without --sched-invariant: it drafts no more, its state is cleared at its end
+    bool spec_off = false;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -425,6 +405,11 @@ struct server_slot {
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
 
+    // aLoRA: the scale of the adapter that this slot turned off for its tokens before the invocation in the batch being built (-1: none);
+    // the slot gets it back when the batch is built, see update_slots()
+    float  alora_scale_off = -1.0f;
+    size_t alora_id_off    = 0;
+
     // --checkpoint-keep-system: the prompt gets a context checkpoint at this n_tokens, near the end of the prefix it shares with another state
     int32_t n_tokens_ckpt_shared = -1;
 
@@ -468,6 +453,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_off       = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -481,6 +467,9 @@ struct server_slot {
             spec_draft.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
+
+            // no draft is asked for the slot until a request of its own arms one (a draft call that ended by an exception left them)
+            common_speculative_get_draft_params(spec, id) = {};
         }
         generated_tokens.clear();
         generated_token_probs.clear();
@@ -500,6 +489,10 @@ struct server_slot {
 
         // clear alora start
         alora_invocation_start = -1;
+
+        // the lora of the slot is set again when its next task starts
+        alora_scale_off = -1.0f;
+        alora_id_off    = 0;
 
         n_tokens_ckpt_shared = -1;
 
@@ -627,7 +620,7 @@ struct server_slot {
     int get_n_draft_max() const {
         GGML_ASSERT(task);
 
-        if (!can_speculate()) {
+        if (!can_speculate() || spec_off) {
             return 0;
         }
 
@@ -741,6 +734,11 @@ struct server_slot {
 
             // mtmd_helper always re-eval the whole prompt
             if (task->type == SERVER_TASK_TYPE_TTS) {
+                prompt_clear();
+            }
+
+            // the draft memory of the slot misses rows since its failed draft call: no later request reuses the state
+            if (spec_off) {
                 prompt_clear();
             }
 
@@ -989,6 +987,18 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     return 0;
 }
 
+// tests only, with LLAMA_TEST_FLAG=1: LLAMA_TEST_MTMD_FAIL=1 makes the first image chunk decode of the process fail after the decode (an
+// audio chunk never), with the sequence removed from the memory as the failure cleanup of a recurrent memory does. The variables are read
+// once (static initialization, also with two first callers at the same time) and only one call returns true
+static bool test_mtmd_fail_once() {
+    static std::atomic<bool> armed([]() {
+        const char * flag = getenv("LLAMA_TEST_FLAG");
+        const char * v    = getenv("LLAMA_TEST_MTMD_FAIL");
+        return flag && strcmp(flag, "1") == 0 && v && strcmp(v, "1") == 0;
+    }());
+    return armed.exchange(false);
+}
+
 // returns 0 on success
 // caller need to update prompt.tokens after a successful call to keep track of the processing progress
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
@@ -1038,6 +1048,13 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                     cb,
                     &cb_data
                 );
+                if (res == 0 && mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE && test_mtmd_fail_once()) {
+                    const bool rm_tgt = llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, -1, -1);
+                    const bool rm_dft = !slot.ctx_dft || llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, -1, -1);
+                    SLT_WRN(slot, "LLAMA_TEST_MTMD_FAIL: the image chunk decode at idx = %zu fails, the sequence is removed from the memory (target %s, draft %s)\n",
+                            idx, rm_tgt ? "removed" : "NOT removed", !slot.ctx_dft ? "none" : rm_dft ? "removed" : "NOT removed");
+                    res = -1;
+                }
                 if (res != 0) {
                     SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
                     return -1;
@@ -1099,6 +1116,24 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 //
 // server_context_impl (private implementation)
 //
+
+// an error after which the state of the server is not known (e.g. a throw while the errors of failed requests are sent): update_slots()
+// does not handle it, the loop ends with it and the server exits with an error; primary: the first exception
+struct server_fatal_error : std::runtime_error {
+    std::exception_ptr primary;
+
+    server_fatal_error(const std::string & msg, std::exception_ptr primary) : std::runtime_error(msg), primary(std::move(primary)) {}
+};
+
+static std::string exception_what(const std::exception_ptr & e) {
+    try {
+        std::rethrow_exception(e);
+    } catch (const std::exception & x) {
+        return x.what();
+    } catch (...) {
+        return "unknown exception";
+    }
+}
 
 struct server_context_impl {
     friend struct server_context;
@@ -1182,6 +1217,10 @@ private:
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
+    // --sched-invariant with the MTP draft: the draft memory mirrors every target row, so a state is reused only if both memories hold
+    // its tokens (another draft model has rows of its own, see server_spec_other_draft())
+    bool dft_mirror = false;
+
     common_speculative_ptr spec;
 
     bool add_bos_token = true;
@@ -1202,19 +1241,74 @@ private:
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
+    int test_batch_throw = -1; // env: LLAMA_TEST_BATCH_THROW (tests only)
+    int test_prompt_fail = -1; // env: LLAMA_TEST_PROMPT_FAIL (tests only)
+
     int n_empty_consecutive = 0;
 
-    // --sched-invariant: the slots that failed in a decode call of the current batch, their other rows are not decoded; while
+    // the slots that failed while the current batch was built or in one of its decode calls, their other rows are not decoded; while
     // n_batch_failed is 0 the rows are not looked at
     std::vector<bool> batch_failed;
     int32_t           n_batch_failed = 0;
 
     void set_batch_failed(int id_slot) {
+        if (batch_failed.size() != slots.size()) {
+            batch_failed.assign(slots.size(), false);
+            n_batch_failed = 0;
+        }
         if (!batch_failed[id_slot]) {
             batch_failed[id_slot] = true;
             n_batch_failed++;
         }
     }
+
+    // batch.slot_batched gives the settings of the batch (lora, embeddings) and decides which slots can join it, so it must be a live slot:
+    // when it ended while the batch was built (a failure of its own or of its n_cmpl group, an abort), a live slot of admitted or of the
+    // rows of the batch takes its place (they can all batch with each other), else none
+    void batch_slot_check(const std::vector<server_slot *> & admitted) {
+        auto live = [&](const server_slot * s) {
+            return s->is_processing() && !(n_batch_failed > 0 && batch_failed[s->id]);
+        };
+
+        server_slot * cur = batch.slot_batched;
+        if (cur != nullptr && live(cur)) {
+            return;
+        }
+
+        server_slot * res = nullptr;
+        for (server_slot * s : admitted) {
+            if (live(s)) {
+                res = s;
+                break;
+            }
+        }
+        for (int32_t i = 0; res == nullptr && i < batch.size(); i++) {
+            server_slot * s = &slots[batch.tokens[i].id_slot];
+            if (live(s)) {
+                res = s;
+            }
+        }
+
+        if (cur != nullptr) {
+            SRV_WRN("the slot %d of the batch settings ended while the batch was built, %s\n", cur->id,
+                    res ? string_format("slot %d takes its place", res->id).c_str() : "no slot of the batch is left");
+        }
+        batch.slot_batched = res;
+    }
+
+    // tests only (LLAMA_TEST_FLAG=1, read when the model loads): LLAMA_TEST_PAUSE_DECLINE=terminate|throw makes the pause of the next
+    // draft call without room fail (terminate() first, or a METRICS task of the worker throws first); LLAMA_TEST_DFS_THROW=1 throws
+    // after the first error of a failed draft call was enqueued, =send where its send starts (before the enqueue);
+    // LLAMA_TEST_WORKER_THROW=1 makes the first METRICS task that the worker takes while the loop yields throw (the test posts it);
+    // LLAMA_TEST_DIAG_THROW=target|mirror makes each diagnostic (a line, the text of the error) of the handler of a target / MTP mirror
+    // decode call that threw throw std::bad_alloc, as an allocation failure while it is made
+    int                     test_decline    = 0; // 1 terminate, 2 throw
+    int                     test_dfs_throw  = 0; // 1 after the enqueue, 2 before it
+    int                     test_diag_throw = 0; // 1 target, 2 mirror
+    std::atomic<bool>       test_worker_throw{false};
+    bool                    test_worker_threw = false;
+    std::mutex              test_mutex;
+    std::condition_variable test_cv;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1481,7 +1575,7 @@ private:
         // change the types (the field speculative.type is compiled out in server-schema.cpp)
         if (params_base.sched_invariant) {
             const std::string arch  = common_model_arch(model_tgt);
-            const std::string other = spec_other_draft(params_base.speculative);
+            const std::string other = server_spec_other_draft(params_base.speculative);
             if (!other.empty() && arch == "qwen4exp") {
                 SRV_ERR("--sched-invariant: speculative decoding with %s is not supported for %s, its only draft model is the MTP draft (draft-mtp)\n",
                         other.c_str(), arch.c_str());
@@ -1722,6 +1816,8 @@ private:
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }
 
+        dft_mirror = params_base.sched_invariant && ctx_dft && server_spec_other_draft(params_base.speculative).empty();
+
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
 
@@ -1733,9 +1829,34 @@ private:
             if (test_off) {
                 SRV_WRN("%s", "LLAMA_TEST_FR_OFF: a draft decode call without room fails its requests\n");
             }
+            if (test_flag && strcmp(test_flag, "1") == 0) {
+                const char * decline = getenv("LLAMA_TEST_PAUSE_DECLINE");
+                const char * dfs     = getenv("LLAMA_TEST_DFS_THROW");
+                const char * wthrow  = getenv("LLAMA_TEST_WORKER_THROW");
+                const char * diag    = getenv("LLAMA_TEST_DIAG_THROW");
+                if (decline) {
+                    test_decline = strcmp(decline, "terminate") == 0 ? 1 : strcmp(decline, "throw") == 0 ? 2 : 0;
+                    SRV_WRN("LLAMA_TEST_PAUSE_DECLINE=%s%s\n", decline, test_decline == 0 ? " is not terminate or throw, ignored" : "");
+                }
+                if (dfs) {
+                    test_dfs_throw = strcmp(dfs, "1") == 0 ? 1 : strcmp(dfs, "send") == 0 ? 2 : 0;
+                    SRV_WRN("LLAMA_TEST_DFS_THROW=%s%s\n", dfs, test_dfs_throw != 0 ? "" : " is not 1 or send, ignored");
+                }
+                if (wthrow) {
+                    test_worker_throw = strcmp(wthrow, "1") == 0;
+                    SRV_WRN("LLAMA_TEST_WORKER_THROW=%s%s\n", wthrow, test_worker_throw ? "" : " is not 1, ignored");
+                }
+                if (diag) {
+                    test_diag_throw = strcmp(diag, "target") == 0 ? 1 : strcmp(diag, "mirror") == 0 ? 2 : 0;
+                    SRV_WRN("LLAMA_TEST_DIAG_THROW=%s%s\n", diag, test_diag_throw != 0 ? "" : " is not target or mirror, ignored");
+                }
+            }
             if (params_base.sched_invariant && !test_off) {
                 common_speculative_set_free_room(spec.get(), [this]() {
                     bool res = false;
+                    if (test_decline != 0) {
+                        test_decline_pause();
+                    }
                     // the tasks processed while yielding read the slots
                     if (!queue_tasks.pause_yield([&]() { res = try_clear_idle_slots(); })) {
                         SRV_WRN("%s", "a draft decode call found no free space in the KV cache, the queue cannot pause: no idle slot is cleared\n");
@@ -1840,6 +1961,30 @@ private:
             }
         }
 
+        // tests only, with LLAMA_TEST_FLAG=1, each one once per server context, a value that is not a slot id is ignored:
+        // LLAMA_TEST_BATCH_THROW=<slot id> throws in the step where that slot joins the batch as a generating slot (after the batch's slot
+        // is chosen); LLAMA_TEST_PROMPT_FAIL=<slot id> fails that slot at the mtmd step of its prompt (after its aLoRA step), as a failed
+        // mtmd chunk does
+        {
+            const char * flag = getenv("LLAMA_TEST_FLAG");
+            auto test_slot = [&](const char * name, const char * what) {
+                const char * v = getenv(name);
+                if (flag == nullptr || strcmp(flag, "1") != 0 || v == nullptr) {
+                    return -1;
+                }
+                const std::string s = v;
+                if (!s.empty() && s.size() <= 4 && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; }) &&
+                        std::stoi(s) < (int) slots.size()) {
+                    SRV_WRN("%s: slot %d %s\n", name, std::stoi(s), what);
+                    return std::stoi(s);
+                }
+                SRV_WRN("%s = \"%s\" is not a slot id, ignored\n", name, v);
+                return -1;
+            };
+            test_batch_throw = test_slot("LLAMA_TEST_BATCH_THROW", "throws once when it joins the batch");
+            test_prompt_fail = test_slot("LLAMA_TEST_PROMPT_FAIL", "fails once at the mtmd step of its prompt");
+        }
+
         // the update_slots() logic will always submit a maximum of n_batch or n_parallel tokens
         // note that n_batch can be > n_ctx (e.g. for non-causal attention models such as BERT where the KV cache is not used)
         // --sched-invariant: the prompt tokens have n_batch on top of the generated tokens
@@ -1874,6 +2019,7 @@ private:
             const llama_state_seq_flags io_flags = ggml_kperf_on(GGML_KPERF_HOST_STATE_BOUNCE) ? LLAMA_STATE_SEQ_FLAGS_STAGED : 0;
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, block_pool, io_flags);
+            prompt_cache->dft_mirror = dft_mirror;
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -2892,15 +3038,16 @@ private:
         }
     }
 
-    void send_error(const server_task & task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
-        send_error(task.id, error, type);
+    // true when the error was put in the result queue, false when no reader waits for the task (server_response::send)
+    bool send_error(const server_task & task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
+        return send_error(task.id, error, type);
     }
 
-    void send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
-        send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.n_ctx);
+    bool send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
+        return send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.n_ctx);
     }
 
-    void send_error(const int id_task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER, const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0) {
+    bool send_error(const int id_task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER, const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0) {
         SRV_ERR("task id = %d, error: %s\n", id_task, error.c_str());
 
         if (type == ERROR_TYPE_EXCEED_CONTEXT_SIZE) {
@@ -2914,7 +3061,7 @@ private:
         res->n_prompt_tokens = n_prompt_tokens;
         res->n_ctx           = n_ctx;
 
-        queue_results.send(std::move(res));
+        return queue_results.send(std::move(res));
     }
 
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
@@ -3795,12 +3942,48 @@ private:
         return true;
     }
 
+    // tests only: before the pause of the next draft call without room, terminate() (1) or a METRICS task that throws on the worker (2,
+    // the call waits up to 10 s until the worker took it)
+    void test_decline_pause() {
+        const int mode = std::exchange(test_decline, 0);
+        if (mode == 1) {
+            SRV_WRN("%s", "LLAMA_TEST_PAUSE_DECLINE: terminate() before the pause\n");
+            queue_tasks.terminate();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(test_mutex);
+            test_worker_threw = false;
+            test_worker_throw = true;
+        }
+        server_task task(SERVER_TASK_TYPE_METRICS);
+        task.id = queue_tasks.get_new_id();
+        queue_tasks.post(std::move(task));
+        std::unique_lock<std::mutex> lock(test_mutex);
+        if (!test_cv.wait_for(lock, std::chrono::seconds(10), [&] { return test_worker_threw; })) {
+            test_worker_throw = false;
+            SRV_WRN("%s", "LLAMA_TEST_PAUSE_DECLINE: the worker did not take the task in 10 s\n");
+        }
+    }
+
+    // tests only (LLAMA_TEST_DIAG_THROW): a diagnostic of the handler of a call that threw (1 target, 2 MTP mirror) throws
+    void test_diag(int call) const {
+        if (test_diag_throw == call) {
+            SRV_WRN("LLAMA_TEST_DIAG_THROW: a diagnostic of the handler of the %s call throws\n", call == 1 ? "target" : "mirror");
+            throw std::bad_alloc();
+        }
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
+        }
+
+        if (!is_yielding) {
+            stop_if_unusable("a new task", nullptr, task.id);
         }
 
         switch (task.type) {
@@ -3988,6 +4171,15 @@ private:
                 } break;
             case SERVER_TASK_TYPE_METRICS:
                 {
+                    if (is_yielding && test_worker_throw.exchange(false)) {
+                        {
+                            std::lock_guard<std::mutex> lock(test_mutex);
+                            test_worker_threw = true;
+                        }
+                        test_cv.notify_all();
+                        throw std::runtime_error("test hook: a task of the worker throws");
+                    }
+
                     int n_processing_slots = 0;
 
                     for (server_slot & slot : slots) {
@@ -4082,7 +4274,7 @@ private:
                     // --sched-invariant: the draft section of a slot file is checked by the rules of the MTP draft; another draft model (not
                     // on qwen4exp, see load_model()) has other rules, its slot file is not restored and the slot is not changed
                     if (params_base.sched_invariant) {
-                        const std::string other = spec_other_draft(params_base.speculative);
+                        const std::string other = server_spec_other_draft(params_base.speculative);
                         if (!other.empty()) {
                             send_error(task, "Unable to restore slot: --sched-invariant restores a slot file only with the MTP draft or without a draft model, not with " + other,
                                     ERROR_TYPE_NOT_SUPPORTED);
@@ -4251,34 +4443,127 @@ private:
                 }
                 try {
                     callback(slot);
+                } catch (const server_fatal_error &) {
+                    throw;
                 } catch (const std::exception & e) {
+                    stop_if_unusable("an exception of a slot", std::current_exception());
                     SLT_ERR(slot, "got exception: %s\n", e.what());
-                    send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
-                    slot.release();
+                    fail_slot(slot, std::string("got exception: ") + e.what());
+                } catch (...) {
+                    // a failed call rethrows the exception of its ubatch as it was, also one not derived from std::exception
+                    stop_if_unusable("an exception of a slot", std::current_exception());
+                    SLT_ERR(slot, "%s", "got exception: unknown exception\n");
+                    fail_slot(slot, "got exception: unknown exception");
                 }
             }
         }
     }
 
+    // a slot that an earlier callback ended (with its n_cmpl group) is skipped
     void iterate(std::vector<server_slot *> & slots, std::function<void(server_slot &)> callback) {
         for (auto & slot : slots) {
+            if (!slot->is_processing()) {
+                continue;
+            }
             try {
                 callback(*slot);
+            } catch (const server_fatal_error &) {
+                throw;
             } catch (const std::exception & e) {
+                stop_if_unusable("an exception of a slot", std::current_exception());
                 SLT_ERR(*slot, "got exception: %s\n", e.what());
-                send_error(*slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
-                slot->release();
+                fail_slot(*slot, std::string("got exception: ") + e.what());
+            } catch (...) {
+                stop_if_unusable("an exception of a slot", std::current_exception());
+                SLT_ERR(*slot, "%s", "got exception: unknown exception\n");
+                fail_slot(*slot, "got exception: unknown exception");
             }
         }
     }
 
+    // every processing slot ends with one error, its state cleared: the failed step may have changed its memory, or not decoded tokens
+    // that it holds
     void abort_all_slots(const std::string & reason) {
         for (auto & slot : slots) {
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
                 slot.release();
+                slot.i_batch = -1;
+                slot.prompt_clear();
+                set_batch_failed(slot.id);
             }
         }
+    }
+
+    // a failed call left cells that no graph computed in the memory of the target or of the draft context and could not remove them
+    // (llama_context_usable() false: every later decode and every state save / load of that context is refused): every request in a
+    // slot gets one error naming the context, one line names it and the path that found it, and the loop ends with server_fatal_error
+    // (the server exits with an error). The slots are not released and nothing is saved: no state of that context is read again. A
+    // throw while the errors are sent: the requests after it get none, the stop goes on (the line names the slots of each kind).
+    // where: the server path; primary: the exception of the caller, if any; id_task_new: a new task (not in a slot) that gets the error too
+    void stop_if_unusable(const char * where, std::exception_ptr primary = nullptr, int id_task_new = -1) {
+        const bool bad_tgt = ctx_tgt != nullptr && !llama_context_usable(ctx_tgt);
+        const bool bad_dft = ctx_dft != nullptr && !llama_context_usable(ctx_dft);
+        if (!bad_tgt && !bad_dft) {
+            return;
+        }
+
+        const std::string err = std::string("the ") + (bad_tgt && bad_dft ? "target and draft contexts are" : bad_tgt ? "target context is" : "draft context is") +
+            " unusable after a failed call, the server stops";
+        // made before the first send, like the list of outcomes below: between a send and the record of its outcome nothing
+        // allocates, so a throw there cannot turn an enqueued error into "the send threw"
+        const server_fatal_error fatal(err + " (" + where + ")", primary);
+
+        // the outcome of each send, apart from its diagnostic (an exception with an empty what() still ends the sends)
+        enum send_outcome : uint8_t { SEND_NONE, SEND_ENQUEUED, SEND_NO_READER, SEND_NOT_SENT };
+        std::vector<send_outcome> outcome(slots.size(), SEND_NONE);
+        send_outcome outcome_new = SEND_NONE;
+        std::exception_ptr send_ex;
+        if (id_task_new >= 0) {
+            try {
+                outcome_new = send_error(id_task_new, err) ? SEND_ENQUEUED : SEND_NO_READER;
+            } catch (...) {
+                send_ex     = std::current_exception();
+                outcome_new = SEND_NOT_SENT;
+            }
+        }
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (!slots[i].is_processing()) {
+                continue;
+            }
+            if (send_ex) {
+                outcome[i] = SEND_NOT_SENT;
+                continue;
+            }
+            try {
+                outcome[i] = send_error(slots[i], err) ? SEND_ENQUEUED : SEND_NO_READER;
+            } catch (...) {
+                send_ex    = std::current_exception();
+                outcome[i] = SEND_NOT_SENT;
+            }
+        }
+
+        // the line is made after the sends; a throw while it is made does not stop the stop
+        try {
+            std::string ids_enq;
+            std::string ids_nord;
+            std::string ids_rest;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (outcome[i] != SEND_NONE) {
+                    (outcome[i] == SEND_ENQUEUED ? ids_enq : outcome[i] == SEND_NO_READER ? ids_nord : ids_rest) += " " + std::to_string(slots[i].id);
+                }
+            }
+            const std::string new_task = id_task_new < 0 ? "" : ", the new task " + std::to_string(id_task_new) + ": " +
+                (outcome_new == SEND_ENQUEUED ? "enqueued" : outcome_new == SEND_NO_READER ? "no reader" : "the send threw");
+
+            auto ids = [](const std::string & v) { return v.empty() ? " (none)" : v.c_str(); };
+            SRV_ERR("%s: %s; errors enqueued for slots%s, no reader for slots%s, without an error:%s%s%s%s\n", where, err.c_str(), ids(ids_enq),
+                    ids(ids_nord), ids(ids_rest), new_task.c_str(), send_ex ? (" (a send threw: " + exception_what(send_ex) + ")").c_str() : "",
+                    primary ? (" (first exception: " + exception_what(primary) + ")").c_str() : "");
+        } catch (...) {
+        }
+
+        throw fatal;
     }
 
     // @ngxson : for debugging only
@@ -4387,6 +4672,9 @@ private:
         }
 #endif
 
+        // a call of another path (e.g. a realtime or an mtmd decode) may have left a context unusable: stop before any state is read
+        stop_if_unusable("the start of a server step");
+
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
@@ -4425,9 +4713,19 @@ private:
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
+        } catch (const server_fatal_error &) {
+            throw;
         } catch (const std::exception & e) {
+            stop_if_unusable("pre_decode() failed", std::current_exception());
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
+
+            // the batch is half-built and not rendered, skip now to avoid UB
+            return;
+        } catch (...) {
+            stop_if_unusable("pre_decode() failed", std::current_exception());
+            SRV_ERR("%s", "pre_decode() failed: unknown exception\n");
+            abort_all_slots("pre_decode() failed: unknown exception");
 
             // the batch is half-built and not rendered, skip now to avoid UB
             return;
@@ -4436,49 +4734,67 @@ private:
         // note: TTS slots bypass the shared batch entirely
         try {
             process_tts_slots();
+        } catch (const server_fatal_error &) {
+            throw;
         } catch (const std::exception & e) {
+            stop_if_unusable("process_tts_slots() failed", std::current_exception());
             SRV_ERR("process_tts_slots() failed: %s\n", e.what());
             abort_all_slots("process_tts_slots() failed: " + std::string(e.what()));
+        } catch (...) {
+            stop_if_unusable("process_tts_slots() failed", std::current_exception());
+            SRV_ERR("%s", "process_tts_slots() failed: unknown exception\n");
+            abort_all_slots("process_tts_slots() failed: unknown exception");
         }
 
         // so do the realtime conversations
         try {
             process_realtime_slots();
+        } catch (const server_fatal_error &) {
+            throw;
         } catch (const std::exception & e) {
+            stop_if_unusable("process_realtime_slots() failed", std::current_exception());
             SRV_ERR("process_realtime_slots() failed: %s\n", e.what());
             abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
+        } catch (...) {
+            stop_if_unusable("process_realtime_slots() failed", std::current_exception());
+            SRV_ERR("%s", "process_realtime_slots() failed: unknown exception\n");
+            abort_all_slots("process_realtime_slots() failed: unknown exception");
+        }
+
+        // the slot of the batch settings may have ended since it was chosen; the rows of ended slots alone are not decoded
+        batch_slot_check({});
+        if (!batch.slot_batched && batch.size() > 0) {
+            SRV_WRN("the %d rows of the batch belong to slots that ended while it was built, the batch is dropped\n", batch.size());
+            batch.clear();
         }
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
 
         if (batch.slot_batched) {
-            auto & slot_batched      = batch.slot_batched;
-            auto & alora_scale       = batch.alora_scale;
-            auto & alora_disabled_id = batch.alora_disabled_id;
+            auto & slot_batched = batch.slot_batched;
 
             // TODO @ngxson : alora handling is too messy, need to refactor it to be more clear and maintainable
             // apply lora, only need to do it once per batch
             common_set_adapter_lora(ctx_tgt, slot_batched->lora);
 
-            // if the lora is temporarily disabled for an alora, re-enable it
-            // for next time
-            if (alora_scale > 0.0f) {
-                SRV_DBG("re-enabling alora with scale %f\n", alora_scale);
-                slot_batched->lora[alora_disabled_id].scale = alora_scale;
-            }
-
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+        }
+
+        // if the lora is temporarily disabled for an alora, re-enable it for next time, in the slot that disabled it: the slot of the
+        // batch settings is another one when that slot ended while the batch was built (an ended slot was reset, nothing is left)
+        for (auto & slot : slots) {
+            if (slot.alora_scale_off > 0.0f) {
+                SLT_DBG(slot, "re-enabling alora with scale %f\n", slot.alora_scale_off);
+                slot.lora[slot.alora_id_off].scale = slot.alora_scale_off;
+                slot.alora_scale_off = -1.0f;
+            }
         }
 
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
-        if (n_batch_failed > 0 || batch_failed.size() != slots.size()) {
-            batch_failed.assign(slots.size(), false);
-            n_batch_failed = 0;
-        }
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            // --sched-invariant: the rows of a slot that failed in an earlier call of this batch are dropped, not decoded
-            if (params_base.sched_invariant && n_batch_failed > 0 && batch_failed[batch.tokens[off].id_slot]) {
+            // the rows of a slot that failed while the batch was built or in an earlier call of this batch are dropped, not decoded
+            if (n_batch_failed > 0 && batch_failed[batch.tokens[off].id_slot]) {
                 int32_t n_drop = 1;
                 while (off + n_drop < batch.size() && batch.tokens[off + n_drop].id_slot == batch.tokens[off].id_slot) {
                     n_drop++;
@@ -4491,13 +4807,13 @@ private:
             int32_t n_tokens = std::min(n_batch, batch.size() - off);
             if (params_base.sched_invariant) {
                 n_tokens = std::min(n_batch, sched_call_size(off));
+            }
 
-                // a call never holds rows of a failed slot, they are dropped at the start of the next call
-                for (int32_t i = off + 1; n_batch_failed > 0 && i < off + n_tokens; ++i) {
-                    if (batch_failed[batch.tokens[i].id_slot]) {
-                        n_tokens = i - off;
-                        break;
-                    }
+            // a call never holds rows of a failed slot, they are dropped at the start of the next call
+            for (int32_t i = off + 1; n_batch_failed > 0 && i < off + n_tokens; ++i) {
+                if (batch_failed[batch.tokens[i].id_slot]) {
+                    n_tokens = i - off;
+                    break;
                 }
             }
             SRV_TRC("decode call: off = %d, n_tokens = %d of %d, runs:%s\n", off, n_tokens, batch.size(), batch_runs_str(off, n_tokens).c_str());
@@ -4523,18 +4839,36 @@ private:
                     off_next = off + n_skip;
                     continue;
                 }
+            } catch (const server_fatal_error &) {
+                throw;
             } catch (const std::exception & e) {
+                stop_if_unusable("decode() failed", std::current_exception());
                 SRV_ERR("decode() failed: %s\n", e.what());
                 abort_all_slots("decode() failed: " + std::string(e.what()));
+                break; // stop any further processing
+            } catch (...) {
+                // a failed call rethrows the exception of its ubatch as it was, also one not derived from std::exception
+                stop_if_unusable("decode() failed", std::current_exception());
+                SRV_ERR("%s", "decode() failed: unknown exception\n");
+                abort_all_slots("decode() failed: unknown exception");
                 break; // stop any further processing
             }
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
                 post_decode(n_tokens, off);
+            } catch (const server_fatal_error &) {
+                throw;
             } catch (const std::exception & e) {
+                stop_if_unusable("post_decode() failed", std::current_exception());
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
+                break; // stop any further processing
+            } catch (...) {
+                // a failed call rethrows the exception of its ubatch as it was, also one not derived from std::exception
+                stop_if_unusable("post_decode() failed", std::current_exception());
+                SRV_ERR("%s", "post_decode() failed: unknown exception\n");
+                abort_all_slots("post_decode() failed: unknown exception");
                 break; // stop any further processing
             }
         }
@@ -4546,7 +4880,12 @@ private:
             if (!slot.is_processing() || !slot.rt) {
                 return;
             }
+            // the conversation decodes the target on its own, with the adapters of this slot
+            common_set_adapter_lora(ctx_tgt, slot.lora);
             if (!slot.rt->update()) {
+                // a failed decode of the conversation can leave the context unusable: the check comes before the release, which
+                // clears the memory of the slot
+                stop_if_unusable("a realtime step");
                 send_error(slot, slot.rt->error, slot.rt->error_type);
                 slot.release();
                 return;
@@ -4561,11 +4900,14 @@ private:
                 return;
             }
 
+            // the TTS steps decode the target on their own, with the adapters of this slot
+            common_set_adapter_lora(ctx_tgt, slot.lora);
             llama_set_embeddings(ctx_tgt, true);
 
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
                 const int32_t ret = slot.tts.ctx.step_prompt(llama_n_batch(ctx_tgt));
                 if (ret < 0) {
+                    stop_if_unusable("a TTS prompt step");
                     send_error(slot, "TTS prompt processing failed", ERROR_TYPE_SERVER);
                     slot.release();
                 } else if (ret == 0) {
@@ -4587,6 +4929,7 @@ private:
                 size_t       data_len    = 0;
                 // generation truly ends here: force out any sub-window remainder still buffered
                 if (slot.tts.ctx.flush() != 0 || slot.tts.ctx.get_output(&sample_rate, &data, &data_len) != 0) {
+                    stop_if_unusable("the end of a TTS output");
                     send_error(slot, "failed to finalize TTS output", ERROR_TYPE_SERVER);
                 } else {
                     send_tts_result(slot, sample_rate, data, data_len, true);
@@ -4598,6 +4941,7 @@ private:
             const float * h_state_next = nullptr;
             bool          stop         = false;
             if (slot.tts.ctx.step_gen(slot.tts.sampled, slot.tts.h_state, &h_state_next, &stop) != 0) {
+                stop_if_unusable("a TTS generation step");
                 send_error(slot, "TTS generation failed", ERROR_TYPE_SERVER);
                 slot.release();
                 return;
@@ -4701,6 +5045,8 @@ private:
 
         // start populating the batch for this iteration
         batch.clear();
+        batch_failed.assign(slots.size(), false);
+        n_batch_failed = 0;
 
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
@@ -4719,6 +5065,7 @@ private:
             }
 
             // check if we can batch this slot with the previous one
+            batch_slot_check(generating);
             if (!slot_batched) {
                 slot_batched = &slot;
             } else if (!slot_batched->can_batch_with(slot)) {
@@ -4726,6 +5073,11 @@ private:
             }
 
             generating.push_back(&slot);
+
+            if (slot.id == test_batch_throw) {
+                test_batch_throw = -1;
+                throw std::runtime_error("LLAMA_TEST_BATCH_THROW: an exception after the slot joined the batch");
+            }
 
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
@@ -4783,20 +5135,45 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             bool draft_ok = true;
+            std::exception_ptr ex;      // an exception of a task of the worker (or of the draft call without --sched-invariant)
+            std::exception_ptr ex_call; // --sched-invariant: the exception of the draft call
             try {
                 queue_tasks.yield_to_queue([&]() {
-                    draft_ok = common_speculative_draft(spec.get());
+                    try {
+                        draft_ok = common_speculative_draft(spec.get());
+                    } catch (...) {
+                        // every asked sequence failed (no proposal, see common_speculative_draft()); --sched-invariant: as a failed
+                        // draft call, their requests end below and the other slots go on, also for an exception not derived from
+                        // std::exception. An exception of a task of the worker is not one of the call: it is not caught here
+                        if (!params_base.sched_invariant) {
+                            throw;
+                        }
+                        ex_call  = std::current_exception();
+                        draft_ok = false;
+                        SRV_ERR("common_speculative_draft() failed: %s\n", exception_what(ex_call).c_str());
+                    }
                 });
             } catch (...) {
-                // an exception of a task of the worker is rethrown after the draft call: its failed requests get their errors first
-                if (!draft_ok) {
-                    fail_draft_slots(drafting, generating);
-                }
-                throw;
+                // an exception of a task of the worker, rethrown after the draft call returned; a throw of the draft itself gets here
+                // only without --sched-invariant (thrown again by the catch above)
+                ex = std::current_exception();
             }
 
+            // a failed draft call can leave the draft context unusable: the stop first, it ends every request; the exception of the
+            // call is the first one, one of the worker next to it is logged
+            if (!draft_ok || ex) {
+                if (ex_call && ex) {
+                    SRV_ERR("a task of the worker threw while the draft call failed: %s\n", exception_what(ex).c_str());
+                }
+                stop_if_unusable("a draft call", ex_call ? ex_call : ex);
+            }
+
+            // the requests of a failed call get their errors before the exception of the worker goes on
             if (!draft_ok) {
-                fail_draft_slots(drafting, generating);
+                fail_draft_slots(drafting, generating, ex_call ? ex_call : ex);
+            }
+            if (ex) {
+                std::rethrow_exception(ex);
             }
         }
 
@@ -4867,9 +5244,6 @@ private:
             return batch.size() - n_gen;
         };
 
-        auto & alora_scale       = batch.alora_scale;
-        auto & alora_disabled_id = batch.alora_disabled_id;
-
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
@@ -4884,6 +5258,7 @@ private:
                 }
 
                 // check if we can batch this slot with the previous one
+                batch_slot_check(generating);
                 if (slot_batched && !slot_batched->can_batch_with(slot)) {
                     return;
                 }
@@ -4928,6 +5303,17 @@ private:
                                 SLT_DBG(slot, "prompt token %3d: %6d '%s'\n", i, input_tokens[i], common_token_to_piece(ctx_tgt, input_tokens[i]).c_str());
                             }
                         }*/
+
+                        // a state whose memory does not hold its tokens (a failure that a path did not clear) is not reused: the prompt
+                        // starts from position 0 (the draft memory too where it mirrors the target, see dft_mirror)
+                        if (!server_prompt_memory_holds(slot.prompt.tokens, ctx_tgt, slot.id) ||
+                                (dft_mirror && !server_prompt_memory_holds(slot.prompt.tokens, ctx_dft, slot.id))) {
+                            SLT_WRN(slot, "the memory does not hold the %d tokens of the state (target pos %d .. %d, draft pos max %d), the prompt is processed from 0\n",
+                                    slot.prompt.n_tokens(), llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id),
+                                    ctx_dft ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) : -2);
+                            slot.prompt_clear();
+                        }
 
                         // keep track how many tokens we can reuse from the previous state
                         int n_past = 0;
@@ -5318,9 +5704,17 @@ private:
                         SLT_DBG(slot, "processing pre-alora tokens without the adapter (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
                         const auto & enabled_loras = lora_get_enabled_ids(slot.lora);
                         GGML_ASSERT(enabled_loras.size() == 1);
-                        alora_scale = slot.lora[enabled_loras[0]].scale;
+                        slot.alora_scale_off = slot.lora[enabled_loras[0]].scale;
                         slot.lora[enabled_loras[0]].scale = 0.0f;
-                        alora_disabled_id = enabled_loras[0];
+                        slot.alora_id_off = enabled_loras[0];
+
+                        // the batch is decoded with the adapters of the slot of the batch: the slot joined on the adapters it asked for,
+                        // it computes these tokens with its adapter off, so it joins only if the adapters match again (else it waits
+                        // for a batch with the same adapters, its scale comes back when this batch is built)
+                        if (slot_batched && slot_batched != &slot && !slot_batched->can_batch_with(slot)) {
+                            SLT_DBG(slot, "%s", "the adapters of the batch differ from those of the tokens before the invocation, the slot waits\n");
+                            return;
+                        }
                     }
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
@@ -5345,6 +5739,14 @@ private:
                         }
                     }
 
+                    // tests only (LLAMA_TEST_PROMPT_FAIL): the slot fails once here, as a failed mtmd chunk below does
+                    if (slot.id == test_prompt_fail) {
+                        test_prompt_fail = -1;
+                        SLT_WRN(slot, "%s", "LLAMA_TEST_PROMPT_FAIL: the mtmd step of the prompt fails\n");
+                        fail_slot(slot, "failed to process mtmd chunk");
+                        return; // the slot is done, skip it entirely
+                    }
+
                     bool has_mtmd = false;
 
                     // check if we should process the mtmd chunk
@@ -5362,6 +5764,10 @@ private:
                         //       so the timing is queued and flushed on the next sync
                         metrics_pre_decode();
 
+                        // the chunk is decoded now, not in the batch: with the adapters of this slot (before the invocation of an aLoRA
+                        // without it), not with those of the last batch
+                        common_set_adapter_lora(ctx_tgt, slot.lora);
+
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
@@ -5370,9 +5776,10 @@ private:
                         });
 
                         if (res != 0) {
+                            stop_if_unusable("an mtmd chunk decode");
+                            // the decode may have removed the sequence (a recurrent memory loses all of it)
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
-                            send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
-                            slot.release();
+                            fail_slot(slot, "failed to process mtmd chunk");
                             return; // the slot is done, skip it entirely
                         }
 
@@ -5435,7 +5842,7 @@ private:
                         // if this is an alora request with pre-invocation
                         // tokens that are not cached, we need to stop filling
                         // this batch at those pre-invocation tokens.
-                        if (alora_scale > 0 && slot.prompt.n_tokens() == slot.alora_invocation_start - 1) {
+                        if (slot.alora_scale_off > 0 && slot.prompt.n_tokens() == slot.alora_invocation_start - 1) {
                             SLT_DBG(slot, "stop prompt batch filling at (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
                             break;
                         }
@@ -5682,14 +6089,28 @@ private:
         return res;
     }
 
-    // --sched-invariant: fail the slots with tokens in [off, off + n) and clear their states, the call may have changed them in part;
-    // with them the other slots of their n_cmpl > 1 groups, which share the prompt state; their other rows of the batch are dropped
+    // --sched-invariant: fail the slots with tokens in [off, off + n) and clear their states, the call may have changed them in part
     void fail_call_slots(int32_t off, int32_t n, const std::string & err) {
         std::vector<bool> fail(slots.size(), false);
         for (int32_t i = off; i < off + n; ++i) {
             fail[batch.tokens[i].id_slot] = true;
         }
 
+        fail_slots(fail, err, "this request fails with the other requests of its decode call and of its n_cmpl group");
+    }
+
+    // one slot ends after a failure in its own step (a prompt chunk, an exception): with the other slots of its n_cmpl group
+    void fail_slot(server_slot & slot, const std::string & err) {
+        std::vector<bool> fail(slots.size(), false);
+        fail[slot.id] = true;
+
+        fail_slots(fail, err, "this request fails with the other requests of its n_cmpl group");
+    }
+
+    // the processing slots marked in fail end with one error each and their states are cleared (the memory and the tokens: the failed
+    // step may have changed the memory or not decoded tokens that the slot holds, so no later request or idle-slot save reuses them);
+    // with them the other slots of their n_cmpl > 1 groups, which share the prompt state; their other rows of the batch are dropped
+    void fail_slots(std::vector<bool> & fail, const std::string & err, const char * why) {
         for (const auto & slot : slots) {
             if (!fail[slot.id] || !slot.is_processing() || !(slot.task->is_parent() || slot.task->is_child())) {
                 continue;
@@ -5708,7 +6129,7 @@ private:
             }
             set_batch_failed(slot.id);
             if (slot.is_processing()) {
-                SLT_WRN(slot, "%s, this request fails with the other requests of its decode call and of its n_cmpl group\n", err.c_str());
+                SLT_WRN(slot, "%s, %s\n", err.c_str(), why);
 
                 send_error(slot, err);
                 slot.release();
@@ -5721,7 +6142,12 @@ private:
     // a draft decode call failed: every slot with a row in it has no draft. Under --sched-invariant each of them and the
     // processing slots of its n_cmpl group end with one error, their state cleared, and leave this step (no verify, no redraw); without
     // it they generate this step without a draft
-    void fail_draft_slots(std::vector<server_slot *> & drafting, std::vector<server_slot *> & generating) {
+    // The requests that end are listed before any error is sent and each gets one error. A throw while they are sent is fatal: the
+    // requests without an error so far are released without one (no second try), the loop ends with server_fatal_error (primary: the
+    // exception of the caller if any, else that throw); the log names the slots whose error was enqueued (the result queue took it),
+    // the ones without a reader (the send returned without enqueuing it), the one whose send threw (not known to be enqueued) and the
+    // ones never sent
+    void fail_draft_slots(std::vector<server_slot *> & drafting, std::vector<server_slot *> & generating, std::exception_ptr primary = nullptr) {
         std::vector<server_slot *> failed;
         for (server_slot * s : drafting) {
             if (common_speculative_get_draft_params(spec.get(), s->id).failed) {
@@ -5729,10 +6155,21 @@ private:
             }
         }
 
+        // without --sched-invariant the request goes on without drafts: the failure cleanup may have removed its rows from the draft
+        // memory, so that is cleared and the request drafts no more (the rows of its later steps reach the draft memory after a gap)
         if (!params_base.sched_invariant) {
             for (server_slot * s : failed) {
-                SLT_WRN(*s, "%s", "a draft decode call of this request failed, this step has no draft\n");
+                s->spec_off = true;
+                s->spec_draft.clear();
+                s->spec_draft_q.clear();
+                llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+                const bool rm = llama_memory_seq_rm(mem_dft, s->id, -1, -1);
+                common_speculative_reset(spec.get(), s->id);
+                // the state is cleared at the end of the request in any case (see release())
+                SLT_WRN(*s, "a draft decode call of this request failed, it drafts no more and its draft memory is cleared (%s)\n",
+                        rm && llama_memory_seq_ends_at(mem_dft, s->id, -1) ? "empty" : "NOT empty");
             }
+            drafting.erase(std::remove_if(drafting.begin(), drafting.end(), [](server_slot * s) { return s->spec_off; }), drafting.end());
             return;
         }
 
@@ -5754,15 +6191,60 @@ private:
             }
         }
 
-        for (server_slot * s : ending) {
-            const bool in_call = std::find(failed.begin(), failed.end(), s) != failed.end();
-            SLT_WRN(*s, "%s\n", in_call ? "a draft decode call of this request failed, it fails with the other requests of that call" :
-                    "a request of its n_cmpl group failed in a draft decode call, it fails with it");
+        // attempted[i]: the send of the error of ending[i] began (never sent again); sent[i]: send_error() returned, enqueued[i]: and the
+        // result queue took the error (a reader waits for it)
+        std::vector<bool> attempted(ending.size(), false);
+        std::vector<bool> sent(ending.size(), false);
+        std::vector<bool> enqueued(ending.size(), false);
+        size_t i = 0;
+        try {
+            for (; i < ending.size(); i++) {
+                server_slot * s = ending[i];
+                const bool in_call = std::find(failed.begin(), failed.end(), s) != failed.end();
+                SLT_WRN(*s, "%s\n", in_call ? "a draft decode call of this request failed, it fails with the other requests of that call" :
+                        "a request of its n_cmpl group failed in a draft decode call, it fails with it");
 
-            send_error(*s, "failed to draft");
-            s->release();
-            s->i_batch = -1;
-            s->prompt_clear();
+                attempted[i] = true;
+                if (test_dfs_throw == 2) {
+                    throw std::runtime_error("LLAMA_TEST_DFS_THROW=send: a throw where the error of a failed draft call is sent, before it is enqueued");
+                }
+                enqueued[i] = send_error(*s, "failed to draft");
+                sent[i]     = true;
+                if (!enqueued[i]) {
+                    SLT_WRN(*s, "%s", "the error was not enqueued: no reader waits for this request\n");
+                }
+                if (test_dfs_throw == 1 && enqueued[i]) {
+                    throw std::runtime_error("LLAMA_TEST_DFS_THROW: a throw after an error of a failed draft call was enqueued");
+                }
+                s->release();
+                s->i_batch = -1;
+                s->prompt_clear();
+            }
+        } catch (...) {
+            const std::exception_ptr second = std::current_exception();
+            std::string ids_enq;
+            std::string ids_nord;
+            std::string ids_threw;
+            std::string ids_rest;
+            for (size_t k = 0; k < ending.size(); k++) {
+                (enqueued[k] ? ids_enq : sent[k] ? ids_nord : attempted[k] ? ids_threw : ids_rest) += " " + std::to_string(ending[k]->id);
+            }
+            auto ids = [](const std::string & v) { return v.empty() ? " (none)" : v.c_str(); };
+            SRV_ERR("sending the errors of a failed draft call threw: %s%s; errors enqueued for slots%s, no reader for slots%s, the send threw "
+                    "for slots%s, released without one:%s - fatal\n", exception_what(second).c_str(),
+                    primary ? (" (first exception: " + exception_what(primary) + ")").c_str() : "",
+                    ids(ids_enq), ids(ids_nord), ids(ids_threw), ids(ids_rest));
+            for (size_t k = i; k < ending.size(); k++) {
+                try {
+                    ending[k]->release();
+                    ending[k]->i_batch = -1;
+                    ending[k]->prompt_clear();
+                } catch (...) {
+                    SRV_ERR("slot %d: the release after the throw threw too\n", ending[k]->id);
+                }
+            }
+            throw server_fatal_error("the errors of a failed draft call were not all sent: " + exception_what(second) +
+                    (primary ? "; first exception: " + exception_what(primary) : ""), primary ? primary : second);
         }
 
         auto drop = [&](std::vector<server_slot *> & v) {
@@ -5774,9 +6256,7 @@ private:
         drop(generating);
 
         // the rows that stay in the batch need a slot of their own for the batch settings
-        if (std::find(ending.begin(), ending.end(), batch.slot_batched) != ending.end()) {
-            batch.slot_batched = generating.empty() ? nullptr : generating.front();
-        }
+        batch_slot_check(generating);
     }
 
     // returns true = success ; false = retry with smaller batch size
@@ -5816,17 +6296,86 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        std::exception_ptr ex_exc; // --sched-invariant: the exception of the call, set only by a call that threw
+        std::exception_ptr ex;     // an exception of a task of the worker (or of the call without --sched-invariant)
         {
             busy_wall_timer busy_decode(&metrics.t_busy_decode_us, nullptr);
-            queue_tasks.yield_to_queue([&]() {
-                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-                if (ret == 0 && has_output) {
-                    llama_synchronize(ctx_tgt);
+            try {
+                queue_tasks.yield_to_queue([&]() {
+                    try {
+                        ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                        if (ret == 0 && has_output) {
+                            llama_synchronize(ctx_tgt);
+                        }
+                    } catch (...) {
+                        // --sched-invariant: the exception of the call, also one not derived from std::exception (a failed call rethrows
+                        // the one of its ubatch as it was); an exception of a task of the worker is not one of the call: not caught here.
+                        // Kept and nothing else: it is what marks the call as failed, nothing that can throw comes after it here
+                        if (!params_base.sched_invariant) {
+                            throw;
+                        }
+                        ex_exc = std::current_exception();
+                    }
+                });
+            } catch (...) {
+                // an exception of a task of the worker, rethrown after the call returned; one of the call gets here only without
+                // --sched-invariant
+                ex = std::current_exception();
+            }
+        }
+
+        // no exception of the call kept (none, or without --sched-invariant): the one caught above goes on here
+        if (ex && !ex_exc) {
+            std::rethrow_exception(ex);
+        }
+
+        // --sched-invariant: an exception of the call fails the slots of the call as a failed call does (the memory removed their rows
+        // of the failed ubatch), the other slots go on. A call whose cleanup could not remove them left the context unusable: the stop
+        // first, as for a failed call below (every request ends, no slot is released or cleared on that context), the exception of the
+        // call kept as the first one. An exception of the worker during the call is logged and goes on after the slots of the call got
+        // their errors.
+        // The kept exception alone decides that the call failed. The lines and the text of the error come after the stop check and are
+        // best effort: a throw while one is made is dropped (the error falls back to a fixed text), so it cannot make the failed call
+        // pass as a success or take the place of the exception of the call
+        if (ex_exc) {
+            std::exception_ptr ex_stop; // the stop, it goes on after the line of the worker
+            try {
+                stop_if_unusable("a decode call of the target", ex_exc);
+            } catch (...) {
+                ex_stop = std::current_exception();
+            }
+            if (ex) {
+                try {
+                    test_diag(1);
+                    SRV_ERR("a task of the worker threw while a decode call of the target failed: %s\n", exception_what(ex).c_str());
+                } catch (...) {
                 }
-            });
+            }
+            if (ex_stop) {
+                std::rethrow_exception(ex_stop);
+            }
+
+            std::string err_exc = "decode() failed"; // the fixed text, if the one with the exception cannot be made
+            try {
+                test_diag(1);
+                err_exc = std::string("decode() failed: ") + exception_what(ex_exc);
+                SRV_ERR("%s, off = %d, n_tokens = %d\n", err_exc.c_str(), off, batch.view.size());
+            } catch (...) {
+            }
+            fail_call_slots(off, batch.view.size(), err_exc);
+            if (ex) {
+                std::rethrow_exception(ex);
+            }
+            n_skip  = batch.view.size();
+            n_batch = llama_n_batch(ctx_tgt);
+
+            return false;
         }
 
         if (ret != 0) {
+            // a failed call that could not remove its cells left the context unusable: no retry, no error per call, the server stops
+            stop_if_unusable("a decode call of the target");
+
             const bool sched_inv = params_base.sched_invariant;
 
             // the call cannot be cut further; --sched-invariant: a call of one prompt piece, of the generated tokens or of a decision
@@ -5867,9 +6416,9 @@ private:
                     err = "Compute error.";
                 }
 
-                // TODO: handle ret == 2 (abort) when we start aborting
-                // --sched-invariant: as a compute error, the call may be processed in part
-                if (sched_inv && ret == 2) {
+                // as a compute error: the call may be processed in part, and the memory removed the owners of the aborted ubatch (all of a
+                // recurrent sequence), so the same rows are not decoded again
+                if (ret == 2) {
                     err = "Decode aborted.";
                 }
 
@@ -5905,6 +6454,15 @@ private:
                                 slot.prompt_clear();
                             }
 
+                            n_batch = llama_n_batch(ctx_tgt);
+
+                            return false;
+                        }
+
+                        // --sched-invariant: a slot of an n_cmpl group fails with its group, their states cleared (they share the prompt
+                        // state); their rows are dropped and the call is tried again
+                        if (sched_inv && slot.is_processing()) {
+                            fail_slot(slot, err);
                             n_batch = llama_n_batch(ctx_tgt);
 
                             return false;
@@ -5954,11 +6512,78 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            std::exception_ptr ex_mir; // --sched-invariant: the exception of the mirror call, the first one of a stop
+            std::exception_ptr ex;     // an exception of a task of the worker (or of the mirror call without --sched-invariant)
+            try {
+                queue_tasks.yield_to_queue([&]() {
+                    try {
+                        ok = common_speculative_process(spec.get(), batch.view);
+                    } catch (...) {
+                        // --sched-invariant: as a failed mirror call (below), also an exception not derived from std::exception; an
+                        // exception of a task of the worker is not one of the call: it is not caught here. The call is marked as failed
+                        // and nothing else: nothing that can throw comes after it here
+                        if (!params_base.sched_invariant) {
+                            throw;
+                        }
+                        ok     = false;
+                        ex_mir = std::current_exception();
+                    }
+                });
+            } catch (...) {
+                // an exception of a task of the worker, rethrown after the mirror call returned; one of the call gets here only without
+                // --sched-invariant
+                ex = std::current_exception();
+            }
 
+            // no exception of the mirror call kept (none, or without --sched-invariant): the one caught above goes on here
+            if (ex && !ex_mir) {
+                std::rethrow_exception(ex);
+            }
+
+            // --sched-invariant, the mirror call threw: as the target call above. The kept exception decides, the stop check comes first
+            // with it as the first one, the lines are best effort (a throw while one is made is dropped); the slots of the call fail, the
+            // draft states of the other slots are not touched, and an exception of the worker during the call goes on after their errors
+            if (ex_mir) {
+                std::exception_ptr ex_stop; // the stop, it goes on after the lines
+                try {
+                    stop_if_unusable("the MTP mirror of a decode call", ex_mir);
+                } catch (...) {
+                    ex_stop = std::current_exception();
+                }
+                try {
+                    test_diag(2);
+                    SRV_ERR("common_speculative_process() failed: %s\n", exception_what(ex_mir).c_str());
+                } catch (...) {
+                }
+                if (ex) {
+                    try {
+                        test_diag(2);
+                        SRV_ERR("a task of the worker threw while the MTP mirror of a decode call failed: %s\n", exception_what(ex).c_str());
+                    } catch (...) {
+                    }
+                }
+                if (ex_stop) {
+                    std::rethrow_exception(ex_stop);
+                }
+                try {
+                    test_diag(2);
+                    SRV_ERR("%s", "failed to process speculative batch\n");
+                } catch (...) {
+                }
+
+                fail_call_slots(off, batch.view.size(), "failed to process speculative batch");
+                if (ex) {
+                    std::rethrow_exception(ex);
+                }
+                n_skip = batch.view.size();
+
+                return false;
+            }
+
+            // a failed mirror call that returned its status (it did not throw)
             if (!ok) {
+                stop_if_unusable("the MTP mirror of a decode call");
+
                 SRV_ERR("%s", "failed to process speculative batch\n");
 
                 // --sched-invariant: the draft states of the other slots are not touched
@@ -6552,6 +7177,10 @@ void server_context::start_loop() {
 
 void server_context::terminate() {
     impl->queue_tasks.terminate();
+}
+
+void server_context::stop_readers() {
+    impl->queue_results.stop_readers();
 }
 
 llama_context * server_context::get_llama_context() const {

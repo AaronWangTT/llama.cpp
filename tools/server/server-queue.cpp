@@ -522,10 +522,18 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
 }
 
 server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
-    while (true) {
-        std::unique_lock<std::mutex> lock(mutex_results);
+    bool stopped_empty = false;
+    return recv_with_timeout(id_tasks, timeout, stopped_empty);
+}
 
+server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout, bool & stopped_empty) {
+    stopped_empty = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
+    std::unique_lock<std::mutex> lock(mutex_results);
+    bool timed_out = false;
+    while (true) {
+        // the scan, the stop and the timeout are judged under this one hold of the lock: a result sent before stop_readers() is
+        // returned, never reported as "stopped" (the loop sends no result after the stop). A timeout scans the queue once more
         for (int i = 0; i < (int) queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
                 server_task_result_ptr res = std::move(queue_results[i]);
@@ -534,14 +542,21 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
             }
         }
 
+        if (stopped) {
+            stopped_empty = true;
+            return nullptr;
+        }
+
+        if (timed_out) {
+            return nullptr;
+        }
+
         std::cv_status cr_res = condition_results.wait_until(lock, deadline);
         if (!running) {
             RES_DBG("%s : queue result stop\n", __func__);
             std::terminate(); // we cannot return here since the caller is HTTP code
         }
-        if (cr_res == std::cv_status::timeout) {
-            return nullptr;
-        }
+        timed_out = cr_res == std::cv_status::timeout;
     }
 
     // should never reach here
@@ -552,7 +567,7 @@ server_task_result_ptr server_response::recv(int id_task) {
     return recv(id_tasks);
 }
 
-void server_response::send(server_task_result_ptr && result) {
+bool server_response::send(server_task_result_ptr && result) {
     RES_DBG("sending result for task id = %d\n", result->id);
 
     std::unique_lock<std::mutex> lock(mutex_results);
@@ -562,9 +577,11 @@ void server_response::send(server_task_result_ptr && result) {
 
             queue_results.emplace_back(std::move(result));
             condition_results.notify_all();
-            return;
+            return true;
         }
     }
+
+    return false;
 }
 
 void server_response::broadcast(server_task_result_ptr && result) {
@@ -581,6 +598,17 @@ void server_response::broadcast(server_task_result_ptr && result) {
 void server_response::terminate() {
     running = false;
     condition_results.notify_all();
+}
+
+void server_response::stop_readers() {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    stopped = true;
+    condition_results.notify_all();
+}
+
+bool server_response::readers_stopped() {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    return stopped;
 }
 
 //
@@ -624,11 +652,23 @@ bool server_response_reader::has_next() const {
 // note: if one error is received, it will stop further processing and return error result
 server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop) {
     while (true) {
-        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds);
+        bool stopped_empty = false;
+        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds, stopped_empty);
         if (result == nullptr) {
             // timeout, check stop condition
             if (should_stop()) {
                 return nullptr;
+            }
+            // the loop of the server has ended and no result of these tasks was in the queue (one decision under the lock of the
+            // results; a result sent after a timeout is read by the next poll): no result comes any more
+            if (stopped_empty) {
+                auto err = std::make_unique<server_task_result_error>();
+                err->id       = id_tasks.empty() ? -1 : *id_tasks.begin();
+                err->err_type = ERROR_TYPE_UNAVAILABLE;
+                err->err_msg  = "the server stopped before this request ended";
+                stop(); // cancel remaining tasks
+                SRV_WRN("%s", "the server stopped, a request ends without its result\n");
+                return err;
             }
         } else {
             if (result->is_error()) {

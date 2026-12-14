@@ -890,6 +890,20 @@ server_settle_result server_settle(int64_t max_ms, int64_t quiet_ms, int64_t pol
         const std::function<int64_t()> & now_ms,
         const std::function<void(int64_t)> & sleep_ms);
 
+#ifndef _WIN32
+enum server_monitor_end {
+    SERVER_MONITOR_EOF,  // the input ended (or a read failed)
+    SERVER_MONITOR_LINE, // on_line returned false
+    SERVER_MONITOR_STOP, // stop was set
+};
+
+// the input monitor of a child of a router: calls on_line with each line read from fd (without the newline; a last line without one
+// at the end of the input too) until on_line returns false or the input ends. It waits with poll() and checks stop every poll_ms, so
+// stop ends the wait also when the router holds the input open and sends nothing
+server_monitor_end server_monitor_lines(int fd, const std::atomic<bool> & stop, int poll_ms,
+        const std::function<bool(const std::string &)> & on_line);
+#endif
+
 // the role of this process and, when it is a child of a router, its side of the protocol
 struct server_role {
     // serializes the notify_to_router writes
@@ -908,10 +922,15 @@ struct server_role {
     // return the monitoring thread (to be joined by the caller)
     std::thread setup(const std::function<void(int)> & shutdown_handler);
 
+    // ends the monitoring thread without a command or the end of stdin, at its next check (every 100 ms); on Windows it still waits for them
+    void stop_monitor();
+
     // notify router server for status changes (e.g. loading, downloading, sleeping, etc.)
     // message will be handled by server_models::handle_child_state() on the router side
     void notify_to_router(const std::string & state_name, const json & payload);
 
 private:
     FILE * cmd_out = nullptr; // the stdout the router reads the commands from
+
+    std::atomic<bool> monitor_stop{false};
 };

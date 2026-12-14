@@ -81,11 +81,14 @@ struct server_context {
     // terminate main loop (will unblock start_loop)
     void terminate();
 
+    // after the loop ended: a request that still waits for a result gets an error now (server_response::stop_readers)
+    void stop_readers();
+
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
 
-    // the draft context of speculative decoding (MTP), nullptr without one; same rules as get_llama_context()
+    // the draft context of speculative decoding (the MTP head or a draft model), nullptr without one; same rules as get_llama_context()
     llama_context * get_llama_context_dft() const;
 
     // get a new response reader, used by CLI application

@@ -227,6 +227,23 @@ struct common_speculative_impl {
     // tests only, with LLAMA_TEST_FLAG=1: LLAMA_TEST_FR_NO_RETRY=1 frees room but does not decode the rows again (the call fails)
     bool test_no_retry = false;
 
+    // tests only: LLAMA_TEST_DRAFT_PMIN=<seq>:<step>[,<seq>:<step>...] (each seq at most once, seq < n_seq; needs LLAMA_TEST_FLAG=1)
+    // makes draft-mtp take its p-min exit for that sequence at that draft step, in every draft, after the step's sample (the
+    // candidates, the RNG and the proposal so far are those of a real p-min exit). A value of another form, or the variable without
+    // LLAMA_TEST_FLAG=1, stops the process at the parse with the reason: a run that asked for the exits never runs without them
+    std::vector<std::pair<llama_seq_id, int32_t>> test_pmin;
+
+    bool test_pmin_exit(llama_seq_id seq_id, int32_t step) const {
+        return std::find(test_pmin.begin(), test_pmin.end(), std::make_pair(seq_id, step)) != test_pmin.end();
+    }
+
+    // tests only, with LLAMA_TEST_FLAG=1: the samples drawn per sequence in the last draft (-1: not known)
+    std::vector<int32_t> test_last_draws;
+
+    int32_t test_draws_of(llama_seq_id seq_id) const {
+        return seq_id >= 0 && seq_id < (llama_seq_id) test_last_draws.size() ? test_last_draws[seq_id] : -1;
+    }
+
     // LLAMA_TEST_FLAG=1: the retry logs a hash of the rows it decodes, draft-mtp logs its draws per sequence
     bool test_flag = false;
 
@@ -270,6 +287,43 @@ struct common_speculative_impl {
         const char * v    = getenv("LLAMA_TEST_FR_NO_RETRY");
         test_flag     = flag && strcmp(flag, "1") == 0;
         test_no_retry = test_flag && v && strcmp(v, "1") == 0;
+        test_pmin     = read_test_pmin((llama_seq_id) n_seq);
+        test_last_draws.assign(n_seq, -1);
+    }
+
+    static std::vector<std::pair<llama_seq_id, int32_t>> read_test_pmin(llama_seq_id n_seq) {
+        std::vector<std::pair<llama_seq_id, int32_t>> res;
+        const char * v = getenv("LLAMA_TEST_DRAFT_PMIN");
+        if (v == nullptr) {
+            return res;
+        }
+        const char * flag = getenv("LLAMA_TEST_FLAG");
+        if (flag == nullptr || strcmp(flag, "1") != 0) {
+            GGML_ABORT("LLAMA_TEST_DRAFT_PMIN=%s needs LLAMA_TEST_FLAG=1 (refused: the forced p-min exits would not run)", v);
+        }
+        auto num = [](const std::string & t, int32_t & out) {
+            if (t.empty() || t.size() > 6 || t.find_first_not_of("0123456789") != std::string::npos) {
+                return false;
+            }
+            out = std::stoi(t);
+            return true;
+        };
+        const std::string s = v;
+        for (size_t b = 0; b <= s.size(); ) {
+            const size_t e = std::min(s.find(',', b), s.size());
+            const std::string item = s.substr(b, e - b);
+            const size_t colon = item.find(':');
+            int32_t seq  = -1;
+            int32_t step = -1;
+            if (colon == std::string::npos || !num(item.substr(0, colon), seq) || !num(item.substr(colon + 1), step) || seq >= n_seq ||
+                    std::any_of(res.begin(), res.end(), [&](const auto & x) { return x.first == seq; })) {
+                GGML_ABORT("LLAMA_TEST_DRAFT_PMIN=%s is not <seq>:<step>[,<seq>:<step>...] with each seq < %d at most once (refused at '%s')",
+                        v, n_seq, item.c_str());
+            }
+            res.emplace_back(seq, step);
+            b = e + 1;
+        }
+        return res;
     }
 
     static test_hook read_test_hook(const char * name) {
@@ -314,30 +368,36 @@ struct common_speculative_impl {
 
     // one draft decode call of draft() at draft step `step`. rc 1 (no memory slot, no row decoded): while free_room() frees room, the
     // same rows are decoded again. rc != 0 after that fails every sequence with a row in the call: failed is set, its proposal and
-    // candidates are cleared, the caller stops drafting it
+    // candidates are cleared, the caller stops drafting it. An exception of the call or of free_room() is such a failure (rc -3): the
+    // memory removed the owners of a ubatch that threw as for a failed one
     int32_t process_draft(llama_context * ctx, common_batch & batch, int step, common_speculative_draft_params_vec & dparams) {
         int32_t rc = 0;
         if (test_fail.fire(step, batch)) {
             LOG_WRN("%s: LLAMA_TEST_DRAFT_FAIL: the draft decode call at step %d returns -1 (not decoded)\n", __func__, step);
             rc = -1;
         } else {
-            const uint64_t h0 = test_flag ? batch_hash(batch) : 0;
-            if (test_full.fire(step, batch)) {
-                LOG_WRN("%s: LLAMA_TEST_DRAFT_FULL: the draft decode call at step %d returns 1 (not decoded)\n", __func__, step);
-                rc = 1;
-            } else {
-                rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-            }
-            while (rc == 1 && free_room && free_room()) {
-                if (test_no_retry) {
-                    LOG_WRN("%s: LLAMA_TEST_FR_NO_RETRY: the draft decode call at step %d is not decoded again\n", __func__, step);
-                    break;
+            try {
+                const uint64_t h0 = test_flag ? batch_hash(batch) : 0;
+                if (test_full.fire(step, batch)) {
+                    LOG_WRN("%s: LLAMA_TEST_DRAFT_FULL: the draft decode call at step %d returns 1 (not decoded)\n", __func__, step);
+                    rc = 1;
+                } else {
+                    rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
                 }
-                LOG_WRN("%s: the draft decode call at step %d found no memory slot, decoding the same rows again after room was freed\n", __func__, step);
-                if (test_flag) {
-                    LOG_WRN("%s: LLAMA_TEST_FLAG: rows of the first attempt %016" PRIx64 ", of this one %016" PRIx64 "\n", __func__, h0, batch_hash(batch));
+                while (rc == 1 && free_room && free_room()) {
+                    if (test_no_retry) {
+                        LOG_WRN("%s: LLAMA_TEST_FR_NO_RETRY: the draft decode call at step %d is not decoded again\n", __func__, step);
+                        break;
+                    }
+                    LOG_WRN("%s: the draft decode call at step %d found no memory slot, decoding the same rows again after room was freed\n", __func__, step);
+                    if (test_flag) {
+                        LOG_WRN("%s: LLAMA_TEST_FLAG: rows of the first attempt %016" PRIx64 ", of this one %016" PRIx64 "\n", __func__, h0, batch_hash(batch));
+                    }
+                    rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
                 }
-                rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            } catch (const std::exception & e) {
+                LOG_ERR("%s: the draft decode call at step %d threw: %s\n", __func__, step, e.what());
+                rc = -3;
             }
         }
         if (rc != 0) {
@@ -640,8 +700,12 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 continue;
             }
 
+            // a draft below n_min is dropped with its candidates
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
             }
         }
     }
@@ -1056,7 +1120,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 result.push_back(id);
 
-                if (params.n_max <= (int) result.size()) {
+                // as draft-simple: no row is decoded for a token past the limit of the sequence
+                if ((params.n_max <= (int) result.size()) ||
+                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2601,6 +2667,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         int i = 0;
 
+        // chained heads: the default head for the decodes after this call, also when an exception leaves it
+        struct head_reset {
+            llama_context * ctx;
+            bool            on;
+            ~head_reset() {
+                if (on) {
+                    llama_set_nextn_layer_offset(ctx, 0);
+                }
+            }
+        } reset_head { ctx_dft, chain_heads };
+
         // LLAMA_TEST_FLAG=1: per sequence the samples of this call, a hash of every candidate (token, probability bits) and the top
         // probabilities, logged at the end
         struct test_draws {
@@ -2668,8 +2745,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect very high-confidence draft tokens (tests: LLAMA_TEST_DRAFT_PMIN takes this exit at a fixed step)
+                const bool pmin_forced = !test_pmin.empty() && test_pmin_exit(seq_id, i);
+                if (cur_p->data[0].p < params.p_min || pmin_forced) {
+                    if (pmin_forced) {
+                        LOG_INF("%s: LLAMA_TEST_DRAFT_PMIN: seq %d takes the p-min exit at draft step %d\n", __func__, seq_id, i);
+                    }
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2687,7 +2768,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                // as draft-simple: no row is decoded for a token past the limit of the sequence, the draft is cut to it after the call
+                if ((params.n_max <= (int) result.size()) ||
+                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2724,18 +2807,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             ++i;
         }
 
-        if (chain_heads) {
-            llama_set_nextn_layer_offset(ctx_dft, 0); // restore default for non-draft decodes
-        }
-
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
 
+            // a draft below n_min is dropped with its candidates
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
             }
 
             if (test_flag) {
@@ -2745,6 +2828,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 LOG_INF("%s: LLAMA_TEST_FLAG: seq %d: draws %d, proposal [%s], candidates %016" PRIx64 ", top [%s]\n", __func__, seq_id, tw[seq_id].n,
                         prop.c_str(), tw[seq_id].h, tw[seq_id].top.c_str());
+                test_last_draws[seq_id] = tw[seq_id].n;
             }
         }
     }
@@ -3932,6 +4016,18 @@ void common_speculative_free(common_speculative * spec) {
     delete spec;
 }
 
+int32_t common_speculative_test_draws(const common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return -1;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+            return impl->test_draws_of(seq_id);
+        }
+    }
+    return -1;
+}
+
 common_speculative_draft_params & common_speculative_get_draft_params(
         common_speculative * spec,
         llama_seq_id seq_id) {
@@ -3995,15 +4091,43 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
+static bool common_speculative_draft_impl(common_speculative * spec, std::vector<bool> & asked);
+
 bool common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return true;
     }
 
-    auto & dparams = spec->dparams;
+    // the sequences asked for a draft, set inside the try: the cleanup allocates nothing, so it also covers a failed allocation of it
+    std::vector<bool> asked;
 
-    // the sequences asked for a draft
-    std::vector<bool> asked(dparams.size(), false);
+    // an exception (process_draft() takes one of a draft decode call as a failed call): no asked sequence stays drafting or keeps a
+    // proposal, each one is failed; a sequence still drafting was asked (before the call marks them, these are all of them). A verify()
+    // made before the exception is not undone
+    try {
+        asked.assign(spec->dparams.size(), false);
+        return common_speculative_draft_impl(spec, asked);
+    } catch (...) {
+        for (size_t seq_id = 0; seq_id < spec->dparams.size(); ++seq_id) {
+            auto & dp = spec->dparams[seq_id];
+            if (!dp.drafting && !(seq_id < asked.size() && asked[seq_id])) {
+                continue;
+            }
+            dp.drafting = false;
+            dp.failed   = true;
+            if (dp.result) {
+                dp.result->clear();
+            }
+            if (dp.result_q) {
+                dp.result_q->clear();
+            }
+        }
+        throw;
+    }
+}
+
+static bool common_speculative_draft_impl(common_speculative * spec, std::vector<bool> & asked) {
+    auto & dparams = spec->dparams;
 
     {
         int n_drafting = 0;
@@ -4113,7 +4237,8 @@ bool common_speculative_draft(common_speculative * spec) {
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         const auto & dp = dparams[seq_id];
 
-        if (asked[seq_id] && !dp.result->empty()) {
+        // a failed sequence has no draft (process_draft() cleared it), the condition says so
+        if (asked[seq_id] && !dp.failed && !dp.result->empty()) {
             for (auto & impl : spec->impls) {
                 impl->verify(seq_id, dp.pos0, dp.id_last);
             }

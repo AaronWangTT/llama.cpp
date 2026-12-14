@@ -388,6 +388,7 @@ private:
     void log_witness(uint32_t cfg_u) const;
     std::string attn_devs;             // the devices of the attention layers of this context's role, as the split decision saw them
     std::string sched_arm   = "none";  // the test arm of the sched_invariant check
+    bool        split_override = false; // tests: LLAMA_TEST_ONE_SEQ_OFF turned the split of this context off
     std::string sched_check = "n/a";   // its result
 
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);

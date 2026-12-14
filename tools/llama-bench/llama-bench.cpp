@@ -529,9 +529,21 @@ static ggml_type ggml_type_from_name(const std::string & s) {
     return GGML_TYPE_COUNT;
 }
 
-// the evidence lines that the gates read from the timed process itself, by prefix: the witness line of each context and the qsa_tok
-// route lines (a WARN of a runtime class U must carry one of these prefixes to be passed)
-static const char * const BENCH_EVIDENCE_PREFIXES[] = { "LLAMA_CTX_WITNESS ", "QWEN4_QSA_TOK_", "QWEN4_QSA_STORE_ONLY" };
+// the evidence lines that the gates read from the timed process itself, by prefix: the witness line of each context, the qsa_tok
+// route lines (a WARN of a runtime class U must carry one of these prefixes to be passed) and the indexer score check lines
+static const char * const BENCH_EVIDENCE_PREFIXES[] = { "LLAMA_CTX_WITNESS ", "QWEN4_QSA_TOK_", "QWEN4_QSA_STORE_ONLY", "QWEN4_QSA_SCORE_CHECKS" };
+
+// a log text is an evidence line (tests call it too)
+bool llama_bench_evidence_line(const char * text);
+
+bool llama_bench_evidence_line(const char * text) {
+    for (const char * pre : BENCH_EVIDENCE_PREFIXES) {
+        if (strncmp(text, pre, strlen(pre)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // --witness FILE: the evidence lines go to FILE (appended, one fflush per line; a failed write makes llama_bench() return 1); without
 // it to stderr, or dropped when -oe prints a structured output there without -v. With -v every log line goes to stderr, so a structured
@@ -2250,11 +2262,7 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
 // the log of llama-bench: the evidence lines as --witness says; of the other lines the errors, everything with -v
 static void llama_bench_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
     (void) user_data;
-    bool evidence = false;
-    for (const char * pre : BENCH_EVIDENCE_PREFIXES) {
-        evidence = evidence || strncmp(text, pre, strlen(pre)) == 0;
-    }
-    if (evidence) {
+    if (llama_bench_evidence_line(text)) {
         if (g_witness) {
             if (fputs(text, g_witness) < 0 || fflush(g_witness) != 0) {
                 g_witness_err = true;

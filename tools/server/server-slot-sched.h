@@ -201,6 +201,17 @@ struct server_prompt_cache_state {
     }
 };
 
+// true if the memory of the sequence id_slot of ctx ends where the tokens end, in each of its parts (llama_memory_seq_ends_at), and holds
+// nothing in any part when there are no tokens: a failed decode can remove rows of a slot that keeps its tokens. Tokens that end with an
+// mtmd chunk need a row in each part, all parts ending at the same position (with M-RoPE the last position of a chunk is not
+// pos_next() - 1)
+bool server_prompt_memory_holds(const server_tokens & tokens, llama_context * ctx, int32_t id_slot);
+
+// the draft of another type than the MTP draft with a draft context of its own (its state in a slot file), empty if none; the MTP draft
+// and the n-gram drafts (no draft context) are not listed. Only the MTP draft mirrors every target row in its draft memory (EAGLE3
+// defers its last row, a draft model processes the prompt when it drafts)
+std::string server_spec_other_draft(const common_params_speculative & sp);
+
 struct server_prompt_cache {
     // block_pool: the memory of the states (host.pcache_pool), nullptr: one buffer per state
     // io_flags: added to the flags of the state copies (LLAMA_STATE_SEQ_FLAGS_STAGED for host.state_bounce)
@@ -214,6 +225,10 @@ struct server_prompt_cache {
     server_block_pool_ptr block_pool;
 
     llama_state_seq_flags io_flags = 0;
+
+    // the draft memory holds the rows of the target memory (--sched-invariant with the MTP draft): a state is saved and loaded only if both
+    // hold its tokens
+    bool dft_mirror = false;
 
     std::list<server_prompt_cache_state> states;
 
@@ -241,7 +256,8 @@ struct server_prompt_cache {
     // evict = false: the new prompt must not cost another one its place, nullptr when there is no room for it
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, bool evict = true);
 
-    // save the state of the slot `id_slot` with its prompt, nullptr if it is not saved
+    // save the state of the slot `id_slot` with its prompt, nullptr if it is not saved (also when the memory does not hold the tokens, or
+    // a context gives no state)
     server_prompt_cache_state * save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool evict = true);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
@@ -255,7 +271,8 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot);
 
     // restore a cached prompt into a slot; with keep the slot gets a copy, otherwise the caller removes the entry
-    // the entry is complete after a failed restore
+    // the entry is complete after a failed restore; a restored memory that does not hold the tokens of the entry fails, the sequence is
+    // removed
     bool load_state(server_prompt_cache_state & state, bool keep, server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot);
 
     void update();

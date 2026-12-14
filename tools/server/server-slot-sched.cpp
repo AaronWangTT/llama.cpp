@@ -371,9 +371,61 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
+bool server_prompt_memory_holds(const server_tokens & tokens, llama_context * ctx, int32_t id_slot) {
+    llama_memory_t mem = llama_get_memory(ctx);
+    if (mem == nullptr) {
+        return true;
+    }
+    // per part: the min / max of a memory are not those of each part (the smaller max of the parts of a hybrid memory, the SWA cache
+    // alone of an iSWA cache), llama_memory_seq_ends_at() looks at each part on its own
+    if (tokens.empty()) {
+        return llama_memory_seq_ends_at(mem, id_slot, -1);
+    }
+    // the last position of an mtmd chunk is not known here (M-RoPE): each part must hold a row, and all parts end at the same position
+    // (each part gets the same rows; the recurrent part keeps the position of the last row, the others their largest one, which is the
+    // same for the rows of a chunk); the max of the memory is that position or a part does not end there
+    if (tokens[tokens.size() - 1] == LLAMA_TOKEN_NULL) {
+        const llama_pos pos_end = llama_memory_seq_pos_max(mem, id_slot);
+        return pos_end >= 0 && llama_memory_seq_ends_at(mem, id_slot, pos_end);
+    }
+
+    return llama_memory_seq_ends_at(mem, id_slot, tokens.pos_next() - 1);
+}
+
+std::string server_spec_other_draft(const common_params_speculative & sp) {
+    for (const auto type : sp.types) {
+        switch (type) {
+            case COMMON_SPECULATIVE_TYPE_NONE:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                break;
+            default:
+                return common_speculative_type_to_str(type);
+        }
+    }
+    const bool mtp = std::find(sp.types.begin(), sp.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != sp.types.end();
+    return sp.has_dft() && !mtp ? "a draft model" : "";
+}
+
 server_prompt_cache_state * server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool evict) {
+    if (!server_prompt_memory_holds(prompt.tokens, ctx_tgt, id_slot) || (dft_mirror && ctx_dft && !server_prompt_memory_holds(prompt.tokens, ctx_dft, id_slot))) {
+        SRV_WRN("slot %d: the memory does not hold the %d tokens of the prompt (target pos %d .. %d), it is not saved\n", id_slot, prompt.n_tokens(),
+                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot), llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot));
+        return nullptr;
+    }
+
     const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
     const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+    // a context that refuses its state functions gives 0 bytes, also for an empty sequence a state has a header
+    if (cur_size_tgt == 0 || (ctx_dft && cur_size_dft == 0)) {
+        SRV_WRN("slot %d: a context gives no state (target %zu bytes, draft %zu bytes), the prompt is not saved\n", id_slot, cur_size_tgt, cur_size_dft);
+        return nullptr;
+    }
 
     SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
             (int) prompt.tokens.size(), (cur_size_tgt + cur_size_dft) / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
@@ -510,8 +562,8 @@ bool server_prompt_cache::load_state(server_prompt_cache_state & state, bool kee
         const auto & data = state.data.main;
 
         const size_t size = data.size();
-        const size_t n = data.load(ctx_tgt, id_slot, io_flags);
-        if (n != size) {
+        const size_t n = size > 0 ? data.load(ctx_tgt, id_slot, io_flags) : 0;
+        if (size == 0 || n != size) {
             SRV_ERR("failed to restore state with size %zu\n", size);
 
             return false;
@@ -532,6 +584,17 @@ bool server_prompt_cache::load_state(server_prompt_cache_state & state, bool kee
                 return false;
             }
         }
+    }
+
+    if (!server_prompt_memory_holds(state.prompt.tokens, ctx_tgt, id_slot) || (dft_mirror && ctx_dft && !server_prompt_memory_holds(state.prompt.tokens, ctx_dft, id_slot))) {
+        SRV_WRN("slot %d: the restored memory does not hold the %d tokens of the cached prompt (target pos %d .. %d), it is removed\n", id_slot,
+                state.prompt.n_tokens(), llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot), llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot));
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1);
+        if (ctx_dft) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
+        }
+
+        return false;
     }
 
     // a state without the speculative state (or with another size) clears it, the slot does not keep the one of another prompt

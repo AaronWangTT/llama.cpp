@@ -835,13 +835,36 @@ static int server_run_instance(common_params & params, server_role & role, commo
         role.notify_to_router(server_state_to_str(SERVER_STATE_READY), info);
     }
 
-    // this call blocks the main thread until queue_tasks.terminate() is called
-    ctx_server.start_loop();
+    // this call blocks the main thread until queue_tasks.terminate() is called; an exception that ends it (e.g. a fatal error of the
+    // loop) stops the server with an error
+    int exit_code = 0;
+    try {
+        ctx_server.start_loop();
+    } catch (const std::exception & e) {
+        SRV_ERR("the server loop ended with an error: %s\n", e.what());
+        exit_code = 1;
+    } catch (...) {
+        // an exception not derived from std::exception: the same stop, the readers below are woken too
+        SRV_ERR("%s", "the server loop ended with an error: unknown exception\n");
+        exit_code = 1;
+    }
+
+    // the loop has ended, no result comes any more: a request that still waits for one gets an error now, so the HTTP join below does not
+    // wait for a client that stays connected
+    ctx_server.stop_readers();
+
+    // after a fatal error the router may send no command and keep stdin open: end the monitor without it, before the HTTP join
+    if (exit_code != 0 && monitor_thread.joinable()) {
+        role.stop_monitor();
+    }
 
     clean_up();
     ctx_http.join();
     if (monitor_thread.joinable()) {
         monitor_thread.join();
+    }
+    if (exit_code != 0) {
+        return exit_code;
     }
 
     auto * ll_ctx = ctx_server.get_llama_context();

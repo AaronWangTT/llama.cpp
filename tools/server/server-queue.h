@@ -175,6 +175,9 @@ struct server_response {
 private:
     bool running = true;
 
+    // stop_readers() was called (under mutex_results)
+    bool stopped = false;
+
     // for keeping track of all tasks waiting for the result
     std::unordered_set<int> waiting_task_ids;
 
@@ -203,11 +206,16 @@ public:
     // if timeout is reached, nullptr is returned
     server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout);
 
+    // the same, and stopped_empty says why nullptr was returned: true when stop_readers() was called and no result of id_tasks is in
+    // the queue, false for a timeout. Both are decided under one hold of the lock of the results, after a last scan of the queue
+    server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout, bool & stopped_empty);
+
     // single-task version of recv()
     server_task_result_ptr recv(int id_task);
 
-    // Send a new result to a waiting id_task
-    void send(server_task_result_ptr && result);
+    // Send a new result to a waiting id_task: true when it was put in the result queue, false when no reader waits for its id (the
+    // reader unregistered it, e.g. after an earlier error of its group, or never registered it) - then the result is dropped
+    bool send(server_task_result_ptr && result);
 
     // broadcast a new result to all waiting tasks
     // (used by router mode)
@@ -215,6 +223,13 @@ public:
 
     // terminate the waiting loop
     void terminate();
+
+    // for a server whose loop has ended: no result comes any more. A reader gets the results already in the queue, then
+    // recv_with_timeout() returns nullptr at once and server_response_reader::next() returns an error ("the server stopped before this
+    // request ended", unavailable), so a request handler does not wait for its client to go away. recv() is not changed
+    void stop_readers();
+
+    bool readers_stopped();
 };
 
 // RAII wrapper to make working with server_queue and server_response easier

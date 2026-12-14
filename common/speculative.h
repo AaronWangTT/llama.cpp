@@ -108,6 +108,10 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+
+// tests only (LLAMA_TEST_FLAG=1): the samples that draft-mtp drew for seq_id in the last draft it took part in (a p-min exit at step k
+// draws k + 1, a draft that reaches n-max draws n-max), -1 when not known (another implementation, no draft yet, LLAMA_TEST_FLAG unset)
+int32_t common_speculative_test_draws(const common_speculative * spec, llama_seq_id seq_id);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
 // clear the internal state of a sequence, call it when the memory of the sequence is cleared

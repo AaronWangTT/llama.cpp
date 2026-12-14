@@ -2563,11 +2563,69 @@ server_role_type server_role::get_role() {
     return server_role_type_from_str(role ? role : "");
 }
 
+#ifndef _WIN32
+server_monitor_end server_monitor_lines(int fd, const std::atomic<bool> & stop, int poll_ms,
+        const std::function<bool(const std::string &)> & on_line) {
+    std::string buf;
+    char tmp[4096];
+    while (!stop) {
+        pollfd pfd = {};
+        pfd.fd     = fd;
+        pfd.events = POLLIN;
+        const int rc = poll(&pfd, 1, poll_ms);
+        if (rc == 0 || (rc < 0 && errno == EINTR)) {
+            continue;
+        }
+        ssize_t n = -1;
+        if (rc > 0) {
+            n = read(fd, tmp, sizeof(tmp));
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+        }
+        if (n <= 0) {
+            // the end of the input, or an error of poll() / read()
+            if (!buf.empty() && !on_line(buf)) {
+                return SERVER_MONITOR_LINE;
+            }
+            return SERVER_MONITOR_EOF;
+        }
+        buf.append(tmp, (size_t) n);
+        size_t b = 0;
+        for (size_t e = buf.find('\n'); e != std::string::npos; e = buf.find('\n', b)) {
+            const std::string line = buf.substr(b, e - b);
+            b = e + 1;
+            if (!on_line(line)) {
+                return SERVER_MONITOR_LINE;
+            }
+        }
+        buf.erase(0, b);
+    }
+    return SERVER_MONITOR_STOP;
+}
+#endif
+
 std::thread server_role::setup(const std::function<void(int)> & shutdown_handler) {
+    monitor_stop = false;
+    const std::atomic<bool> * stop = &monitor_stop;
     // setup thread for monitoring stdin
-    return std::thread([shutdown_handler]() {
+    return std::thread([stop, shutdown_handler]() {
         // wait for EOF on stdin
         SRV_INF("%s", "child server monitoring thread started, waiting for EOF on stdin...\n");
+#ifndef _WIN32
+        // not std::cin: its read blocks, stop_monitor() must end the wait without the router
+        const server_monitor_end end = server_monitor_lines(STDIN_FILENO, *stop, 100, [](const std::string & line) {
+            return line.find(CMD_ROUTER_TO_CHILD_EXIT) == std::string::npos;
+        });
+        const bool eof = end == SERVER_MONITOR_EOF;
+        if (end == SERVER_MONITOR_LINE) {
+            SRV_INF("%s", "exit command received, exiting...\n");
+            shutdown_handler(0);
+        } else if (end == SERVER_MONITOR_STOP) {
+            SRV_INF("%s", "child server monitoring thread stopped\n");
+        }
+#else
+        GGML_UNUSED(stop);
         bool eof = false;
         while (true) {
             std::string line;
@@ -2582,11 +2640,16 @@ std::thread server_role::setup(const std::function<void(int)> & shutdown_handler
                 break;
             }
         }
+#endif
         if (eof) {
             SRV_INF("%s", "EOF on stdin detected, forcing shutdown...\n");
             exit(1);
         }
     });
+}
+
+void server_role::stop_monitor() {
+    monitor_stop = true;
 }
 
 void server_role::notify_to_router(const std::string & state, const json & payload) {
