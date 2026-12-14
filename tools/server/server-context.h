@@ -85,6 +85,9 @@ struct server_context {
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
 
+    // the draft context of speculative decoding (MTP), nullptr without one; same rules as get_llama_context()
+    llama_context * get_llama_context_dft() const;
+
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
 
@@ -95,10 +98,20 @@ struct server_context {
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);
 
+    // test hook: called on the server thread once per task that starts its prompt in a slot, after the rows past the reused prefix are
+    // removed: the slot holds the state that the task reuses (from the slot, the prompt cache or a checkpoint) and nothing more, and no
+    // row of the task is decoded yet. A non-empty path that it returns saves the slot there as SLOT_SAVE does (the tokens of the slot
+    // are the reused ones). Set before start_loop()
+    void set_prompt_start_hook(std::function<std::string(int /* id_slot */, int /* id_task */)> hook);
+
     // decode video with a custom decoder instead of ffmpeg, the decoder must outlive the server
     // note: must be set before load_model() is called
     void set_video_decoder(const mtmd_helper_video_decoder * decoder);
 };
+
+// --sched-invariant: why a server cannot start with these parameters (empty when it can); llama-server checks it at its start, before
+// any network or file access for a model, load_model() before it reads anything
+std::string server_sched_invariant_start_error(const common_params & params);
 
 
 // forward declarations

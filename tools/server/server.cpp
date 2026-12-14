@@ -857,6 +857,12 @@ static int server_run_instance(common_params & params, server_role & role, commo
 //
 
 static int server_run(common_params & params, int argc, char ** argv, server_role & role, const server_run_opts & opts) {
+    // before any network or file access for a model (the -hf probe below, the download, the model read) and before the HTTP server
+    if (const std::string err = server_sched_invariant_start_error(params); !err.empty()) {
+        SRV_ERR("%s\n", err.c_str());
+        return 1;
+    }
+
     common_models_handler models_handler;
 
     // -hf may name a preset repo, which makes this a router: settle that before deciding the role

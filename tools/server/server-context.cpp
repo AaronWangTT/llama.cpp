@@ -139,6 +139,27 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     return result;
 }
 
+// the draft model of another type than the MTP draft (a draft context of its own, with its state in a slot file), empty if none
+// the MTP draft and the n-gram drafts (no draft context) are not listed
+static std::string spec_other_draft(const common_params_speculative & sp) {
+    for (const auto type : sp.types) {
+        switch (type) {
+            case COMMON_SPECULATIVE_TYPE_NONE:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                break;
+            default:
+                return common_speculative_type_to_str(type);
+        }
+    }
+    const bool mtp = std::find(sp.types.begin(), sp.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != sp.types.end();
+    return sp.has_dft() && !mtp ? "a draft model" : "";
+}
+
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
     SLOT_STATE_IDLE,
@@ -352,6 +373,9 @@ struct server_slot {
 
     // --slot-select-reuse: the state could not be saved and stays in the slot, do not try again at every launch
     bool save_failed = false;
+
+    // the task whose prompt start hook is still due (see server_context::set_prompt_start_hook()), -1 if none
+    int id_task_prompt_start = -1;
 
     // evict = false: the copy must not cost another cached prompt its place, and it is the first one to go
     bool prompt_save(server_prompt_cache & prompt_cache, bool evict = true) const {
@@ -1109,6 +1133,9 @@ public:
 
     server_state_callback_t callback_state = [](server_state, json) -> void {};
 
+    // see server_context::set_prompt_start_hook()
+    std::function<std::string(int, int)> prompt_start_hook;
+
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
     }
@@ -1171,6 +1198,18 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+
+    // --sched-invariant: the slots that failed in a decode call of the current batch, their other rows are not decoded; while
+    // n_batch_failed is 0 the rows are not looked at
+    std::vector<bool> batch_failed;
+    int32_t           n_batch_failed = 0;
+
+    void set_batch_failed(int id_slot) {
+        if (!batch_failed[id_slot]) {
+            batch_failed[id_slot] = true;
+            n_batch_failed++;
+        }
+    }
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1314,6 +1353,12 @@ private:
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
 
+        // --sched-invariant: refused configurations, before anything is read (llama-server checks it already at its start)
+        if (const std::string err = server_sched_invariant_start_error(params); !err.empty()) {
+            SRV_ERR("%s\n", err.c_str());
+            return false;
+        }
+
         const bool is_resume = sleeping;
 
         params_base = params;
@@ -1424,6 +1469,19 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        // --sched-invariant on qwen4exp: the only draft model is the MTP draft, the decode loop and the restore of a slot file follow it (it
+        // mirrors every target row, EAGLE3 defers its last row); the n-gram drafts keep no draft state and are allowed. A request cannot
+        // change the types (the field speculative.type is compiled out in server-schema.cpp)
+        if (params_base.sched_invariant) {
+            const std::string arch  = common_model_arch(model_tgt);
+            const std::string other = spec_other_draft(params_base.speculative);
+            if (!other.empty() && arch == "qwen4exp") {
+                SRV_ERR("--sched-invariant: speculative decoding with %s is not supported for %s, its only draft model is the MTP draft (draft-mtp)\n",
+                        other.c_str(), arch.c_str());
+                return false;
+            }
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -1661,6 +1719,29 @@ private:
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+
+            // --sched-invariant: a draft decode call that finds no room in the KV cache clears idle slots and decodes the same rows again,
+            // instead of failing its requests (tests only, with LLAMA_TEST_FLAG=1: LLAMA_TEST_FR_OFF=1 keeps the old rule)
+            const char * test_flag = getenv("LLAMA_TEST_FLAG");
+            const char * fr_off    = getenv("LLAMA_TEST_FR_OFF");
+            const bool   test_off  = test_flag && strcmp(test_flag, "1") == 0 && fr_off && strcmp(fr_off, "1") == 0;
+            if (test_off) {
+                SRV_WRN("%s", "LLAMA_TEST_FR_OFF: a draft decode call without room fails its requests\n");
+            }
+            if (params_base.sched_invariant && !test_off) {
+                common_speculative_set_free_room(spec.get(), [this]() {
+                    bool res = false;
+                    // the tasks processed while yielding read the slots
+                    if (!queue_tasks.pause_yield([&]() { res = try_clear_idle_slots(); })) {
+                        SRV_WRN("%s", "a draft decode call found no free space in the KV cache, the queue cannot pause: no idle slot is cleared\n");
+                        return false;
+                    }
+                    if (!res) {
+                        SRV_WRN("%s", "a draft decode call found no free space in the KV cache and no idle slot to clear\n");
+                    }
+                    return res;
+                });
+            }
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -1738,10 +1819,17 @@ private:
 
         // the update_slots() logic will always submit a maximum of n_batch or n_parallel tokens
         // note that n_batch can be > n_ctx (e.g. for non-causal attention models such as BERT where the KV cache is not used)
+        // --sched-invariant: the prompt tokens have n_batch on top of the generated tokens
         {
             const int32_t n_batch = llama_n_batch(ctx_tgt);
             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
-            batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
+            batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel) * (params_base.sched_invariant ? 2 : 1), n_embd);
+        }
+
+        // --sched-invariant: the MTP draft splits the prompt pieces of a call with its own n_ubatch
+        if (params_base.sched_invariant && ctx_dft && llama_n_ubatch(ctx_dft) != llama_n_ubatch(ctx_tgt)) {
+            SRV_WRN("--sched-invariant: the draft context splits the prompt pieces with n_ubatch = %d, not %d\n",
+                    llama_n_ubatch(ctx_dft), llama_n_ubatch(ctx_tgt));
         }
 
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
@@ -2512,6 +2600,10 @@ private:
 
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+
+            // --sched-invariant: the children sample the logits of the last prompt row of the parent with their own seed, the backend
+            // sampler of the parent would give them the token it sampled with the seed of the parent
+            use_backend_sampling &= !(params_base.sched_invariant && (task.is_parent() || task.is_child()));
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
@@ -3531,17 +3623,31 @@ private:
 
     // returns the number of bytes consumed, 0 if there is no usable draft state
     // the draft starts empty unless the file holds a draft state that fits the draft context
-    size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
+    // strict (--sched-invariant): the whole draft section is read and checked against this server before any state is set; why is empty
+    // if the slot then holds the draft state and the speculative state that this server keeps, else the reason and nothing is set
+    size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot, bool strict, std::string & why) const {
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
         common_speculative_reset(spec.get(), slot.id);
+        why = "the draft state section of the slot save file is invalid";
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
         if (!ifs || file_size < offset || !ifs.seekg(offset)) {
             return 0;
         }
         const size_t n_avail = file_size - offset;
+
+        // strict: what this server keeps for a slot - the MTP draft context (the only draft under --sched-invariant) and the speculative
+        // state of the implementation, whose size is that of an empty slot
+        std::vector<uint8_t> spec_empty;
+        const bool has_spec = strict && common_speculative_get_state(spec.get(), slot.id, spec_empty);
+        if (strict && n_avail == 0) {
+            // save_slot_draft() writes no section only without a draft context and a speculative state
+            why = ctx_dft == nullptr && !has_spec ? "" : "the slot save file has no draft state for this server";
+            return 0;
+        }
+
         size_t n_read = 0;
         uint32_t magic   = 0;
         uint32_t version = 0;
@@ -3556,6 +3662,19 @@ private:
             SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
             return 0;
         }
+        if (strict) {
+            if (n_read != n_avail) {
+                return n_read;
+            }
+            why = "the draft state of the slot save file does not fit this server";
+            if ((ctx_dft != nullptr) == data_dft.empty()) {
+                return n_read;
+            }
+            if (has_spec ? data_spec.size() != spec_empty.size() : !data_spec.empty()) {
+                why = "the speculative state of the slot save file does not fit this server";
+                return n_read;
+            }
+        }
         if (!data_dft.empty()) {
             const llama_state_seq_flags flags = ggml_kperf_on(GGML_KPERF_HOST_SLOT_IO_POOL) ? LLAMA_STATE_SEQ_FLAGS_STAGED : LLAMA_STATE_SEQ_FLAGS_NONE;
             if (ctx_dft == nullptr ||
@@ -3567,11 +3686,74 @@ private:
                 return n_read;
             }
         }
+        if (strict && ctx_dft != nullptr) {
+            // the MTP draft mirrors every target row: its rows end where the target rows end (-1 for an empty slot)
+            const llama_pos pos_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+            const llama_pos pos_dft = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id);
+            if (pos_dft != pos_tgt) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                why = string_format("the draft state of the slot save file ends at position %d, the target state at %d", pos_dft, pos_tgt);
+                return n_read;
+            }
+            if (!llama_memory_seq_ends_at(llama_get_memory(ctx_dft), slot.id, pos_tgt)) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                why = string_format("the parts of the draft state of the slot save file do not all end at position %d, where the target state ends", pos_tgt);
+                return n_read;
+            }
+        }
         if (!data_spec.empty()) {
             common_speculative_set_state(spec.get(), slot.id, data_spec);
         }
+        if (strict) {
+            std::vector<uint8_t> cur_spec;
+            common_speculative_get_state(spec.get(), slot.id, cur_spec);
+            if (has_spec && cur_spec != data_spec) {
+                why = "the speculative state of the slot save file does not fit this server";
+                return n_read;
+            }
+            why.clear();
+        }
         SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
         return n_read;
+    }
+
+    // SLOT_SAVE: the tokens and the target state, the context checkpoints, the draft state; n_bytes: the bytes written
+    bool save_slot_file(const server_slot & slot, const std::string & filepath, size_t & n_bytes, std::string & err, error_type & err_type) const {
+        n_bytes = 0;
+        err_type = ERROR_TYPE_SERVER;
+
+        std::vector<char> packed;
+        try {
+            packed = slot.prompt.tokens.serialize();
+        } catch (const std::exception & e) {
+            err = e.what();
+            err_type = ERROR_TYPE_NOT_SUPPORTED;
+            return false;
+        }
+
+        GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+        const size_t nwrite = llama_state_seq_save_file(
+            ctx_tgt, filepath.c_str(), slot.id,
+            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+        if (nwrite == 0) {
+            err = "Unable to save slot";
+            return false;
+        }
+
+        size_t nwrite_ckpt = 0;
+        if (!save_slot_checkpoints(filepath, slot, nwrite_ckpt)) {
+            err = "Unable to save slot: incomplete context checkpoints";
+            return false;
+        }
+
+        size_t nwrite_dft = 0;
+        if (!save_slot_draft(filepath, slot, nwrite_dft)) {
+            err = "Unable to save slot: incomplete draft state";
+            return false;
+        }
+
+        n_bytes = nwrite + nwrite_ckpt + nwrite_dft;
+        return true;
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -3594,6 +3776,17 @@ private:
                 {
                     if (task.need_sampling() && !decision.can_generate()) {
                         send_error(task, "This model is a decision model without text generation, use /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+
+                    // --sched-invariant: a task, or a child task of it, that asks for backend sampling is refused with its whole group
+                    // before a slot is chosen or changed (the routes refuse such a request when they parse it; this also covers tasks
+                    // posted to the queue directly)
+                    if (params_base.sched_invariant && (task.params.sampling.backend_sampling ||
+                            std::any_of(task.child_tasks.begin(), task.child_tasks.end(), [](const server_task & child) {
+                                return child.params.sampling.backend_sampling;
+                            }))) {
+                        send_error(task, "backend sampling is not supported with --sched-invariant", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
 
@@ -3818,32 +4011,11 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    std::vector<char> packed;
-                    try {
-                        packed = slot->prompt.tokens.serialize();
-                    } catch (const std::exception & err) {
-                        send_error(task, err.what(), ERROR_TYPE_NOT_SUPPORTED);
-                        break;
-                    }
-
-                    GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
-                    const size_t nwrite = llama_state_seq_save_file(
-                        ctx_tgt, filepath.c_str(), slot->id,
-                        reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
-                    if (nwrite == 0) {
-                        send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
-                        send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    size_t nwrite_dft = 0;
-                    if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
-                        send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
+                    size_t nwrite = 0;
+                    std::string err;
+                    error_type err_type = ERROR_TYPE_SERVER;
+                    if (!save_slot_file(*slot, filepath, nwrite, err, err_type)) {
+                        send_error(task, err, err_type);
                         break;
                     }
 
@@ -3856,7 +4028,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = nwrite;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3867,6 +4039,16 @@ private:
                     if (slot == nullptr) {
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
+                    }
+                    // --sched-invariant: the draft section of a slot file is checked by the rules of the MTP draft; another draft model (not
+                    // on qwen4exp, see load_model()) has other rules, its slot file is not restored and the slot is not changed
+                    if (params_base.sched_invariant) {
+                        const std::string other = spec_other_draft(params_base.speculative);
+                        if (!other.empty()) {
+                            send_error(task, "Unable to restore slot: --sched-invariant restores a slot file only with the MTP draft or without a draft model, not with " + other,
+                                    ERROR_TYPE_NOT_SUPPORTED);
+                            break;
+                        }
                     }
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
@@ -3904,6 +4086,19 @@ private:
                             throw std::runtime_error("Invalid tokens in slot save file");
                         }
 
+                        // --sched-invariant: the target rows end where the tokens end (an empty slot has neither), in each part of the
+                        // memory, else a request would reuse tokens without their rows
+                        if (params_base.sched_invariant) {
+                            const llama_pos pos_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot->id);
+                            const llama_pos pos_tok = restored.pos_next() - 1;
+                            if (pos_tgt != pos_tok) {
+                                throw std::runtime_error(string_format("the target state of the slot save file ends at position %d, its tokens at %d", pos_tgt, pos_tok));
+                            }
+                            if (!llama_memory_seq_ends_at(llama_get_memory(ctx_tgt), slot->id, pos_tok)) {
+                                throw std::runtime_error(string_format("the parts of the target state of the slot save file do not all end at position %d, where its tokens end", pos_tok));
+                            }
+                        }
+
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
@@ -3914,7 +4109,16 @@ private:
 
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    std::string why_dft;
+                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot, params_base.sched_invariant, why_dft);
+
+                    // --sched-invariant: without the draft and speculative state that this server keeps the target state is not restored
+                    // either, a later request would reuse it with another draft state
+                    if (params_base.sched_invariant && !why_dft.empty()) {
+                        slot->prompt_clear();
+                        send_error(task, "Unable to restore slot: " + why_dft, ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -4222,8 +4426,35 @@ private:
 
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
+        if (n_batch_failed > 0 || batch_failed.size() != slots.size()) {
+            batch_failed.assign(slots.size(), false);
+            n_batch_failed = 0;
+        }
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            // --sched-invariant: the rows of a slot that failed in an earlier call of this batch are dropped, not decoded
+            if (params_base.sched_invariant && n_batch_failed > 0 && batch_failed[batch.tokens[off].id_slot]) {
+                int32_t n_drop = 1;
+                while (off + n_drop < batch.size() && batch.tokens[off + n_drop].id_slot == batch.tokens[off].id_slot) {
+                    n_drop++;
+                }
+                SRV_WRN("dropping %d tokens of slot %d at off = %d, the slot failed in an earlier decode call\n", n_drop, batch.tokens[off].id_slot, off);
+                off_next = off + n_drop;
+                continue;
+            }
+
+            int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            if (params_base.sched_invariant) {
+                n_tokens = std::min(n_batch, sched_call_size(off));
+
+                // a call never holds rows of a failed slot, they are dropped at the start of the next call
+                for (int32_t i = off + 1; n_batch_failed > 0 && i < off + n_tokens; ++i) {
+                    if (batch_failed[batch.tokens[i].id_slot]) {
+                        n_tokens = i - off;
+                        break;
+                    }
+                }
+            }
+            SRV_TRC("decode call: off = %d, n_tokens = %d of %d, runs:%s\n", off, n_tokens, batch.size(), batch_runs_str(off, n_tokens).c_str());
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -4505,9 +4736,22 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
-            queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
-            });
+            bool draft_ok = true;
+            try {
+                queue_tasks.yield_to_queue([&]() {
+                    draft_ok = common_speculative_draft(spec.get());
+                });
+            } catch (...) {
+                // an exception of a task of the worker is rethrown after the draft call: its failed requests get their errors first
+                if (!draft_ok) {
+                    fail_draft_slots(drafting, generating);
+                }
+                throw;
+            }
+
+            if (!draft_ok) {
+                fail_draft_slots(drafting, generating);
+            }
         }
 
         // make checkpoints if needed
@@ -4567,6 +4811,16 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
+        // --sched-invariant: the prompt tokens have n_batch on top of the generated tokens, which are decoded in a call of their own,
+        // and a slot adds whole pieces of its prompt: n_ubatch tokens, or fewer up to its next break
+        const bool sched_inv = params_base.sched_invariant;
+        const int32_t n_gen  = sched_inv ? batch.size() : 0;
+
+        // the tokens of the batch that count against n_batch
+        auto n_used = [&]() {
+            return batch.size() - n_gen;
+        };
+
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
@@ -4575,7 +4829,7 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || n_used() + (sched_inv ? n_ubatch : 1) > n_batch) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -4914,7 +5168,8 @@ private:
 
                             // --checkpoint-keep-system: a context checkpoint near the end of the prefix shared with this or another state (system prompt and tools), the next prompt with that prefix starts there
                             // it is 64 tokens before the end: a prompt that differs a little earlier (another value in the same line) can start there too
-                            if (params_base.checkpoint_keep_system) {
+                            // --sched-invariant: not done, the other states would move the breaks of this prompt
+                            if (params_base.checkpoint_keep_system && !params_base.sched_invariant) {
                                 const int32_t n_ckpt = std::max(n_prefix, n_shared_other(slot, input_tokens)) - 64;
                                 if (n_ckpt - n_past >= std::max(1, params_base.checkpoint_min_step)) {
                                     slot.n_tokens_ckpt_shared = n_ckpt;
@@ -4951,13 +5206,18 @@ private:
                                 send_partial_response(slot, {}, false, true);
                             }
                         }
+
+                        // test hook: it runs below, once the rows after the reused prefix are removed
+                        if (prompt_start_hook) {
+                            slot.id_task_prompt_start = slot.task->id;
+                        }
                     } // end of SLOT_STATE_STARTED
 
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter
                         // with non-causal attention the whole batch must fit in one ubatch, see llama_decode
                         const int32_t n_batch_max = llama_get_causal_attn(ctx_tgt) ? n_batch : std::min(n_batch, n_ubatch);
-                        if (batch.size() + slot.task->n_tokens() > n_batch_max) {
+                        if (n_used() + slot.task->n_tokens() > n_batch_max) {
                             return;
                         }
                     }
@@ -4972,6 +5232,18 @@ private:
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
                     slot.mem.seq_rm(slot.id, p0, -1);
+
+                    // test hook: the slot holds the state that the task reuses and nothing more, no row of the task is decoded yet
+                    if (prompt_start_hook && slot.id_task_prompt_start == slot.task->id) {
+                        slot.id_task_prompt_start = -1;
+                        const std::string path = prompt_start_hook(slot.id, slot.task->id);
+                        size_t n_bytes = 0;
+                        std::string err;
+                        error_type err_type = ERROR_TYPE_SERVER;
+                        if (!path.empty() && !save_slot_file(slot, path, n_bytes, err, err_type)) {
+                            SLT_WRN(slot, "prompt start hook: %s\n", err.c_str());
+                        }
+                    }
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
@@ -5083,8 +5355,19 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // --sched-invariant: tokens of the current piece of this slot
+                    int32_t n_piece = 0;
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && (sched_inv || batch.size() < n_batch)) {
+                        // a piece is complete: the next one starts only if a whole piece fits, the outputs of a decision are not split
+                        if (sched_inv && n_piece == n_ubatch && (n_decision_first < 0 || slot.prompt.n_tokens() < n_decision_first)) {
+                            if (n_used() + n_ubatch > n_batch) {
+                                break;
+                            }
+                            n_piece = 0;
+                        }
+
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5097,7 +5380,9 @@ private:
                         }
 
                         // the outputs of a decision are read from one batch, do not split them
-                        if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch) {
+                        // --sched-invariant: the decision starts a run of its own
+                        if (slot.prompt.n_tokens() == n_decision_first &&
+                                ((sched_inv && batch.size() > n_tokens_prev) || n_used() + slot.task->n_tokens() - n_decision_first > n_batch)) {
                             break;
                         }
 
@@ -5124,13 +5409,16 @@ private:
                             batch.set_decision_group(batch.size() - 1, slot.task->decision.group[slot.prompt.n_tokens()]);
                         }
                         slot.prompt.tokens.push_back(cur_tok);
+                        n_piece++;
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                        // --sched-invariant: min step past the last user message break of the prompt, see server_user_cut()
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (sched_inv ? server_user_cut(spans, pos, params_base.checkpoint_min_step) :
+                                    pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
                                 break;
                             }
                         }
@@ -5184,7 +5472,8 @@ private:
                         is_offset_start = is_offset_start || slot.task->n_tokens() - n_tokens_start == offset;
                     }
 
-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
+                    // --sched-invariant: only where the prompt breaks at a user message
+                    const bool is_user_start = sched_inv ? server_user_cut(spans, n_tokens_start, params_base.checkpoint_min_step) : spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
                     const bool is_shared_end = n_tokens_start == slot.n_tokens_ckpt_shared;
 
@@ -5322,6 +5611,128 @@ private:
         return true;
     }
 
+    // --sched-invariant: the size of the decode call at off, see server_sched_call_size()
+    int32_t sched_call_size(int32_t off) const {
+        const int32_t n_rs_seq = llama_n_rs_seq(ctx_tgt);
+
+        // the outputs of a decision are read from one call
+        const server_slot & slot = slots[batch.tokens[off].id_slot];
+        const bool is_decision = slot.task && slot.task->type == SERVER_TASK_TYPE_DECISION;
+
+        return server_sched_call_size(batch.tokens, off, llama_n_ubatch(ctx_tgt), n_rs_seq > 0 && !is_decision ? n_rs_seq + 1 : 0);
+    }
+
+    // the runs of the tokens [off, off + n) of the batch as " slot:n_tokens(p|g)", for the logs
+    std::string batch_runs_str(int32_t off, int32_t n) const {
+        std::string res;
+        for (int32_t i = off; i < off + n; ) {
+            int32_t j = i + 1;
+            while (j < off + n && batch.tokens[j].id_slot == batch.tokens[i].id_slot && batch.tokens[j].is_prompt == batch.tokens[i].is_prompt) {
+                j++;
+            }
+            res += string_format(" %d:%d%s", batch.tokens[i].id_slot, j - i, batch.tokens[i].is_prompt ? "p" : "g");
+            i = j;
+        }
+        return res;
+    }
+
+    // --sched-invariant: fail the slots with tokens in [off, off + n) and clear their states, the call may have changed them in part;
+    // with them the other slots of their n_cmpl > 1 groups, which share the prompt state; their other rows of the batch are dropped
+    void fail_call_slots(int32_t off, int32_t n, const std::string & err) {
+        std::vector<bool> fail(slots.size(), false);
+        for (int32_t i = off; i < off + n; ++i) {
+            fail[batch.tokens[i].id_slot] = true;
+        }
+
+        for (const auto & slot : slots) {
+            if (!fail[slot.id] || !slot.is_processing() || !(slot.task->is_parent() || slot.task->is_child())) {
+                continue;
+            }
+            const int id_group = slot.task->is_child() ? slot.task->id_parent : slot.task->id;
+            for (const auto & other : slots) {
+                if (other.is_processing() && (other.task->id == id_group || other.task->id_parent == id_group)) {
+                    fail[other.id] = true;
+                }
+            }
+        }
+
+        for (auto & slot : slots) {
+            if (!fail[slot.id]) {
+                continue;
+            }
+            set_batch_failed(slot.id);
+            if (slot.is_processing()) {
+                SLT_WRN(slot, "%s, this request fails with the other requests of its decode call and of its n_cmpl group\n", err.c_str());
+
+                send_error(slot, err);
+                slot.release();
+                slot.i_batch = -1;
+                slot.prompt_clear();
+            }
+        }
+    }
+
+    // a draft decode call failed: every slot with a row in it has no draft. Under --sched-invariant each of them and the
+    // processing slots of its n_cmpl group end with one error, their state cleared, and leave this step (no verify, no redraw); without
+    // it they generate this step without a draft
+    void fail_draft_slots(std::vector<server_slot *> & drafting, std::vector<server_slot *> & generating) {
+        std::vector<server_slot *> failed;
+        for (server_slot * s : drafting) {
+            if (common_speculative_get_draft_params(spec.get(), s->id).failed) {
+                failed.push_back(s);
+            }
+        }
+
+        if (!params_base.sched_invariant) {
+            for (server_slot * s : failed) {
+                SLT_WRN(*s, "%s", "a draft decode call of this request failed, this step has no draft\n");
+            }
+            return;
+        }
+
+        // the n_cmpl group of a slot: the id of its parent task
+        auto group_of = [](const server_slot & slot) {
+            return slot.task->is_child() ? slot.task->id_parent : slot.task->is_parent() ? slot.task->id : -1;
+        };
+        std::vector<int> groups;
+        for (server_slot * s : failed) {
+            if (group_of(*s) >= 0) {
+                groups.push_back(group_of(*s));
+            }
+        }
+        std::vector<server_slot *> ending = failed;
+        for (auto & slot : slots) {
+            if (slot.is_processing() && std::find(ending.begin(), ending.end(), &slot) == ending.end() &&
+                    std::find(groups.begin(), groups.end(), group_of(slot)) != groups.end()) {
+                ending.push_back(&slot);
+            }
+        }
+
+        for (server_slot * s : ending) {
+            const bool in_call = std::find(failed.begin(), failed.end(), s) != failed.end();
+            SLT_WRN(*s, "%s\n", in_call ? "a draft decode call of this request failed, it fails with the other requests of that call" :
+                    "a request of its n_cmpl group failed in a draft decode call, it fails with it");
+
+            send_error(*s, "failed to draft");
+            s->release();
+            s->i_batch = -1;
+            s->prompt_clear();
+        }
+
+        auto drop = [&](std::vector<server_slot *> & v) {
+            v.erase(std::remove_if(v.begin(), v.end(), [&](server_slot * s) {
+                return std::find(ending.begin(), ending.end(), s) != ending.end();
+            }), v.end());
+        };
+        drop(drafting);
+        drop(generating);
+
+        // the rows that stay in the batch need a slot of their own for the batch settings
+        if (std::find(ending.begin(), ending.end(), batch.slot_batched) != ending.end()) {
+            batch.slot_batched = generating.empty() ? nullptr : generating.front();
+        }
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // n_skip: tokens at off that the caller must drop before the retry, they belong to a slot that failed alone
     // throw std::runtime_error on fatal error
@@ -5367,10 +5778,32 @@ private:
         });
 
         if (ret != 0) {
+            const bool sched_inv = params_base.sched_invariant;
+
+            // the call cannot be cut further; --sched-invariant: a call of one prompt piece, of the generated tokens or of a decision
+            const server_slot & slot_off = slots[batch.tokens[off].id_slot];
+            const bool is_unit = sched_inv ?
+                !batch.tokens[off].is_prompt || batch.view.size() <= llama_n_ubatch(ctx_tgt) || (slot_off.task && slot_off.task->type == SERVER_TASK_TYPE_DECISION) :
+                n_batch == 1;
+
+            if (sched_inv && ret == 1) {
+                if (try_clear_idle_slots()) {
+                    SRV_WRN("failed to find free space in the KV cache, retrying after clearing idle slots, off = %d, n_tokens = %d\n", off, batch.view.size());
+                    return false;
+                }
+
+                // the pieces of a prompt run that do not fit go to calls of their own, a piece is never cut
+                if (!is_unit) {
+                    n_batch = llama_n_ubatch(ctx_tgt);
+                    SRV_WRN("failed to find free space in the KV cache, retrying with one piece, off = %d, n_tokens = %d\n", off, batch.view.size());
+                    return false;
+                }
+            }
+
             {
                 std::string err;
 
-                if (n_batch == 1 && ret == 1) {
+                if (is_unit && ret == 1) {
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
@@ -5386,13 +5819,18 @@ private:
                 }
 
                 // TODO: handle ret == 2 (abort) when we start aborting
+                // --sched-invariant: as a compute error, the call may be processed in part
+                if (sched_inv && ret == 2) {
+                    err = "Decode aborted.";
+                }
 
                 if (!err.empty()) {
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
 
                     // --ctx-exceed-fail-one: the token at off found no room, only its slot fails
                     // the tokens of a slot are next to each other in the batch, the ones before off are decoded
-                    if (params_base.ctx_exceed_fail_one && n_batch == 1 && ret == 1 && !batch.has_embd()) {
+                    // --sched-invariant: the first slot of the call fails, with all its tokens of the batch, then the call is tried again
+                    if (params_base.ctx_exceed_fail_one && is_unit && ret == 1 && !batch.has_embd()) {
                         server_slot & slot = slots[batch.tokens[off].id_slot];
 
                         if (slot.is_processing() && !slot.task->is_parent() && !slot.task->is_child()) {
@@ -5410,6 +5848,7 @@ private:
                             send_error(slot, err);
                             slot.release();
                             slot.i_batch = -1;
+                            set_batch_failed(slot.id);
 
                             if (n_keep > 0 && n_keep <= slot.prompt.n_tokens()) {
                                 slot.prompt.tokens.keep_first(n_keep);
@@ -5421,6 +5860,15 @@ private:
 
                             return false;
                         }
+                    }
+
+                    // --sched-invariant: the call holds the rows of its own slots only, the other slots go on
+                    if (sched_inv && (ret < 0 || ret == 2)) {
+                        fail_call_slots(off, batch.view.size(), err);
+                        n_skip  = batch.view.size();
+                        n_batch = llama_n_batch(ctx_tgt);
+
+                        return false;
                     }
 
                     for (auto & slot : slots) {
@@ -5464,14 +5912,25 @@ private:
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
 
+                // --sched-invariant: the draft states of the other slots are not touched
+                if (params_base.sched_invariant) {
+                    fail_call_slots(off, batch.view.size(), "failed to process speculative batch");
+                    n_skip = batch.view.size();
+
+                    return false;
+                }
+
                 // TODO: handle error
                 throw std::runtime_error("failed to process speculative batch");
             }
         }
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
+        // --sched-invariant: after the call that decoded the last prompt row of the parent, in the target and in the MTP mirror; the
+        // batch can hold calls before it (the generated tokens of other slots, the first pieces of the prompt)
         for (auto & slot : slots) {
-            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent()) {
+            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent() &&
+                    (!params_base.sched_invariant || (off <= slot.i_batch && slot.i_batch < off + (int32_t) batch.view.size()))) {
                 std::vector<server_slot *> children;
                 for (auto & other : slots) {
                     if (other.state == SLOT_STATE_WAIT_OTHER && slot.task->id == other.task->id_parent) {
@@ -5696,6 +6155,12 @@ private:
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
+
+            // indices of the logits of the current sub-batch, see is_inside_view(); the generated tokens start after off when the
+            // run of a slot before them failed alone (--ctx-exceed-fail-one)
+            for (auto & i : spec_i_batch) {
+                i -= off;
+            }
 
             // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
             const bool use_ckpt_tgt =
@@ -5987,6 +6452,14 @@ private:
 server_context::server_context() : impl(new server_context_impl()) {}
 server_context::~server_context() = default;
 
+std::string server_sched_invariant_start_error(const common_params & params) {
+    // the backend sampler of a slot is in the graph of every ubatch of the target context, also of the other requests
+    if (params.sched_invariant && params.sampling.backend_sampling) {
+        return "--sched-invariant: backend sampling of the target (--backend-sampling) is not supported with --sched-invariant";
+    }
+    return "";
+}
+
 bool server_context::load_model(common_params & params) {
     return impl->load_model(params);
 }
@@ -6002,6 +6475,10 @@ void server_context::terminate() {
 
 llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
+}
+
+llama_context * server_context::get_llama_context_dft() const {
+    return impl->ctx_dft;
 }
 
 server_response_reader server_context::get_response_reader() {
@@ -6105,6 +6582,10 @@ struct server_res_generator : server_res_spipe {
 
 void server_context::set_state_callback(server_state_callback_t callback) {
     impl->callback_state = std::move(callback);
+}
+
+void server_context::set_prompt_start_hook(std::function<std::string(int, int)> hook) {
+    impl->prompt_start_hook = std::move(hook);
 }
 
 void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder) {

@@ -67,6 +67,40 @@ struct server_prompt {
 // at the positions of heads (--checkpoint-system-end), at most max(1, n_max - 1) of them and never all, so one can always be erased
 std::vector<bool> server_ckpt_kept(const std::vector<int64_t> & n_tokens, const std::vector<int64_t> & heads, int32_t n_max);
 
+// --sched-invariant: the prompt breaks at the user message that starts at pos: the first and the last user message, and a user message
+// more than min_step tokens after the previous user message where the prompt breaks. A function of the message spans only: the
+// checkpoints that a slot keeps (another conversation, a restored state) do not move the breaks.
+bool server_user_cut(const common_chat_msg_spans & spans, int32_t pos, int32_t min_step);
+
+// --sched-invariant: the number of tokens of the decode call at off. The batch holds the generated tokens of all slots first, then
+// the prompt runs of the slots (T has id_slot and is_prompt). A call takes all generated tokens, as the verify rows of a step are read
+// from one call, or the prompt run of one slot. A prompt run longer than n_ubatch whose last piece is shorter than n_keep_tail stops
+// before that piece: a split that keeps the last n_keep_tail tokens of a sequence in one ubatch would move the boundary of the last
+// two pieces.
+template <typename T>
+int32_t server_sched_call_size(const std::vector<T> & tokens, int32_t off, int32_t n_ubatch, int32_t n_keep_tail) {
+    const int32_t n_tokens = (int32_t) tokens.size();
+
+    int32_t n = 1;
+    if (!tokens[off].is_prompt) {
+        while (off + n < n_tokens && !tokens[off + n].is_prompt) {
+            n++;
+        }
+        return n;
+    }
+
+    while (off + n < n_tokens && tokens[off + n].is_prompt && tokens[off + n].id_slot == tokens[off].id_slot) {
+        n++;
+    }
+
+    const int32_t n_last = n % n_ubatch;
+    if (n > n_ubatch && n_last > 0 && n_last < n_keep_tail) {
+        n -= n_last;
+    }
+
+    return n;
+}
+
 // host.pcache_pool: the memory of the prompt cache in blocks; the blocks of a state that leaves the cache wait for the next state
 struct server_block_pool {
     static constexpr size_t block_size = 8u*1024*1024;

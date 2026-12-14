@@ -187,7 +187,15 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("If greater than 0, force samplers to return at least N possible tokens"));
 
     add((new field_bool("backend_sampling", params.sampling.backend_sampling))
-        ->set_desc("Use backend sampling instead of llama.cpp sampling"));
+        ->set_desc("Use backend sampling instead of llama.cpp sampling (refused with --sched-invariant)")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            const bool v = data.at("backend_sampling").get<bool>();
+            // the backend sampler of a slot is in the graph of every ubatch of the context, also of the other requests
+            if (v && params_base.sched_invariant) {
+                throw std::invalid_argument("backend sampling is not supported with --sched-invariant");
+            }
+            ctx.params.sampling.backend_sampling = v;
+        }));
 
     add((new field_bool("post_sampling_probs", params.post_sampling_probs))
         ->set_desc("Return probabilities of top n_probs tokens after applying the sampling chain"));

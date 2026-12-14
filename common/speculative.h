@@ -3,6 +3,8 @@
 #include "llama.h"
 #include "common.h"
 
+#include <functional>
+
 struct common_speculative;
 
 // comma separated list the provided types
@@ -79,6 +81,10 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // output of common_speculative_draft(): a draft decode call with a row of this sequence returned non-zero, its result and
+    // candidates are empty (reset at the start of every call)
+    bool failed = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -90,7 +96,12 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
-void common_speculative_draft(common_speculative * spec);
+// returns false when a draft decode call failed: every sequence with a row in it has `failed` set and no draft
+bool common_speculative_draft(common_speculative * spec);
+
+// called inside common_speculative_draft() when a draft decode call finds no memory slot (rc 1): return true after room was freed, then
+// the same rows are decoded again (the samplers and the proposals so far are not touched); it must not change a drafting sequence
+void common_speculative_set_free_room(common_speculative * spec, std::function<bool()> free_room);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);

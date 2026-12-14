@@ -39,6 +39,7 @@ private:
         bool stop     = false;
         bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
         bool yielding = false; // work() is still running on the start_loop() thread
+        bool pause    = false; // set by pause_yield(): the worker stops after its current task, also with more tasks in the queue
     };
     worker_t worker;
 
@@ -46,6 +47,7 @@ private:
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
+    std::function<void(const char *)>         callback_test_point;
 
 public:
     ~server_queue() { worker_stop(); }
@@ -108,6 +110,12 @@ public:
     // tasks declined by callback_new_task are put back in the queue once this returns
     void yield_to_queue(std::function<void()> && work);
 
+    // inside the work() of yield_to_queue(): the worker stops after its current task, fn runs on this thread, then the yield goes on
+    // use case: change the state that the tasks processed while yielding read (e.g. clear an idle slot)
+    // returns false without running fn when there is no yield to pause: outside yield_to_queue(), or the worker stopped (terminate(), an
+    // exception of a task); the yield is then not started again, also not after a terminate() while fn runs
+    bool pause_yield(std::function<void()> && fn);
+
     // for metrics
     size_t queue_tasks_deferred_size() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -139,6 +147,12 @@ public:
     // note: caller will hold mutex_tasks while calling the callbacks
     void on_sleeping_state(std::function<void(bool)> callback) {
         callback_sleeping_state.push_back(std::move(callback));
+    }
+
+    // tests only: called with "pause" when pause_yield() asks the worker to stop, and with "idle" when the worker ends a yield (busy
+    // is false, the exception of a task is already kept); the queue mutex is held, the callback must not call the queue
+    void on_test_point(std::function<void(const char *)> callback) {
+        callback_test_point = std::move(callback);
     }
 
 private:

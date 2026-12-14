@@ -147,6 +147,10 @@ bool server_queue::process_new_tasks(bool is_yielding) {
             QUE_DBG("%s", "terminate\n");
             return true;
         }
+        // pause_yield() waits: stop between two tasks
+        if (is_yielding && worker.pause) {
+            return false;
+        }
         if (queue_tasks.empty()) {
             return false;
         }
@@ -206,6 +210,9 @@ void server_queue::worker_loop() {
         {
             std::unique_lock<std::mutex> lock(mutex_tasks);
             worker.busy = false;
+            if (callback_test_point) {
+                callback_test_point("idle");
+            }
         }
         condition_tasks.notify_all();
     }
@@ -284,6 +291,54 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     if (exception) {
         std::rethrow_exception(exception);
     }
+}
+
+bool server_queue::pause_yield(std::function<void()> && fn) {
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (!running || !worker.busy || !worker.yielding || worker.exception) {
+            return false;
+        }
+
+        worker.pause    = true;
+        worker.yielding = false;
+        if (callback_test_point) {
+            callback_test_point("pause");
+        }
+        condition_tasks.notify_all();
+        condition_tasks.wait(lock, [&]{
+            return !worker.busy;
+        });
+        worker.pause = false;
+
+        // the worker stopped for another reason meanwhile: the end of yield_to_queue() handles it
+        if (!running || worker.exception) {
+            return false;
+        }
+    }
+
+    std::exception_ptr exception;
+    try {
+        fn();
+    } catch (...) {
+        exception = std::current_exception();
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        // terminate() during fn: the yield is not started again
+        if (running) {
+            worker.busy     = true;
+            worker.yielding = true;
+        }
+    }
+    worker.cv.notify_one();
+
+    if (exception) {
+        std::rethrow_exception(exception);
+    }
+
+    return true;
 }
 
 void server_queue::start_loop(int64_t idle_sleep_ms) {

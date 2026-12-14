@@ -60,6 +60,31 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+bool server_user_cut(const common_chat_msg_spans & spans, int32_t pos, int32_t min_step) {
+    const int32_t pos_last = spans.last_user_message_pos();
+
+    int32_t prev = -1;
+    for (const auto & span : spans.spans) {
+        if (span.role != COMMON_CHAT_ROLE_USER) {
+            continue;
+        }
+        const int32_t cur = (int32_t) span.pos;
+        if (cur > pos) {
+            break;
+        }
+        // the difference, not prev + min_step: that overflows for a large min step (both positions are >= 0)
+        const bool is_cut = cur == pos_last || prev < 0 || cur - prev > min_step;
+        if (cur == pos) {
+            return is_cut;
+        }
+        if (is_cut) {
+            prev = cur;
+        }
+    }
+
+    return false;
+}
+
 std::vector<bool> server_ckpt_kept(const std::vector<int64_t> & n_tokens, const std::vector<int64_t> & heads, int32_t n_max) {
     std::vector<bool> res(n_tokens.size(), false);
     if (n_tokens.empty()) {

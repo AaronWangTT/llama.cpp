@@ -1183,16 +1183,69 @@ static common_decision_type common_decision_type_from_string(const std::string &
     return COMMON_DECISION_TYPE_UNKNOWN;
 }
 
+// llama_model_desc() starts with the name of the loaded architecture
+std::string common_model_arch(const struct llama_model * model) {
+    const int32_t n = llama_model_desc(model, nullptr, 0);
+    if (n <= 0) {
+        return "";
+    }
+    std::string desc(n + 1, '\0');
+    llama_model_desc(model, desc.data(), desc.size());
+    desc.resize(n);
+    return desc.substr(0, desc.find(' '));
+}
+
 common_decision_type common_get_decision_type(const struct llama_model * model) {
     char buf[64];
-    if (llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf)) < 0) {
-        return COMMON_DECISION_TYPE_NONE;
-    }
-    const std::string key = std::string(buf) + ".decision.type";
+    const std::string key = common_model_arch(model) + ".decision.type";
     if (llama_model_meta_val_str(model, key.c_str(), buf, sizeof(buf)) < 0) {
         return COMMON_DECISION_TYPE_NONE;
     }
     return common_decision_type_from_string(buf);
+}
+
+// the value of a metadata key of the model, "" if there is none
+static std::string common_model_meta_str(const struct llama_model * model, const std::string & key) {
+    const int32_t n = llama_model_meta_val_str(model, key.c_str(), nullptr, 0);
+    if (n <= 0) {
+        return "";
+    }
+    std::string val(n + 1, '\0');
+    llama_model_meta_val_str(model, key.c_str(), val.data(), val.size());
+    val.resize(n);
+    return val;
+}
+
+// empty, or the reason not to use the model: the label of its file differs from the loaded architecture, keys (arrays included) are under
+// "<label>.decision." and no known decision type is under "<arch>.decision." (they would be ignored). The key names are those of the
+// metadata the model was loaded from. Not a check of the type in general: without keys under the label an unknown type is rejected later
+static std::string common_decision_keys_check(const struct llama_model * model) {
+    const std::string label = common_model_meta_str(model, "general.architecture");
+    const std::string arch  = common_model_arch(model);
+    if (label.empty() || label == arch) {
+        return "";
+    }
+
+    const std::string prefix_label = label + ".decision.";
+    bool in_label = false;
+    for (const auto & name : llama_model_meta_key_names(model)) {
+        in_label |= string_starts_with(name, prefix_label);
+    }
+    if (!in_label) {
+        return "";
+    }
+
+    const std::string key_type = arch + ".decision.type";
+    const std::string head = string_format("the decision keys of the model are under \"%s\", the label in the file, but it is loaded as %s "
+            "(--override-kv general.architecture)", prefix_label.c_str(), arch.c_str());
+    if (llama_model_meta_val_str(model, key_type.c_str(), nullptr, 0) < 0) {
+        return head + string_format(" and has no decision type under \"%s.decision.\": they would be ignored", arch.c_str());
+    }
+    const std::string type = common_model_meta_str(model, key_type);
+    if (common_decision_type_from_string(type) == COMMON_DECISION_TYPE_UNKNOWN) {
+        return head + string_format(" and its decision type \"%s\" = \"%s\" is not a known type", key_type.c_str(), type.c_str());
+    }
+    return "";
 }
 
 common_gguf_info common_get_gguf_info(const std::string & fname) {
@@ -1294,6 +1347,14 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    {
+        const std::string why = common_decision_keys_check(model);
+        if (!why.empty()) {
+            COM_ERR("%s\n", why.c_str());
+            return;
+        }
+    }
 
     // these decision models return a score for each token via the embeddings output
     // TODO: maybe improve this in the future
@@ -1794,6 +1855,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.sched_invariant   = params.sched_invariant;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

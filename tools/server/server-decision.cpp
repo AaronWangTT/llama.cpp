@@ -44,7 +44,7 @@ void server_decision_context::init(const llama_model * model) {
         return;
     }
 
-    const std::string prefix    = decision_meta_str(model, "general.architecture") + ".decision.";
+    const std::string prefix    = common_model_arch(model) + ".decision.";
     const std::string type_name = decision_meta_str(model, prefix + "type");
 
     vocab = llama_model_get_vocab(model);

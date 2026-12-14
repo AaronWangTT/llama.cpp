@@ -438,6 +438,10 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -oe, --output-err <csv|json|jsonl|md|sql>   output format printed to stderr (default: %s)\n", output_format_str(cmd_params_defaults.output_format_stderr));
     printf("  --list-devices                              list available devices and exit\n");
     printf("  -v, --verbose                               verbose output\n");
+    printf("  --witness <file>                            append the evidence lines (LLAMA_CTX_WITNESS of each context, qsa_tok route\n");
+    printf("                                              lines) to <file>, a failed write fails the run (without it: to stderr, dropped\n");
+    printf("                                              when -oe is set without -v; with -v all log lines go to stderr, -oe there is\n");
+    printf("                                              then not pure)\n");
     printf("  --progress                                  print test progress indicators\n");
     printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
     printf("  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)\n");
@@ -524,6 +528,19 @@ static ggml_type ggml_type_from_name(const std::string & s) {
 
     return GGML_TYPE_COUNT;
 }
+
+// the evidence lines that the gates read from the timed process itself, by prefix: the witness line of each context and the qsa_tok
+// route lines (a WARN of a runtime class U must carry one of these prefixes to be passed)
+static const char * const BENCH_EVIDENCE_PREFIXES[] = { "LLAMA_CTX_WITNESS ", "QWEN4_QSA_TOK_", "QWEN4_QSA_STORE_ONLY" };
+
+// --witness FILE: the evidence lines go to FILE (appended, one fflush per line; a failed write makes llama_bench() return 1); without
+// it to stderr, or dropped when -oe prints a structured output there without -v. With -v every log line goes to stderr, so a structured
+// -oe output on stderr is not pure there. This state and the log callback last for one llama_bench() call.
+static std::string g_witness_path;
+static FILE *      g_witness        = nullptr;
+static bool        g_witness_stderr = true;
+static bool        g_witness_err    = false;
+static bool        g_log_verbose    = false;
 
 static cmd_params parse_cmd_params(int argc, char ** argv) {
     cmd_params        params;
@@ -1053,6 +1070,12 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 invalid_param = !output_format_from_str(argv[i], params.output_format_stderr);
+            } else if (arg == "--witness") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                g_witness_path = argv[i];
             } else if (arg == "-v" || arg == "--verbose") {
                 params.verbose = true;
             } else if (arg == "--progress") {
@@ -2224,12 +2247,27 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
     return true;
 }
 
-static void llama_null_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
-    if (level == GGML_LOG_LEVEL_ERROR) {
-        fprintf(stderr, "%s", text);
+// the log of llama-bench: the evidence lines as --witness says; of the other lines the errors, everything with -v
+static void llama_bench_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
+    (void) user_data;
+    bool evidence = false;
+    for (const char * pre : BENCH_EVIDENCE_PREFIXES) {
+        evidence = evidence || strncmp(text, pre, strlen(pre)) == 0;
+    }
+    if (evidence) {
+        if (g_witness) {
+            if (fputs(text, g_witness) < 0 || fflush(g_witness) != 0) {
+                g_witness_err = true;
+            }
+        } else if (g_witness_stderr || g_log_verbose) {
+            fputs(text, stderr);
+        }
         return;
     }
-    (void) user_data;
+    if (g_log_verbose || level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+        fflush(stderr);
+    }
 }
 
 static std::unique_ptr<printer> create_printer(output_formats format) {
@@ -2254,6 +2292,38 @@ static std::unique_ptr<printer> create_printer(output_formats format) {
 int llama_bench(int argc, char ** argv);
 
 int llama_bench(int argc, char ** argv) {
+    // the evidence sink and the log callback of this call: reset here; on every return the file is closed and, when this call installed
+    // its callback, the host's llama logger and its ggml logger are set back each to its own (they can differ)
+    struct bench_log_scope {
+        ggml_log_callback llama_cb = nullptr, ggml_cb = nullptr;
+        void *            llama_ud = nullptr, * ggml_ud = nullptr;
+        bool              installed = false;
+        bench_log_scope() {
+            llama_log_get(&llama_cb, &llama_ud);
+            ggml_log_get(&ggml_cb, &ggml_ud);
+            g_witness_path.clear();
+            g_witness        = nullptr;
+            g_witness_stderr = true;
+            g_witness_err    = false;
+            g_log_verbose    = false;
+        }
+        void install() {
+            llama_log_set(llama_bench_log_callback, NULL);
+            installed = true;
+        }
+        ~bench_log_scope() {
+            if (installed) {
+                llama_log_set(llama_cb, llama_ud); // sets both
+                ggml_log_set(ggml_cb, ggml_ud);
+            }
+            if (g_witness) {
+                fclose(g_witness);
+                g_witness = nullptr;
+            }
+            g_witness_path.clear();
+        }
+    } log_scope;
+
     std::setlocale(LC_NUMERIC, "C");
     // try to set locale for unicode characters in markdown
     std::setlocale(LC_CTYPE, ".UTF-8");
@@ -2284,10 +2354,18 @@ int llama_bench(int argc, char ** argv) {
     auto * ggml_threadpool_new_fn = (decltype(ggml_threadpool_new) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_new");
     auto * ggml_threadpool_free_fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free");
 
-    // initialize llama.cpp
-    if (!params.verbose) {
-        llama_log_set(llama_null_log_callback, NULL);
+    if (!g_witness_path.empty()) {
+        g_witness = fopen(g_witness_path.c_str(), "a");
+        if (g_witness == nullptr) {
+            fprintf(stderr, "%s: error: cannot open the witness file %s\n", __func__, g_witness_path.c_str());
+            return 1;
+        }
     }
+    g_witness_stderr = params.output_format_stderr == NONE;
+    g_log_verbose    = params.verbose;
+
+    // initialize llama.cpp
+    log_scope.install();
     llama_backend_init();
     llama_numa_init(params.numa);
 
@@ -2561,6 +2639,16 @@ int llama_bench(int argc, char ** argv) {
     }
 
     llama_backend_free();
+
+    // a requested evidence line that could not be written fails the run
+    if (g_witness) {
+        g_witness_err = fclose(g_witness) != 0 || g_witness_err;
+        g_witness = nullptr;
+    }
+    if (g_witness_err) {
+        fprintf(stderr, "%s: error: writing the witness file %s failed\n", __func__, g_witness_path.c_str());
+        return 1;
+    }
 
     return 0;
 }

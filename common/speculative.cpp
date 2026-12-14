@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -201,7 +202,175 @@ struct common_speculative_impl {
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
 
-    common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
+    // see common_speculative_set_free_room()
+    std::function<bool()> free_room;
+
+    // tests only, with LLAMA_TEST_FLAG=1: LLAMA_TEST_DRAFT_FAIL=<step>:<seq>[,<seq>...] makes the first draft decode call at that step
+    // of draft() whose batch holds exactly these sequences return -1 without decoding; LLAMA_TEST_DRAFT_FULL (same form) makes it
+    // return 1 (no memory slot) without decoding (read when the implementation is made)
+    struct test_hook {
+        int32_t                   step = -1;
+        std::vector<llama_seq_id> seqs;
+
+        // true once, at the first call that matches
+        bool fire(int s, const common_batch & batch) {
+            if (step < 0 || s != step || batch_seqs(batch) != seqs) {
+                return false;
+            }
+            step = -1;
+            return true;
+        }
+    };
+    test_hook test_fail;
+    test_hook test_full;
+
+    // tests only, with LLAMA_TEST_FLAG=1: LLAMA_TEST_FR_NO_RETRY=1 frees room but does not decode the rows again (the call fails)
+    bool test_no_retry = false;
+
+    // LLAMA_TEST_FLAG=1: the retry logs a hash of the rows it decodes, draft-mtp logs its draws per sequence
+    bool test_flag = false;
+
+    static uint64_t fnv1a(uint64_t h, const void * data, size_t n) {
+        const uint8_t * p = (const uint8_t *) data;
+        for (size_t i = 0; i < n; i++) {
+            h = (h ^ p[i]) * 1099511628211ull;
+        }
+        return h;
+    }
+
+    // the values of the rows of a batch, incl. the bytes of the embeddings and states they point to
+    static uint64_t batch_hash(const common_batch & batch) {
+        uint64_t h = 14695981039346656037ull;
+        for (const auto & t : batch.tokens) {
+            h = fnv1a(h, &t.id, sizeof(t.id));
+            h = fnv1a(h, t.pos.data(), sizeof(t.pos[0]) * batch.n_pos);
+            h = fnv1a(h, &t.seq_id, sizeof(t.seq_id));
+            h = fnv1a(h, t.seq_ids_extra.data(), sizeof(llama_seq_id) * t.seq_ids_extra.size());
+            const uint8_t out = t.output;
+            h = fnv1a(h, &out, 1);
+            h = fnv1a(h, &t.decision_order, sizeof(t.decision_order));
+            h = fnv1a(h, &t.decision_group, sizeof(t.decision_group));
+            h = fnv1a(h, &t.embd_row, sizeof(t.embd_row));
+            h = fnv1a(h, &t.state_row, sizeof(t.state_row));
+            for (const llama_embd * e : { &t.embd, &t.state }) {
+                const uint64_t n = e->data ? e->n_rows * e->n_embd : 0;
+                h = fnv1a(h, &n, sizeof(n));
+                if (e->data) {
+                    h = fnv1a(h, e->data, sizeof(float) * n);
+                }
+            }
+        }
+        return h;
+    }
+
+    common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {
+        test_fail = read_test_hook("LLAMA_TEST_DRAFT_FAIL");
+        test_full = read_test_hook("LLAMA_TEST_DRAFT_FULL");
+        const char * flag = getenv("LLAMA_TEST_FLAG");
+        const char * v    = getenv("LLAMA_TEST_FR_NO_RETRY");
+        test_flag     = flag && strcmp(flag, "1") == 0;
+        test_no_retry = test_flag && v && strcmp(v, "1") == 0;
+    }
+
+    static test_hook read_test_hook(const char * name) {
+        test_hook res;
+        const char * v = getenv(name);
+        if (v == nullptr) {
+            return res;
+        }
+        const char * flag = getenv("LLAMA_TEST_FLAG");
+        if (flag == nullptr || strcmp(flag, "1") != 0) {
+            LOG_WRN("%s: %s=%s is ignored without LLAMA_TEST_FLAG=1\n", __func__, name, v);
+            return res;
+        }
+        auto num = [](const std::string & t, int32_t & out) {
+            if (t.empty() || t.size() > 6 || t.find_first_not_of("0123456789") != std::string::npos) {
+                return false;
+            }
+            out = std::stoi(t);
+            return true;
+        };
+        const std::string s = v;
+        const size_t colon = s.find(':');
+        int32_t step = -1;
+        std::vector<llama_seq_id> seqs;
+        bool ok = colon != std::string::npos && num(s.substr(0, colon), step);
+        for (size_t b = colon + 1; ok && b <= s.size(); ) {
+            const size_t e = std::min(s.find(',', b), s.size());
+            int32_t q = -1;
+            ok = num(s.substr(b, e - b), q) && std::find(seqs.begin(), seqs.end(), q) == seqs.end();
+            seqs.push_back(q);
+            b = e + 1;
+        }
+        if (!ok) {
+            LOG_WRN("%s: %s=%s is not <step>:<seq>[,<seq>...], ignored\n", __func__, name, v);
+            return res;
+        }
+        std::sort(seqs.begin(), seqs.end());
+        res.step = step;
+        res.seqs = seqs;
+        return res;
+    }
+
+    // one draft decode call of draft() at draft step `step`. rc 1 (no memory slot, no row decoded): while free_room() frees room, the
+    // same rows are decoded again. rc != 0 after that fails every sequence with a row in the call: failed is set, its proposal and
+    // candidates are cleared, the caller stops drafting it
+    int32_t process_draft(llama_context * ctx, common_batch & batch, int step, common_speculative_draft_params_vec & dparams) {
+        int32_t rc = 0;
+        if (test_fail.fire(step, batch)) {
+            LOG_WRN("%s: LLAMA_TEST_DRAFT_FAIL: the draft decode call at step %d returns -1 (not decoded)\n", __func__, step);
+            rc = -1;
+        } else {
+            const uint64_t h0 = test_flag ? batch_hash(batch) : 0;
+            if (test_full.fire(step, batch)) {
+                LOG_WRN("%s: LLAMA_TEST_DRAFT_FULL: the draft decode call at step %d returns 1 (not decoded)\n", __func__, step);
+                rc = 1;
+            } else {
+                rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            }
+            while (rc == 1 && free_room && free_room()) {
+                if (test_no_retry) {
+                    LOG_WRN("%s: LLAMA_TEST_FR_NO_RETRY: the draft decode call at step %d is not decoded again\n", __func__, step);
+                    break;
+                }
+                LOG_WRN("%s: the draft decode call at step %d found no memory slot, decoding the same rows again after room was freed\n", __func__, step);
+                if (test_flag) {
+                    LOG_WRN("%s: LLAMA_TEST_FLAG: rows of the first attempt %016" PRIx64 ", of this one %016" PRIx64 "\n", __func__, h0, batch_hash(batch));
+                }
+                rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            }
+        }
+        if (rc != 0) {
+            std::string failed;
+            for (llama_seq_id s : batch_seqs(batch)) {
+                if (s < 0 || s >= (llama_seq_id) dparams.size()) {
+                    continue;
+                }
+                auto & dp = dparams[s];
+                dp.failed = true;
+                if (dp.result) {
+                    dp.result->clear();
+                }
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
+                failed += (failed.empty() ? "" : ",") + std::to_string(s);
+            }
+            LOG_ERR("%s: the draft decode call at step %d returned %d: no proposal for sequences %s\n", __func__, step, rc, failed.c_str());
+        }
+        return rc;
+    }
+
+    static std::vector<llama_seq_id> batch_seqs(const common_batch & batch) {
+        std::vector<llama_seq_id> seqs;
+        for (const auto & t : batch.tokens) {
+            seqs.push_back(t.seq_id);
+            seqs.insert(seqs.end(), t.seq_ids_extra.begin(), t.seq_ids_extra.end());
+        }
+        std::sort(seqs.begin(), seqs.end());
+        seqs.erase(std::unique(seqs.begin(), seqs.end()), seqs.end());
+        return seqs;
+    }
 
     virtual ~common_speculative_impl() = default;
 
@@ -388,9 +557,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             batch.add(dp.id_last, dp.pos0, seq_id, true);
         }
 
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = process_draft(ctx_dft, batch, 0, dparams);
         if (ret != 0) {
-            SPC_ERR("llama_process returned %d\n", ret);
             return;
         }
 
@@ -456,9 +624,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             }
 
             // evaluate the drafted tokens on the draft model
-            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            ret = process_draft(ctx_dft, batch, i + 1, dparams);
             if (ret != 0) {
-                SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
             }
 
@@ -836,9 +1003,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             return;
         }
 
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = process_draft(ctx_dft, batch, 0, dparams);
         if (ret != 0) {
-            SPC_ERR("llama_process returned %d\n", ret);
             return;
         }
 
@@ -901,9 +1067,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 break;
             }
 
-            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            ret = process_draft(ctx_dft, batch, i + 1, dparams);
             if (ret != 0) {
-                SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
             }
 
@@ -1320,9 +1485,8 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = process_draft(ctx_dft, batch, 0, dparams);
         if (ret != 0) {
-            LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
 
@@ -1552,9 +1716,8 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = process_draft(ctx_dft, batch, 0, dparams);
         if (ret != 0) {
-            LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
 
@@ -1697,9 +1860,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = process_draft(ctx_dft, batch, 0, dparams);
         if (ret != 0) {
-            LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
 
@@ -1878,9 +2040,8 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = process_draft(ctx_dft, batch, 0, dparams);
         if (ret != 0) {
-            LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
 
@@ -2429,6 +2590,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         int i = 0;
 
+        // LLAMA_TEST_FLAG=1: per sequence the samples of this call, a hash of every candidate (token, probability bits) and the top
+        // probabilities, logged at the end
+        struct test_draws {
+            int         n = 0;
+            uint64_t    h = 14695981039346656037ull;
+            std::string top;
+        };
+        std::vector<test_draws> tw(test_flag ? n_seq : 0);
+
         while (n_drafting > 0) {
             // each step decodes under a different head, i.e. a different decoder layer, and
             // KV is per layer. process() filled this layer's KV only for positions < pos0
@@ -2446,9 +2616,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
-            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            int ret = process_draft(ctx_dft, batch, i, dparams);
             if (ret != 0) {
-                SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
             }
 
@@ -2468,6 +2637,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                if (test_flag) {
+                    auto & w = tw[seq_id];
+                    w.n++;
+                    for (size_t k = 0; k < cur_p->size; k++) {
+                        w.h = fnv1a(w.h, &cur_p->data[k].id, sizeof(llama_token));
+                        w.h = fnv1a(w.h, &cur_p->data[k].p, sizeof(float));
+                    }
+                    w.top += string_format("%s%a", w.top.empty() ? "" : ",", cur_p->size > 0 ? cur_p->data[0].p : 0.0f);
+                }
 
                 for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
@@ -2546,6 +2725,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+            }
+
+            if (test_flag) {
+                std::string prop;
+                for (llama_token t : *dp.result) {
+                    prop += (prop.empty() ? "" : ",") + std::to_string(t);
+                }
+                LOG_INF("%s: LLAMA_TEST_FLAG: seq %d: draws %d, proposal [%s], candidates %016" PRIx64 ", top [%s]\n", __func__, seq_id, tw[seq_id].n,
+                        prop.c_str(), tw[seq_id].h, tw[seq_id].top.c_str());
             }
         }
     }
@@ -3146,7 +3334,12 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
 
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
     if (arch != "dflash") {
-        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
+        const int64_t id_blk = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
+        if (id_blk < 0 || gguf_get_kv_type(gguf_ctx.get(), id_blk) != GGUF_TYPE_UINT32) {
+            SPC_ERR("the draft model '%s' has no %s.block_count of type u32, its speculative type is not detected\n", path.c_str(), arch.c_str());
+            return {};
+        }
+        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), id_blk);
 
         if (gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
             return { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
@@ -3773,9 +3966,9 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
-void common_speculative_draft(common_speculative * spec) {
+bool common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
-        return;
+        return true;
     }
 
     auto & dparams = spec->dparams;
@@ -3786,21 +3979,33 @@ void common_speculative_draft(common_speculative * spec) {
         for (auto & dp : dparams) {
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
+            dp.failed = false;
+
             if (dp.drafting) {
                 n_drafting++;
             }
         }
 
         if (n_drafting == 0) {
-            return;
+            return true;
         }
     }
+
+    bool ok = true;
 
     for (auto & impl : spec->impls) {
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
+        }
+
+        // a sequence of a failed draft call has no proposal, no later implementation drafts it
+        for (auto & dp : dparams) {
+            if (dp.failed) {
+                dp.drafting = false;
+                ok = false;
+            }
         }
 
         int n_drafting = 0;
@@ -3861,6 +4066,8 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+
+    return ok;
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
@@ -3921,6 +4128,16 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
+    }
+}
+
+void common_speculative_set_free_room(common_speculative * spec, std::function<bool()> free_room) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->free_room = free_room;
     }
 }
 

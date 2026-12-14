@@ -676,6 +676,7 @@ struct common_params {
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     bool    slot_select_reuse   = false; // take the idle slot or cached prompt with the longest reusable prefix, keep the states of other conversations
     bool    ctx_exceed_fail_one = false; // when the context is exceeded, fail only the request that does not fit
+    bool    sched_invariant     = false; // the prompt pieces, decode calls and ubatches of a request do not depend on the other requests
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
@@ -1035,6 +1036,10 @@ enum common_decision_type {
 // lfm3-d1: max questions packed in one prompt
 #define COMMON_DECISION_LFM3_D1_SET_SIZE 16
 
+// the architecture of the loaded model, after --override-kv general.architecture (the key general.architecture is the label in the file)
+std::string common_model_arch(const struct llama_model * model);
+
+// read under the loaded architecture: "<arch>.decision.type"
 common_decision_type common_get_decision_type(const struct llama_model * model);
 
 // metadata of a GGUF file, read without loading the model
