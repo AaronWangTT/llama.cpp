@@ -245,6 +245,7 @@ static void usage(char ** argv) {
     LOG("  --kpool-h13              Check a qwen4exp request after a prior occupant of its cells against the request on fresh cells (CPU only)\n");
     LOG("  --kpool-pad1             Check that the padded new pools of a qwen4exp call take empty cells only and that no non-rep pooled slot feeds a request (CPU only)\n");
     LOG("  --one-owner              Check that a qwen4exp context under sched_invariant refuses a token of two sequences and a repeated position (CPU only)\n");
+    LOG("  --embd-refusal           Check that a qwen4exp context refuses embeddings at creation and in llama_set_embeddings (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -9735,6 +9736,250 @@ static int test_poolshare(const char *, const size_t, const float) {
 }
 #endif
 
+#ifndef _WIN32
+// --embd-refusal: a qwen4exp context without embeddings ("chat") and with embeddings and each pooling type; a qwen4exp chat context
+// that asks llama_set_embeddings to turn embeddings on ("setter"); a llama chat context that does the same ("control"). One child
+// process per case, so that a case that aborts in decode does not end the test
+static const char * const embd_cases[] = { "chat", "none", "mean", "cls", "last", "rank", "setter", "control" };
+
+// the lines a child logs: the error lines (also on stderr) and the number of graph reserves
+struct embd_log {
+    std::string errors;
+    int32_t     n_reserve = 0;
+
+    // the error lines of qwen4exp embeddings: at creation and in llama_set_embeddings
+    size_t n_refused() const {
+        size_t n = 0;
+        for (size_t pos = errors.find("not supported for architecture 'qwen4exp'"); pos != std::string::npos;
+                pos = errors.find("not supported for architecture 'qwen4exp'", pos + 1)) {
+            n++;
+        }
+        return n;
+    }
+};
+
+// what embd_decode reads after each decode: the logits of each row, the embeddings of each row, the pooled embeddings of the sequence
+enum embd_read { EMBD_READ_LOGITS, EMBD_READ_ROWS, EMBD_READ_SEQ };
+
+struct embd_run {
+    uint64_t hash  = 1469598103934665603ULL;
+    int64_t  n_out = 0;
+    int64_t  n_bad = 0; // missing or not finite
+};
+
+// a piece of 64 tokens of sequence 1, then one of sequence 0, every row an output; the FNV hash of what is read; false if a decode fails
+static bool embd_decode(llama_context * ctx, const llama_model * model, const std::vector<llama_token> & tokens, const embd_read read,
+        embd_run & run) {
+    auto take = [&](const float * v, int64_t n) {
+        if (v == nullptr) {
+            run.n_bad++;
+            return;
+        }
+        for (int64_t j = 0; j < n; j++) {
+            uint32_t bits;
+            memcpy(&bits, &v[j], sizeof(bits));
+            run.hash = (run.hash ^ bits)*1099511628211ULL;
+            run.n_bad += std::isfinite(v[j]) ? 0 : 1;
+        }
+        run.n_out++;
+    };
+    const int64_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    common_batch batch(ctx);
+    for (const llama_seq_id s : { 1, 0 }) {
+        batch.clear();
+        for (uint32_t i = 0; i < 64; i++) {
+            batch.add(tokens[64*s + i], (llama_pos) i, s, true);
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            printf("embd-refusal: the decode of sequence %d failed\n", s);
+            return false;
+        }
+        if (read == EMBD_READ_LOGITS) {
+            for (int32_t i = 0; i < 64; i++) {
+                take(llama_get_logits_ith(ctx, i), n_vocab);
+            }
+        } else if (read == EMBD_READ_ROWS) {
+            for (int32_t i = 0; i < 64; i++) {
+                take(llama_get_embeddings_ith(ctx, i), llama_model_n_embd_out(model));
+            }
+        } else {
+            take(llama_get_embeddings_seq(ctx, s), llama_pooling_type(ctx) == LLAMA_POOLING_TYPE_RANK ?
+                llama_model_n_cls_out(model) : llama_model_n_embd_out(model));
+        }
+    }
+    return true;
+}
+
+// rc 0: decoded, every output there and finite, every check of the case held; 2: context refused with the error line of qwen4exp
+// embeddings; 1: other failure
+static int test_embd_refusal_child(const size_t seed, const float stdev, const std::string & name) {
+    embd_log log;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        embd_log * log = (embd_log *) user_data;
+        if (strstr(text, "sched_reserve: reserving") != nullptr) {
+            log->n_reserve++;
+        }
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            log->errors.append(text);
+            fputs(text, stderr);
+        }
+    }, &log);
+
+    const bool control = name == "control";
+    const llm_arch arch = control ? LLM_ARCH_LLAMA : LLM_ARCH_QWEN4EXP;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, !control);
+    if (!control) {
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+    }
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const std::vector<llama_token> tokens = get_tokens(128, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+
+    // "setter" and "control" make their contexts without embeddings, as "chat"
+    const bool embd = name != "chat" && name != "setter" && !control;
+    const enum llama_pooling_type pooling =
+        name == "none" ? LLAMA_POOLING_TYPE_NONE :
+        name == "mean" ? LLAMA_POOLING_TYPE_MEAN :
+        name == "cls"  ? LLAMA_POOLING_TYPE_CLS  :
+        name == "last" ? LLAMA_POOLING_TYPE_LAST :
+        name == "rank" ? LLAMA_POOLING_TYPE_RANK : LLAMA_POOLING_TYPE_UNSPECIFIED;
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = 1024;
+    cparams.n_batch         = 64;
+    cparams.n_ubatch        = 64;
+    cparams.n_seq_max       = 2;
+    cparams.kv_unified      = true;
+    cparams.n_threads       = 4;
+    cparams.n_threads_batch = 4;
+    cparams.embeddings      = embd;
+    cparams.pooling_type    = pooling;
+
+    // setter: first the chat context as the reference (logits hash, graph reserves of its decodes)
+    embd_run ref;
+    int32_t n_reserve_ref = 0;
+    if (name == "setter") {
+        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
+        if (!ctx_ref) {
+            printf("embd-refusal setter: the reference context failed\n");
+            return 1;
+        }
+        const int32_t n_reserve0 = log.n_reserve;
+        if (!embd_decode(ctx_ref.get(), model.get(), tokens, EMBD_READ_LOGITS, ref)) {
+            return 1;
+        }
+        n_reserve_ref = log.n_reserve - n_reserve0;
+        printf("embd-refusal setter: reference chat context: %" PRId64 " outputs, %" PRId64 " missing or not finite, hash %016" PRIx64
+            ", %d graph reserves in decode\n", ref.n_out, ref.n_bad, ref.hash, n_reserve_ref);
+        fflush(stdout);
+    }
+
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    if (!ctx) {
+        const bool named = log.n_refused() > 0;
+        printf("embd-refusal %s: context refused, %s\n", name.c_str(), named ? "with the qwen4exp line" : "without the qwen4exp line");
+        fflush(stdout);
+        return named ? 2 : 1;
+    }
+
+    bool ok = true;
+    auto check = [&](bool cond, const char * what) {
+        printf("embd-refusal %s: %s: %s\n", name.c_str(), what, cond ? "OK" : "FAIL");
+        fflush(stdout);
+        ok = ok && cond;
+    };
+
+    embd_read read = !embd ? EMBD_READ_LOGITS : pooling == LLAMA_POOLING_TYPE_NONE ? EMBD_READ_ROWS : EMBD_READ_SEQ;
+    if (name == "setter") {
+        // turning embeddings off changes nothing; turning them on is refused with one line and leaves the context as made
+        llama_set_embeddings(ctx.get(), false);
+        check(log.n_refused() == 0 && !ctx->get_cparams().embeddings, "set_embeddings(false): no error line, embeddings off");
+        llama_set_embeddings(ctx.get(), true);
+        check(log.n_refused() == 1, "set_embeddings(true): one error line naming qwen4exp");
+        check(!ctx->get_cparams().embeddings, "set_embeddings(true): embeddings still off");
+    } else if (control) {
+        const size_t n_errors = log.errors.size();
+        llama_set_embeddings(ctx.get(), true);
+        check(log.errors.size() == n_errors && ctx->get_cparams().embeddings, "llama: set_embeddings(true): no error line, embeddings on");
+        read = llama_pooling_type(ctx.get()) == LLAMA_POOLING_TYPE_NONE ? EMBD_READ_ROWS : EMBD_READ_SEQ;
+    }
+
+    const int32_t n_reserve0 = log.n_reserve;
+    embd_run run;
+    if (!embd_decode(ctx.get(), model.get(), tokens, read, run)) {
+        fflush(stdout);
+        return 1;
+    }
+    printf("embd-refusal %s: decoded, %" PRId64 " outputs, %" PRId64 " missing or not finite, hash %016" PRIx64 "\n", name.c_str(),
+        run.n_out, run.n_bad, run.hash);
+    fflush(stdout);
+
+    if (name == "setter") {
+        check(run.n_out == ref.n_out && run.n_bad == 0 && run.hash == ref.hash, "decode: the logits of the reference (same hash)");
+        check(log.n_reserve - n_reserve0 == n_reserve_ref, "decode: as many graph reserves as the reference");
+        // no embeddings, no older rows: every getter returns NULL
+        bool none = llama_get_embeddings(ctx.get()) == nullptr;
+        for (const llama_seq_id s : { 0, 1 }) {
+            none = none && llama_get_embeddings_seq(ctx.get(), s) == nullptr;
+        }
+#ifdef NDEBUG
+        // invalid ids abort in a debug build
+        for (const int32_t i : { 0, 63, -1 }) {
+            none = none && llama_get_embeddings_ith(ctx.get(), i) == nullptr;
+        }
+#endif
+        check(none, "llama_get_embeddings / _seq / _ith (NDEBUG) return NULL");
+        llama_set_embeddings(ctx.get(), false);
+        check(log.n_refused() == 1 && !ctx->get_cparams().embeddings, "set_embeddings(false) after the refusal: no error line");
+    } else if (control) {
+        check(run.n_out == (read == EMBD_READ_ROWS ? 128 : 2), "llama: an embeddings output for every row (or sequence)");
+    }
+    return ok && run.n_bad == 0 && run.n_out > 0 ? 0 : 1;
+}
+
+static int test_embd_refusal(const char * self, const size_t seed, const float stdev) {
+    bool ok = true;
+    for (const char * name : embd_cases) {
+        fflush(stdout);
+        fflush(stderr);
+        const pid_t pid = fork();
+        GGML_ASSERT(pid >= 0);
+        if (pid == 0) {
+            setenv("GGML_DISABLE_CUDA", "1", 1);
+            const std::string seed_s  = std::to_string(seed);
+            const std::string stdev_s = std::to_string(stdev);
+            execl(self, self, "--embd-refusal-child", name, "-s", seed_s.c_str(), "-d", stdev_s.c_str(), (char *) nullptr);
+            _exit(127);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        const int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        // the contexts without embeddings decode (setter: refused and unchanged, control: embeddings on); every embeddings case is
+        // refused at creation
+        const bool decodes = strcmp(name, "chat") == 0 || strcmp(name, "setter") == 0 || strcmp(name, "control") == 0;
+        const int want = decodes ? 0 : 2;
+        const std::string got = WIFSIGNALED(status) ? "killed by signal " + std::to_string(WTERMSIG(status)) :
+            rc == 0 ? "decoded" : rc == 2 ? "refused with the qwen4exp line" : "failed, rc " + std::to_string(rc);
+        const std::string what =
+            strcmp(name, "chat")    == 0 ? "qwen4exp without embeddings" :
+            strcmp(name, "setter")  == 0 ? "qwen4exp without embeddings, llama_set_embeddings(true) refused" :
+            strcmp(name, "control") == 0 ? "llama without embeddings, llama_set_embeddings(true) turns them on" :
+            std::string("qwen4exp embeddings, pooling ") + name;
+        LOG("%s: %s: %s\n", what.c_str(), got.c_str(), rc == want ? "OK" : "FAIL");
+        ok = ok && rc == want;
+    }
+    LOG("qwen4exp embeddings refusal: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+#else
+static int test_embd_refusal_child(const size_t, const float, const std::string &) {
+    return 1;
+}
+
+static int test_embd_refusal(const char *, const size_t, const float) {
+    LOG("--embd-refusal forks, not on Windows: skipped, not a pass\n");
+    return 77;
+}
+#endif
+
 // a K-shift is correct if decoding at [d, d+n) and shifting by -d gives the same probe logits as decoding at [0, n)
 static int test_kv_shift(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
     struct user_data_t {
@@ -9983,6 +10228,8 @@ int main(int argc, char ** argv) {
     int  ple_mlock_child_fd = -1;
     std::string ple_mlock_child_name;
     std::string ple_mlock_child_path;
+    bool embd_refusal = false;
+    std::string embd_refusal_child;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -10164,6 +10411,15 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--embd-refusal") == 0) {
+            embd_refusal = true;
+        } else if (strcmp(argv[i], "--embd-refusal-child") == 0) {
+            if (i + 1 < argc) {
+                embd_refusal_child = argv[++i];
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--ple-mlock-child") == 0) {
             if (i + 3 < argc) {
                 ple_mlock_child_fd   = std::stoi(argv[++i]);
@@ -10294,6 +10550,12 @@ int main(int argc, char ** argv) {
         }
         if (eh_pairs > 0) {
             return test_eh_pairs(argv[0], seed, stdev, eh_pairs == 2);
+        }
+        if (!embd_refusal_child.empty()) {
+            return test_embd_refusal_child(seed, stdev, embd_refusal_child);
+        }
+        if (embd_refusal) {
+            return test_embd_refusal(argv[0], seed, stdev);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

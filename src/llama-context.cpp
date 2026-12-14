@@ -133,6 +133,14 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     throw std::runtime_error("Unsupported ctx type");
 }
 
+// contexts that do not support embeddings: llama_init_from_model refuses them with embeddings on, llama_context::set_embeddings does not
+// turn embeddings on for them. qwen4exp target contexts for now: with pooling NONE, MEAN, CLS and LAST the context aborted in the graph
+// reserve or in decode; RANK decoded, but qwen4exp has no classification head, so it is refused as a capability. MTP draft contexts are
+// not checked.
+static bool llama_embeddings_refused(llm_arch arch, llama_context_type ctx_type) {
+    return arch == LLM_ARCH_QWEN4EXP && ctx_type != LLAMA_CONTEXT_TYPE_MTP;
+}
+
 struct llm_fused_op_probe {
     llm_fused_op op;
     const char * name;
@@ -1979,6 +1987,13 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
 
 void llama_context::set_embeddings(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    // the check of llama_init_from_model: the setting and the reserve state stay as they are, so the next decode outputs no embeddings
+    if (value && !cparams.embeddings && llama_embeddings_refused(model.arch, cparams.ctx_type)) {
+        LLAMA_LOG_ERROR("%s: embeddings (any pooling type) are not supported for architecture '%s', they stay off\n", __func__,
+            llm_arch_name(model.arch));
+        return;
+    }
 
     // the toggle changes the graph shape (pooled: logits only; pooling NONE: the reserve graph outputs all tokens,
     // which crashed ggml_gallocr on the first /completion), so re-reserve on every toggle
@@ -6351,6 +6366,12 @@ llama_context * llama_init_from_model(
         //user-specified pooling-type is different from the model default
         LLAMA_LOG_WARN("%s: model default pooling_type is [%d], but [%d] was specified\n", __func__,
                        model->hparams.pooling_type, params.pooling_type);
+    }
+
+    // see llama_embeddings_refused (qwen4exp target contexts)
+    if (params.embeddings && llama_embeddings_refused(model->arch, params.ctx_type)) {
+        LLAMA_LOG_ERROR("%s: embeddings (any pooling type) are not supported for architecture '%s'\n", __func__, llm_arch_name(model->arch));
+        return nullptr;
     }
 
     // router_layer >= 0 means n_layer_nextn is repurposed for a router layer, not real MTP

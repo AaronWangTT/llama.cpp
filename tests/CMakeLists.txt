@@ -547,6 +547,14 @@ set_property(TEST test-qwen4-qsa-checks-nan APPEND PROPERTY ENVIRONMENT "GGML_DI
 # the padded new pools of a qwen4exp / glm5-next call take empty cells only: a full cache pads none, no row of a sequence changes (CPU)
 llama_test(test-llama-archs NAME test-qwen4-kpool-pad-full LABEL behavior ARGS -s 1 --kpool-pad-full)
 set_property(TEST test-qwen4-kpool-pad-full APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1" "GGML_KPERF_TRACE=qwen4.kpool_inc")
+if (NOT WIN32)
+    # a qwen4exp context (not an MTP draft) with embeddings is refused at creation with one error line, for every pooling type, and
+    # llama_set_embeddings(true) on one without is refused with one line, the context unchanged (same logits, no extra reserve,
+    # getters NULL); the context without embeddings decodes, a llama context still turns embeddings on (each case in a child process
+    # of its own, as a case aborted in decode before)
+    llama_test(test-llama-archs NAME test-qwen4-embd-refusal LABEL behavior ARGS -s 1 --embd-refusal)
+    set_property(TEST test-qwen4-embd-refusal APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+endif()
 # a padded new pool of a glm5-next / qwen4exp call gathers no row of the released cell it writes: NaN left there by a released sequence
 # does not reach its pooled key (CPU)
 llama_test(test-llama-archs NAME test-kpool-pad-residual LABEL behavior ARGS -s 1 --kpool-pad-residual)

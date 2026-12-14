@@ -1203,6 +1203,8 @@ extern "C" {
     LLAMA_API int32_t llama_n_threads_batch(struct llama_context * ctx);
 
     // Set whether the context outputs embeddings or not
+    // Turning them on may be refused for architectures that do not support embeddings (an error is logged); the setting then stays
+    // unchanged (off), and the context produces no ordinary output embeddings
     // TODO: rename to avoid confusion with llama_get_embeddings()
     LLAMA_API void llama_set_embeddings(struct llama_context * ctx, bool embeddings);
 
