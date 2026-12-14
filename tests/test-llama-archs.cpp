@@ -8458,6 +8458,135 @@ static int test_poolshare_prep_child(const size_t seed, const float stdev, const
     return 0;
 }
 
+// seq-get-alloc (child): allocation k of a state save of sequence 0 fails, for k = 1, 2, .. until a save makes fewer than k allocations
+// (then each allocation of the save has failed once). The saves: 0 llama_state_seq_get_data_ext() into one buffer, 1 the same with
+// LLAMA_STATE_SEQ_FLAGS_STAGED (one block), 2 llama_state_seq_get_data_blocks() with STAGED in blocks of 256 bytes (the prompt cache
+// of llama-server), 3 common_prompt_checkpoint::update_tgt() with PARTIAL_ONLY (a context checkpoint of llama-server). Lines:
+// "sweep <saves> <failed> <full>", "bad <k>: <what>" at the first save that is neither a failure (0 with an error line; 3: an
+// exception) nor the bytes of a save without a failure, or after which the memory differs, and "after <...>".
+static std::string poolshare_get_err; // the last "error saving state" line
+
+static void poolshare_get_log_cb(ggml_log_level, const char * text, void *) {
+    if (strstr(text, "error saving state")) {
+        poolshare_get_err = text;
+    }
+}
+
+static int test_poolshare_get_child(const size_t seed, const float stdev, const int fd, const int variant) {
+    const int fd_null = open("/dev/null", O_WRONLY);
+    if (fd_null >= 0) {
+        fflush(stdout);
+        dup2(fd_null, STDOUT_FILENO);
+        close(fd_null);
+    }
+    if (variant < 0 || variant > 3) {
+        return 1;
+    }
+    llama_log_set(poolshare_get_log_cb, nullptr);
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(64, n_vocab, seed);
+
+    llama_context_ptr ctx = poolshare_ctx(model.get(), poolshare_cfgs[0]);
+    if (!poolshare_decode(ctx.get(), tokens, 0, 0, 6, 0) || !poolshare_decode(ctx.get(), tokens, 1, 8, 4, 0)) {
+        return 1;
+    }
+
+    const llama_state_seq_flags flags = variant == 0 ? 0 : variant == 3 ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_STAGED;
+    const size_t size = llama_state_seq_get_size_ext(ctx.get(), 0, flags);
+    constexpr size_t block_size = 256;
+
+    // one save, its allocation k failing (k 0: none): its result (3: the size of the checkpoint), its bytes, "threw <what>" if it threw,
+    // the number of allocations it made; the destination is made and read with the hook off
+    auto save = [&](int64_t k, std::vector<uint8_t> & out, std::string & threw, int64_t & n_alloc) -> size_t {
+        std::vector<uint8_t> dst(size, 0xa5);
+        std::vector<std::vector<uint8_t>> blocks(variant == 2 ? (size + block_size - 1) / block_size : 0, std::vector<uint8_t>(block_size, 0xa5));
+        std::vector<uint8_t *> ptrs;
+        for (auto & b : blocks) {
+            ptrs.push_back(b.data());
+        }
+        common_prompt_checkpoint ckpt;
+        poolshare_get_err.clear();
+        threw.clear();
+        size_t rc = 0;
+        poolshare_alloc = { k > 0 ? k : INT64_MAX, 0 };
+        try {
+            switch (variant) {
+                case 0:
+                case 1: rc = llama_state_seq_get_data_ext(ctx.get(), dst.data(), size, 0, flags); break;
+                case 2: rc = llama_state_seq_get_data_blocks(ctx.get(), ptrs.data(), block_size, size, 0, flags); break;
+                case 3: ckpt.update_tgt(ctx.get(), 0, flags); rc = ckpt.data_tgt.size(); break;
+            }
+        } catch (const std::exception & e) {
+            threw = std::string("threw ") + e.what();
+        } catch (...) {
+            threw = "threw an exception that is not a std::exception";
+        }
+        n_alloc = poolshare_alloc.n;
+        poolshare_alloc = {};
+        out.clear();
+        if (variant == 2) {
+            for (const auto & b : blocks) {
+                out.insert(out.end(), b.begin(), b.end());
+            }
+            out.resize(size);
+        } else if (variant == 3) {
+            out.assign(ckpt.data_tgt.data(), ckpt.data_tgt.data() + ckpt.data_tgt.size());
+        } else {
+            out = std::move(dst);
+        }
+        return rc;
+    };
+
+    std::vector<uint8_t> ref;
+    std::string          threw;
+    int64_t              n_alloc = 0;
+    if (save(0, ref, threw, n_alloc) != size || !threw.empty() || size == 0) {
+        dprintf(fd, "bad 0: the save without a failure: %s\n", threw.empty() ? "a short result" : threw.c_str());
+        return 0;
+    }
+    const poolshare_snap before = poolshare_export(ctx.get(), -1);
+
+    int64_t k        = 0;
+    int64_t n_failed = 0;
+    int64_t n_full   = 0;
+    bool    bad      = false;
+    size_t  rc_last  = 0;
+    std::vector<uint8_t> out;
+    for (;;) {
+        k++;
+        const size_t rc = save(k, out, threw, n_alloc);
+        if (n_alloc < k) {
+            rc_last = threw.empty() && out == ref ? rc : 0; // no allocation failed: the save without a failure
+            break;
+        }
+        const bool failed = variant == 3 ? !threw.empty() : threw.empty() && rc == 0 && !poolshare_get_err.empty();
+        const bool full   = threw.empty() && rc == size && out == ref;
+        n_failed += failed;
+        n_full   += full;
+        const poolshare_snap now = poolshare_export(ctx.get(), -1);
+        bool same = true;
+        for (int i = 0; i < 4; i++) {
+            same = same && now.part[i] == before.part[i];
+        }
+        if (!bad && (!(failed || full) || !same)) {
+            bad = true;
+            dprintf(fd, "bad %lld: %s, %zu of %zu bytes%s; the memory %s\n", (long long) k, threw.empty() ? "returns" : threw.c_str(), rc, size,
+                rc == size ? (out == ref ? " (the same)" : " (other bytes)") : "", same ? "as before" : "differs");
+        }
+    }
+    dprintf(fd, "sweep %lld %lld %lld\n", (long long) (k - 1), (long long) n_failed, (long long) n_full);
+
+    // then: the save without a failure, the state of 0 loaded into 0 and the next token of 0
+    const size_t rc_l = llama_state_seq_set_data_ext(ctx.get(), ref.data(), ref.size(), 0, flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    const int    rc_d = poolshare_decode_rc(ctx.get(), tokens, { 0 }, 6, 1, 6);
+    const std::string load = rc_l == ref.size() ? std::string("all bytes") : std::to_string(rc_l) + " of " + std::to_string(ref.size()) + " bytes";
+    dprintf(fd, "after save %s, load %s, decode %d\n", rc_last == size ? "same" : "differs", load.c_str(), rc_d);
+    return 0;
+}
+
 static void poolshare_prep_arm(const char * self, const size_t seed, const float stdev, const int i_cfg, const int is_new,
         const std::function<void(bool, const std::string &)> & check) {
     int status = 0;
@@ -10204,6 +10333,30 @@ static int test_poolshare(const char * self, const size_t seed, const float stde
             std::to_string(st.size()) + " bytes; 0 after it: " + (b0 == p0 ? "as before" : b0) + "; 0 decodes at 6: " + std::to_string(rc_d));
     }
 
+    // seq-get-alloc: each allocation of a state save of sequence 0 fails in turn, in the four forms of the saves of llama-server (a child
+    // process per form: a save that fails in a destructor ends the process): every save returns 0 with an error line and throws nothing
+    // (a context checkpoint: throws, it does not abort) or gives the bytes of a save without a failure, the memory stays as it was, and
+    // then the save gives those bytes, they load into 0 and 0 decodes its next token
+    for (int v = 0; v < 4; v++) {
+        static const char * const forms[4] = { "get_data_ext", "get_data_ext staged", "get_data_blocks staged", "checkpoint update_tgt" };
+        int status = 0;
+        const std::string out   = run_check_child(self, "--poolshare-get-child", seed, stdev, {}, { std::to_string(v) }, false, &status);
+        const std::string sweep = poolshare_field(out, "sweep");
+        const std::string bad   = poolshare_field(out, "bad");
+        const std::string after = poolshare_field(out, "after");
+        long long n_saves  = 0;
+        long long n_failed = 0;
+        long long n_full   = 0;
+        const bool parsed = sscanf(sweep.c_str(), "%lld %lld %lld", &n_saves, &n_failed, &n_full) == 3;
+        const bool exited = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        check(poolshare_cfgs[0], "seq-get-alloc", exited && parsed && n_saves > 0 && n_failed + n_full == n_saves && bad.empty() &&
+            after == "save same, load all bytes, decode 0", std::string(forms[v]) + ": the child " +
+            (WIFSIGNALED(status) ? "ends by signal " + std::to_string(WTERMSIG(status)) : "exits with " + std::to_string(WEXITSTATUS(status))) +
+            "; " + (parsed ? std::to_string(n_saves) + " saves with a failed allocation, " + std::to_string(n_failed) + " failed, " +
+                std::to_string(n_full) + " full" : std::string("no sweep line")) + "; " + (bad.empty() ? std::string("no bad save") : "bad save " + bad) +
+            "; then: " + (after.empty() ? std::string("no result") : after));
+    }
+
     // abort-kv: a llama model (attention cache only), unified F16, every token in the sequences 0 and 1: a call at 0..15 in two pieces
     // of 8 aborted after the first node of its second piece keeps the first piece of both sequences; the rest goes on from 8
     {
@@ -10268,6 +10421,10 @@ static int test_poolshare_cp_child(const size_t, const float, const int, const i
 }
 
 static int test_poolshare_prep_child(const size_t, const float, const int, const int, const int) {
+    return 1;
+}
+
+static int test_poolshare_get_child(const size_t, const float, const int, const int) {
     return 1;
 }
 
@@ -10746,6 +10903,8 @@ int main(int argc, char ** argv) {
     int  poolshare_prep_child_fd  = -1;
     int  poolshare_prep_child_cfg = -1;
     int  poolshare_prep_child_new = -1;
+    int  poolshare_get_child_fd   = -1;
+    int  poolshare_get_child_form = -1;
     int  poolshare_tok_child_fd   = -1;
     int  poolshare_tok_child_cfg  = -1;
     bool one_seq_rows = false;
@@ -10906,6 +11065,14 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--poolshare-get-child") == 0) {
+            if (i + 2 < argc) {
+                poolshare_get_child_fd   = std::stoi(argv[++i]);
+                poolshare_get_child_form = std::stoi(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--poolshare-prep-child") == 0) {
             if (i + 3 < argc) {
                 poolshare_prep_child_fd  = std::stoi(argv[++i]);
@@ -11051,6 +11218,9 @@ int main(int argc, char ** argv) {
         }
         if (poolshare_prep_child_fd >= 0) {
             return test_poolshare_prep_child(seed, stdev, poolshare_prep_child_fd, poolshare_prep_child_cfg, poolshare_prep_child_new);
+        }
+        if (poolshare_get_child_fd >= 0) {
+            return test_poolshare_get_child(seed, stdev, poolshare_get_child_fd, poolshare_get_child_form);
         }
         if (poolshare) {
             return test_poolshare(argv[0], seed, stdev);

@@ -4880,7 +4880,9 @@ public:
             uint8_t * const * blocks, size_t block_size, size_t len, uint8_t * staging, size_t staging_size) :
         base_ptr(nullptr), buf_size(len), mem{blocks, block_size}, staging(staging), staging_size(staging_size) {}
 
-    ~llama_io_write_host() {
+    // the tensor writes saved by write_tensor(), called by the owner at the end of its try (not in the destructor: a failed allocation
+    // here returns 0 like any other failed write; after a failed write the saved writes are not copied)
+    void flush() {
         if (mem.blocks != nullptr) {
             copies.run(mem, true, staging, staging_size);
             return;
@@ -4931,7 +4933,7 @@ public:
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
 
-        // save the write for later during destruction
+        // save the write for later, flush()
         if (mem.blocks != nullptr) {
             copies.add(mem, tensor, offset, size_written, size);
         } else {
@@ -5478,7 +5480,9 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
             LLAMA_LOG_ERROR("%s: error saving state: the replay of kept tokens failed\n", __func__);
             return 0;
         }
-        return state_write_data(io);
+        const size_t n = state_write_data(io);
+        io.flush();
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -5552,13 +5556,17 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     }
 
     std::unique_ptr<llama_io_write_i> io;
-    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
-    } else {
-        io = std::make_unique<llama_io_write_host>(dst, size);
-    }
+    llama_io_write_host * io_host = nullptr;
 
     try {
+        // made inside the try: a failed allocation returns 0 like any other failed write
+        if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+            io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+        } else {
+            io = std::make_unique<llama_io_write_host>(dst, size);
+            io_host = static_cast<llama_io_write_host *>(io.get());
+        }
+
         if (!rs_replay_resolve(seq_id, false)) {
             LLAMA_LOG_ERROR("%s: error saving state: the replay of kept tokens failed\n", __func__);
             return 0;
@@ -5567,7 +5575,11 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(*io, seq_id, flags);
+        const size_t n = state_seq_write_data(*io, seq_id, flags);
+        if (io_host != nullptr) {
+            io_host->flush();
+        }
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -5597,7 +5609,9 @@ size_t llama_context::state_seq_get_data_blocks(llama_seq_id seq_id, uint8_t * c
         io.write(&io_magic, sizeof(io_magic));
         io.write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(io, seq_id, flags);
+        const size_t n = state_seq_write_data(io, seq_id, flags);
+        io.flush();
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;

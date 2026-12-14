@@ -2802,6 +2802,10 @@ void common_prompt_checkpoint::update_tgt(
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+    if (ckpt_size == 0 && llama_context_usable(ctx)) {
+        // a state has a header: 0 bytes from a usable context is a failed read (also an allocation in libllama), not an empty checkpoint
+        throw std::runtime_error("checkpoint size: the state of the sequence could not be read");
+    }
 
     if (pool != nullptr && data_tgt.empty()) {
         data_tgt = pool->get(ckpt_size);
@@ -2811,7 +2815,8 @@ void common_prompt_checkpoint::update_tgt(
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, ckpt_copy_flags(flags, data_tgt, "get"));
     if (n != ckpt_size) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+        // a save that failed (also an allocation in libllama) returns 0: the caller gets an exception, the process goes on
+        throw std::runtime_error(string_format("checkpoint size mismatch: expected %zu, got %zu", ckpt_size, n));
     }
 }
 
@@ -2825,6 +2830,10 @@ void common_prompt_checkpoint::update_dft(
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+    if (ckpt_size == 0 && llama_context_usable(ctx)) {
+        // a state has a header: 0 bytes from a usable context is a failed read (also an allocation in libllama), not an empty checkpoint
+        throw std::runtime_error("checkpoint size: the state of the sequence could not be read");
+    }
 
     if (pool != nullptr && data_dft.empty()) {
         data_dft = pool->get(ckpt_size);
@@ -2834,7 +2843,8 @@ void common_prompt_checkpoint::update_dft(
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, ckpt_copy_flags(flags, data_dft, "get"));
     if (n != ckpt_size) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+        // a save that failed (also an allocation in libllama) returns 0: the caller gets an exception, the process goes on
+        throw std::runtime_error(string_format("checkpoint size mismatch: expected %zu, got %zu", ckpt_size, n));
     }
 }
 

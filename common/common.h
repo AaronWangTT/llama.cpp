@@ -1514,7 +1514,7 @@ struct common_prompt_checkpoint {
             llama_pos pos_min,
             llama_pos pos_max);
 
-    // pool: an empty buffer is taken from it (nullptr: new memory)
+    // pool: an empty buffer is taken from it (nullptr: new memory); throws if the state is not saved whole
     void update_tgt(
             llama_context * ctx,
             llama_seq_id seq_id,
