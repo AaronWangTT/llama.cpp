@@ -196,7 +196,27 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         # runs each path in a forked child (fork/pipe), like test-kperf
         llama_build_and_test(test-kpool-inc.cpp LABEL behavior)
         target_include_directories(test-kpool-inc PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        llama_build_and_test(test-qwen4-kpool-layout.cpp LABEL behavior)
+        target_include_directories(test-qwen4-kpool-layout PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        # CPU only: in a CUDA or HIP build the GPU backend is not registered (GGML_DISABLE_CUDA)
+        set_property(TEST test-qwen4-kpool-layout APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
     endif()
+    # the limits of the own-list builders of the HIP backend (a host header), on the CPU
+    llama_build_and_test(test-qwen4-qsa-tok-limits.cpp LABEL behavior)
+    target_include_directories(test-qwen4-qsa-tok-limits PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    # the three outcomes of a device fixture check (hip-fixture-verdict.h, used by hip-wmma-facts); host only
+    llama_build_and_test(test-hip-fixture-verdict.cpp LABEL behavior)
+    llama_build_and_test(test-qwen4-qsa-tok-fy-limits.cpp LABEL behavior)
+    target_include_directories(test-qwen4-qsa-tok-fy-limits PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    # the limits of the body forms of the per-token attention of the HIP backend (a host header), on the CPU
+    llama_build_and_test(test-qwen4-qsa-tok-body-limits.cpp LABEL behavior)
+    target_include_directories(test-qwen4-qsa-tok-body-limits PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    # the limits of the d0 parts of the per-token attention of the HIP backend (a host header), on the CPU
+    llama_build_and_test(test-qwen4-qsa-tok-d0.cpp LABEL behavior)
+    target_include_directories(test-qwen4-qsa-tok-d0 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    # one table of the form ids of the per-token attention: the global ids and the local ids of the family headers, on the CPU
+    llama_build_and_test(test-qwen4-qsa-tok-form-ids.cpp LABEL behavior)
+    target_include_directories(test-qwen4-qsa-tok-form-ids PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-kpool-cmp.cpp LABEL behavior)
     target_include_directories(test-kpool-cmp PRIVATE ${PROJECT_SOURCE_DIR}/src)
     # the QSA mask of qwen4exp without TOP_K_MASK on fixed picks; the CPU here, the GPU (ROCm0, required) under the label hip-gfx1103
@@ -629,7 +649,7 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
             # ctest -L takes a regular expression: -L hip-gfx1103 also matches the label hip-gfx1103-shared below and runs both sets;
             # use -L '^hip-gfx1103$' for these fixtures alone and -L '^hip-gfx1103-shared$' for the shared ones alone.
             option(LLAMA_CTEST_HIP_GFX1103 "Register gfx1103 GPU hip-* kernel fixtures with ctest (claims the GPU)" OFF)
-            foreach(hip_fixture hip-fasparse-dec hip-qsa-dec hip-qsa-pfattn hip-qsa-indexer hip-qsa-indexer-iso hip-qsa-ws hip-qwen4-gdn hip-qwen4-ffn hip-qwen4-hc-ple hip-mmq-dense-pipe hip-topk-rows hip-fa-rows hip-mmvq-cols hip-fa-masked-v)
+            foreach(hip_fixture hip-fasparse-dec hip-qsa-dec hip-qsa-pfattn hip-qsa-indexer hip-qsa-indexer-iso hip-qsa-ws hip-qwen4-gdn hip-qwen4-ffn hip-qwen4-hc-ple hip-mmq-dense-pipe hip-topk-rows hip-fa-rows hip-mmvq-cols hip-fa-masked-v hip-qsa-tok hip-qsa-tok-f hip-wmma-facts hip-qsa-tok-fy hip-qsa-tok-body hip-qsa-tok-d0)
                 add_executable(${hip_fixture} ${hip_fixture}.cpp)
                 target_compile_features(${hip_fixture} PRIVATE cxx_std_17)
                 target_include_directories(${hip_fixture} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
@@ -659,6 +679,17 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                         ARGS $<TARGET_FILE:${hip_fixture}> $<TARGET_FILE:ggml-hip>)
                 endif()
             endforeach()
+            # the host part of hip-qsa-tok-body (no device): the reader of the kernel log, the lists of the cases, unique check names
+            llama_test(hip-qsa-tok-body NAME hip-qsa-tok-body-self LABEL behavior ARGS --self-check)
+            # the host part of hip-qsa-tok-d0 (no device): its inputs and the host model of the dz list against the oracle
+            llama_test(hip-qsa-tok-d0 NAME hip-qsa-tok-d0-self LABEL behavior ARGS --self-check)
+            # the device premise of the gfx1103 fixtures on the host: a backend without device code (GGML_BACKEND_PATH) answers the
+            # property query; the script sets GGML_DISABLE_CUDA=1, so the HIP backend is not registered and no run opens the GPU
+            add_library(hip-fixture-premise-backend MODULE hip-fixture-premise-backend.cpp)
+            target_include_directories(hip-fixture-premise-backend PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+            target_link_libraries(hip-fixture-premise-backend PRIVATE ggml-base)
+            llama_test_cmd(${CMAKE_CURRENT_SOURCE_DIR}/hip-fixture-premise.sh NAME hip-fixture-premise LABEL behavior
+                ARGS $<TARGET_FILE_DIR:hip-qsa-tok-f> $<TARGET_FILE:hip-fixture-premise-backend>)
             # qwen4.qsa_kcompact invariant driver: libllama internals and a real Qwen4 model (LLAMA_KCMP_MODEL, skipped without it)
             add_executable(hip-qwen4-kcmp hip-qwen4-kcmp.cpp)
             target_compile_features(hip-qwen4-kcmp PRIVATE cxx_std_17)

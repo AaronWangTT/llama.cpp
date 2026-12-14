@@ -93,6 +93,12 @@
 #include "ggml-cuda/qwen4-qsa-dec.cuh"
 #include "ggml-cuda/qwen4-qsa-indexer.cuh"
 #include "ggml-cuda/qwen4-qsa-ws.cuh"
+#include "ggml-cuda/qwen4-qsa-tok.cuh"
+#include "ggml-cuda/qwen4-qsa-tok-d0.cuh"
+#include "ggml-cuda/qwen4-qsa-tok-fs.cuh"
+#include "ggml-cuda/wmma-facts.cuh"
+#include "ggml-cuda/qwen4-qsa-tok-fy.cuh"
+#include "ggml-cuda/qwen4-qsa-tok-body.cuh"
 #include "ggml-cuda/qwen4-hc-ple.cuh"
 #endif
 #include "ggml.h"
@@ -7845,6 +7851,621 @@ static bool ggml_backend_cuda_qwen4_qsa_topk_debug(ggml_backend_t backend, ggml_
     const qwen4_qsa_topk_debug dbg = { coarse, s_coarse, k_norm, ctrl, fb_tok, gmax, stage2_ms };
     return qwen4_qsa_indexer_topk_debug(*cuda_ctx, node, dbg);
 }
+
+// test only (hip-qsa-tok): the own-list builders of qwen4-qsa-tok.cuh, which no graph uses yet. builder 0 = v4, 1 = BM, -1 = the
+// choice of the selector (written to builder_used), any other value is refused; check false skips the limits of a right list, never
+// the memory limits (the fail-before cases of the test). The tensors are allocated in buffers of this device; tail_idxs, mask, kv_max
+// and counters can be null; an output must not share a byte with another parameter (nor be passed twice). With n_rep > 0 and ms set,
+// the builder runs n_rep times between two events and ms gets the time of one run. Returns nullptr when taken (launched, or nothing to
+// launch for 0 tokens), else why nothing was launched.
+static const char * ggml_backend_cuda_qwen4_qsa_tok_build_range(ggml_backend_t backend, int builder, bool check, int64_t n_kv,
+        const ggml_tensor * top_k, const ggml_tensor * pool_range, const ggml_tensor * pool_idxs, const ggml_tensor * tail_idxs,
+        ggml_tensor * rows, ggml_tensor * n_t, ggml_tensor * fault, ggml_tensor * mask, ggml_tensor * kv_max, ggml_tensor * counters,
+        int n_rep, float * ms, int * builder_used) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return "not a HIP backend";
+    }
+    if (builder != -1 && builder != QWEN4_QSA_TOK_BUILDER_V4 && builder != QWEN4_QSA_TOK_BUILDER_BM) {
+        return "unknown builder";
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const auto is = [cuda_ctx](const ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1) {
+        return t == nullptr || (t->type == type && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t) &&
+            t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
+            ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device == cuda_ctx->device &&
+            (uintptr_t) t->data % ggml_type_size(type) == 0);
+    };
+    if (top_k == nullptr || pool_range == nullptr || pool_idxs == nullptr || rows == nullptr || n_t == nullptr || fault == nullptr) {
+        return "top_k, pool_range, pool_idxs, rows, n_t and fault are needed";
+    }
+    qwen4_qsa_tok_shape s;
+    s.n_tok  = top_k->ne[1];
+    s.n_top  = top_k->ne[0];
+    s.kpool  = pool_idxs->ne[0];
+    s.n_pool = pool_idxs->ne[1];
+    s.n_tail = tail_idxs ? tail_idxs->ne[0] : 0;
+    s.n_pack = rows->ne[0];
+    s.n_kv   = n_kv;
+    if (!is(top_k, GGML_TYPE_I32, s.n_top, s.n_tok) || !is(pool_range, GGML_TYPE_I32, 2, s.n_tok) || !is(pool_idxs, GGML_TYPE_I32, s.kpool, s.n_pool) ||
+        !is(tail_idxs, GGML_TYPE_I32, s.n_tail, s.n_tok) || !is(rows, GGML_TYPE_I32, s.n_pack, s.n_tok) || !is(n_t, GGML_TYPE_I32, s.n_tok, 1) ||
+        !is(fault, GGML_TYPE_I32, s.n_tok, 1) || !is(mask, GGML_TYPE_F16, s.n_pack, s.n_tok) || !is(kv_max, GGML_TYPE_I32, s.n_tok, 1) ||
+        !is(counters, GGML_TYPE_I32, QWEN4_QSA_TOK_CNT_N, 1)) {
+        return "a tensor of another type, shape or buffer";
+    }
+    // an output may not share a byte with another parameter, also not when the same tensor is passed twice (inputs may share theirs)
+    {
+        const ggml_tensor * par[] = { top_k, pool_range, pool_idxs, tail_idxs, rows, n_t, fault, mask, kv_max, counters };
+        constexpr int n_par = sizeof(par)/sizeof(par[0]);
+        qwen4_qsa_tok_span sp[n_par];
+        for (int i = 0; i < n_par; ++i) {
+            sp[i] = { par[i] ? (uintptr_t) par[i]->data : 0, par[i] ? ggml_nbytes(par[i]) : 0 };
+        }
+        if (qwen4_qsa_tok_overlap(sp, n_par, 4) >= 0) {
+            return "an output overlaps another tensor";
+        }
+    }
+    const qwen4_qsa_tok_builder b = builder == -1 ? qwen4_qsa_tok_build_choose(s) : (qwen4_qsa_tok_builder) builder;
+    if (builder_used) {
+        *builder_used = b;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    const auto run = [&]() {
+        return qwen4_qsa_tok_build(b, s, check, (const int32_t *) top_k->data, (const int32_t *) pool_range->data,
+            (const int32_t *) pool_idxs->data, tail_idxs ? (const int32_t *) tail_idxs->data : nullptr, (int32_t *) rows->data,
+            (int32_t *) n_t->data, (int32_t *) fault->data, mask ? (half *) mask->data : nullptr, kv_max ? (int32_t *) kv_max->data : nullptr,
+            counters ? (int32_t *) counters->data : nullptr, stream);
+    };
+    if (n_rep <= 0 || ms == nullptr) {
+        return run();
+    }
+    cudaEvent_t e0;
+    cudaEvent_t e1;
+    CUDA_CHECK(hipEventCreate(&e0));
+    CUDA_CHECK(hipEventCreate(&e1));
+    const char * why = run(); // warm up
+    CUDA_CHECK(cudaEventRecord(e0, stream));
+    for (int i = 0; i < n_rep && why == nullptr; ++i) {
+        why = run();
+    }
+    CUDA_CHECK(cudaEventRecord(e1, stream));
+    CUDA_CHECK(cudaEventSynchronize(e1));
+    CUDA_CHECK(hipEventElapsedTime(ms, e0, e1));
+    *ms /= n_rep;
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+    return why;
+}
+
+// test only (hip-qsa-tok): the refusal of the builders for a shape (qwen4_qsa_tok_build_refusal; builder 0 or 1, no selector), with no
+// tensors and no launch
+static const char * ggml_backend_cuda_qwen4_qsa_tok_refusal(int builder, bool check, bool counters, int64_t n_tok, int64_t n_kv,
+        int64_t n_pool, int64_t kpool, int64_t n_tail, int64_t n_top, int64_t n_pack) {
+    const qwen4_qsa_tok_shape s = { n_tok, n_kv, n_pool, kpool, n_tail, n_top, n_pack };
+    return qwen4_qsa_tok_build_refusal(s, builder, check, counters);
+}
+
+// test only (hip-qsa-tok-d0): the dz list of qwen4-qsa-tok-d0.cuh, which no graph uses yet. n_top is the most pools a token may see.
+// The tensors are allocated in buffers of this device; tail_idxs can be null; an output must not share a byte with another parameter
+// (nor be passed twice). With n_rep > 0 and ms set, the kernel runs n_rep times between two events and ms gets the time of one run.
+// Returns nullptr when taken (launched, or nothing to launch for 0 tokens), else why nothing was launched.
+static const char * ggml_backend_cuda_qwen4_qsa_tok_dz_build(ggml_backend_t backend, int64_t n_kv, int64_t n_top,
+        const ggml_tensor * pool_range, const ggml_tensor * pool_idxs, const ggml_tensor * tail_idxs, ggml_tensor * rows, ggml_tensor * n_t,
+        ggml_tensor * fault, int n_rep, float * ms) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return "not a HIP backend";
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const auto is = [cuda_ctx](const ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1) {
+        return t == nullptr || (t->type == type && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t) &&
+            t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
+            ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device == cuda_ctx->device &&
+            (uintptr_t) t->data % ggml_type_size(type) == 0);
+    };
+    if (pool_range == nullptr || pool_idxs == nullptr || rows == nullptr || n_t == nullptr || fault == nullptr) {
+        return "pool_range, pool_idxs, rows, n_t and fault are needed";
+    }
+    qwen4_qsa_tok_shape s;
+    s.n_tok  = pool_range->ne[1];
+    s.n_top  = n_top;
+    s.kpool  = pool_idxs->ne[0];
+    s.n_pool = pool_idxs->ne[1];
+    s.n_tail = tail_idxs ? tail_idxs->ne[0] : 0;
+    s.n_pack = rows->ne[0];
+    s.n_kv   = n_kv;
+    if (!is(pool_range, GGML_TYPE_I32, 2, s.n_tok) || !is(pool_idxs, GGML_TYPE_I32, s.kpool, s.n_pool) || !is(tail_idxs, GGML_TYPE_I32, s.n_tail, s.n_tok) ||
+        !is(rows, GGML_TYPE_I32, s.n_pack, s.n_tok) || !is(n_t, GGML_TYPE_I32, s.n_tok, 1) || !is(fault, GGML_TYPE_I32, s.n_tok, 1)) {
+        return "a tensor of another type, shape or buffer";
+    }
+    {
+        const ggml_tensor * par[] = { pool_range, pool_idxs, tail_idxs, rows, n_t, fault };
+        constexpr int n_par = sizeof(par)/sizeof(par[0]);
+        qwen4_qsa_tok_span sp[n_par];
+        for (int i = 0; i < n_par; ++i) {
+            sp[i] = { par[i] ? (uintptr_t) par[i]->data : 0, par[i] ? ggml_nbytes(par[i]) : 0 };
+        }
+        if (qwen4_qsa_tok_overlap(sp, n_par, 3) >= 0) {
+            return "an output overlaps another tensor";
+        }
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    const auto run = [&]() {
+        return qwen4_qsa_tok_dz_build(s, (const int32_t *) pool_range->data, (const int32_t *) pool_idxs->data,
+            tail_idxs ? (const int32_t *) tail_idxs->data : nullptr, (int32_t *) rows->data, (int32_t *) n_t->data, (int32_t *) fault->data,
+            stream);
+    };
+    if (n_rep <= 0 || ms == nullptr) {
+        return run();
+    }
+    cudaEvent_t e0;
+    cudaEvent_t e1;
+    CUDA_CHECK(hipEventCreate(&e0));
+    CUDA_CHECK(hipEventCreate(&e1));
+    const char * why = run(); // warm up
+    CUDA_CHECK(cudaEventRecord(e0, stream));
+    for (int i = 0; i < n_rep && why == nullptr; ++i) {
+        why = run();
+    }
+    CUDA_CHECK(cudaEventRecord(e1, stream));
+    CUDA_CHECK(cudaEventSynchronize(e1));
+    CUDA_CHECK(hipEventElapsedTime(ms, e0, e1));
+    *ms /= n_rep;
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+    return why;
+}
+
+// test only (hip-qsa-tok-d0): the gf4n form of qwen4-qsa-tok-d0.cuh, which no graph uses yet. q F32 [256, 16, n_tok], k and v
+// [256, 2, n_kv] of one type and the same strides (nb[1] = row bytes, nb[2] = cell bytes), rows I32 [n_pack, n_tok], n_t I32 [n_tok],
+// out F32 like q. The tensors are in buffers of this device; out must not share a byte with another parameter. The f16 planes come
+// from the pool of the backend. With n_rep > 0 and ms set, the form runs n_rep times between two events and ms gets the time of one run.
+// Returns nullptr when taken (launched, or nothing to launch for 0 tokens), else why nothing was launched.
+static const char * ggml_backend_cuda_qwen4_qsa_tok_gf4n(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k,
+        const ggml_tensor * v, const ggml_tensor * rows, const ggml_tensor * n_t, ggml_tensor * out, float scale, int n_rep, float * ms) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return "not a HIP backend";
+    }
+    if (q == nullptr || k == nullptr || v == nullptr || rows == nullptr || n_t == nullptr || out == nullptr) {
+        return "q, k, v, rows, n_t and out are needed";
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const auto on_device = [cuda_ctx](const ggml_tensor * t) {
+        return t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
+            ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device == cuda_ctx->device;
+    };
+    const auto is_kv = [k](const ggml_tensor * t) {
+        return (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_F16) && t->type == k->type && t->ne[0] == k->ne[0] && t->ne[1] == k->ne[1] &&
+            t->ne[2] == k->ne[2] && t->ne[3] == 1 && t->nb[0] == ggml_type_size(t->type) && t->nb[1] == k->nb[1] && t->nb[2] == k->nb[2];
+    };
+    const auto is_list = [](const ggml_tensor * t, int64_t ne0, int64_t ne1) {
+        return t->type == GGML_TYPE_I32 && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+    };
+    qwen4_qsa_tok_f_shape s;
+    s.n_tok      = q->ne[2];
+    s.n_head     = q->ne[1];
+    s.head_dim   = q->ne[0];
+    s.n_head_kv  = k->ne[1];
+    s.q8         = k->type == GGML_TYPE_Q8_0;
+    s.row_bytes  = (int64_t) k->nb[1];
+    s.cell_bytes = (int64_t) k->nb[2];
+    s.n_kv       = k->ne[2];
+    s.n_pack     = rows->ne[0];
+    if (q->type != GGML_TYPE_F32 || q->ne[3] != 1 || !ggml_is_contiguous(q) || out->type != GGML_TYPE_F32 || !ggml_are_same_shape(q, out) ||
+        !ggml_is_contiguous(out) || !is_kv(k) || !is_kv(v) || k->ne[0] != q->ne[0] || !is_list(rows, s.n_pack, s.n_tok) ||
+        !is_list(n_t, s.n_tok, 1) || !on_device(q) || !on_device(k) || !on_device(v) || !on_device(rows) || !on_device(n_t) || !on_device(out)) {
+        return "a tensor of another type, shape or buffer";
+    }
+    {
+        const ggml_tensor * par[] = { q, k, v, rows, n_t, out };
+        constexpr int n_par = sizeof(par)/sizeof(par[0]);
+        qwen4_qsa_tok_span sp[n_par];
+        for (int i = 0; i < n_par; ++i) {
+            sp[i] = { (uintptr_t) par[i]->data, ggml_nbytes(par[i]) };
+        }
+        if (qwen4_qsa_tok_overlap(sp, n_par, 5) >= 0) {
+            return "out overlaps another tensor";
+        }
+    }
+    // the plane bytes are defined only for a shape gf4n takes
+    const char * why = qwen4_qsa_tok_f_refusal(s, QWEN4_QSA_TOK_FORM_GF);
+    if (why != nullptr) {
+        return why;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    const size_t ws_bytes = (size_t) qwen4_qsa_tok_f_ws_bytes(s, QWEN4_QSA_TOK_FORM_GF);
+    ggml_cuda_pool_alloc<uint8_t> ws(cuda_ctx->pool());
+    if (ws_bytes > 0) {
+        ws.alloc(ws_bytes);
+    }
+    const auto run = [&]() {
+        return qwen4_qsa_tok_gf4n(s, (const float *) q->data, (const uint8_t *) k->data, (const uint8_t *) v->data, (const int32_t *) rows->data,
+            (const int32_t *) n_t->data, (float *) out->data, ws.get(), ws_bytes, scale, stream);
+    };
+    if (n_rep <= 0 || ms == nullptr) {
+        return run();
+    }
+    cudaEvent_t e0;
+    cudaEvent_t e1;
+    CUDA_CHECK(hipEventCreate(&e0));
+    CUDA_CHECK(hipEventCreate(&e1));
+    why = run(); // warm up
+    CUDA_CHECK(cudaEventRecord(e0, stream));
+    for (int i = 0; i < n_rep && why == nullptr; ++i) {
+        why = run();
+    }
+    CUDA_CHECK(cudaEventRecord(e1, stream));
+    CUDA_CHECK(cudaEventSynchronize(e1));
+    CUDA_CHECK(hipEventElapsedTime(ms, e0, e1));
+    *ms /= n_rep;
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+    return why;
+}
+
+// test only (hip-qsa-tok-f): Om and Form S of qwen4-qsa-tok-fs.cuh, which no graph uses yet. form QWEN4_QSA_TOK_FORM_OM or _SM; q and out
+// F32 [256, 16, n_tok], k and v Q8_0 or F16 [256, 2, n_kv] (both the same type and strides; nb[1] = the bytes of a head, nb[2] = the
+// bytes of a cell), rows I32 [n_pack, n_tok], n_t I32 [n_tok]. Every tensor is allocated in a buffer of this device; out must not share a
+// byte with another parameter (nor be passed twice). With n_rep > 0 and ms set, the form runs n_rep times between two events and ms gets
+// the time of one run. Returns nullptr when taken (launched, or nothing to launch for 0 tokens), else why nothing was launched.
+static const char * ggml_backend_cuda_qwen4_qsa_tok_attn(ggml_backend_t backend, int form, float scale, const ggml_tensor * q,
+        const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * rows, const ggml_tensor * n_t, ggml_tensor * out, int n_rep,
+        float * ms) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return "not a HIP backend";
+    }
+    if (q == nullptr || k == nullptr || v == nullptr || rows == nullptr || n_t == nullptr || out == nullptr) {
+        return "every tensor is needed";
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const auto on_device = [cuda_ctx](const ggml_tensor * t) {
+        return t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
+            ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device == cuda_ctx->device;
+    };
+    const auto is = [&](const ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2) {
+        return t->type == type && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == 1 && ggml_is_contiguous(t) && on_device(t);
+    };
+    if (k->type != v->type || (k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_F16)) {
+        return "k and v are not both Q8_0 or both F16";
+    }
+    qwen4_qsa_tok_f_shape s;
+    s.n_tok      = q->ne[2];
+    s.n_head     = q->ne[1];
+    s.n_head_kv  = k->ne[1];
+    s.head_dim   = q->ne[0];
+    s.q8         = k->type == GGML_TYPE_Q8_0;
+    s.row_bytes  = k->nb[1];
+    s.cell_bytes = k->nb[2];
+    s.n_kv       = k->ne[2];
+    s.n_pack     = rows->ne[0];
+    // k and v: one head of a cell is a row of head_dim values, the heads nb[1] and the cells nb[2] apart
+    const auto is_kv = [&](const ggml_tensor * t) {
+        return t->ne[0] == s.head_dim && t->ne[1] == s.n_head_kv && t->ne[2] == s.n_kv && t->ne[3] == 1 &&
+            t->nb[0] == (size_t) ggml_type_size(t->type) && t->nb[1] == ggml_row_size(t->type, t->ne[0]) && t->nb[2] == k->nb[2] && on_device(t);
+    };
+    if (!is(q, GGML_TYPE_F32, s.head_dim, s.n_head, s.n_tok) || !is(out, GGML_TYPE_F32, s.head_dim, s.n_head, s.n_tok) || !is_kv(k) ||
+        !is_kv(v) || !is(rows, GGML_TYPE_I32, s.n_pack, s.n_tok, 1) || !is(n_t, GGML_TYPE_I32, s.n_tok, 1, 1)) {
+        return "a tensor of another type, shape or buffer";
+    }
+    const char * why = qwen4_qsa_tok_f_refusal(s, form);
+    if (why != nullptr) {
+        return why;
+    }
+    // out may not share a byte with another parameter, also not when the same tensor is passed twice (inputs may share theirs); k and v
+    // span the bytes of their n_kv cells
+    {
+        const ggml_tensor * par[] = { q, k, v, rows, n_t, out };
+        constexpr int n_par = sizeof(par)/sizeof(par[0]);
+        qwen4_qsa_tok_span sp[n_par];
+        for (int i = 0; i < n_par; ++i) {
+            sp[i] = { (uintptr_t) par[i]->data, ggml_nbytes(par[i]) };
+        }
+        if (qwen4_qsa_tok_overlap(sp, n_par, 5) >= 0) {
+            return "an output overlaps another tensor";
+        }
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    const auto run = [&]() {
+        return qwen4_qsa_tok_fs(form, s, (const float *) q->data, (const uint8_t *) k->data, (const uint8_t *) v->data,
+            (const int32_t *) rows->data, (const int32_t *) n_t->data, (float *) out->data, scale, stream);
+    };
+    if (n_rep <= 0 || ms == nullptr) {
+        return run();
+    }
+    cudaEvent_t e0;
+    cudaEvent_t e1;
+    CUDA_CHECK(hipEventCreate(&e0));
+    CUDA_CHECK(hipEventCreate(&e1));
+    why = run(); // warm up
+    CUDA_CHECK(cudaEventRecord(e0, stream));
+    for (int i = 0; i < n_rep && why == nullptr; ++i) {
+        why = run();
+    }
+    CUDA_CHECK(cudaEventRecord(e1, stream));
+    CUDA_CHECK(cudaEventSynchronize(e1));
+    CUDA_CHECK(hipEventElapsedTime(ms, e0, e1));
+    *ms /= n_rep;
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+    return why;
+}
+
+// test only (hip-wmma-facts): the WMMA instructions of wmma-facts.cuh on n tiles. a and b F16 [16, 16, n] (a: k, row; b: k, column);
+// path WMMA_FACTS_F32: c and d F32 [16, 16, n]; WMMA_FACTS_F16: c F16 and d I32 [16, 16, n] (column, row). Every tensor contiguous in a
+// buffer of this device; d must not share a byte with another parameter. Returns nullptr when launched, else why nothing was launched.
+static const char * ggml_backend_cuda_wmma_facts(ggml_backend_t backend, int path, const ggml_tensor * a, const ggml_tensor * b,
+        const ggml_tensor * c, ggml_tensor * d) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return "not a HIP backend";
+    }
+    if (a == nullptr || b == nullptr || c == nullptr || d == nullptr) {
+        return "every tensor is needed";
+    }
+    if (path != WMMA_FACTS_F32 && path != WMMA_FACTS_F16) {
+        return "unknown path";
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const int64_t n = a->ne[2];
+    const auto is = [&](const ggml_tensor * t, ggml_type type) {
+        return t->type == type && t->ne[0] == 16 && t->ne[1] == 16 && t->ne[2] == n && t->ne[3] == 1 && ggml_is_contiguous(t) &&
+            t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
+            ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device == cuda_ctx->device;
+    };
+    const bool f32 = path == WMMA_FACTS_F32;
+    if (!is(a, GGML_TYPE_F16) || !is(b, GGML_TYPE_F16) || !is(c, f32 ? GGML_TYPE_F32 : GGML_TYPE_F16) ||
+        !is(d, f32 ? GGML_TYPE_F32 : GGML_TYPE_I32)) {
+        return "a tensor of another type, shape or buffer";
+    }
+    const auto overlaps = [d](const ggml_tensor * t) {
+        const uintptr_t d0 = (uintptr_t) d->data, t0 = (uintptr_t) t->data;
+        return d0 < t0 + ggml_nbytes(t) && t0 < d0 + ggml_nbytes(d);
+    };
+    if (overlaps(a) || overlaps(b) || overlaps(c)) {
+        return "d overlaps another tensor";
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    return ggml_cuda_wmma_facts(path, n, (const uint16_t *) a->data, (const uint16_t *) b->data, c->data, d->data, cuda_ctx->stream());
+}
+
+// test only (device fixtures): the gfx architecture and the wave size of the backend's device, read now from the HIP runtime
+// (hipGetDeviceProperties of its physical device: gcnArchName up to its first ':', warpSize). Returns nullptr after filling arch (NUL
+// terminated, at most n - 1 characters) and warp_size, else why not (nothing filled).
+static const char * ggml_backend_cuda_device_arch(ggml_backend_t backend, char * arch, size_t n, int * warp_size) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return "not a HIP backend";
+    }
+    if (arch == nullptr || n < 2 || warp_size == nullptr) {
+        return "no output buffer";
+    }
+    const ggml_backend_cuda_context * cuda_ctx = (const ggml_backend_cuda_context *) backend->context;
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, ggml_cuda_info().devices[cuda_ctx->device].physical_device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return "the device properties cannot be read";
+    }
+    const std::string name(prop.gcnArchName, strnlen(prop.gcnArchName, sizeof(prop.gcnArchName)));
+    const std::string a = name.substr(0, name.find(':'));
+    if (a.empty() || a.size() + 1 > n) {
+        return "the arch name is empty or longer than the buffer";
+    }
+    memcpy(arch, a.c_str(), a.size() + 1);
+    *warp_size = prop.warpSize;
+    return nullptr;
+}
+
+// test only (hip-qsa-tok-fy, proc ggml_backend_qwen4_qsa_tok_fy_v2: the signature with wit; the name without _v2 is not given out, so a
+// caller built for the old signature finds no proc): the Y forms of qwen4-qsa-tok-fy.cuh, which no graph uses yet. q and out F32 [256, 16, n_tok], k and v
+// Q8_0 or F16 [256, 2, n_kv] (both the same type and strides; nb[1] = the bytes of a head, nb[2] = the bytes of a cell), rows I32
+// [n_pack, n_tok], n_t I32 [n_tok], sbuf F32 of at least qwen4_qsa_tok_fy_sbuf_floats floats; wit nullptr, or I32 of at least
+// qwen4_qsa_tok_fy_wit_words words set by the caller: the witness instances run and record their loads and identity there. Every tensor
+// is allocated in a buffer of this device; sbuf, out and wit must not share a byte with another parameter (nor be passed twice). With
+// n_rep > 0 and ms set, the form runs n_rep times between two events and ms gets the time of one run. Returns nullptr when taken
+// (launched, or nothing to launch for 0 tokens), else why nothing was launched.
+static const char * ggml_backend_cuda_qwen4_qsa_tok_fy(ggml_backend_t backend, int form, float scale, const ggml_tensor * q,
+        const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * rows, const ggml_tensor * n_t, ggml_tensor * sbuf,
+        ggml_tensor * out, ggml_tensor * wit, int n_rep, float * ms) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return "not a HIP backend";
+    }
+    if (q == nullptr || k == nullptr || v == nullptr || rows == nullptr || n_t == nullptr || sbuf == nullptr || out == nullptr) {
+        return "every tensor is needed";
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const auto on_device = [cuda_ctx](const ggml_tensor * t) {
+        return t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
+            ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device == cuda_ctx->device;
+    };
+    const auto is = [&](const ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2) {
+        return t->type == type && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == 1 && ggml_is_contiguous(t) && on_device(t);
+    };
+    if (k->type != v->type || (k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_F16)) {
+        return "k and v are not both Q8_0 or both F16";
+    }
+    qwen4_qsa_tok_f_shape s;
+    s.n_tok      = q->ne[2];
+    s.n_head     = q->ne[1];
+    s.n_head_kv  = k->ne[1];
+    s.head_dim   = q->ne[0];
+    s.q8         = k->type == GGML_TYPE_Q8_0;
+    s.row_bytes  = k->nb[1];
+    s.cell_bytes = k->nb[2];
+    s.n_kv       = k->ne[2];
+    s.n_pack     = rows->ne[0];
+    // k and v: one head of a cell is a contiguous row of head_dim values, the cells are nb[2] apart
+    const auto is_kv = [&](const ggml_tensor * t) {
+        return t->ne[0] == s.head_dim && t->ne[1] == s.n_head_kv && t->ne[2] == s.n_kv && t->ne[3] == 1 &&
+            t->nb[0] == (int64_t) ggml_type_size(t->type) && t->nb[1] == (int64_t) ggml_row_size(t->type, t->ne[0]) &&
+            t->nb[2] == k->nb[2] && on_device(t);
+    };
+    if (!is(q, GGML_TYPE_F32, s.head_dim, s.n_head, s.n_tok) || !is(out, GGML_TYPE_F32, s.head_dim, s.n_head, s.n_tok) || !is_kv(k) || !is_kv(v) ||
+        !is(rows, GGML_TYPE_I32, s.n_pack, s.n_tok, 1) || !is(n_t, GGML_TYPE_I32, s.n_tok, 1, 1) || sbuf->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(sbuf) || !on_device(sbuf)) {
+        return "a tensor of another type, shape or buffer";
+    }
+    const char * why = qwen4_qsa_tok_fy_refusal(s, form);
+    if (why != nullptr) {
+        return why;
+    }
+    const int64_t sbuf_floats = qwen4_qsa_tok_fy_sbuf_floats(s, form);
+    if (sbuf_floats < 0 || ggml_nelements(sbuf) < sbuf_floats) {
+        return "sbuf is smaller than the S buffer of the shape";
+    }
+    if (wit != nullptr && (wit->type != GGML_TYPE_I32 || !ggml_is_contiguous(wit) || !on_device(wit))) {
+        return "a tensor of another type, shape or buffer";
+    }
+    if (wit != nullptr && ggml_nelements(wit) < qwen4_qsa_tok_fy_wit_words(s)) {
+        return "wit is smaller than the witness of the shape";
+    }
+    // an output may not share a byte with another parameter, also not when the same tensor is passed twice (inputs may share theirs)
+    {
+        const ggml_tensor * par[] = { q, k, v, rows, n_t, sbuf, out, wit };
+        const int n_par = wit != nullptr ? 8 : 7;
+        qwen4_qsa_tok_span sp[8];
+        for (int i = 0; i < n_par; ++i) {
+            sp[i] = { (uintptr_t) par[i]->data, ggml_nbytes(par[i]) };
+        }
+        if (qwen4_qsa_tok_overlap(sp, n_par, 5) >= 0) {
+            return "an output overlaps another tensor";
+        }
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    const auto run = [&]() {
+        return qwen4_qsa_tok_fy(form, s, (const float *) q->data, (const uint8_t *) k->data, (const uint8_t *) v->data,
+            (const int32_t *) rows->data, (const int32_t *) n_t->data, (float *) sbuf->data, (float *) out->data, scale, stream,
+            wit != nullptr ? (int32_t *) wit->data : nullptr);
+    };
+    if (n_rep <= 0 || ms == nullptr) {
+        return run();
+    }
+    cudaEvent_t e0;
+    cudaEvent_t e1;
+    CUDA_CHECK(hipEventCreate(&e0));
+    CUDA_CHECK(hipEventCreate(&e1));
+    why = run(); // warm up
+    CUDA_CHECK(cudaEventRecord(e0, stream));
+    for (int i = 0; i < n_rep && why == nullptr; ++i) {
+        why = run();
+    }
+    CUDA_CHECK(cudaEventRecord(e1, stream));
+    CUDA_CHECK(cudaEventSynchronize(e1));
+    CUDA_CHECK(hipEventElapsedTime(ms, e0, e1));
+    *ms /= n_rep;
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+    return why;
+}
+
+// test only (hip-qsa-tok-body): the body forms of qwen4-qsa-tok-body.cuh, which no graph uses yet. form 0 = w2qBm, 1 = pwBm, any other
+// value is refused. q F32 [256, 16, n_tok], k and v [256, 2, n_kv] of one type and the same strides (nb[1] = row bytes, nb[2] = cell
+// bytes), rows I32 [n_pack, n_tok], n_t I32 [n_tok], out F32 like q. The tensors are in buffers of this device; out must not share a
+// byte with another parameter. With n_rep > 0 and ms set, the form runs n_rep times between two events and ms gets the time of one run.
+// With wit (ggml_backend_qwen4_qsa_tok_body_wit: I32, contiguous, at least qwen4_qsa_tok_body_wit_words words, not sharing a byte with
+// another parameter) the WIT instances run and write the witness there. Returns nullptr when taken (launched, or nothing to launch for
+// 0 tokens), else why nothing was launched.
+static const char * ggml_backend_cuda_qwen4_qsa_tok_body_impl(ggml_backend_t backend, int form, const ggml_tensor * q, const ggml_tensor * k,
+        const ggml_tensor * v, const ggml_tensor * rows, const ggml_tensor * n_t, ggml_tensor * out, float scale, int n_rep, float * ms,
+        ggml_tensor * wit) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return "not a HIP backend";
+    }
+    if (form != QWEN4_QSA_TOK_BODY_W2 && form != QWEN4_QSA_TOK_BODY_PW) {
+        return "unknown body form";
+    }
+    if (q == nullptr || k == nullptr || v == nullptr || rows == nullptr || n_t == nullptr || out == nullptr) {
+        return "q, k, v, rows, n_t and out are needed";
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const auto on_device = [cuda_ctx](const ggml_tensor * t) {
+        return t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
+            ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device == cuda_ctx->device;
+    };
+    const auto is_kv = [k](const ggml_tensor * t) {
+        return (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_F16) && t->type == k->type && t->ne[0] == k->ne[0] && t->ne[1] == k->ne[1] &&
+            t->ne[2] == k->ne[2] && t->ne[3] == 1 && t->nb[0] == ggml_type_size(t->type) && t->nb[1] == k->nb[1] && t->nb[2] == k->nb[2];
+    };
+    const auto is_list = [](const ggml_tensor * t, int64_t ne0, int64_t ne1) {
+        return t->type == GGML_TYPE_I32 && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+    };
+    qwen4_qsa_tok_f_shape s;
+    s.n_tok      = q->ne[2];
+    s.n_head     = q->ne[1];
+    s.head_dim   = q->ne[0];
+    s.n_head_kv  = k->ne[1];
+    s.q8         = k->type == GGML_TYPE_Q8_0;
+    s.row_bytes  = (int64_t) k->nb[1];
+    s.cell_bytes = (int64_t) k->nb[2];
+    s.n_kv       = k->ne[2];
+    s.n_pack     = rows->ne[0];
+    if (q->type != GGML_TYPE_F32 || q->ne[3] != 1 || !ggml_is_contiguous(q) || out->type != GGML_TYPE_F32 || !ggml_are_same_shape(q, out) ||
+        !ggml_is_contiguous(out) || !is_kv(k) || !is_kv(v) || k->ne[0] != q->ne[0] || !is_list(rows, s.n_pack, s.n_tok) ||
+        !is_list(n_t, s.n_tok, 1) || !on_device(q) || !on_device(k) || !on_device(v) || !on_device(rows) || !on_device(n_t) || !on_device(out)) {
+        return "a tensor of another type, shape or buffer";
+    }
+    if (wit != nullptr) {
+        if (wit->type != GGML_TYPE_I32 || !ggml_is_contiguous(wit) || !on_device(wit)) {
+            return "a tensor of another type, shape or buffer";
+        }
+        const int64_t words = qwen4_qsa_tok_body_wit_words(s, form);
+        if (words >= 0 && ggml_nelements(wit) < words) {
+            return "wit is smaller than the witness of the shape";
+        }
+    }
+    {
+        // out and wit may not share a byte with another parameter
+        const ggml_tensor * par[] = { q, k, v, rows, n_t, out, wit };
+        const int n_par = wit != nullptr ? 7 : 6;
+        qwen4_qsa_tok_span sp[7];
+        for (int i = 0; i < n_par; ++i) {
+            sp[i] = { (uintptr_t) par[i]->data, ggml_nbytes(par[i]) };
+        }
+        const int o = qwen4_qsa_tok_overlap(sp, n_par, 5);
+        if (o >= 0) {
+            return o == 5 ? "out overlaps another tensor" : "wit overlaps another tensor";
+        }
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    const auto run = [&]() {
+        return qwen4_qsa_tok_body((qwen4_qsa_tok_body_form) form, s, (const float *) q->data, (const uint8_t *) k->data,
+            (const uint8_t *) v->data, (const int32_t *) rows->data, (const int32_t *) n_t->data, (float *) out->data, scale, stream,
+            wit != nullptr ? (int32_t *) wit->data : nullptr);
+    };
+    if (n_rep <= 0 || ms == nullptr) {
+        return run();
+    }
+    cudaEvent_t e0;
+    cudaEvent_t e1;
+    CUDA_CHECK(hipEventCreate(&e0));
+    CUDA_CHECK(hipEventCreate(&e1));
+    const char * why = run(); // warm up
+    CUDA_CHECK(cudaEventRecord(e0, stream));
+    for (int i = 0; i < n_rep && why == nullptr; ++i) {
+        why = run();
+    }
+    CUDA_CHECK(cudaEventRecord(e1, stream));
+    CUDA_CHECK(cudaEventSynchronize(e1));
+    CUDA_CHECK(hipEventElapsedTime(ms, e0, e1));
+    *ms /= n_rep;
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+    return why;
+}
+
+static const char * ggml_backend_cuda_qwen4_qsa_tok_body(ggml_backend_t backend, int form, const ggml_tensor * q, const ggml_tensor * k,
+        const ggml_tensor * v, const ggml_tensor * rows, const ggml_tensor * n_t, ggml_tensor * out, float scale, int n_rep, float * ms) {
+    return ggml_backend_cuda_qwen4_qsa_tok_body_impl(backend, form, q, k, v, rows, n_t, out, scale, n_rep, ms, nullptr);
+}
+
+static const char * ggml_backend_cuda_qwen4_qsa_tok_body_wit(ggml_backend_t backend, int form, const ggml_tensor * q, const ggml_tensor * k,
+        const ggml_tensor * v, const ggml_tensor * rows, const ggml_tensor * n_t, ggml_tensor * out, float scale, ggml_tensor * wit) {
+    if (wit == nullptr) {
+        return "wit is needed";
+    }
+    return ggml_backend_cuda_qwen4_qsa_tok_body_impl(backend, form, q, k, v, rows, n_t, out, scale, 0, nullptr, wit);
+}
 #endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 
 // "ggml_backend_dev_gfx1103" (int (*)(ggml_backend_dev_t)): 1 / 0 / -1 as in gfx1103-id.h. The specialization is in this build when it
@@ -7920,6 +8541,36 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
     if (strcmp(name, "ggml_backend_qwen4_qsa_topk_debug") == 0) {
         return (void *)ggml_backend_cuda_qwen4_qsa_topk_debug;
+    }
+    if (strcmp(name, "ggml_backend_qwen4_qsa_tok_build_range") == 0) {
+        return (void *)ggml_backend_cuda_qwen4_qsa_tok_build_range;
+    }
+    if (strcmp(name, "ggml_backend_qwen4_qsa_tok_refusal") == 0) {
+        return (void *)ggml_backend_cuda_qwen4_qsa_tok_refusal;
+    }
+    if (strcmp(name, "ggml_backend_qwen4_qsa_tok_dz_build") == 0) {
+        return (void *)ggml_backend_cuda_qwen4_qsa_tok_dz_build;
+    }
+    if (strcmp(name, "ggml_backend_qwen4_qsa_tok_gf4n") == 0) {
+        return (void *)ggml_backend_cuda_qwen4_qsa_tok_gf4n;
+    }
+    if (strcmp(name, "ggml_backend_qwen4_qsa_tok_attn") == 0) {
+        return (void *)ggml_backend_cuda_qwen4_qsa_tok_attn;
+    }
+    if (strcmp(name, "ggml_backend_wmma_facts") == 0) {
+        return (void *)ggml_backend_cuda_wmma_facts;
+    }
+    if (strcmp(name, "ggml_backend_device_arch") == 0) {
+        return (void *)ggml_backend_cuda_device_arch;
+    }
+    if (strcmp(name, "ggml_backend_qwen4_qsa_tok_fy_v2") == 0) {
+        return (void *)ggml_backend_cuda_qwen4_qsa_tok_fy;
+    }
+    if (strcmp(name, "ggml_backend_qwen4_qsa_tok_body") == 0) {
+        return (void *)ggml_backend_cuda_qwen4_qsa_tok_body;
+    }
+    if (strcmp(name, "ggml_backend_qwen4_qsa_tok_body_wit") == 0) {
+        return (void *)ggml_backend_cuda_qwen4_qsa_tok_body_wit;
     }
 #endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
     return nullptr;

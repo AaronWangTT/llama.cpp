@@ -5,19 +5,22 @@
 // The program only reads the file, it needs no GPU and no ROCm tool. It finds the offload bundles (clang-offload-bundler) in the file, in them the code objects for gfx1103 (ELF),
 // and in their symbol tables the kernel descriptor (symbol <kernel>.kd, 64 bytes) of every kernel whose mangled name contains one of the patterns.
 // A kernel uses scratch memory if its descriptor has private_segment_fixed_size != 0 (bytes per thread: spilled registers and stack objects) or the dynamic stack bit.
-// It fails if a pattern has no kernel, if a kernel of a pattern uses scratch memory, or if the file is not what the program expects.
+// It fails if a pattern has no kernel, if a kernel of a pattern uses scratch memory (a kernel whose full mangled name is in EXEMPT, with its reason, is listed and not counted), or if the file is not what the program expects.
+// A pattern with the prefix "cu:" names kernels that must also run in CU mode (__attribute__((target("cumode"))) in a WGP-mode library): their descriptor has the
+// WGP_MODE bit (bit 29 of COMPUTE_PGM_RSRC1) clear. The mode does not change the results, only the speed, so no other test sees a lost attribute.
 // Only the device code is read. Of the file around it one thing is checked: the section headers of an ELF file (a shared library, an object file) are inside the file, they are at its end. A static archive that is cut behind its last bundle passes.
 // The library must have gfx1103 among its device targets and the flash attention kernels (GGML_CUDA_FA): the test is registered for such builds only.
 // Without patterns it checks the kernels of the 8 x 8 instance for head size 256: qwen35_pfattn_f16<256, 256, 8, 8, pfx> for every pfx and qwen35_pfslice_f16<256, 256, 8, 8>,
 // and the 4 instances of mmq_dense_pipe for hip.mmq_dense_valu (mmq_dense_pipe<4, 2, dbuf, min_waves, check_rows, true, true>).
 // Compiled with GGML_HIP_GFX1103_FAST (the library has the kperf paths: gfx1103 is its only device target) it also checks the kernels of qwen35moe.upq8 and qwen35moe.actq8 (q35moe-exptail.cuh), which only such a library has: q35moe_exptail_upq8<GGML_TYPE_Q4_K> and <GGML_TYPE_Q5_K>, 232 and 251 vector registers with ROCm 10.1.0, and q35moe_exptail_act<GGML_TYPE_Q4_K or GGML_TYPE_Q5_K, false or true>, 191 to 255.
-//   test-hip-kernel-scratch LIBGGML_HIP [PATTERN...]
+//   test-hip-kernel-scratch LIBGGML_HIP [[cu:]PATTERN...]
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -57,6 +60,25 @@ static const char * const DEFAULT_PATTERNS[] = {
     "qwen4_qsa_pfattn_f16ILi256ELi256ELi8ELi8E",
     // qwen4.qsa_dec_direct: row list of hip.fasparse_dec built from the picks (1 to 4 tokens)
     "qwen4_qsa_dec_rows",
+    // the body forms w2qBm and pwBm of the per-token QSA attention (qwen4-qsa-tok-body.cu); pwBm runs in CU mode
+    "qwen4_qsa_tok_w2q",
+    "cu:qwen4_qsa_tok_pw",
+    // the own-list builders of a per-token QSA attention (qwen4-qsa-tok.cu) and their counters
+    "qwen4_qsa_tok_rows_v4",
+    "qwen4_qsa_tok_rows_bm",
+    "qwen4_qsa_tok_count",
+    // the dz list of a per-token QSA attention (qwen4-qsa-tok-d0.cu)
+    "qwen4_qsa_tok_rows_dz",
+    // the gf4n form of a per-token QSA attention and its f16 planes (qwen4-qsa-tok-d0.cu)
+    "qwen4_qsa_tok_attn_gf4n",
+    "qwen4_qsa_tok_gf_prep",
+    // Form S of the per-token attention (qwen4-qsa-tok-fs.cu; 247 / 237 vector registers for Q8_0 / F16 with ROCm 10.1.0) and its oracle Om (EXEMPT below)
+    "qwen4_qsa_tok_sm",
+    "qwen4_qsa_tok_om",
+    // the Y forms of the per-token QSA attention (qwen4-qsa-tok-fy.cu): the S kernel and the PV kernels of Yp1 / Yb2 and SW4
+    "qwen4_qsa_tok_y1",
+    "qwen4_qsa_tok_y2",
+    "qwen4_qsa_tok_sw",
     // qwen4.qsa_indexer, qwen4.qsa_kcompact & qwen4.qsa_indexer_topk: direct k-pool lightning indexer (plain and compact table) + certified v2 persistent-K & 1-pass streaming top-k
     "qwen4_qsa_indexer_vec",
     "qwen4_qsa_indexer_kcmp",
@@ -100,12 +122,38 @@ static const char * const DEFAULT_PATTERNS[] = {
 #endif
 };
 
+// kernels that may use scratch memory, each by its full mangled name, with the reason: a kernel of a pattern whose name is exactly one of
+// these is listed as EXEMPT and not counted; any other name (a sibling such as qwen4_qsa_tok_om_variant, another signature) is checked as
+// every kernel. Only kernels that no graph can dispatch belong here.
+struct exempt_kernel {
+    const char * name;
+    const char * reason;
+};
+#define QWEN4_QSA_TOK_OM_REASON "the oracle Om of the per-token attention: tests only, reached only through the test-only proc ggml_backend_qwen4_qsa_tok_attn; Q of its 8 heads stays in registers"
+static const exempt_kernel EXEMPT[] = {
+    // void qwen4_qsa_tok_om<true>(float const*, unsigned char const*, unsigned char const*, int const*, int const*, float*, int, int, int, float, int)
+    { "_ZL16qwen4_qsa_tok_omILb1EEvPKfPKhS3_PKiS5_Pfiiifi", QWEN4_QSA_TOK_OM_REASON },
+    // void qwen4_qsa_tok_om<false>(the same parameters)
+    { "_ZL16qwen4_qsa_tok_omILb0EEvPKfPKhS3_PKiS5_Pfiiifi", QWEN4_QSA_TOK_OM_REASON },
+};
+
+static const exempt_kernel * exempt_of(const std::string & name) {
+    for (const exempt_kernel & e : EXEMPT) {
+        if (name == e.name) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
 static const char BUNDLE_MAGIC[] = "__CLANG_OFFLOAD_BUNDLE__";
 static const char ARCH[]         = "gfx1103"; // part of the target of a bundle entry, e.g. hipv4-amdgcn-amd-amdhsa--gfx1103
 
 // kernel descriptor (llvm/Support/AMDHSAKernelDescriptor.h)
 constexpr size_t   KD_SIZE                  = 64;
 constexpr size_t   KD_PRIVATE_SEGMENT_SIZE  = 4;  // uint32_t private_segment_fixed_size
+constexpr size_t   KD_COMPUTE_PGM_RSRC1     = 48; // uint32_t compute_pgm_rsrc1
+constexpr uint32_t RSRC1_WGP_MODE           = 1u << 29; // gfx10 and later: the waves of a block may run on both CUs of a WGP
 constexpr size_t   KD_KERNEL_CODE_PROPS     = 56; // uint16_t kernel_code_properties
 constexpr uint32_t KD_USES_DYNAMIC_STACK    = 1u << 11;
 
@@ -168,6 +216,7 @@ struct kernel {
     std::string name; // mangled, without .kd
     uint32_t    private_size;
     bool        dynamic_stack;
+    bool        wgp_mode;
 };
 
 static std::string demangled(const std::string & name) {
@@ -244,18 +293,40 @@ static void read_code_object(const bytes & co, std::vector<kernel> & kernels) {
                 fail("the kernel descriptor of %s has %llu bytes (expected %zu) or no data in the file", name.c_str(), (unsigned long long) size, KD_SIZE);
             }
             const bytes kd = co.sub(sections[shndx].offset, sections[shndx].size, "section of a kernel descriptor").sub(value - sections[shndx].addr, KD_SIZE, "kernel descriptor");
-            kernels.push_back({ name, uint32_t(kd.u(KD_PRIVATE_SEGMENT_SIZE, 4)), (kd.u(KD_KERNEL_CODE_PROPS, 2) & KD_USES_DYNAMIC_STACK) != 0 });
+            kernels.push_back({ name, uint32_t(kd.u(KD_PRIVATE_SEGMENT_SIZE, 4)), (kd.u(KD_KERNEL_CODE_PROPS, 2) & KD_USES_DYNAMIC_STACK) != 0,
+                (kd.u(KD_COMPUTE_PGM_RSRC1, 4) & RSRC1_WGP_MODE) != 0 });
         }
     }
 }
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fail("usage: test-hip-kernel-scratch LIBGGML_HIP [PATTERN...]");
+        fail("usage: test-hip-kernel-scratch LIBGGML_HIP [[cu:]PATTERN...]");
     }
     std::vector<std::string> patterns(argv + 2, argv + argc);
     if (patterns.empty()) {
         patterns.assign(std::begin(DEFAULT_PATTERNS), std::end(DEFAULT_PATTERNS));
+    }
+    // the exemption takes exactly its names: every EXEMPT name, and none of the names next to them
+    {
+        const char * not_exempt[] = {
+            "_ZL24qwen4_qsa_tok_om_variantILb1EEvPKfPKhS3_PKiS5_Pfiiifi", // a sibling kernel
+            "_ZL16qwen4_qsa_tok_omILb1EEvPKfPKhS3_PKiS5_Pfiiifii",        // Om<true> with one more parameter
+            "_ZL16qwen4_qsa_tok_omILb1EE",                                // a prefix of an EXEMPT name
+            "qwen4_qsa_tok_om",
+            "_ZL16qwen4_qsa_tok_omILb1EEvPKfPKhS3_PKiS5_Pfiiifi.kd",
+        };
+        for (const exempt_kernel & e : EXEMPT) {
+            if (exempt_of(e.name) != &e) {
+                fail("the exemption does not take its own name %s", e.name);
+            }
+        }
+        for (const char * n : not_exempt) {
+            if (exempt_of(n) != nullptr) {
+                fail("the exemption takes %s, which is not an EXEMPT name", n);
+            }
+        }
+        std::printf("exemption by exact name: %zu names exempt, %zu names next to them not\n", std::size(EXEMPT), std::size(not_exempt));
     }
 
     std::vector<uint8_t> data;
@@ -325,7 +396,15 @@ int main(int argc, char ** argv) {
 
     long n_checked = 0;
     long n_scratch = 0;
-    for (const std::string & pattern : patterns) {
+    long n_exempt  = 0;
+    long n_cu      = 0;
+    long n_wgp     = 0;
+    for (const std::string & arg : patterns) {
+        const bool        cu      = arg.compare(0, 3, "cu:") == 0;
+        const std::string pattern = cu ? arg.substr(3) : arg;
+        if (pattern.empty()) {
+            fail("an empty pattern");
+        }
         long n_match = 0;
         for (const kernel & k : kernels) {
             if (k.name.find(pattern) == std::string::npos) {
@@ -333,17 +412,31 @@ int main(int argc, char ** argv) {
             }
             n_match++;
             const bool scratch = k.private_size != 0 || k.dynamic_stack;
-            n_scratch += scratch;
-            std::printf("%s %s: private segment %u bytes per thread, dynamic stack %d\n", scratch ? "SCRATCH" : "ok     ", demangled(k.name).c_str(), k.private_size, k.dynamic_stack ? 1 : 0);
+            const exempt_kernel * ex = exempt_of(k.name);
+            n_scratch += scratch && ex == nullptr;
+            n_exempt  += scratch && ex != nullptr;
+            std::printf("%s %s: private segment %u bytes per thread, dynamic stack %d%s%s\n", scratch ? (ex ? "EXEMPT " : "SCRATCH") : "ok     ",
+                demangled(k.name).c_str(), k.private_size, k.dynamic_stack ? 1 : 0, scratch && ex ? ": " : "", scratch && ex ? ex->reason : "");
+            if (cu) {
+                n_cu++;
+                n_wgp += k.wgp_mode;
+                std::printf("%s %s: WGP_MODE %d\n", k.wgp_mode ? "WGP    " : "ok cu  ", demangled(k.name).c_str(), k.wgp_mode ? 1 : 0);
+            }
         }
         if (n_match == 0) {
             fail("no kernel of %s for %s has %s in its name (%zu kernels in %ld code objects)", argv[1], ARCH, pattern.c_str(), kernels.size(), n_objects);
         }
         n_checked += n_match;
     }
-    if (n_scratch != 0) {
-        fail("%ld of %ld kernels use scratch memory", n_scratch, n_checked);
+    long n_cu_all = 0;
+    for (const kernel & k : kernels) {
+        n_cu_all += !k.wgp_mode;
     }
-    std::printf("PASS no scratch memory in %ld kernels of %zu patterns (%s: %zu kernels in %ld code objects for %s)\n", n_checked, patterns.size(), argv[1], kernels.size(), n_objects, ARCH);
+    // information: a library built in CU mode (-mcumode) has every kernel in CU mode
+    std::printf("info: %ld of %zu kernels run in CU mode\n", n_cu_all, kernels.size());
+    if (n_scratch != 0 || n_wgp != 0) {
+        fail("%ld of %ld kernels use scratch memory (%ld more EXEMPT by name), %ld of %ld kernels of a cu: pattern run in WGP mode", n_scratch, n_checked, n_exempt, n_wgp, n_cu);
+    }
+    std::printf("PASS no scratch memory in %ld kernels of %zu patterns, %ld more with scratch EXEMPT by name, CU mode in %ld kernels (%s: %zu kernels in %ld code objects for %s)\n", n_checked - n_exempt, patterns.size(), n_exempt, n_cu, argv[1], kernels.size(), n_objects, ARCH);
     return 0;
 }

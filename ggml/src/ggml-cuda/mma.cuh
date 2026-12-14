@@ -1561,8 +1561,9 @@ namespace ggml_cuda_mma {
         halfx16_t       * xD = (halfx16_t       *) D.x;
         const halfx16_t * xA = (const halfx16_t *) A.x;
         const halfx16_t * xB = (const halfx16_t *) B.x;
-        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(xA[0], xB[0], xD[0], /*opsel =*/ 0);
-        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(xA[1], xB[0], xD[0], /*opsel =*/ 1);
+        // The tied form: D is C, so the half that opsel does not write keeps the bits of C (the untied form leaves it undefined).
+        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_tied_w32(xA[0], xB[0], xD[0], /*opsel =*/ false);
+        xD[0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_tied_w32(xA[1], xB[0], xD[0], /*opsel =*/ true);
 #else
         GGML_UNUSED_VARS(D, A, B);
         NO_DEVICE_CODE;
