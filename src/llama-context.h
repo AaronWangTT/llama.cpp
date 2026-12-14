@@ -308,6 +308,9 @@ public:
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
+    // GGML_DISPATCH_WITNESS=1: one log line for the ubatch before its graph is computed
+    void dispatch_witness(uint64_t id, const llama_ubatch & ubatch, ggml_cgraph * gf, const char * event, int32_t n_replan) const;
+
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
@@ -360,6 +363,15 @@ private:
 
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
+    // qwen4exp under sched_invariant: throws when the configuration is not the one the switch is for
+    void check_sched_invariant(const llama_context_params & params, uint32_t cfg_u, uint32_t n_stream);
+
+    // the configuration witness line of this context (LLAMA_CTX_WITNESS ...)
+    void log_witness(uint32_t cfg_u) const;
+    std::string attn_devs;             // the devices of the attention layers of this context's role, as the split decision saw them
+    std::string sched_arm   = "none";  // the test arm of the sched_invariant check
+    std::string sched_check = "n/a";   // its result
+
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
     // the graphs that a reserve of n_tokens tokens takes (sched_reserve, memory_update)
@@ -477,6 +489,10 @@ private:
     // graph size is the same as the previously scheduled one (unexpected) or different
     int32_t n_reallocs_same = 0;
     int32_t n_reallocs_diff = 0;
+
+    // GGML_DISPATCH_WITNESS: the creation ordinal of the context in the process and the re-plans the scheduler reported (all of them)
+    int32_t witness_ctx_id = -1;
+    int32_t n_replans      = 0;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;

@@ -146,6 +146,9 @@ LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+// Names of the metadata keys of the file the model was loaded from, arrays included (the values of most arrays are not kept), in file order
+LLAMA_API const std::vector<std::string> & llama_model_meta_key_names(const struct llama_model * model);
+
 //
 // model/context data extraction
 //

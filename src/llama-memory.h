@@ -159,6 +159,10 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
+    // the last position of seq_id is pos_end in each cache of the memory (-1: no cache holds it), see llama_memory_seq_ends_at()
+    // a memory of more than one cache must override it
+    virtual bool seq_ends_at(llama_seq_id seq_id, llama_pos pos_end) const { return seq_pos_max(seq_id) == pos_end; }
+
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
     //

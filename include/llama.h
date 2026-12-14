@@ -435,6 +435,12 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool ubatch_one_seq; // each ubatch of llama_decode() holds tokens of one sequence set only: all tokens of a ubatch have the same
+                             // seq ids (a token of several sequences is a set of its own, not one request) [EXPERIMENTAL]
+                             // new field: a caller that fills this struct by position or across a library boundary must be rebuilt
+        bool sched_invariant; // the decode calls and ubatches of a sequence do not depend on the other sequences: implies ubatch_one_seq
+                              // [EXPERIMENTAL] new field: the struct is passed by value, so a caller built against an older llama.h must be
+                              // rebuilt (it would not initialize this byte)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -856,6 +862,14 @@ extern "C" {
     LLAMA_API llama_pos llama_memory_seq_pos_max(
             llama_memory_t mem,
               llama_seq_id seq_id);
+
+    // Returns true if the last position of the sequence is pos_end in each cache of the memory that holds positions, each one on its own
+    // (e.g. the attention and the recurrent cache of a hybrid memory, the base and the SWA cache of an iSWA cache)
+    // pos_end = -1: no cache holds the sequence
+    LLAMA_API bool llama_memory_seq_ends_at(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos pos_end);
 
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
@@ -1746,6 +1760,7 @@ extern "C" {
     // Set callback for all future logging events.
     // If this is not called, or NULL is supplied, everything is output on stderr.
     // The logger state is global so these functions are NOT thread safe.
+    // llama_log_set sets the llama and the ggml logger; llama_log_get returns the llama logger (ggml_log_get the ggml one).
     LLAMA_API void llama_log_get(ggml_log_callback * log_callback, void ** user_data);
     LLAMA_API void llama_log_set(ggml_log_callback   log_callback, void *  user_data);
 

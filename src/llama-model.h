@@ -1028,6 +1028,9 @@ struct llama_model {
     // the gguf metadata string arrays kept after load, see load_hparams()
     std::unordered_map<std::string, std::vector<std::string>> gguf_kv_arr;
 
+    // the names of all gguf metadata keys, arrays included, in file order (load_hparams())
+    std::vector<std::string> gguf_key_names;
+
     // list of devices used in this model
     std::vector<llama_device> devices;
 

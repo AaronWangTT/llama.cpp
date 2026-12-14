@@ -180,6 +180,15 @@ struct kperf_model_scope {
 };
 } // namespace
 
+// GGML_DISPATCH_WITNESS=1: the dispatch witness lines (llama_context::dispatch_witness)
+static bool llama_dispatch_witness_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_DISPATCH_WITNESS");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -192,6 +201,11 @@ llama_context::llama_context(
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
+
+    if (llama_dispatch_witness_on()) {
+        static std::atomic<int32_t> n_created{0};
+        witness_ctx_id = n_created++;
+    }
 
     ggml_kperf_set_model(llm_arch_name(model.arch));
     kperf_model_scope kperf_scope(llm_arch_name(model.arch));
@@ -435,8 +449,11 @@ llama_context::llama_context(
         }
     }
 
-    cparams.op_offload     = params.op_offload;
-    cparams.kv_unified     = params.kv_unified;
+    cparams.op_offload      = params.op_offload;
+    cparams.kv_unified      = params.kv_unified;
+    cparams.sched_invariant = params.sched_invariant;
+    cparams.ubatch_one_seq  = params.ubatch_one_seq || params.sched_invariant;
+    cparams.ubatch_one_seq_why = params.sched_invariant ? "sched_invariant" : params.ubatch_one_seq ? "requested" : "not requested";
 
     // the Hy4 flash pools gather their members from a single KV stream
     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
@@ -539,6 +556,7 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
     LLAMA_LOG_INFO("%s: flash_attn            = %s\n",   __func__, llama_flash_attn_type_name(params.flash_attn_type));
     LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
+    LLAMA_LOG_INFO("%s: sched_invariant       = %s\n",   __func__, cparams.sched_invariant ? "true" : "false");
     LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);
     LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
     LLAMA_LOG_INFO("%s: n_rs_seq              = %u\n",   __func__, cparams.n_rs_seq);
@@ -729,6 +747,70 @@ llama_context::llama_context(
 
         sched_reserve();
 
+        // qwen4exp on gfx1103 with flash attention (known now), one KV stream, Q8_0 or F16 K and V and a k-pool of at most 4 cells:
+        // the target and the MTP draft context split every call per sequence by default; other contexts only on request
+        // the attention layers this context runs (the MTP draft its nextn block, the target the attention layers before it) must all
+        // be on a device that the device's own backend reports as gfx1103 wave32 (answer 1); a device whose backend answers -1 runs a
+        // build without the gfx1103 specialization (its own reason); attn_devs names them for the witness line
+        bool attn_gfx1103 = memory && cparams.offload_kqv;
+        bool attn_no_spec = false; // a device of the role answered -1
+        attn_devs.clear();
+        std::vector<ggml_backend_dev_t> attn_dev_seen; // attn_devs names each device once (by handle)
+        {
+            const bool is_mtp = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+            const uint32_t il0 = is_mtp ? hparams.n_layer() : 0;
+            const uint32_t il1 = is_mtp ? hparams.n_layer_all : hparams.n_layer();
+            uint32_t n_attn = 0;
+            for (uint32_t il = il0; il < il1; ++il) {
+                if (!is_mtp && hparams.is_recr(il)) {
+                    continue;
+                }
+                n_attn++;
+                ggml_backend_dev_t dev = model.dev_layer(il);
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                auto * is_gfx1103 = reg ? (int (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_gfx1103") : nullptr;
+                const int answer = is_gfx1103 ? is_gfx1103(dev) : 0;
+                const bool ok = answer == 1;
+                attn_no_spec = attn_no_spec || answer == -1;
+                attn_gfx1103 = attn_gfx1103 && (ok || answer == -1);
+                if (std::find(attn_dev_seen.begin(), attn_dev_seen.end(), dev) == attn_dev_seen.end()) {
+                    attn_dev_seen.push_back(dev);
+                    attn_devs += (attn_devs.empty() ? "" : ",") + std::string(dev ? ggml_backend_dev_name(dev) : "none") +
+                        (ok ? "(gfx1103)" : answer == -1 ? "(no gfx1103 build)" : "");
+                }
+            }
+            attn_gfx1103 = attn_gfx1103 && n_attn > 0;
+            if (!cparams.offload_kqv) {
+                attn_devs += attn_devs.empty() ? "CPU (no offload_kqv)" : " (no offload_kqv: CPU)";
+            }
+        }
+        const uint32_t n_stream = cparams.kv_unified ? 1 : cparams.n_seq_max;
+        // the device reason only for a device that is not gfx1103 (or none); a build without the specialization has its own reason
+        const uint32_t cfg_u = llama_qwen4_cfg_u(attn_gfx1103, cparams.flash_attn, cparams.cb_eval != nullptr, n_stream,
+                params.type_k, params.type_v, hparams.indexer_kpool) | (attn_no_spec ? LLAMA_QWEN4_CFG_U_BUILD : 0u);
+        if (model.arch == LLM_ARCH_QWEN4EXP && !cparams.ubatch_one_seq) {
+            cparams.ubatch_one_seq     = cfg_u == 0;
+            cparams.ubatch_one_seq_why = cfg_u == 0 ? "forced: qwen4exp on gfx1103" : "not forced: qwen4exp with " + llama_qwen4_cfg_u_str(cfg_u);
+        }
+
+        // qwen4exp under sched_invariant: the context is made only in the configuration the switch is for; every reason is printed
+        if (model.arch == LLM_ARCH_QWEN4EXP && cparams.sched_invariant) {
+            check_sched_invariant(params, cfg_u, n_stream);
+        }
+
+        // tests only: the fail-before arms of the tests turn the split off, also under sched_invariant
+        const char * LLAMA_TEST_ONE_SEQ_OFF = getenv("LLAMA_TEST_ONE_SEQ_OFF");
+        if (LLAMA_TEST_ONE_SEQ_OFF && std::strcmp(LLAMA_TEST_ONE_SEQ_OFF, "1") == 0) {
+            if (llama_test_flag()) {
+                cparams.ubatch_one_seq     = false;
+                cparams.ubatch_one_seq_why = "off: test override LLAMA_TEST_ONE_SEQ_OFF";
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_TEST_ONE_SEQ_OFF is ignored without LLAMA_TEST_FLAG=1\n", __func__);
+            }
+        }
+        LLAMA_LOG_INFO("%s: ubatch_one_seq        = %s (%s)\n", __func__, cparams.ubatch_one_seq ? "true" : "false", cparams.ubatch_one_seq_why.c_str());
+        log_witness(cfg_u);
+
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
@@ -788,6 +870,97 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
+}
+
+// one line per context with the settings a gate reads from the process that gives the result; the Qwen4-only fields are n/a for other
+// models; the per-token attention (qsa_tok), its test switch and the mode force are not in this build (absent)
+void llama_context::log_witness(uint32_t cfg_u) const {
+    const bool q4 = model.arch == LLM_ARCH_QWEN4EXP;
+    const char * trace = getenv("GGML_KPERF_TRACE");
+    const char * one_seq_off = getenv("LLAMA_TEST_ONE_SEQ_OFF");
+    const bool override_on = one_seq_off && std::strcmp(one_seq_off, "1") == 0 && llama_test_flag();
+    const std::string cfg = cfg_u == 0 ? "none" : llama_qwen4_cfg_u_str(cfg_u);
+    LLAMA_LOG_INFO("LLAMA_CTX_WITNESS arch=%s ctx=%s attn_devs=%s sched_invariant=%d ubatch_one_seq=%d (%s) override=%s flash_attn=%d trace=%s "
+            "test_flag=%d class=%s cfg_u=%s qsa_tok=%s qsa_tok_body=%s mode_force=%s test_arm=%s check=%s\n",
+            llm_arch_name(model.arch), cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "mtp" : "target", attn_devs.empty() ? "none" : attn_devs.c_str(),
+            (int) cparams.sched_invariant,
+            (int) cparams.ubatch_one_seq, cparams.ubatch_one_seq_why.c_str(), q4 ? (override_on ? "on" : "off") : "n/a",
+            (int) cparams.flash_attn, trace && *trace ? trace : "none", (int) llama_test_flag(), q4 ? "U (qsa_tok not built)" : "n/a",
+            q4 ? cfg.c_str() : "n/a", q4 ? "absent" : "n/a", q4 ? "absent" : "n/a", q4 ? "absent" : "n/a",
+            q4 && cparams.sched_invariant ? sched_arm.c_str() : "n/a", q4 && cparams.sched_invariant ? sched_check.c_str() : "n/a");
+}
+
+void llama_context::check_sched_invariant(const llama_context_params & params, uint32_t cfg_u, uint32_t n_stream) {
+    const bool is_mtp = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+    const bool f16_kv = params.type_k == GGML_TYPE_F16 || params.type_v == GGML_TYPE_F16;
+
+    // the MTP draft must store K / V without outputs (mtpstore); no_store_eval_only: an eval callback is the only reason it does not
+    bool no_store = false, no_store_eval_only = false;
+    if (is_mtp) {
+        no_store = !model.graph_store_only(cparams);
+        if (no_store && cparams.cb_eval != nullptr) {
+            llama_cparams c = cparams;
+            c.cb_eval = nullptr;
+            no_store_eval_only = model.graph_store_only(c);
+        }
+    }
+
+    enum { R_DEVICE, R_NO_FA, R_EVAL, R_N_STREAM, R_KV_TYPE, R_F16, R_STORE, R_KPOOL, R_BUILD, R_COUNT };
+    static const char * names[R_COUNT] = {
+        "not gfx1103 / wave32", "no flash attention", "an eval callback", "n_stream > 1",
+        "K/V types outside the supported set (both Q8_0 or both F16)", "F16 target K/V", "a draft context without mtpstore", "kpool > 4",
+        "this build does not include the gfx1103 specialization",
+    };
+    bool r[R_COUNT] = {};
+    r[R_DEVICE]   = cfg_u & LLAMA_QWEN4_CFG_U_DEVICE;
+    r[R_NO_FA]    = cfg_u & LLAMA_QWEN4_CFG_U_NO_FA;
+    r[R_EVAL]     = cfg_u & LLAMA_QWEN4_CFG_U_EVAL_CB;
+    r[R_N_STREAM] = cfg_u & LLAMA_QWEN4_CFG_U_N_STREAM;
+    r[R_KV_TYPE]  = cfg_u & LLAMA_QWEN4_CFG_U_KV_TYPE;
+    r[R_F16]      = !is_mtp && f16_kv;
+    r[R_STORE]    = no_store;
+    r[R_KPOOL]    = cfg_u & LLAMA_QWEN4_CFG_U_KPOOL;
+    r[R_BUILD]    = cfg_u & LLAMA_QWEN4_CFG_U_BUILD;
+
+    // tests only, with LLAMA_TEST_FLAG=1: LLAMA_TEST_SCHED_ARM=sched-only (the CPU scheduler fixtures: skips the device, flash
+    // attention and F16 target K/V, and n_stream > 1 for the split layout of one stream per sequence of 2 sequences) or observe (an
+    // eval callback, and a draft without mtpstore when the eval callback is its only reason); one arm per process, never a fallback
+    std::string arm = "none";
+    if (const char * LLAMA_TEST_SCHED_ARM = getenv("LLAMA_TEST_SCHED_ARM")) {
+        const std::string a = LLAMA_TEST_SCHED_ARM;
+        if (!llama_test_flag()) {
+            LLAMA_LOG_WARN("%s: LLAMA_TEST_SCHED_ARM=%s is ignored without LLAMA_TEST_FLAG=1\n", __func__, a.c_str());
+        } else if (a == "sched-only" || a == "observe") {
+            arm = a;
+        } else {
+            LLAMA_LOG_WARN("%s: LLAMA_TEST_SCHED_ARM=%s is not an arm (sched-only, observe), ignored\n", __func__, a.c_str());
+        }
+    }
+    bool skip[R_COUNT] = {};
+    if (arm == "sched-only") {
+        skip[R_DEVICE] = skip[R_BUILD] = skip[R_NO_FA] = skip[R_F16] = true;
+        skip[R_N_STREAM] = n_stream == 2 && cparams.n_seq_max == 2 && !cparams.kv_unified;
+    } else if (arm == "observe") {
+        skip[R_EVAL]  = true;
+        skip[R_STORE] = no_store_eval_only;
+    }
+
+    std::string refused, skipped;
+    for (int i = 0; i < R_COUNT; ++i) {
+        if (r[i]) {
+            std::string & dst = skip[i] ? skipped : refused;
+            dst += (dst.empty() ? "" : ", ") + std::string(names[i]);
+        }
+    }
+    sched_arm   = arm;
+    sched_check = refused.empty() ? "passed" : "refused: " + refused;
+    if (!refused.empty()) {
+        LLAMA_LOG_ERROR("%s: sched_invariant check = refused (test arm %s): %s\n", __func__, arm.c_str(), refused.c_str());
+        log_witness(cfg_u);
+        throw std::runtime_error("sched_invariant: this qwen4exp context is refused: " + refused);
+    }
+    LLAMA_LOG_INFO("%s: sched_invariant check = passed (test arm %s%s%s)\n", __func__, arm.c_str(), skipped.empty() ? "" : ", skipped: ",
+            skipped.c_str());
 }
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
@@ -2225,6 +2398,8 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sched_need_reserve = true;
 
+        LLAMA_LOG_DEBUG("%s: seq_id = %d, backend sampler set\n", __func__, (int) seq_id);
+
         return true;
     }
 
@@ -2307,6 +2482,9 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    const llm_graph_result * witness_active  = gf_res_prev_active;
+    const int32_t            witness_replans = n_replans;
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2459,7 +2637,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    // the backend lines of this graph compute come between the witness line and its end line, which carry the same id
+    static std::atomic<uint64_t> witness_id{0};
+    const uint64_t wid = llama_dispatch_witness_on() ? ++witness_id : 0;
+    if (wid != 0) {
+        dispatch_witness(wid, ubatch, res->get_gf(), !reuse ? "build" : res == witness_active ? "reuse" : "cache", n_replans - witness_replans);
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (wid != 0) {
+        LLAMA_LOG_INFO("DISPATCH_WITNESS llama-end id=%llu status=%d\n", (unsigned long long) wid, (int) status);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2469,6 +2657,106 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ret = GGML_STATUS_SUCCESS;
 
     return res;
+}
+
+// GGML_DISPATCH_WITNESS=1: one line per ubatch: the ubatch, how its graph was obtained, the re-plans the scheduler reported for its
+// allocation (a scheduler with one buffer re-plans inside the allocator without reporting it), the backend samplers in the graph, and
+// FNV-1a digests of the graph (op, type, ne, nb, op params and source edges of each node) and of the placement (buffer, by the order
+// in which the walk meets it, and offset in it of each node and source), which is what the address checks of the backends read; the
+// backend adds its decisions (ggml-cuda); an end line with the same id follows the graph compute
+void llama_context::dispatch_witness(uint64_t id, const llama_ubatch & ubatch, ggml_cgraph * gf, const char * event, int32_t n_replan) const {
+    uint64_t topo  = 1469598103934665603ULL;
+    uint64_t place = 1469598103934665603ULL;
+    auto mix = [](uint64_t & h, uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (8*i)) & 0xff;
+            h *= 1099511628211ULL;
+        }
+    };
+    auto mix_str = [&](uint64_t & h, const char * str) {
+        for (; str && *str; ++str) {
+            h ^= (uint8_t) *str;
+            h *= 1099511628211ULL;
+        }
+        mix(h, 0);
+    };
+
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    std::unordered_map<const ggml_tensor *, int> node_idx;
+    for (int i = 0; i < n_nodes; ++i) {
+        node_idx[ggml_graph_node(gf, i)] = i;
+    }
+    // the buffers by the order in which the walk meets them: two buffers of one type stay apart, and the ids do not depend on addresses
+    std::unordered_map<ggml_backend_buffer_t, int> buf_idx;
+
+    // shape of a tensor: op, type, ne, nb, op params; a source is named by its node index, else by its own shape and name (a leaf)
+    auto mix_shape = [&](const ggml_tensor * t) {
+        mix(topo, t->op);
+        mix(topo, t->type);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            mix(topo, (uint64_t) t->ne[d]);
+            mix(topo, (uint64_t) t->nb[d]);
+        }
+        for (int k = 0; k < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++k) {
+            mix(topo, (uint32_t) t->op_params[k]);
+        }
+    };
+    auto mix_edge = [&](const ggml_tensor * t) {
+        if (t == nullptr) {
+            mix(topo, UINT64_MAX);
+            return;
+        }
+        const auto it = node_idx.find(t);
+        if (it != node_idx.end()) {
+            mix(topo, (uint64_t) it->second);
+            return;
+        }
+        mix(topo, UINT64_MAX - 1);
+        mix_shape(t);
+        mix_str(topo, t->name);
+    };
+    auto mix_place = [&](const ggml_tensor * t) {
+        if (t == nullptr || t->buffer == nullptr || t->data == nullptr) {
+            mix(place, UINT64_MAX);
+            return;
+        }
+        const auto ins = buf_idx.emplace(t->buffer, (int) buf_idx.size());
+        mix(place, (uint64_t) ins.first->second);
+        mix_str(place, ggml_backend_buffer_name(t->buffer));
+        mix(place, (uint64_t) ((const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer)));
+    };
+
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * t = ggml_graph_node(gf, i);
+        mix_shape(t);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            mix_edge(t->src[j]);
+        }
+        mix_edge(t->view_src);
+        mix(topo, (uint64_t) t->view_offs);
+        mix_place(t);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            mix_place(t->src[j]);
+        }
+    }
+
+    std::string seq = "multi";
+    if (ubatch.n_seqs_unq == 1) {
+        seq = std::to_string(ubatch.seq_id_unq[0]);
+    }
+    std::string smp = std::to_string(sampling.samplers.size()) + ":";
+    for (const auto & [s, _] : sampling.samplers) {
+        smp += (smp.back() == ':' ? "" : ",") + std::to_string(s);
+    }
+    if (sampling.samplers.empty()) {
+        smp += "-";
+    }
+
+    LLAMA_LOG_INFO("DISPATCH_WITNESS llama id=%llu ctx=%d seq=%s pos=%d..%d n=%u out=%d graph=%s replan=%d samplers=%s topo=%016llx "
+            "place=%016llx nodes=%d bufs=%zu\n", (unsigned long long) id,
+            witness_ctx_id, seq.c_str(), ubatch.n_tokens > 0 ? ubatch.pos[0] : -1, ubatch.n_tokens > 0 ? ubatch.pos[ubatch.n_tokens - 1] : -1,
+            ubatch.n_tokens, n_outputs, event, n_replan, smp.c_str(), (unsigned long long) topo, (unsigned long long) place, n_nodes,
+            buf_idx.size());
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -2795,7 +3083,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    if (!balloc->init(batch_inp, vocab, output_all)) {
+    // qwen4exp: a token belongs to one sequence (the PLE n-gram input reads the tokens before it in one sequence); under sched_invariant
+    // also the positions of a sequence rise within the call (the pooled keys of the indexer break a position tie by cell). A refused
+    // call returns before any memory or state change (the allocator's own scratch is reset)
+    const bool one_owner  = model.arch == LLM_ARCH_QWEN4EXP;
+    const bool rising_pos = cparams.sched_invariant && model.arch == LLM_ARCH_QWEN4EXP;
+    if (!balloc->init(batch_inp, vocab, output_all, cparams.ubatch_one_seq, one_owner, rising_pos)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -3851,12 +4144,16 @@ llm_graph_params llama_context::graph_params(
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+
+    if (llama_dispatch_witness_on()) {
+        lctx->n_replans++;
+    }
+
     // reallocating after the backend assignments changed is expected, trace only the unexpected ones
     if (backend_ids_changed) {
         return;
     }
-
-    auto * lctx = static_cast<llama_context *>(user_data);
 
     if (graph_size_changed) {
         lctx->n_reallocs_diff++;
@@ -5487,6 +5784,8 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.ubatch_one_seq              =*/ false,
+        /*.sched_invariant             =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -6010,6 +6309,17 @@ llama_pos llama_memory_seq_pos_max(
     }
 
     return mem->seq_pos_max(seq_id);
+}
+
+bool llama_memory_seq_ends_at(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos pos_end) {
+    if (!mem) {
+        return pos_end == -1;
+    }
+
+    return mem->seq_ends_at(seq_id, pos_end);
 }
 
 bool llama_memory_can_shift(llama_memory_t mem) {

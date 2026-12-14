@@ -1558,6 +1558,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     // get metadata as string
     for (int i = 0; i < gguf_get_n_kv(ctx); i++) {
+        gguf_key_names.emplace_back(gguf_get_key(ctx, i));
+
         gguf_type type = gguf_get_kv_type(ctx, i);
         if (type == GGUF_TYPE_ARRAY) {
             // only the string arrays listed here are kept, see llama_model_meta_arr_str()
@@ -3946,6 +3948,10 @@ const char * llama_model_decision_label(const struct llama_model * model, uint32
     }
 
     return nullptr;
+}
+
+const std::vector<std::string> & llama_model_meta_key_names(const struct llama_model * model) {
+    return model->gguf_key_names;
 }
 
 llama_rope_type llama_model_rope_type(const llama_model * model) {

@@ -677,6 +677,11 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
 }
 
+bool llama_memory_hybrid_idx::seq_ends_at(llama_seq_id seq_id, llama_pos pos_end) const {
+    return get_mem_attn()->seq_pos_max(seq_id) == pos_end && get_mem_recr()->seq_pos_max(seq_id) == pos_end &&
+        (!mem_idx || mem_idx->seq_pos_max(seq_id) == pos_end);
+}
+
 //
 // llama_memory_hybrid_idx_context
 //

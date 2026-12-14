@@ -5,6 +5,7 @@
 #include "common.cuh"
 
 #include <algorithm>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -39,6 +40,14 @@ struct ggml_cuda_graph_instance {
 };
 #endif // USE_CUDA_GRAPH
 
+// GGML_DISPATCH_WITNESS: the dispatch decisions of one evaluation of a graph (see ggml_cuda_witness_note)
+struct ggml_cuda_witness_rec {
+    std::string rec;
+    int n_fused  = 0;
+    int n_checks = 0;
+    int n_ok     = 0;
+};
+
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
@@ -61,6 +70,8 @@ struct ggml_cuda_graph {
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
     };
     std::vector<node_properties> node_props;
+    // the dispatch decisions of the capture, logged again for each replay (GGML_DISPATCH_WITNESS)
+    ggml_cuda_witness_rec witness;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);

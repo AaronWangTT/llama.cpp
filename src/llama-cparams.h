@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -51,6 +52,9 @@ struct llama_cparams {
     bool no_perf;
     bool op_offload;
     bool kv_unified;
+    bool ubatch_one_seq;     // every ubatch of llama_decode() holds the tokens of one sequence set
+    bool sched_invariant;    // set by the caller (common: --sched-invariant); implies ubatch_one_seq
+    std::string ubatch_one_seq_why; // why ubatch_one_seq has its value (for the log)
     bool pipeline_parallel;
     bool optimizer_graph = false; // Includes partial-context optimizer runs, for inference-only operators.
     bool training;           // set by llama_opt_init()
@@ -83,3 +87,22 @@ struct llama_cparams {
 // attention without flash attention multiplies the masked +0 weights with an F16/BF16 V on AMD WMMA (MMF, hipBLAS):
 // a result can then depend on masked cells and on the cells of other sequences
 bool llama_kqv_wmma_risk(bool flash_attn, ggml_type type_v, bool offload_kqv, bool layer_on_rocm, bool rocm_wmma);
+
+// qwen4exp: why a context does not split its calls per sequence by default (one bit per reason, 0: it splits); the default split needs
+// gfx1103 wave32, flash attention, one KV stream, Q8_0 or F16 K and V and a k-pool of at most 4 cells
+enum llama_qwen4_cfg_u : uint32_t {
+    LLAMA_QWEN4_CFG_U_DEVICE   = 1u << 0, // not every attention layer of the context on a gfx1103 wave32 device
+    LLAMA_QWEN4_CFG_U_NO_FA    = 1u << 1, // no flash attention
+    LLAMA_QWEN4_CFG_U_EVAL_CB  = 1u << 2, // an eval callback
+    LLAMA_QWEN4_CFG_U_N_STREAM = 1u << 3, // more than one KV stream
+    LLAMA_QWEN4_CFG_U_KV_TYPE  = 1u << 4, // K and V not both Q8_0 or both F16
+    LLAMA_QWEN4_CFG_U_KPOOL    = 1u << 5, // k-pool of more than 4 cells
+    LLAMA_QWEN4_CFG_U_BUILD    = 1u << 6, // a device of an attention layer runs a build without the gfx1103 specialization
+};
+
+uint32_t llama_qwen4_cfg_u(bool attn_gfx1103, bool flash_attn, bool cb_eval, uint32_t n_stream, ggml_type type_k, ggml_type type_v, uint32_t kpool);
+std::string llama_qwen4_cfg_u_str(uint32_t cfg_u);
+
+// tests only: LLAMA_TEST_FLAG=1 (exactly "1") lets the test-only switches act (LLAMA_TEST_ONE_SEQ_OFF=1, LLAMA_TEST_SCHED_ARM); without it
+// they are ignored with a warning
+bool llama_test_flag(void);

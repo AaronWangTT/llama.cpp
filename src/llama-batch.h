@@ -167,10 +167,16 @@ public:
     llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false);
 
     // convert a llama_batch_ext to internal llama_batch and sanitize it
+    // one_seq: each ubatch of split_simple(), split_equal() and split_seq() holds tokens of one sequence set only (a token of several
+    // sequences is a set of its own)
+    // one_owner: refuse a token of more than one sequence; rising_pos: refuse a position that does not rise within a sequence of the call
     bool init(
             const llama_batch_ext & batch_inp,
             const llama_vocab & vocab,
-            bool output_all);
+            bool output_all,
+            bool one_seq = false,
+            bool one_owner = false,
+            bool rising_pos = false);
 
     const llama_batch & get_batch() const;
 
@@ -229,6 +235,8 @@ private:
     uint32_t n_embd_state;
     uint32_t n_seq_max;
     uint32_t n_outputs;
+
+    bool one_seq = false;
 
     std::vector<llama_token>    token_vec;    // owned token IDs built from llama_batch_ext
     std::vector<float>          embd_vec;     // owned embeddings built from llama_batch_ext

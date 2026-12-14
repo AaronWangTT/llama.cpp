@@ -28,9 +28,13 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed
 bool llama_batch_allocr::init(
         const llama_batch_ext & batch_inp,
         const llama_vocab & vocab,
-        bool output_all) {
+        bool output_all,
+        bool one_seq,
+        bool one_owner,
+        bool rising_pos) {
     clear();
 
+    this->one_seq      = one_seq;
     this->vocab        = &vocab;
     this->n_embd       = batch_inp.n_embd > 0 ? batch_inp.n_embd : batch_inp.n_embd_inp;
     this->n_embd_state = batch_inp.n_embd_state;
@@ -514,6 +518,11 @@ bool llama_batch_allocr::init(
         for (int32_t i = 0; i < batch.n_tokens; ++i) {
             const llama_pos pos = batch.pos[i];
 
+            if (one_owner && seq_set[i].count() > 1) {
+                LLAMA_LOG_ERROR("%s: token %d belongs to %zu sequences, one sequence per token is required\n", __func__, i, seq_set[i].count());
+                return false;
+            }
+
             for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
                 const llama_seq_id seq_id = batch.seq_id[i][s];
 
@@ -526,6 +535,11 @@ bool llama_batch_allocr::init(
 
                 if (pos < cur_seq_pos[seq_id]) {
                     LLAMA_LOG_ERROR("%s: sequence %d positions are decreasing (not allowed)\n", __func__, seq_id);
+                    return false;
+                }
+
+                if (rising_pos && pos == cur_seq_pos[seq_id]) {
+                    LLAMA_LOG_ERROR("%s: sequence %d has position %d twice, rising positions are required\n", __func__, seq_id, pos);
                     return false;
                 }
 
@@ -642,6 +656,8 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
 
     std::vector<int32_t> idxs;
 
+    const auto & cur_seq_set = seq_set[cur_idx];
+
     while (true) {
         idxs.push_back(cur_idx);
 
@@ -655,6 +671,10 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
         }
 
         if (idxs.size() >= n_ubatch) {
+            break;
+        }
+
+        if (one_seq && seq_set[cur_idx] != cur_seq_set) {
             break;
         }
     }
@@ -699,7 +719,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
             last_seq_id = batch.seq_id[i][0];
 
-            if (cur_seq_set.size() > n_ubatch) {
+            if (one_seq || cur_seq_set.size() > n_ubatch) {
                 break;
             }
         }
@@ -847,6 +867,7 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
 
     // this is the starting sequence set
     // we allow adding tokens only if their sequence set is a subset of the current sequence set
+    // (one_seq: only tokens of this very set)
     auto cur_seq_set = seq_set[cur_idx];
 
     std::vector<int32_t> idxs;
@@ -863,7 +884,8 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
 
         do {
             ++cur_idx;
-        } while (cur_idx < get_n_tokens() && (used[cur_idx] || ((cur_seq_set & seq_set[cur_idx]) != seq_set[cur_idx])));
+        } while (cur_idx < get_n_tokens() && (used[cur_idx] ||
+                    (one_seq ? seq_set[cur_idx] != cur_seq_set : (cur_seq_set & seq_set[cur_idx]) != seq_set[cur_idx])));
 
         if (cur_idx == get_n_tokens()) {
             break;

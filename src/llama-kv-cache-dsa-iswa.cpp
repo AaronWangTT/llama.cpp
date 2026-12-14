@@ -118,6 +118,10 @@ llama_pos llama_kv_cache_dsa_iswa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_swa->seq_pos_max(seq_id);
 }
 
+bool llama_kv_cache_dsa_iswa::seq_ends_at(llama_seq_id seq_id, llama_pos pos_end) const {
+    return kv_dsa->seq_ends_at(seq_id, pos_end) && kv_swa->seq_ends_at(seq_id, pos_end);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa_iswa::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_dsa->memory_breakdown();
     for (const auto & buft_size : kv_swa->memory_breakdown()) {
