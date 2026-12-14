@@ -340,6 +340,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-cuda.h
     include/ggml-kperf.h
     include/ggml-opt.h
+    include/ggml-q35moe-ffn.h
     include/ggml-metal.h
     include/ggml-rpc.h
     include/ggml-virtgpu.h
