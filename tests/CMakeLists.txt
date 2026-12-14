@@ -211,6 +211,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_link_libraries(test-server-component PRIVATE server-context)
     # needs a model with an MTP head: test-speculative-mtp -m MODEL; ctest runs it on a generated one (below)
     llama_build(test-speculative-mtp.cpp)
+    # the draft shortlist of draft-mtp on the device: test-speculative-shortlist-mtp -m MODEL (an MTP head, a ROCm device; it fails without a row list)
+    llama_build(test-speculative-shortlist-mtp.cpp)
     # host.graph_cache; needs a model that keeps recurrent-state snapshots (qwen35, qwen35moe, qwen4exp):
     # test-graph-cache -m MODEL [-ngl N]; ctest runs it on generated ones (below)
     llama_build(test-graph-cache.cpp)
@@ -220,6 +222,23 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build(test-server-ckpt.cpp)
     target_include_directories(test-server-ckpt PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-ckpt PRIVATE server-context)
+    if (NOT WIN32)
+        # the decode calls of a server context in this process next to other requests: test-server-sched -m MODEL (an MTP head)
+        # (POSIX: setenv, getpid, unlink; its CTest entry below is registered only when the target exists)
+        llama_build(test-server-sched.cpp)
+        target_include_directories(test-server-sched PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+        target_link_libraries(test-server-sched PRIVATE server-context)
+    endif()
+    # a terminate() of the server queue before its loop began is kept
+    llama_build_and_test(test-server-queue-stop.cpp  LABEL behavior)
+    target_include_directories(test-server-queue-stop PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-queue-stop PRIVATE server-context)
+    if (NOT WIN32)
+        # the evidence lines of libllama in the log of llama-server at the default verbosity: test-server-log-evidence -m MODEL (POSIX)
+        llama_build(test-server-log-evidence.cpp)
+        target_include_directories(test-server-log-evidence PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+        target_link_libraries(test-server-log-evidence PRIVATE server-context)
+    endif()
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -336,6 +355,12 @@ if (TARGET test-graph-cache)
     set_property(TEST test-graph-cache test-graph-cache-qwen4 test-graph-cache-off APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
+# llama_bench() called several times in one process (its witness sink, the host's two loggers): test-llama-bench-reuse -m MODEL (a model
+# without an MTP head; not a ctest)
+if (LLAMA_BUILD_TOOLS AND NOT WIN32)
+    llama_build(test-llama-bench-reuse.cpp LINK llama-bench-impl llama-common)
+endif()
+
 # the MTP draft of generated qwen35moe and qwen4exp models with one MTP layer
 if (TARGET test-speculative-mtp)
     set(MTP_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-mtp-models")
@@ -345,12 +370,37 @@ if (TARGET test-speculative-mtp)
     llama_test(test-speculative-mtp LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen35moe-moe-mtp.gguf")
     llama_test(test-speculative-mtp NAME test-speculative-mtp-qwen4 LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen4exp-moe-mtp.gguf")
     set_tests_properties(test-speculative-mtp test-speculative-mtp-qwen4 PROPERTIES FIXTURES_REQUIRED mtp-models)
-    set_property(TEST test-generate-mtp-models test-speculative-mtp test-speculative-mtp-qwen4 APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+    # the iswa case of test-speculative-mtp: the prompt checks of the server on the iSWA cache of a generated gemma3 model (no MTP head)
+    llama_test(test-llama-archs NAME test-generate-iswa-model LABEL main ARGS -a "^gemma3$" -s 4711 -d 0.5 -o "${MTP_MODEL_DIR}")
+    set_tests_properties(test-generate-iswa-model PROPERTIES FIXTURES_SETUP mtp-models)
+    llama_test(test-speculative-mtp NAME test-speculative-mtp-iswa LABEL behavior ARGS -m "${MTP_MODEL_DIR}/gemma3-dense.gguf")
+    set_tests_properties(test-speculative-mtp-iswa PROPERTIES FIXTURES_REQUIRED mtp-models)
+    set_property(TEST test-speculative-mtp-iswa APPEND PROPERTY ENVIRONMENT "LLAMA_TEST_MTP_CASES=iswa")
+    set_property(TEST test-generate-mtp-models test-generate-iswa-model test-speculative-mtp test-speculative-mtp-qwen4 test-speculative-mtp-iswa
+        APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
     if (TARGET test-server-ckpt)
         llama_test(test-server-ckpt LABEL behavior ARGS -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf" --mtp-model "${MTP_MODEL_DIR}/qwen35moe-moe-mtp.gguf")
         set_tests_properties(test-server-ckpt PROPERTIES FIXTURES_REQUIRED "recurrent-rollback-model;mtp-models")
         # CPU only: in a CUDA or HIP build the GPU backend is not registered (GGML_DISABLE_CUDA), the test also asks for no device
         set_property(TEST test-server-ckpt APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+    endif()
+    if (TARGET test-speculative-shortlist-mtp)
+        # the checks of a head read on tensors of the CPU backend, no model (the device run needs a model, see the hip-gfx1103 entries)
+        llama_test(test-speculative-shortlist-mtp NAME test-speculative-shortlist-mtp-self LABEL behavior ARGS --self-test)
+        set_property(TEST test-speculative-shortlist-mtp-self APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+    endif()
+    if (TARGET test-server-sched)
+        llama_test(test-server-sched LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen4exp-moe-mtp.gguf")
+        set_tests_properties(test-server-sched PROPERTIES FIXTURES_REQUIRED mtp-models)
+        # the qwen4exp contexts under sched_invariant on the CPU: the scheduler-only test arm (scheduler semantics, never Qwen4 output);
+        # LLAMA_TEST_SCHED_OTHER_MODEL: a model of another architecture than qwen4exp, for the rules of --sched-invariant that are those of qwen4exp
+        set_property(TEST test-server-sched APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1;LLAMA_ARG_SCHED_INVARIANT=1"
+            "LLAMA_TEST_FLAG=1" "LLAMA_TEST_SCHED_ARM=sched-only" "LLAMA_TEST_SCHED_OTHER_MODEL=${MTP_MODEL_DIR}/qwen35moe-moe-mtp.gguf")
+    endif()
+    if (TARGET test-server-log-evidence)
+        llama_test(test-server-log-evidence LABEL behavior ARGS -m "${MTP_MODEL_DIR}/qwen4exp-moe-mtp.gguf")
+        set_tests_properties(test-server-log-evidence PROPERTIES FIXTURES_REQUIRED mtp-models)
+        set_property(TEST test-server-log-evidence APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
     endif()
 endif()
 
@@ -402,6 +452,26 @@ llama_test(test-llama-archs NAME test-qwen4-ple-order LABEL behavior ARGS -s 1 -
 set_property(TEST test-qwen4-ple-order APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 
 if (NOT WIN32)
+    # qwen4exp seq_rm takes only a suffix or all of a sequence: a middle range of a forked sequence is refused and leaves the memory
+    # (P's pooled keys in the cells it shares with the fork) as it was; rollbacks, whole sequences, an empty-child fork and ranges
+    # without a position of the sequence still work; seq_cp into a sequence with cells of its own aborts before any cache changes
+    # (it reads the parts of the memory through the internal memory types, and the seq_cp case runs in a child process)
+    llama_test(test-llama-archs NAME test-qwen4-poolshare LABEL behavior ARGS -s 1 --poolshare)
+    set_property(TEST test-qwen4-poolshare APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+endif()
+# the output rows of a qwen4exp call split per sequence (ubatch_one_seq), read by batch index
+llama_test(test-llama-archs NAME test-qwen4-one-seq-rows LABEL behavior ARGS -s 1 --one-seq-rows)
+set_property(TEST test-qwen4-one-seq-rows APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+# a qwen4exp context under sched_invariant refuses a token of two sequences and a repeated position, its memory unchanged
+llama_test(test-llama-archs NAME test-qwen4-one-owner LABEL behavior ARGS -s 1 --one-owner)
+set_property(TEST test-qwen4-one-owner APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+if (NOT WIN32)
+    # the creation check of a qwen4exp context under sched_invariant: one case per reason, the test arms and their flag
+    llama_test(test-llama-archs NAME test-qwen4-sched-check LABEL behavior ARGS -s 1 --sched-check)
+    set_property(TEST test-qwen4-sched-check APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+endif()
+
+if (NOT WIN32)
     # host.ckpt_staged: context checkpoints in pageable memory are copied with LLAMA_STATE_SEQ_FLAGS_STAGED, pinned ones without it; the
     # same bytes and restored states as with GGML_KPERF_OFF=host.ckpt_staged (each setting in a child process of its own)
     llama_test(test-llama-archs NAME test-ckpt-staged LABEL behavior ARGS -s 1 --ckpt-staged)
@@ -413,6 +483,9 @@ if (NOT WIN32)
     # 2 tokens, the hip-gfx1103 run below checks the guards on the device (each setting in a child process of its own)
     llama_test(test-llama-archs NAME test-qwen4-eh-pairs LABEL behavior ARGS -s 1 --eh-pairs)
     set_property(TEST test-ckpt-staged test-prewarm test-qwen4-eh-pairs APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+    # when a qwen4exp context splits its calls per sequence (requested, sched_invariant, not forced on the CPU) and the test override
+    llama_test(test-llama-archs NAME test-qwen4-one-seq-split LABEL behavior ARGS -s 1 --one-seq-split)
+    set_property(TEST test-qwen4-one-seq-split APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
 # Test context state handling across all architectures, using the generated dummy models
@@ -447,6 +520,13 @@ if (NOT WIN32)
         ENVIRONMENT "GGML_KPERF_ON=host.prewarm"
     )
     set_property(TEST test-server-prewarm-qwen4 APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
+    # --sched-invariant refuses backend sampling of the target: a request that asks for it at parse, --backend-sampling at the start,
+    # and no backend sampler is set (CPU, a generated model)
+    llama_build_and_test(test-server-backend-sampling.cpp LABEL behavior ARGS -m "${MODEL_DIR}/qwen35-dense.gguf")
+    target_include_directories(test-server-backend-sampling PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-backend-sampling PRIVATE server-context)
+    set_tests_properties(test-server-backend-sampling PROPERTIES FIXTURES_REQUIRED generate-models)
+    set_property(TEST test-server-backend-sampling APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
 endif()
 
 # GGML_DISPATCH_WITNESS: the record of a ubatch is closed on every exit of its graph compute (a status, an abort, an exception of an eval
@@ -508,6 +588,7 @@ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
 # debug tool for chat template differential analysis (not registered as a test, run it manually)
 llama_build(test-chat-analysis.cpp)
 llama_build_and_test(test-log.cpp  LABEL behavior)
+llama_build_and_test(test-log-pause.cpp  LABEL behavior)
 llama_build_and_test(test-speculative-shortlist.cpp  LABEL behavior)
 llama_build_and_test(test-tok-cache.cpp  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
 llama_build_and_test(test-backend-staged.cpp  LABEL behavior LINK ggml-base)
@@ -660,6 +741,12 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
             target_link_libraries(hip-qwen4-integ PRIVATE llama)
             set(LLAMA_CTEST_HIP_QWEN4_MODEL "" CACHE FILEPATH "Qwen4-35B-A3B GGUF (first shard) for the hip-qwen4-integ test (skipped without it)")
             set(LLAMA_CTEST_HIP_CLS_MODEL   "" CACHE FILEPATH "Qwen3.5-4B GGUF for the hip-qwen4-integ test (skipped without it)")
+            # test-qwen4-cob: the rows of a request co-batched with other requests vs in calls of their own, on Qwen4 with an MTP head
+            # (registered only with the model and the corpus; the test fails, it does not skip, when the model, the corpus or the GPU is missing)
+            llama_build(test-qwen4-cob.cpp)
+            set(LLAMA_CTEST_HIP_QWEN4_MTP_MODEL "" CACHE FILEPATH "Qwen4-35B-A3B GGUF with an MTP head (first shard) for test-qwen4-cob and test-speculative-shortlist-mtp (each not registered without it)")
+            set(LLAMA_CTEST_HIP_QWEN4_SHORTLIST "" CACHE FILEPATH "MTP draft shortlist of the Qwen4 preset for test-qwen4-cob (the full draft head without it)")
+            set(LLAMA_CTEST_HIP_QWEN4_SHORTLIST_N "32768" CACHE STRING "rows of LLAMA_CTEST_HIP_QWEN4_SHORTLIST that test-qwen4-cob uses")
             if (LLAMA_CTEST_HIP_GFX1103)
                 foreach(hip_fixture ${LLAMA_TEST_HIP_SHARED})
                     llama_test(${hip_fixture} LABEL hip-gfx1103-shared ARGS $<TARGET_FILE_DIR:ggml-hip>)
@@ -683,12 +770,62 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 set_tests_properties(q35moe-hip-memops PROPERTIES SKIP_RETURN_CODE 77)
                 llama_test(hip-qwen4-integ LABEL hip-gfx1103-shared)
                 set_tests_properties(hip-qwen4-integ PROPERTIES SKIP_RETURN_CODE 77)
+                # the draft head of the model reads the row list: a file with the MTP head
+                if (TARGET test-speculative-shortlist-mtp AND LLAMA_CTEST_HIP_QWEN4_MTP_MODEL)
+                    llama_test(test-speculative-shortlist-mtp LABEL hip-gfx1103-shared ARGS -m "${LLAMA_CTEST_HIP_QWEN4_MTP_MODEL}")
+                endif()
                 foreach(integ_var "LLAMA_INTEG_QWEN4_MODEL=${LLAMA_CTEST_HIP_QWEN4_MODEL}" "LLAMA_INTEG_CLS_MODEL=${LLAMA_CTEST_HIP_CLS_MODEL}"
                         "LLAMA_INTEG_CORPUS=${LLAMA_CTEST_HIP_CORPUS}")
                     if (NOT integ_var MATCHES "=$")
                         set_property(TEST hip-qwen4-integ APPEND PROPERTY ENVIRONMENT "${integ_var}")
                     endif()
                 endforeach()
+                # the comparator and the state parser of test-qwen4-cob on built records (no model)
+                llama_test(test-qwen4-cob NAME qwen4-cob-oracle LABEL hip-gfx1103 ARGS --self-test)
+                if (LLAMA_CTEST_HIP_QWEN4_MTP_MODEL AND LLAMA_CTEST_HIP_CORPUS)
+                    # the states of the four sequences come from a producer process of this ctest run (one per cache layout); every
+                    # entry runs B alone in two fresh processes first (--fresh-pair); the manual runs use the same arguments
+                    set(COB_DIR ${CMAKE_CURRENT_BINARY_DIR}/qwen4-cob)
+                    # the device set of the attention layers of each role, locked: one gfx1103 device (ROCm0)
+                    set(COB_ARGS -m "${LLAMA_CTEST_HIP_QWEN4_MTP_MODEL}" --corpus "${LLAMA_CTEST_HIP_CORPUS}" --expect-attn-devs "ROCm0(gfx1103)")
+                    if (LLAMA_CTEST_HIP_QWEN4_SHORTLIST)
+                        list(APPEND COB_ARGS --shortlist "${LLAMA_CTEST_HIP_QWEN4_SHORTLIST}" --shortlist-n "${LLAMA_CTEST_HIP_QWEN4_SHORTLIST_N}")
+                    endif()
+                    foreach(cob_dir states unified split checked off forced)
+                        file(MAKE_DIRECTORY ${COB_DIR}/${cob_dir})
+                    endforeach()
+                    llama_test(test-qwen4-cob NAME qwen4-cob-states LABEL hip-gfx1103-model ARGS ${COB_ARGS} --write-states ${COB_DIR}/states)
+                    set_tests_properties(qwen4-cob-states PROPERTIES FIXTURES_SETUP qwen4-cob-states)
+                    # the whole contract in the unified cache: B's rows, target and draft state, proposals and next proposal equal
+                    # co-batched, separate and alone
+                    llama_test(test-qwen4-cob NAME qwen4-cob LABEL hip-gfx1103-model
+                        ARGS ${COB_ARGS} --states ${COB_DIR}/states --fresh-pair --dump-dir ${COB_DIR}/unified)
+                    # the same-layout part (co-batched vs separate: target rows and state, draft state and next proposal)
+                    llama_test(test-qwen4-cob NAME qwen4-cob-split LABEL hip-gfx1103-model
+                        ARGS ${COB_ARGS} --states ${COB_DIR}/states --fresh-pair --dump-dir ${COB_DIR}/split --scope split)
+                    # observation arm of qwen4-cob-split: the cells are also checked after every removal (reading a state changes the path)
+                    llama_test(test-qwen4-cob NAME qwen4-cob-split-checked LABEL hip-gfx1103-model
+                        ARGS ${COB_ARGS} --states ${COB_DIR}/states --fresh-pair --dump-dir ${COB_DIR}/checked --scope split --check-states)
+                    # the positive controls of the state check: a lost cell of B (a real removal) and a moved position of B with the same
+                    # cell count (in the state bytes read by the check) must each be reported as exactly that fault (rc 0 when it is)
+                    llama_test(test-qwen4-cob NAME qwen4-cob-planted LABEL hip-gfx1103-model
+                        ARGS ${COB_ARGS} --states ${COB_DIR}/states --scope split --plant-fault count)
+                    llama_test(test-qwen4-cob NAME qwen4-cob-planted-pos LABEL hip-gfx1103-model
+                        ARGS ${COB_ARGS} --states ${COB_DIR}/states --scope split --plant-fault pos)
+                    # without one sequence per ubatch every co-batched vs separate check must differ: the switch off and the forced split
+                    # of qwen4exp on gfx1103 turned off by the test override
+                    llama_test(test-qwen4-cob NAME qwen4-cob-off LABEL hip-gfx1103-model
+                        ARGS ${COB_ARGS} --states ${COB_DIR}/states --fresh-pair --dump-dir ${COB_DIR}/off --no-sched-invariant --expect-diff)
+                    set_property(TEST qwen4-cob-off APPEND PROPERTY ENVIRONMENT "LLAMA_TEST_FLAG=1" "LLAMA_TEST_ONE_SEQ_OFF=1")
+                    # the switch off: libllama still splits the qwen4exp contexts on gfx1103 per sequence (the same-layout part must hold)
+                    llama_test(test-qwen4-cob NAME qwen4-cob-forced LABEL hip-gfx1103-model
+                        ARGS ${COB_ARGS} --states ${COB_DIR}/states --fresh-pair --dump-dir ${COB_DIR}/forced --scope split --no-sched-invariant)
+                    # one KV stream per sequence under the switch: the creation of the contexts is refused (n_stream > 1)
+                    llama_test(test-qwen4-cob NAME qwen4-cob-streams LABEL hip-gfx1103-model
+                        ARGS ${COB_ARGS} --no-kv-unified --expect-refusal "n_stream > 1")
+                    set_tests_properties(qwen4-cob qwen4-cob-split qwen4-cob-split-checked qwen4-cob-planted qwen4-cob-planted-pos qwen4-cob-off
+                        qwen4-cob-forced PROPERTIES FIXTURES_REQUIRED qwen4-cob-states)
+                endif()
                 # the fixtures that keep the results of a reference run in files write them to TMPDIR (q35moe-hip-pfplanar about 2.4 GB):
                 # a directory of the build, not /tmp (often a tmpfs in RAM)
                 set(LLAMA_TEST_HIP_TMPDIR ${CMAKE_CURRENT_BINARY_DIR}/hip-tmp)

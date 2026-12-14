@@ -42,6 +42,41 @@
 //           "mtp_hnorm"; rows with other stream sizes, 4 times larger, and with a mean square near eps);
 //           with --spec-mtp-hnorm stream one stream at a time: the mean over the stream of h_i instead; with auto (the default) the
 //           mode of the key <arch>.nextn_hnorm_per_stream of the model file (or --override-kv), global without it; global and stream win over the key
+//   stale:  request A leaves its state in the sequence (rounds with rejections, then a verify batch decoded without accept), then a new
+//           request P2 without a shared prefix starts there, with the reset of the server (prompt_clear) and without it (the memory is
+//           removed from position 0 only): pending_h and the draft context state after the prompt of P2, its first draft and the
+//           candidates must equal the ones of P2 in new target, draft and speculative contexts (made twice, they must repeat). The
+//           candidates are compared row by row: one non-empty row per draft token. The draft context state is the size the writer gave
+//           back, more than 0 and not more than the room it had.
+//           LLAMA_TEST_MTP_CASES=stale runs only this case
+//   srvfail: the failure paths of a draft call and of the prompt cache:
+//           - n_max: draft-mtp decodes no row for a token past the limit of the draft params of the sequence (the room of its slot):
+//             with a limit of 1 or 2 (below the n_max 3 of the implementation) the draft context ends at pos0 + limit - 1 and the draft
+//             has limit tokens; without a limit and with 5 it ends at pos0 + 2 with 3 tokens
+//           - exc: an exception in the draft decode call at draft step 1 (an eval callback of a draft context of its own) is a failed
+//             call: common_speculative_draft() returns false, the sequence is failed, not drafting, without a proposal
+//           - guard: another exception (free_room() throws a value that is not a std::exception after a call without room, the test
+//             hook LLAMA_TEST_DRAFT_FULL=0:0 with LLAMA_TEST_FLAG=1) leaves common_speculative_draft() with the asked sequence failed,
+//             not drafting, without a proposal
+//           - alloc: the first allocation inside common_speculative_draft() fails (std::bad_alloc from the operator new of this test,
+//             armed right before the call): the exception leaves the call with the asked sequence failed, not drafting, without a
+//             proposal
+//           - nmin: probabilistic draft-mtp with n_min 2 and the limit 1 of the sequence: the draft below n_min is dropped with its
+//             candidates (no token, no candidate row)
+//           - holds: server_prompt_memory_holds() and the prompt cache: a state is saved only if the memory ends where its tokens end
+//             (the draft memory too with dft_mirror), a restored state whose memory does not hold the tokens of its entry fails and its
+//             sequence is removed
+//           - holds-part: the full state of P holds a token list that ends with an mtmd chunk (target and draft memory: each part ends at
+//             the same position); the attention part of the target memory empty, the recurrent part restored from a partial state (as a
+//             speculative checkpoint keeps it): an empty token list is not held (the smaller end of the parts is -1, yet one part holds
+//             rows), nor a token list that ends with an mtmd chunk (one part has no row)
+//           - other-draft: server_spec_other_draft(): only the MTP draft and the n-gram drafts are not listed (the draft memory of the
+//             MTP draft mirrors the target, dft_mirror of the server)
+//           LLAMA_TEST_MTP_CASES=srvfail runs only this case
+//   iswa:   (LLAMA_TEST_MTP_CASES=iswa, -m an iSWA model: no MTP head is needed, ctest uses a generated gemma3 model) srvfail holds-iswa:
+//           the full state of P holds P and a token list that ends with an mtmd chunk; a partial state (the SWA cache only) restored into
+//           the removed sequence leaves the base cache empty, while the min / max of the memory (those of the SWA cache) are positions:
+//           neither the token list that ends with an mtmd chunk nor P is held
 // The lines "HASH steps" and "HASH smpl" are for a comparison of two runs, for example of two builds.
 #include "arg.h"
 #include "common.h"
@@ -53,13 +88,51 @@
 #include "server-slot-sched.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
+
+// srvfail alloc: the next allocation of the thread that armed it throws std::bad_alloc, once; every other allocation of this test
+// program is malloc / free
+static thread_local bool g_sf_alloc_armed = false;
+static std::atomic<int>  g_sf_alloc_fired(0);
+
+void * operator new(std::size_t n) {
+    if (g_sf_alloc_armed) {
+        g_sf_alloc_armed = false;
+        g_sf_alloc_fired++;
+        throw std::bad_alloc();
+    }
+    void * p = std::malloc(n > 0 ? n : 1);
+    if (p == nullptr) {
+        throw std::bad_alloc();
+    }
+    return p;
+}
+
+// the memory of operator new above comes from malloc, so free() matches it
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
+
+void operator delete(void * p) noexcept {
+    std::free(p);
+}
+
+void operator delete(void * p, std::size_t) noexcept {
+    std::free(p);
+}
+
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
+#pragma GCC diagnostic pop
+#endif
 
 static const llama_seq_id SEQ = 0;
 
@@ -1325,13 +1398,524 @@ static llama_tokens concat(const llama_tokens & a, const llama_tokens & b) {
     return res;
 }
 
-static void run(common_params & params, bool only_rollback) {
+// the start of a request in the stale case: pending_h and the draft context state of the sequence after its prompt, then the first
+// draft round after begin(): the draft tokens and their candidates (id and p of each, one row per draft token)
+struct stale_start {
+    bool ok = false;
+    std::vector<uint8_t> spec;
+    std::vector<uint8_t> dft;
+    llama_tokens         draft;
+    std::vector<std::vector<uint8_t>> q;
+    size_t n_cand  = 0;
+    size_t n_empty = 0; // candidate rows without a candidate
+    bool   q_rows  = false; // one candidate row per draft token, none empty
+};
+
+// one draft round of the server (probabilistic, temperature 0.6, a fixed seed), then the server drops the draft tokens from the draft
+// context
+static bool stale_draft(common_speculative * spec, llama_context * ctx_dft, const llama_tokens & tokens, llama_token id_last,
+        llama_tokens & draft, std::vector<std::vector<llama_token_data>> & q) {
+    draft.clear();
+    q.clear();
+    auto & dp = common_speculative_get_draft_params(spec, SEQ);
+    dp = {};
+    dp.drafting = true;
+    dp.n_max    = 3;
+    dp.pos0     = (llama_pos) tokens.size();
+    dp.id_last  = id_last;
+    dp.prompt   = &tokens;
+    dp.result   = &draft;
+    dp.result_q = &q;
+    dp.temp     = 0.6f;
+    dp.seed     = 4321;
+    common_speculative_draft(spec);
+    return !draft.empty() && llama_memory_seq_rm(llama_get_memory(ctx_dft), SEQ, (llama_pos) tokens.size(), -1);
+}
+
+// the prompt P2 from position 0, begin() (DONE_PROMPT) and the first draft round, in the order of the server
+static stale_start stale_first_round(common_speculative * spec, llama_context * ctx_tgt, llama_context * ctx_dft, const llama_tokens & P2,
+        llama_token id_last) {
+    stale_start res;
+    common_batch batch(ctx_tgt);
+    for (size_t i = 0; i < P2.size(); i++) {
+        batch.add(P2[i], (llama_pos) i, SEQ, i + 1 == P2.size());
+    }
+    bool ok = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0 && common_speculative_process(spec, batch);
+    ok = ok && common_speculative_get_state(spec, SEQ, res.spec);
+    // the state writer gives back the bytes it wrote: more than 0 and not more than the room it was given
+    const size_t n_room = llama_state_seq_get_size_ext(ctx_dft, SEQ, LLAMA_STATE_SEQ_FLAGS_NONE);
+    res.dft.resize(n_room);
+    const size_t n_wrote = llama_state_seq_get_data_ext(ctx_dft, res.dft.data(), res.dft.size(), SEQ, LLAMA_STATE_SEQ_FLAGS_NONE);
+    ok = ok && n_wrote > 0 && n_wrote <= n_room;
+    res.dft.resize(std::min(n_wrote, n_room));
+    common_speculative_begin(spec, SEQ, P2);
+    std::vector<std::vector<llama_token_data>> q;
+    ok = ok && stale_draft(spec, ctx_dft, P2, id_last, res.draft, q);
+    for (const auto & c : q) {
+        res.q.emplace_back();
+        for (const auto & td : c) {
+            const auto * p = (const uint8_t *) &td.id;
+            res.q.back().insert(res.q.back().end(), p, p + sizeof(td.id));
+            p = (const uint8_t *) &td.p;
+            res.q.back().insert(res.q.back().end(), p, p + sizeof(td.p));
+            res.n_cand++;
+        }
+        res.n_empty += c.empty();
+    }
+    res.q_rows = !res.draft.empty() && q.size() == res.draft.size() && res.n_empty == 0;
+    res.ok = ok && !res.spec.empty() && !res.dft.empty() && res.q_rows;
+    return res;
+}
+
+// the candidates are compared row by row (one row per draft token), so a row that moves to another draft token differs
+static bool stale_same(const stale_start & a, const stale_start & b) {
+    return a.ok && b.ok && a.spec == b.spec && a.dft == b.dft && a.draft == b.draft && a.q == b.q;
+}
+
+static std::string stale_diff(const stale_start & a, const stale_start & b) {
+    std::string res = std::string(a.ok && b.ok ? "" : "a run failed, ");
+    res += std::string("pending_h ") + (a.spec == b.spec ? "equal" : "DIFFERS");
+    res += std::string(", draft context state ") + (a.dft == b.dft ? "equal" : "DIFFERS");
+    res += std::string(", draft tokens ") + (a.draft == b.draft ? "equal" : "DIFFER");
+    res += std::string(", candidates ") + (a.q == b.q ? "equal" : "DIFFER");
+    return res;
+}
+
+// stale: request A leaves its state in the sequence (3 rounds with a rejection each, then a 4th round whose verify batch is decoded and
+// caught up without accept: an open verify run, pending_h of its last row, its rows in the draft context). A new request P2 that shares
+// no prefix with A then starts on the same sequence and speculative context:
+//   reset:    the server clears the slot (prompt_clear(): seq_rm of the whole sequence in both contexts, common_speculative_reset())
+//   no-reset: the server only removes the memory from position 0 (a prompt without a cached prefix), no common_speculative_reset()
+// The start of P2 in each arm, before any rejection in P2 (pending_h and the draft context state after the prompt, the first draft and
+// its candidates, one non-empty row per draft token), must equal the one of P2 in a new target and draft context with a new speculative
+// context (made twice: the reference must repeat). A and P2 draft with the same temperature and seed, so the draft sampler is not built again between them. The shortlist
+// and its run are not active on the CPU (no row list), test-speculative-shortlist checks them.
+static void run_stale(const common_params & params_in, llama_model * model, llama_context * ctx_tgt, llama_context * ctx_dft, int n_vocab) {
+    common_params params = params_in;
+    params.speculative.draft.probabilistic = true;
+
+    const llama_tokens A  = make_tokens(56, 11, n_vocab);
+    const llama_tokens P2 = make_tokens(40, 12, n_vocab);
+    const llama_token  id_first = make_tokens(1, 13, n_vocab)[0];
+
+    // P2 in a new target and draft context and a new speculative context
+    auto fresh = [&]() {
+        stale_start res;
+        llama_context_ptr tgt(llama_init_from_model(model, common_context_params_to_llama(params)));
+        if (!tgt) {
+            return res;
+        }
+        common_params params_dft = common_base_params_to_speculative(params);
+        auto spec_init = common_speculative_init_from_params(params_dft, model, tgt.get());
+        if (!spec_init || spec_init->context() == nullptr) {
+            return res;
+        }
+        common_params params_pair = params;
+        params_pair.speculative.draft.ctx_tgt = tgt.get();
+        params_pair.speculative.draft.ctx_dft = spec_init->context();
+        common_speculative * spec = common_speculative_init(params_pair.speculative, 1);
+        res = stale_first_round(spec, tgt.get(), spec_init->context(), P2, id_first);
+        common_speculative_free(spec);
+        return res;
+    };
+    const stale_start ref  = fresh();
+    const stale_start ref2 = fresh();
+    check(ref.q_rows && ref2.q_rows, (std::string("stale: the first draft of P2 in new contexts has one candidate row per draft token, none empty (") +
+            std::to_string(ref.q.size()) + " rows for " + std::to_string(ref.draft.size()) + " tokens, " + std::to_string(ref.n_empty) + " empty; the second one " +
+            std::to_string(ref2.q.size()) + " for " + std::to_string(ref2.draft.size()) + ", " + std::to_string(ref2.n_empty) + " empty)").c_str());
+    check(stale_same(ref, ref2), "stale: P2 in new contexts twice gives the same start (pending_h, draft context state, first draft, candidates)");
+    printf("stale: the start of P2 in new contexts: %zu bytes of pending_h, %zu bytes of draft context state, a draft of %zu tokens, %zu candidates in %zu rows; "
+           "the second one: %s\n", ref.spec.size(), ref.dft.size(), ref.draft.size(), ref.n_cand, ref.q.size(), stale_diff(ref2, ref).c_str());
+
+    params.speculative.draft.ctx_tgt = ctx_tgt;
+    params.speculative.draft.ctx_dft = ctx_dft;
+
+    for (const bool reset : { true, false }) {
+        const std::string m = std::string("stale ") + (reset ? "reset" : "no-reset") + ": ";
+        llama_memory_clear(llama_get_memory(ctx_tgt), true);
+        llama_memory_clear(llama_get_memory(ctx_dft), true);
+        common_speculative * spec = common_speculative_init(params.speculative, 1);
+
+        // request A
+        bool ok = true;
+        {
+            common_batch batch(ctx_tgt);
+            for (size_t i = 0; i < A.size(); i++) {
+                batch.add(A[i], (llama_pos) i, SEQ, i + 1 == A.size());
+            }
+            ok = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0 && common_speculative_process(spec, batch);
+        }
+        common_speculative_begin(spec, SEQ, A);
+        llama_tokens tokens  = A;
+        llama_token  id_last = id_first;
+        int  n_rej = 0;
+        bool open  = false;
+        for (int r = 0; r < 4 && ok; ++r) {
+            llama_tokens draft;
+            std::vector<std::vector<llama_token_data>> q;
+            ok = stale_draft(spec, ctx_dft, tokens, id_last, draft, q);
+            if (!ok) {
+                break;
+            }
+            const llama_pos pos0 = (llama_pos) tokens.size();
+            common_batch batch(ctx_tgt);
+            batch.add(id_last, pos0, SEQ, true);
+            for (size_t i = 0; i < draft.size(); i++) {
+                batch.add(draft[i], pos0 + 1 + (llama_pos) i, SEQ, true);
+            }
+            ok = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0 && common_speculative_process(spec, batch);
+            if (r == 3) {
+                open = ok;
+                break;
+            }
+            // the target keeps fewer tokens than the draft has, the rest goes from both contexts
+            const size_t n_keep = std::min((size_t) r, draft.size() - 1);
+            common_speculative_accept(spec, SEQ, (uint16_t) n_keep);
+            n_rej++;
+            tokens.push_back(id_last);
+            tokens.insert(tokens.end(), draft.begin(), draft.begin() + n_keep);
+            ok = ok && llama_memory_seq_rm(llama_get_memory(ctx_tgt), SEQ, (llama_pos) tokens.size(), -1) &&
+                       llama_memory_seq_rm(llama_get_memory(ctx_dft), SEQ, (llama_pos) tokens.size(), -1);
+            id_last = make_tokens(1, 20 + r, n_vocab)[0];
+        }
+        check(ok && open && n_rej == 3, (m + "A ran 3 rounds with a rejection each and left an open verify run (decoded, no accept)").c_str());
+
+        // the new request P2
+        bool ok_rm = true;
+        if (reset) {
+            ok_rm = llama_memory_seq_rm(llama_get_memory(ctx_tgt), SEQ, -1, -1) && llama_memory_seq_rm(llama_get_memory(ctx_dft), SEQ, -1, -1);
+            common_speculative_reset(spec, SEQ);
+        } else {
+            ok_rm = llama_memory_seq_rm(llama_get_memory(ctx_tgt), SEQ, 0, -1) && llama_memory_seq_rm(llama_get_memory(ctx_dft), SEQ, 0, -1);
+        }
+        check(ok_rm, (m + "the seq_rm calls of the new request succeed").c_str());
+        const stale_start got = stale_first_round(spec, ctx_tgt, ctx_dft, P2, id_first);
+        check(stale_same(got, ref), (m + "the start of P2 after A equals P2 in new contexts (pending_h, draft context state, first draft, candidates)").c_str());
+        printf("stale %s: %s\n", reset ? "reset" : "no-reset", stale_diff(got, ref).c_str());
+
+        common_speculative_free(spec);
+    }
+}
+
+// srvfail: the eval callback of a draft context throws once, in the first graph where the draft rows of SEQ are 2 positions past the
+// target rows (draft step 1)
+static bool          g_sf_armed = false;
+static int           g_sf_fired = 0;
+static llama_context * g_sf_tgt = nullptr;
+static llama_context * g_sf_dft = nullptr;
+
+static bool srvfail_eval_cb(struct ggml_tensor * /*t*/, bool ask, void * /*user_data*/) {
+    if (!ask || !g_sf_armed || g_sf_tgt == nullptr || g_sf_dft == nullptr) {
+        return false;
+    }
+    if (llama_memory_seq_pos_max(llama_get_memory(g_sf_dft), SEQ) < llama_memory_seq_pos_max(llama_get_memory(g_sf_tgt), SEQ) + 2) {
+        return false;
+    }
+    g_sf_armed = false;
+    g_sf_fired++;
+    throw std::runtime_error("srvfail: an exception in a draft ubatch");
+}
+
+// one draft of SEQ after the prompt P with the limit n_max; ok: the return value, err: the exception if one left the call
+// arm_alloc: the first allocation inside the call fails; q: the candidates are asked for
+static void srvfail_draft(common_speculative * spec, const llama_tokens & P, llama_token id_last, int n_max, llama_tokens & draft, bool & ok, std::string & err,
+        bool arm_alloc = false, std::vector<std::vector<llama_token_data>> * q = nullptr) {
+    common_speculative_begin(spec, SEQ, P);
+    auto & dp = common_speculative_get_draft_params(spec, SEQ);
+    dp = {};
+    dp.drafting = true;
+    dp.n_max    = n_max;
+    dp.pos0     = (llama_pos) P.size();
+    dp.id_last  = id_last;
+    dp.prompt   = &P;
+    dp.result   = &draft;
+    dp.result_q = q;
+    ok  = false;
+    err.clear();
+    try {
+        g_sf_alloc_armed = arm_alloc;
+        ok = common_speculative_draft(spec);
+        g_sf_alloc_armed = false;
+    } catch (const std::exception & e) {
+        g_sf_alloc_armed = false;
+        err = std::string("std::exception: ") + e.what();
+    } catch (int v) {
+        g_sf_alloc_armed = false;
+        err = "int " + std::to_string(v);
+    }
+}
+
+static void run_srvfail(common_params & params, llama_model * model, llama_context * ctx_tgt, llama_context * ctx_dft, int n_vocab) {
+    const llama_tokens P = make_tokens(32, 3, n_vocab);
+    const llama_token  id_last = tok_lo(n_vocab) + 277 % tok_span(n_vocab);
+    llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+
+    // n_max
+    for (int n : { 1, 2, -1, 5 }) {
+        mtp_run r(params, model, ctx_tgt, ctx_dft);
+        check(r.eval(P, 0), "srvfail n_max: P");
+        llama_tokens draft;
+        bool ok = false;
+        std::string err;
+        srvfail_draft(r.spec, P, id_last, n, draft, ok, err);
+        const int n_want = n > 0 && n < 3 ? n : 3;
+        const llama_pos pos_max = llama_memory_seq_pos_max(mem_dft, SEQ);
+        printf("srvfail n_max %d: %s, %zu tokens, draft memory ends at %d (pos0 %zu)\n", n, err.empty() ? (ok ? "true" : "false") : err.c_str(),
+                draft.size(), pos_max, P.size());
+        check(err.empty() && ok && (int) draft.size() == n_want && pos_max == (llama_pos) P.size() + n_want - 1,
+                string_format("srvfail n_max %d: the draft has %d tokens and the draft context ends at pos0 + %d", n, n_want, n_want - 1).c_str());
+    }
+
+    // exc
+    {
+        common_params pe = params;
+        pe.cb_eval           = srvfail_eval_cb;
+        pe.cb_eval_user_data = nullptr;
+        llama_context_ptr tgt(llama_init_from_model(model, common_context_params_to_llama(pe)));
+        common_params pd = common_base_params_to_speculative(pe);
+        common_speculative_init_result_ptr si;
+        if (tgt) {
+            si = common_speculative_init_from_params(pd, model, tgt.get());
+        }
+        llama_context * dft = si ? si->context() : nullptr;
+        check(tgt && dft, "srvfail exc: a target and a draft context with an eval callback");
+        if (tgt && dft) {
+            pe.speculative.draft.ctx_tgt = tgt.get();
+            pe.speculative.draft.ctx_dft = dft;
+            g_sf_tgt   = tgt.get();
+            g_sf_dft   = dft;
+            g_sf_fired = 0;
+            mtp_run r(pe, model, tgt.get(), dft);
+            check(r.eval(P, 0), "srvfail exc: P");
+            llama_tokens draft;
+            bool ok = true;
+            std::string err;
+            g_sf_armed = true;
+            srvfail_draft(r.spec, P, id_last, 3, draft, ok, err);
+            g_sf_armed = false;
+            const auto & dp = common_speculative_get_draft_params(r.spec, SEQ);
+            printf("srvfail exc: fired %d, %s, failed %d, drafting %d, %zu tokens, draft memory pos max %d\n", g_sf_fired,
+                    err.empty() ? (ok ? "true" : "false") : err.c_str(), (int) dp.failed, (int) dp.drafting, draft.size(),
+                    llama_memory_seq_pos_max(llama_get_memory(dft), SEQ));
+            check(g_sf_fired == 1, "srvfail exc: the eval callback threw once");
+            check(err.empty() && !ok && dp.failed && !dp.drafting && draft.empty(),
+                    "srvfail exc: the exception is a failed draft call: false, the sequence failed, not drafting, no proposal");
+            g_sf_tgt = nullptr;
+            g_sf_dft = nullptr;
+        }
+    }
+
+    // guard
+    {
+        setenv("LLAMA_TEST_FLAG", "1", 1);
+        setenv("LLAMA_TEST_DRAFT_FULL", "0:0", 1);
+        mtp_run r(params, model, ctx_tgt, ctx_dft);
+        unsetenv("LLAMA_TEST_DRAFT_FULL");
+        unsetenv("LLAMA_TEST_FLAG");
+        int n_free = 0;
+        common_speculative_set_free_room(r.spec, [&]() -> bool {
+            n_free++;
+            throw 7;
+        });
+        check(r.eval(P, 0), "srvfail guard: P");
+        llama_tokens draft;
+        bool ok = true;
+        std::string err;
+        srvfail_draft(r.spec, P, id_last, 3, draft, ok, err);
+        const auto & dp = common_speculative_get_draft_params(r.spec, SEQ);
+        printf("srvfail guard: free_room called %d times, %s, failed %d, drafting %d, %zu tokens\n", n_free, err.empty() ? (ok ? "true" : "false") : err.c_str(),
+                (int) dp.failed, (int) dp.drafting, draft.size());
+        check(n_free == 1 && err == "int 7" && dp.failed && !dp.drafting && draft.empty(),
+                "srvfail guard: the exception leaves the call, the asked sequence failed, not drafting, no proposal");
+    }
+
+    // alloc
+    {
+        mtp_run r(params, model, ctx_tgt, ctx_dft);
+        check(r.eval(P, 0), "srvfail alloc: P");
+        llama_tokens draft;
+        bool ok = true;
+        std::string err;
+        g_sf_alloc_fired = 0;
+        srvfail_draft(r.spec, P, id_last, 3, draft, ok, err, true);
+        const auto & dp = common_speculative_get_draft_params(r.spec, SEQ);
+        printf("srvfail alloc: fired %d, %s, failed %d, drafting %d, %zu tokens\n", g_sf_alloc_fired.load(), err.empty() ? (ok ? "true" : "false") : err.c_str(),
+                (int) dp.failed, (int) dp.drafting, draft.size());
+        check(g_sf_alloc_fired == 1 && err == "std::exception: std::bad_alloc", "srvfail alloc: the first allocation of the call failed and left the call");
+        check(dp.failed && !dp.drafting && draft.empty(), "srvfail alloc: the asked sequence failed, not drafting, no proposal");
+    }
+
+    // nmin
+    {
+        common_params pn = params;
+        pn.speculative.draft.probabilistic = true;
+        pn.speculative.draft.n_min         = 2;
+        pn.speculative.draft.p_min         = 0.0f;
+        mtp_run r(pn, model, ctx_tgt, ctx_dft);
+        check(r.eval(P, 0), "srvfail nmin: P");
+        llama_tokens draft;
+        std::vector<std::vector<llama_token_data>> q;
+        bool ok = false;
+        std::string err;
+        srvfail_draft(r.spec, P, id_last, 1, draft, ok, err, false, &q);
+        const llama_pos pos_max = llama_memory_seq_pos_max(mem_dft, SEQ);
+        printf("srvfail nmin: %s, %zu tokens, %zu candidate rows, draft memory ends at %d (pos0 %zu)\n", err.empty() ? (ok ? "true" : "false") : err.c_str(),
+                draft.size(), q.size(), pos_max, P.size());
+        // the draft memory ends at pos0: one token was drafted (and dropped)
+        check(err.empty() && ok && pos_max == (llama_pos) P.size(), "srvfail nmin: one token was drafted");
+        check(draft.empty() && q.empty(), "srvfail nmin: the draft below n_min has no token and no candidate row");
+    }
+
+    // holds
+    {
+        mtp_run r(params, model, ctx_tgt, ctx_dft);
+        check(r.eval(P, 0), "srvfail holds: P");
+        llama_tokens P1 = P;
+        P1.push_back(id_last);
+        const server_tokens tok_p(P, false);
+        const server_tokens tok_p1(P1, false);
+        const server_tokens tok_none(llama_tokens(), false);
+        check(server_prompt_memory_holds(tok_p, ctx_tgt, SEQ) && server_prompt_memory_holds(tok_p, ctx_dft, SEQ) &&
+                !server_prompt_memory_holds(tok_p1, ctx_tgt, SEQ) && !server_prompt_memory_holds(tok_none, ctx_tgt, SEQ),
+                "srvfail holds: the memory of P holds the tokens of P, not one token more and not none");
+
+        server_prompt_cache cache(64, 0);
+        server_prompt prompt;
+        prompt.tokens = server_tokens(P1, false);
+        check(cache.save(prompt, ctx_tgt, ctx_dft, r.spec, SEQ) == nullptr && cache.states.empty(),
+                "srvfail holds: a prompt of one token more than the memory is not saved");
+
+        prompt.tokens = server_tokens(P, false);
+        llama_memory_seq_rm(mem_dft, SEQ, -1, -1);
+        cache.dft_mirror = true;
+        check(cache.save(prompt, ctx_tgt, ctx_dft, r.spec, SEQ) == nullptr && cache.states.empty(),
+                "srvfail holds: dft_mirror, a state whose draft memory is empty is not saved");
+        cache.dft_mirror = false;
+        check(cache.save(prompt, ctx_tgt, ctx_dft, r.spec, SEQ) != nullptr && cache.states.size() == 1,
+                "srvfail holds: without dft_mirror the same state is saved");
+        cache.states.clear();
+
+        r.clear();
+        check(r.eval(P, 0), "srvfail holds: P again");
+        check(cache.save(prompt, ctx_tgt, ctx_dft, r.spec, SEQ) != nullptr && cache.states.size() == 1, "srvfail holds: P saved");
+
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), SEQ, -1, -1);
+        llama_memory_seq_rm(mem_dft, SEQ, -1, -1);
+        server_prompt loaded;
+        check(cache.load_state(cache.states.front(), true, loaded, ctx_tgt, ctx_dft, r.spec, SEQ) && loaded.tokens.size() == P.size(),
+                "srvfail holds: P loaded");
+
+        cache.states.front().prompt.tokens = server_tokens(P1, false);
+        server_prompt loaded1;
+        const bool ok1 = cache.load_state(cache.states.front(), true, loaded1, ctx_tgt, ctx_dft, r.spec, SEQ);
+        check(!ok1 && loaded1.tokens.empty() && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), SEQ) == -1 && llama_memory_seq_pos_max(mem_dft, SEQ) == -1,
+                "srvfail holds: an entry whose memory does not hold its tokens is not restored, the sequence is removed");
+    }
+
+    // holds-part
+    {
+        mtp_run r(params, model, ctx_tgt, ctx_dft);
+        check(r.eval(P, 0), "srvfail holds-part: P");
+        llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
+        llama_tokens Pm = P;
+        Pm.back() = LLAMA_TOKEN_NULL;
+        check(server_prompt_memory_holds(server_tokens(Pm, false), ctx_tgt, SEQ) && server_prompt_memory_holds(server_tokens(Pm, false), ctx_dft, SEQ),
+                "srvfail holds-part: the full state of P holds a token list that ends with an mtmd chunk (target and draft memory)");
+        std::vector<uint8_t> part(llama_state_seq_get_size_ext(ctx_tgt, SEQ, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        part.resize(llama_state_seq_get_data_ext(ctx_tgt, part.data(), part.size(), SEQ, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        llama_memory_seq_rm(mem_tgt, SEQ, -1, -1);
+        const size_t n_set = part.empty() ? 0 : llama_state_seq_set_data_ext(ctx_tgt, part.data(), part.size(), SEQ, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        const llama_pos pos_min = llama_memory_seq_pos_min(mem_tgt, SEQ);
+        const llama_pos pos_max = llama_memory_seq_pos_max(mem_tgt, SEQ);
+        const bool      none    = llama_memory_seq_ends_at(mem_tgt, SEQ, -1);
+        printf("srvfail holds-part: partial state %zu bytes, %zu set, target pos %d .. %d, no part holds a row: %d\n", part.size(), n_set, pos_min, pos_max,
+                (int) none);
+        check(n_set > 0 && n_set == part.size() && pos_min >= 0 && pos_max == -1 && !none,
+                "srvfail holds-part: the attention part is empty, the recurrent part holds the restored state");
+
+        check(!server_prompt_memory_holds(server_tokens(llama_tokens(), false), ctx_tgt, SEQ),
+                "srvfail holds-part: an empty token list is not held by a memory with a part that holds rows");
+        check(!server_prompt_memory_holds(server_tokens(Pm, false), ctx_tgt, SEQ),
+                "srvfail holds-part: a token list that ends with an mtmd chunk is not held by a memory with an empty part");
+        llama_memory_seq_rm(mem_tgt, SEQ, -1, -1);
+    }
+
+    // other-draft
+    {
+        auto other = [](const std::vector<common_speculative_type> & types, bool model) {
+            common_params_speculative sp;
+            sp.types = types;
+            sp.draft.mparams.path = model ? "draft.gguf" : "";
+            return server_spec_other_draft(sp);
+        };
+        const bool mtp_ok   = other({ COMMON_SPECULATIVE_TYPE_DRAFT_MTP }, false).empty() &&
+                              other({ COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, COMMON_SPECULATIVE_TYPE_DRAFT_MTP }, false).empty() &&
+                              other({ COMMON_SPECULATIVE_TYPE_DRAFT_MTP }, true).empty() &&
+                              other({ COMMON_SPECULATIVE_TYPE_NGRAM_MOD }, false).empty();
+        const bool other_ok = other({ COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 }, true) == "draft-eagle3" &&
+                              other({ COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 }, true) == "draft-eagle3" &&
+                              other({ COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE }, true) == "draft-simple" &&
+                              other({ COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE }, true) == "a draft model";
+        printf("srvfail other-draft: eagle3 \"%s\", draft-simple \"%s\", n-gram with a draft model \"%s\"\n",
+                other({ COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 }, true).c_str(), other({ COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE }, true).c_str(),
+                other({ COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE }, true).c_str());
+        check(mtp_ok, "srvfail other-draft: the MTP draft and the n-gram drafts are not another draft");
+        check(other_ok, "srvfail other-draft: EAGLE3, a draft model of its own and a draft model next to n-gram drafts are another draft");
+    }
+}
+
+// iswa: server_prompt_memory_holds() on an iSWA cache (the model of -m): the min / max of the memory are those of the SWA cache alone
+static void run_iswa(llama_context * ctx, int n_vocab) {
+    const llama_tokens P = make_tokens(32, 3, n_vocab);
+    llama_tokens Pm = P;
+    Pm.back() = LLAMA_TOKEN_NULL;
+    llama_memory_t mem = llama_get_memory(ctx);
+
+    auto eval = [&]() {
+        common_batch batch(ctx);
+        for (size_t i = 0; i < P.size(); i++) {
+            batch.add(P[i], (llama_pos) i, SEQ, i + 1 == P.size());
+        }
+        return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+    };
+
+    llama_memory_seq_rm(mem, SEQ, -1, -1);
+    check(eval(), "srvfail holds-iswa: P");
+    check(server_prompt_memory_holds(server_tokens(P, false), ctx, SEQ) && server_prompt_memory_holds(server_tokens(Pm, false), ctx, SEQ),
+            "srvfail holds-iswa: the full state of P holds P and a token list that ends with an mtmd chunk");
+
+    // a partial state (as a context checkpoint keeps it) has the SWA cache only: restored into the removed sequence the base cache is empty
+    std::vector<uint8_t> part(llama_state_seq_get_size_ext(ctx, SEQ, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    part.resize(llama_state_seq_get_data_ext(ctx, part.data(), part.size(), SEQ, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    llama_memory_seq_rm(mem, SEQ, -1, -1);
+    const size_t n_set = part.empty() ? 0 : llama_state_seq_set_data_ext(ctx, part.data(), part.size(), SEQ, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    const llama_pos pos_min = llama_memory_seq_pos_min(mem, SEQ);
+    const llama_pos pos_max = llama_memory_seq_pos_max(mem, SEQ);
+    const bool      none    = llama_memory_seq_ends_at(mem, SEQ, -1);
+    const bool      at_max  = llama_memory_seq_ends_at(mem, SEQ, pos_max);
+    printf("srvfail holds-iswa: partial state %zu bytes, %zu set, memory pos %d .. %d, no part holds a row: %d, each part ends at %d: %d\n", part.size(), n_set,
+            pos_min, pos_max, (int) none, pos_max, (int) at_max);
+    check(n_set > 0 && n_set == part.size() && pos_min >= 0 && pos_max == (llama_pos) P.size() - 1 && !none && !at_max,
+            "srvfail holds-iswa: the SWA cache holds the restored rows up to the end of P, the base cache none (an iSWA model)");
+    check(!server_prompt_memory_holds(server_tokens(Pm, false), ctx, SEQ),
+            "srvfail holds-iswa: a token list that ends with an mtmd chunk is not held by an iSWA cache whose base cache is empty");
+    check(!server_prompt_memory_holds(server_tokens(P, false), ctx, SEQ),
+            "srvfail holds-iswa: nor the tokens of P");
+    llama_memory_seq_rm(mem, SEQ, -1, -1);
+}
+
+static void run(common_params & params, bool only_rollback, bool only_stale, bool only_srvfail, bool only_iswa) {
     auto llama_init = common_init_from_params(params);
     llama_model   * model   = llama_init->model();
     llama_context * ctx_tgt = llama_init->context();
     if (model == nullptr || ctx_tgt == nullptr) {
         LOG_ERR("failed to load the model\n");
         n_fail++;
+        return;
+    }
+
+    if (only_iswa) {
+        run_iswa(ctx_tgt, llama_vocab_n_tokens(llama_model_get_vocab(model)));
         return;
     }
 
@@ -1350,6 +1934,16 @@ static void run(common_params & params, bool only_rollback) {
 
     if (only_rollback) {
         run_rollback(params, ctx_tgt, ctx_dft, n_vocab);
+        return;
+    }
+
+    if (only_stale) {
+        run_stale(params, model, ctx_tgt, ctx_dft, n_vocab);
+        return;
+    }
+
+    if (only_srvfail) {
+        run_srvfail(params, model, ctx_tgt, ctx_dft, n_vocab);
         return;
     }
 
@@ -1550,6 +2144,12 @@ static void run(common_params & params, bool only_rollback) {
     run_hnorm(params, model, ctx_tgt, n_vocab, LLAMA_MTP_HNORM_TYPE_AUTO);
     run_hnorm(params, model, ctx_tgt, n_vocab, LLAMA_MTP_HNORM_TYPE_GLOBAL);
     run_hnorm(params, model, ctx_tgt, n_vocab, LLAMA_MTP_HNORM_TYPE_STREAM);
+
+    // stale
+    run_stale(params, model, ctx_tgt, ctx_dft, n_vocab);
+
+    // srvfail
+    run_srvfail(params, model, ctx_tgt, ctx_dft, n_vocab);
 }
 
 int main(int argc, char ** argv) {
@@ -1578,17 +2178,21 @@ int main(int argc, char ** argv) {
     params.n_outputs_max         = output_limits.total;
     params.n_outputs_max_per_seq = output_limits.per_seq;
 
-    // LLAMA_TEST_MTP_CASES: unset or empty runs every case, rollback only the rollback case (a CPU run of a large model)
+    // LLAMA_TEST_MTP_CASES: unset or empty runs every case, rollback only the rollback case (a CPU run of a large model), stale only the
+    // stale case, srvfail only the srvfail case, iswa only the iswa case (-m an iSWA model, no MTP head)
     const char * cases = getenv("LLAMA_TEST_MTP_CASES");
     const bool only_rollback = cases != nullptr && strcmp(cases, "rollback") == 0;
-    if (cases != nullptr && cases[0] != '\0' && !only_rollback) {
-        LOG_ERR("LLAMA_TEST_MTP_CASES=%s: unknown value, the only one is rollback\n", cases);
+    const bool only_stale    = cases != nullptr && strcmp(cases, "stale") == 0;
+    const bool only_srvfail  = cases != nullptr && strcmp(cases, "srvfail") == 0;
+    const bool only_iswa     = cases != nullptr && strcmp(cases, "iswa") == 0;
+    if (cases != nullptr && cases[0] != '\0' && !only_rollback && !only_stale && !only_srvfail && !only_iswa) {
+        LOG_ERR("LLAMA_TEST_MTP_CASES=%s: unknown value, the only ones are rollback, stale, srvfail and iswa\n", cases);
         return 2;
     }
 
     llama_backend_init();
 
-    run(params, only_rollback);
+    run(params, only_rollback, only_stale, only_srvfail, only_iswa);
 
     llama_backend_free();
 

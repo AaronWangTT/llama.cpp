@@ -8,6 +8,7 @@
 #include "../src/llama-memory.h"
 #include "../src/llama-vocab.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <initializer_list>
 #include <map>
@@ -868,6 +869,200 @@ static void test_keep_tail(testing & t) {
     });
 }
 
+// one_seq: every ubatch holds the tokens of one sequence set (a decode call of the generated tokens of several sequences, or of a
+// draft step of several sequences, is split per sequence; a single sequence is split as without one_seq)
+static void test_one_seq(testing & t) {
+    llama_vocab vocab;
+
+    auto make_batch = [](batch_builder & bb, std::initializer_list<int> n_tokens) {
+        llama_seq_id s = 0;
+        for (int n : n_tokens) {
+            for (int i = 0; i < n; ++i) {
+                bb.add(i, {s}, true);
+            }
+            ++s;
+        }
+    };
+
+    // the ubatches as "seqs:n_tokens", separated by spaces
+    auto split_all = [](llama_batch_allocr & ba, bool equal, uint32_t n_ubatch, uint32_t n_keep_tail) {
+        std::string res;
+        while (true) {
+            llama_ubatch ub = equal ? ba.split_equal(n_ubatch, false, n_keep_tail) : ba.split_simple(n_ubatch);
+            if (ub.n_tokens == 0) {
+                break;
+            }
+            std::string r;
+            for (uint32_t s = 0; s < ub.n_seqs_unq; ++s) {
+                r += (s ? "+" : "") + std::to_string(ub.seq_id_unq[s]);
+            }
+            res += (res.empty() ? "" : " ") + r + ":" + std::to_string(ub.n_tokens);
+        }
+        return res;
+    };
+
+    t.test("verify_runs", [&](testing & t) {
+        for (bool one_seq : { false, true }) {
+            batch_builder bb(2, nullptr, 6);
+            make_batch(bb, {4, 4, 4});
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false, one_seq));
+
+            if (!one_seq) {
+                t.assert_equal("without one_seq the runs share a ubatch", std::string("0+1+2:12"), split_all(ba, true, 16, 4));
+                continue;
+            }
+
+            for (llama_seq_id s = 0; s < 3; ++s) {
+                llama_ubatch ub = ba.split_equal(16, false, 4);
+                if (!t.assert_equal(4u, ub.n_tokens) || !t.assert_equal(1u, ub.n_seqs_unq)) {
+                    break;
+                }
+                t.assert_equal(1u, ub.n_seqs);
+                t.assert_equal(s, ub.seq_id_unq[0]);
+                for (int i = 0; i < 4; ++i) {
+                    t.assert_equal(s, ub.seq_id[i][0]);
+                    t.assert_equal(i, ub.pos[i]);
+                    t.assert_equal(1, (int) ub.output[i]);
+                }
+            }
+            t.assert_equal(0u, ba.split_equal(16, false, 4).n_tokens);
+
+            // the outputs keep the order of the batch
+            const auto & out_ids = ba.get_out_ids();
+            t.assert_equal((size_t) 12, out_ids.size());
+            for (int i = 0; i < 12; ++i) {
+                t.assert_equal(i, out_ids[i]);
+            }
+        }
+    });
+
+    t.test("draft_steps", [&](testing & t) {
+        batch_builder bb(2, nullptr, 6);
+        make_batch(bb, {1, 1, 1, 1});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false, true));
+        t.assert_equal(std::string("0:1 1:1 2:1 3:1"), split_all(ba, true, 16, 0));
+    });
+
+    t.test("unequal_runs", [&](testing & t) {
+        for (bool one_seq : { false, true }) {
+            batch_builder bb(2, nullptr, 6);
+            make_batch(bb, {3, 4});
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false, one_seq));
+            const auto exp = one_seq ? std::string("0:3 1:4") : std::string("0+1:6 1:1");
+            t.assert_equal(one_seq ? "one_seq" : "default", exp, split_all(ba, true, 16, 0));
+        }
+    });
+
+    t.test("single_seq_unchanged", [&](testing & t) {
+        // a run longer than n_ubatch with a short last piece: the tail rule acts as without one_seq
+        std::string res[2];
+        for (bool one_seq : { false, true }) {
+            batch_builder bb(2, nullptr, 6);
+            make_batch(bb, {19});
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false, one_seq));
+            res[one_seq] = split_all(ba, true, 8, 4);
+        }
+        t.assert_equal(std::string("0:8 0:7 0:4"), res[0]);
+        t.assert_equal(res[0], res[1]);
+    });
+
+    t.test("not_grouped", [&](testing & t) {
+        batch_builder bb(2, nullptr, 6);
+        bb.add(0, {0}, true);
+        bb.add(0, {1}, true);
+        bb.add(1, {0}, true);
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false, true));
+
+        llama_ubatch ub = ba.split_equal(16, false, 0);
+        if (t.assert_equal("the tokens of seq 0 are gathered", 2u, ub.n_tokens)) {
+            t.assert_equal(0, ub.seq_id[0][0]);
+            t.assert_equal(0, ub.seq_id[1][0]);
+            t.assert_equal(0, ub.pos[0]);
+            t.assert_equal(1, ub.pos[1]);
+        }
+
+        ub = ba.split_equal(16, false, 0);
+        if (t.assert_equal(1u, ub.n_tokens)) {
+            t.assert_equal(1, ub.seq_id[0][0]);
+        }
+        t.assert_equal(0u, ba.split_equal(16, false, 0).n_tokens);
+    });
+
+    t.test("split_simple", [&](testing & t) {
+        for (bool one_seq : { false, true }) {
+            batch_builder bb(2, nullptr, 6);
+            bb.add(0, {0}, false);
+            bb.add(1, {0}, true);
+            bb.add(0, {1}, false);
+            bb.add(1, {1}, true);
+            bb.add(2, {0}, true);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false, one_seq));
+            const auto exp = one_seq ? std::string("0:2 1:2 0:1") : std::string("0+1:5");
+            t.assert_equal(one_seq ? "one_seq" : "default", exp, split_all(ba, false, 8, 0));
+        }
+    });
+
+    t.test("coupled_set", [&](testing & t) {
+        // a token of several sequences is a sequence set of its own
+        batch_builder bb(2, nullptr, 6);
+        bb.add(0, {0, 1}, false);
+        bb.add(1, {0, 1}, true);
+        bb.add(0, {2}, true);
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false, true));
+        t.assert_equal(std::string("0+1:2 2:1"), split_all(ba, true, 16, 0));
+    });
+
+    t.test("split_seq", [&](testing & t) {
+        // a token of seq 0 after a token of seq 0 and 1: split_seq takes a token whose set is a subset of the current one, so without
+        // one_seq the three tokens share a ubatch; with one_seq each ubatch holds tokens of one set only
+        for (bool one_seq : { false, true }) {
+            batch_builder bb(2, nullptr, 6);
+            bb.add(0, {0, 1}, true);
+            bb.add(1, {0}, true);
+            bb.add(2, {0}, true);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false, one_seq));
+
+            // the ubatches as the seq ids of their tokens, e.g. "[0+1 0]"
+            std::string res;
+            while (true) {
+                llama_ubatch ub = ba.split_seq(16);
+                if (ub.n_tokens == 0) {
+                    break;
+                }
+                std::string r;
+                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                    std::vector<llama_seq_id> ids_i(ub.seq_id[i], ub.seq_id[i] + ub.n_seq_id[i]);
+                    std::sort(ids_i.begin(), ids_i.end());
+                    std::string ids;
+                    for (size_t k = 0; k < ids_i.size(); ++k) {
+                        ids += (k ? "+" : "") + std::to_string(ids_i[k]);
+                    }
+                    r += (i ? " " : "") + ids;
+                }
+                res += (res.empty() ? "[" : " [") + r + "]";
+            }
+            const auto exp = one_seq ? std::string("[0+1] [0 0]") : std::string("[0+1 0 0]");
+            t.assert_equal(std::string(one_seq ? "one_seq: " : "default: ") + res, exp, res);
+        }
+    });
+}
+
 static void test_mrope(testing & t) {
     llama_vocab vocab;
 
@@ -1201,6 +1396,7 @@ int main(int argc, char ** argv) {
     t.test("compat",         test_compat);
     t.test("split",          test_split);
     t.test("keep_tail",      test_keep_tail);
+    t.test("one_seq",        test_one_seq);
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);
 

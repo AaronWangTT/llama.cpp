@@ -8,15 +8,30 @@
 #include "../tools/server/server-slot-sched.h"
 #include "../tools/server/server-task.h"
 
+#include "../src/llama-batch.h"
+#include "../src/llama-vocab.h"
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <random>
 #include <regex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 // unit tests for server internal components, no model required
 // NOTE: end-to-end tests live in tools/server/tests
@@ -579,6 +594,276 @@ static void test_server_ckpt_kept(testing & t) {
 }
 
 // the restore diagnostics: the text after the divergence is compared by pieces, no text is logged
+//
+// --sched-invariant: decode calls (server_sched_call_size) and their ubatches (llama_batch_allocr::split_equal)
+//
+
+struct sched_tok {
+    int32_t   id_slot;
+    bool      is_prompt;
+    llama_pos pos;
+};
+
+// a run of one slot: n tokens from pos0
+struct sched_run {
+    int32_t   id_slot;
+    bool      is_prompt;
+    llama_pos pos0;
+    int32_t   n;
+};
+
+// the rows of the ubatches of the decode calls of one server batch, split with n_keep_tail (target: n_rs_seq + 1, MTP draft: 0)
+// call_size(tokens, off) is the size of the call at off
+template <typename F>
+static std::vector<std::vector<sched_tok>> sched_ubatches(const std::vector<sched_run> & runs, F call_size, uint32_t n_ubatch, uint32_t n_keep_tail) {
+    std::vector<sched_tok> tokens;
+    for (const auto & r : runs) {
+        for (int32_t i = 0; i < r.n; i++) {
+            tokens.push_back({ r.id_slot, r.is_prompt, r.pos0 + i });
+        }
+    }
+
+    llama_vocab vocab;
+    std::vector<std::vector<sched_tok>> res;
+    for (int32_t off = 0; off < (int32_t) tokens.size(); ) {
+        const int32_t n = call_size(tokens, off);
+        GGML_ASSERT(n > 0 && off + n <= (int32_t) tokens.size());
+
+        std::map<std::pair<int32_t, llama_pos>, bool> is_prompt;
+        const float row[2] = { 0.0f, 0.0f };
+
+        llama_batch_ext b(n, 2, 2, 4, nullptr, 0, 1);
+        for (int32_t i = off; i < off + n; i++) {
+            const int32_t idx = b.add_token(tokens[i].id_slot);
+            GGML_ASSERT(idx >= 0);
+            GGML_ASSERT(b.set_token_embd(idx, { row, 1, 2 }));
+            GGML_ASSERT(b.set_token_pos(idx, &tokens[i].pos));
+            GGML_ASSERT(b.set_output(idx, false));
+            is_prompt[{ tokens[i].id_slot, tokens[i].pos }] = tokens[i].is_prompt;
+        }
+
+        llama_batch_allocr ba(1);
+        GGML_ASSERT(ba.init(b, vocab, false));
+        while (true) {
+            const llama_ubatch ub = ba.split_equal(n_ubatch, false, n_keep_tail);
+            if (ub.n_tokens == 0) {
+                break;
+            }
+            std::vector<sched_tok> rows;
+            for (uint32_t i = 0; i < ub.n_tokens; i++) {
+                rows.push_back({ ub.seq_id[i][0], is_prompt.at({ ub.seq_id[i][0], ub.pos[i] }), ub.pos[i] });
+            }
+            res.push_back(std::move(rows));
+        }
+        GGML_ASSERT(ba.get_n_used() == (uint32_t) n);
+
+        off += n;
+    }
+    return res;
+}
+
+// the prompt rows of slot b as (first position, rows) per ubatch, and whether every such ubatch holds only them;
+// one_role: no ubatch mixes prompt and generated rows; g_whole: the generated rows of b are in one ubatch
+struct sched_view {
+    std::vector<std::pair<llama_pos, int32_t>> p_segs;
+    bool p_alone  = true;
+    bool one_role = true;
+    int32_t g_ubatches = 0;
+};
+
+static void sched_view_add(sched_view & v, const std::vector<std::vector<sched_tok>> & ubatches, int32_t b) {
+    for (const auto & ub : ubatches) {
+        int32_t n_bp = 0;
+        int32_t n_bg = 0;
+        llama_pos p0 = -1;
+        bool has_p = false;
+        bool has_g = false;
+        for (const auto & r : ub) {
+            has_p |= r.is_prompt;
+            has_g |= !r.is_prompt;
+            if (r.id_slot == b && r.is_prompt) {
+                p0 = n_bp == 0 ? r.pos : std::min(p0, r.pos);
+                n_bp++;
+            }
+            if (r.id_slot == b && !r.is_prompt) {
+                n_bg++;
+            }
+        }
+        v.one_role = v.one_role && !(has_p && has_g);
+        if (n_bp > 0) {
+            v.p_segs.push_back({ p0, n_bp });
+            v.p_alone = v.p_alone && n_bp == (int32_t) ub.size();
+        }
+        if (n_bg > 0) {
+            v.g_ubatches++;
+        }
+    }
+}
+
+// random server batches of 1 to 4 slots, generated tokens first: slot b brings the prompt pieces of one run up to its next break
+// (n_ubatch tokens each, the last one 1 to n_ubatch, often a short tail) in 1 to 3 batches next to the runs of the other slots, or
+// one generated run of 1 to 4 tokens. B alone gets all its pieces in one batch. Counts the cases in which the prompt rows of b get
+// other ubatch boundaries than alone (target and draft), share a ubatch, a ubatch mixes the roles, or b's generated run is split
+struct sched_check {
+    int32_t n_cases    = 0;
+    int32_t n_cuts     = 0;
+    int32_t n_cuts_dft = 0;
+    int32_t n_shared   = 0;
+    int32_t n_roles    = 0;
+    int32_t n_g_split  = 0;
+
+    int32_t n_bad() const {
+        return n_cuts + n_cuts_dft + n_shared + n_roles + n_g_split;
+    }
+};
+
+template <typename F>
+static sched_check sched_property(F call_size, uint32_t n_ubatch, uint32_t n_keep_tail, uint32_t seed, int32_t n_cases) {
+    std::mt19937 rng(seed);
+    auto rnd = [&](int32_t lo, int32_t hi) {
+        return std::uniform_int_distribution<int32_t>(lo, hi)(rng);
+    };
+
+    sched_check res;
+    for (int32_t c = 0; c < n_cases; c++) {
+        const int32_t n_slots = rnd(1, 4);
+        const int32_t b       = rnd(0, n_slots - 1);
+        const bool    b_gen   = rnd(0, 3) == 0;
+
+        // the pieces of b: k of n_ubatch tokens, then one of 1 .. n_ubatch (a short tail of 1 .. 4 in half of the cases)
+        std::vector<int32_t> pieces;
+        if (b_gen) {
+            pieces.push_back(rnd(1, 4));
+        } else {
+            const int32_t k = rnd(0, 3);
+            for (int32_t i = 0; i < k; i++) {
+                pieces.push_back((int32_t) n_ubatch);
+            }
+            pieces.push_back(rnd(0, 1) ? rnd(1, 4) : rnd(1, (int32_t) n_ubatch));
+        }
+
+        // the batches of b: whole pieces, in 1 to 3 groups
+        std::vector<std::vector<int32_t>> groups(1);
+        for (size_t i = 0; i < pieces.size(); i++) {
+            if (i > 0 && groups.size() < 3 && rnd(0, 1)) {
+                groups.emplace_back();
+            }
+            groups.back().push_back(pieces[i]);
+        }
+
+        const llama_pos b_pos0 = rnd(0, 1000);
+
+        sched_view alone;
+        sched_view alone_dft;
+        {
+            int32_t n = 0;
+            for (int32_t p : pieces) {
+                n += p;
+            }
+            const std::vector<sched_run> runs = { { b, !b_gen, b_pos0, n } };
+            sched_view_add(alone,     sched_ubatches(runs, call_size, n_ubatch, n_keep_tail), b);
+            sched_view_add(alone_dft, sched_ubatches(runs, call_size, n_ubatch, 0),           b);
+        }
+
+        sched_view with;
+        sched_view with_dft;
+        llama_pos pos_b = b_pos0;
+        for (const auto & g : groups) {
+            int32_t n_b = 0;
+            for (int32_t p : g) {
+                n_b += p;
+            }
+
+            // the other slots: a generated run, a prompt run or nothing
+            std::vector<sched_run> gen;
+            std::vector<sched_run> prompt;
+            for (int32_t s = 0; s < n_slots; s++) {
+                if (s == b) {
+                    (b_gen ? gen : prompt).push_back({ b, !b_gen, pos_b, n_b });
+                    continue;
+                }
+                const int32_t kind = rnd(0, 2);
+                const llama_pos p0 = rnd(0, 1000);
+                if (kind == 0) {
+                    gen.push_back({ s, false, p0, rnd(1, 4) });
+                } else if (kind == 1) {
+                    prompt.push_back({ s, true, p0, rnd(0, 1) ? rnd(1, 4) : rnd(1, 2*(int32_t) n_ubatch + 3) });
+                }
+            }
+            pos_b += n_b;
+
+            std::vector<sched_run> runs = gen;
+            runs.insert(runs.end(), prompt.begin(), prompt.end());
+
+            sched_view_add(with,     sched_ubatches(runs, call_size, n_ubatch, n_keep_tail), b);
+            sched_view_add(with_dft, sched_ubatches(runs, call_size, n_ubatch, 0),           b);
+        }
+
+        res.n_cases++;
+        res.n_cuts     += with.p_segs     != alone.p_segs;
+        res.n_cuts_dft += with_dft.p_segs != alone_dft.p_segs;
+        res.n_shared   += !with.p_alone || !with_dft.p_alone;
+        res.n_roles    += !with.one_role;
+        res.n_g_split  += b_gen && with.g_ubatches != 1;
+    }
+    return res;
+}
+
+static void test_server_sched_split(testing & t) {
+    // the target splits with n_rs_seq + 1 = 4 (MTP n-max 3), the MTP draft without a tail rule
+    const uint32_t n_keep_tail = 4;
+
+    for (const uint32_t n_ubatch : { 8u, 16u }) {
+        const int32_t n_batch = 2*n_ubatch;
+
+        auto inv = [&](const std::vector<sched_tok> & tokens, int32_t off) {
+            return std::min(n_batch, server_sched_call_size(tokens, off, n_ubatch, n_keep_tail));
+        };
+        // a mutation: no short last piece in a call of its own
+        auto inv_mut = [&](const std::vector<sched_tok> & tokens, int32_t off) {
+            return std::min(n_batch, server_sched_call_size(tokens, off, n_ubatch, 0));
+        };
+        // the rule without --sched-invariant: calls of n_batch tokens
+        auto today = [&](const std::vector<sched_tok> & tokens, int32_t off) {
+            return std::min(n_batch, (int32_t) tokens.size() - off);
+        };
+
+        const auto r_inv   = sched_property(inv,     n_ubatch, n_keep_tail, 1234, 3000);
+        const auto r_mut   = sched_property(inv_mut, n_ubatch, n_keep_tail, 1234, 3000);
+        const auto r_today = sched_property(today,   n_ubatch, n_keep_tail, 1234, 3000);
+
+        auto str = [](const sched_check & r) {
+            return string_format("%d cases: %d target cuts, %d draft cuts, %d shared, %d mixed roles, %d split generated runs",
+                    r.n_cases, r.n_cuts, r.n_cuts_dft, r.n_shared, r.n_roles, r.n_g_split);
+        };
+
+        t.assert_equal(string_format("n_ubatch %u, sched-invariant calls: %s", n_ubatch, str(r_inv).c_str()), 0, r_inv.n_bad());
+        t.assert_true(string_format("n_ubatch %u, mutation (no call of its own for a short last piece) is caught: %s", n_ubatch, str(r_mut).c_str()),
+                r_mut.n_cuts > 0);
+        t.assert_true(string_format("n_ubatch %u, calls of n_batch tokens break it: %s", n_ubatch, str(r_today).c_str()),
+                r_today.n_cuts > 0 && r_today.n_cuts_dft > 0 && r_today.n_shared > 0 && r_today.n_roles > 0);
+    }
+
+    // the call sizes of one batch: [A 3g][B 4g][C 18p][D 17p], n_ubatch 8, n_keep_tail 4
+    {
+        std::vector<sched_tok> tokens;
+        auto add = [&](int32_t s, bool p, int32_t n) {
+            for (int32_t i = 0; i < n; i++) {
+                tokens.push_back({ s, p, i });
+            }
+        };
+        add(0, false, 3);
+        add(1, false, 4);
+        add(2, true, 18);
+        add(3, true, 17);
+        t.assert_equal("the generated tokens of all slots are one call", 7, server_sched_call_size(tokens, 0, 8, 4));
+        t.assert_equal("a prompt run whose last piece is 2 tokens stops before it", 16, server_sched_call_size(tokens, 7, 8, 4));
+        t.assert_equal("the short last piece is a call of its own", 2, server_sched_call_size(tokens, 23, 8, 4));
+        t.assert_equal("a prompt run whose last piece is 1 token, n_keep_tail 0: one call", 17, server_sched_call_size(tokens, 25, 8, 0));
+        t.assert_equal("a prompt run whose last piece is 1 token stops before it", 16, server_sched_call_size(tokens, 25, 8, 4));
+    }
+}
+
 static void test_tokens_same_text(testing & t) {
     const std::vector<std::string> pieces = {"Hel", "lo", "Hello", " ", "Hello ", "<|im_end|>", "x"};
     auto piece = [&](llama_token tok) {
@@ -1641,6 +1926,581 @@ static void test_queue_cancel_order(testing & t) {
     t.assert_true("normal FIFO", dispatch_order(no_cancel) == no_cancel);
 }
 
+// server_response::send() says whether the result went into the queue: only for an id that a reader waits for
+static void test_server_response_send(testing & t) {
+    auto err = [](int id) {
+        auto res = std::make_unique<server_task_result_error>();
+        res->id      = id;
+        res->err_msg = "e" + std::to_string(id);
+        return res;
+    };
+    server_response r;
+    r.add_waiting_task_id(7);
+    r.add_waiting_task_id(9);
+    r.remove_waiting_task_id(9); // a reader that unregistered (e.g. after an earlier error of its group)
+    const bool sent7 = r.send(err(7));
+    const bool sent8 = r.send(err(8)); // never registered
+    const bool sent9 = r.send(err(9));
+    t.assert_true("send to a waiting id: true", sent7);
+    t.assert_true("send to an id that was never registered: false", !sent8);
+    t.assert_true("send to an id whose reader unregistered: false", !sent9);
+    auto got7 = r.recv_with_timeout({ 7 }, 0);
+    auto got8 = r.recv_with_timeout({ 8 }, 0);
+    auto got9 = r.recv_with_timeout({ 9 }, 0);
+    t.assert_true("the queue holds the result of the waiting id only", got7 && got7->id == 7 && !got8 && !got9);
+}
+
+// server_response::stop_readers(): a reader gets the results already queued, then an error at once instead of waiting for its client
+// (the predicate below stands for a client that stays connected; it gives up after 5 s so that a reader that is not woken fails, not hangs)
+static void test_server_response_stop_readers(testing & t) {
+    server_queue    q;
+    server_response r;
+    const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto connected = [&]() { return std::chrono::steady_clock::now() >= t_end; };
+    auto post = [&](server_response_reader & rd) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id = q.get_new_id();
+        rd.post_task(std::move(task)); // the queue has no loop: no result comes for it
+        return *rd.id_tasks.begin();
+    };
+    auto is_stop_err = [](const server_task_result_ptr & res) {
+        auto * e = dynamic_cast<server_task_result_error *>(res.get());
+        return e != nullptr && e->err_type == ERROR_TYPE_UNAVAILABLE && e->err_msg == "the server stopped before this request ended";
+    };
+
+    server_response_reader rd1(q, r, 1);
+    server_response_reader rd2(q, r, 1);
+    server_response_reader rd3(q, r, 1);
+    const int id1 = post(rd1);
+    post(rd2);
+    post(rd3);
+    auto res1 = std::make_unique<server_task_result_slot_erase>();
+    res1->id = id1;
+    const bool queued = r.send(std::move(res1));
+
+    // rd3 reads in another thread, started before the stop (it may or may not be inside its wait yet)
+    std::atomic<bool> waiting{false};
+    server_task_result_ptr got3;
+    std::thread th([&]() {
+        waiting = true;
+        got3 = rd3.next(connected);
+    });
+    while (!waiting) {
+        std::this_thread::yield();
+    }
+    r.stop_readers();
+    th.join();
+    auto got1 = rd1.next(connected);
+    auto got2 = rd2.next(connected);
+    t.assert_true("the result queued before the stop comes first", queued && got1 && !got1->is_error() && got1->id == id1);
+    t.assert_true("a reader that reads after the stop gets the error, not the end of its wait", is_stop_err(got2));
+    t.assert_true("a reader in another thread, started before the stop, gets the error", is_stop_err(got3));
+    t.assert_true("readers_stopped() says so", r.readers_stopped());
+}
+
+// server_response_reader::next(): a final result sent after a poll that timed out and before the stop of the readers is returned - not
+// replaced by the error of the stop, not erased by it. The predicate runs in that window (after the poll, before the reader looks at the
+// stop): its first call sends the result and stops the readers; it gives up after 3 calls, so a reader that never returns it fails
+static void test_server_response_stop_window(testing & t) {
+    server_queue    q;
+    server_response r;
+    server_response_reader rd(q, r, 0); // polls of 0 s: each poll times out at once
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = q.get_new_id();
+    rd.post_task(std::move(task)); // the queue has no loop: only the result sent below comes
+    const int id = *rd.id_tasks.begin();
+    int  n_calls = 0;
+    bool sent    = false;
+    auto got = rd.next([&]() {
+        if (n_calls++ == 0) {
+            auto res = std::make_unique<server_task_result_slot_erase>();
+            res->id = id;
+            sent = r.send(std::move(res));
+            r.stop_readers();
+        }
+        return n_calls > 3;
+    });
+    t.assert_true("the result is sent in the window (a reader waits for it)", sent);
+    t.assert_true("next() returns the result sent in the window, not the error of the stop", got && !got->is_error() && got->id == id);
+    auto again = r.recv_with_timeout({ id }, 0);
+    t.assert_true("nothing of it is left in the queue (it was returned once)", again == nullptr);
+}
+
+// the test points of a queue (server_queue::on_test_point) and the events of a test, in order. A wait gives up after 5 s: it adds the
+// event "timeout <what>" and returns false; every test checks that no wait timed out
+// note: the test points come with the queue mutex held: never call the queue while holding this mutex
+struct queue_trace {
+    std::mutex               mutex;
+    std::condition_variable  cv;
+    std::vector<std::string> events;
+
+    void add(const std::string & e) {
+        std::lock_guard<std::mutex> lock(mutex);
+        events.push_back(e);
+        cv.notify_all();
+    }
+
+    // true once pred(events) holds
+    bool wait(const std::string & what, const std::function<bool(const std::vector<std::string> &)> & pred) {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (cv.wait_for(lock, std::chrono::seconds(5), [&] { return pred(events); })) {
+            return true;
+        }
+        events.push_back("timeout " + what);
+        cv.notify_all();
+        return false;
+    }
+
+    // true once e was added n times
+    bool wait(const std::string & e, int n = 1) {
+        return wait(e, [&](const std::vector<std::string> & ev) { return std::count(ev.begin(), ev.end(), e) >= n; });
+    }
+
+    std::vector<std::string> get() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return events;
+    }
+
+    // the waits that timed out, empty when none did
+    std::string timeouts() {
+        std::lock_guard<std::mutex> lock(mutex);
+        std::string res;
+        for (const auto & e : events) {
+            if (e.rfind("timeout ", 0) == 0) {
+                res += (res.empty() ? "" : ", ") + e;
+            }
+        }
+        return res;
+    }
+};
+
+// the number of events before the first e (all of them without e) that start with prefix
+static int count_before(const std::vector<std::string> & ev, const std::string & e, const std::string & prefix) {
+    int n = 0;
+    for (const auto & x : ev) {
+        if (x == e) {
+            break;
+        }
+        n += x.rfind(prefix, 0) == 0;
+    }
+    return n;
+}
+
+static bool starts_with_events(const std::vector<std::string> & ev, const std::vector<std::string> & head) {
+    return ev.size() >= head.size() && std::equal(head.begin(), head.end(), ev.begin());
+}
+
+// a line before each arm, so that an abort shows the arm
+static void arm_line(const char * test, const char * arm) {
+    printf("%s: arm %s\n", test, arm);
+    fflush(stdout);
+}
+
+// pause_yield(): the worker ends its current task before fn runs, takes no task while fn runs, and takes tasks again after it
+static void test_queue_pause_yield(testing & t) {
+    server_queue q;
+    queue_trace  tr;
+    bool done   = false;
+    bool paused = false;
+    q.on_test_point([&](const char * p) { tr.add(p); });
+    q.on_new_task([&](server_task && task, bool /*yielding*/) {
+        if (task.id == 1) {
+            tr.add("task 1 start");
+            // task 1 ends only after pause_yield() asked the worker to stop
+            tr.add(tr.wait("pause") ? "task 1 end" : "task 1 end (no pause request)");
+            return true;
+        }
+        tr.add("task " + std::to_string(task.id));
+        return true;
+    });
+    q.on_update_slots([&] {
+        if (done) {
+            return;
+        }
+        done = true;
+        q.yield_to_queue([&] {
+            server_task task1(SERVER_TASK_TYPE_METRICS);
+            task1.id = 1;
+            q.post(std::move(task1));
+            if (!tr.wait("task 1 start")) {
+                return;
+            }
+            paused = q.pause_yield([&] {
+                tr.add("fn start");
+                server_task task2(SERVER_TASK_TYPE_METRICS);
+                task2.id = 2;
+                q.post(std::move(task2));
+                tr.add("fn end");
+            });
+            tr.wait("task 2");
+        });
+        q.terminate();
+    });
+    q.start_loop();
+    const std::vector<std::string> expected = { "task 1 start", "pause", "task 1 end", "idle", "fn start", "fn end", "task 2", "idle" };
+    t.assert_true("paused", paused);
+    t.assert_true("worker idle while fn runs, then yielding again", tr.get() == expected);
+    t.assert_equal("no wait timed out", std::string(), tr.timeouts());
+}
+
+// pause_yield() with a backlog: the worker stops after its current task, not after the queue is empty
+static void test_queue_pause_backlog(testing & t) {
+    server_queue q;
+    queue_trace  tr;
+    bool done   = false;
+    bool paused = false;
+    constexpr int n_tasks = 20;
+    q.on_test_point([&](const char * p) { tr.add(p); });
+    q.on_new_task([&](server_task && task, bool /*yielding*/) {
+        tr.add("start " + std::to_string(task.id));
+        if (task.id == 100) {
+            // the first task ends only after pause_yield() asked the worker to stop
+            tr.wait("pause");
+        }
+        tr.add("end " + std::to_string(task.id));
+        return true;
+    });
+    q.on_update_slots([&] {
+        if (done) {
+            return;
+        }
+        done = true;
+        q.yield_to_queue([&] {
+            for (int i = 0; i < n_tasks; i++) {
+                server_task task(SERVER_TASK_TYPE_METRICS);
+                task.id = 100 + i;
+                q.post(std::move(task));
+            }
+            if (!tr.wait("start 100")) {
+                return;
+            }
+            paused = q.pause_yield([&] {
+                // at once when the worker stopped; a worker that goes on (a wrong pause) starts the next task
+                tr.wait("idle or a second start", [](const std::vector<std::string> & ev) {
+                    return std::count(ev.begin(), ev.end(), "idle") >= 1 || count_before(ev, "", "start ") >= 2;
+                });
+                tr.add("fn start");
+                tr.add("fn end");
+            });
+            tr.wait("every task done", [](const std::vector<std::string> & ev) { return count_before(ev, "", "end ") == n_tasks; });
+        });
+        q.terminate();
+    });
+    q.start_loop();
+    const auto ev = tr.get();
+    // the starts from the pause request to the end of fn
+    int n_in_fn = 0;
+    {
+        const auto ip = std::find(ev.begin(), ev.end(), "pause");
+        const auto ie = std::find(ev.begin(), ev.end(), "fn end");
+        for (auto it = ip; ip != ev.end() && ie != ev.end() && it < ie; ++it) {
+            n_in_fn += it->rfind("start ", 0) == 0;
+        }
+        n_in_fn = ip == ev.end() || ie == ev.end() || ie < ip ? -1 : n_in_fn;
+    }
+    t.assert_true("paused", paused);
+    t.assert_true("the worker is idle when fn starts", count_before(ev, "fn start", "idle") == 1);
+    t.assert_true("the worker stopped after its current task: one task started and done when fn starts",
+            count_before(ev, "fn start", "start ") == 1 && count_before(ev, "fn start", "end ") == 1);
+    t.assert_true("no task started from the pause request to the end of fn", n_in_fn == 0);
+    t.assert_true("every task done after the pause", count_before(ev, "", "end ") == n_tasks);
+    t.assert_equal("no wait timed out", std::string(), tr.timeouts());
+}
+
+// pause_yield() and terminate(): no pause, fn does not run, no abort. Arm "during": the pause request comes first, the worker's task
+// calls terminate() after it (the check after the wait); arm "entry": terminate() first, pause_yield() once the worker ended its yield
+// (the check on entry). "terminate" is the request, recorded before the call (the worker can end its yield before terminate() returns)
+static void test_queue_pause_shutdown(testing & t) {
+    for (const bool entry : { false, true }) {
+        const std::string arm = entry ? "entry" : "during";
+        arm_line("queue_pause_shutdown", arm.c_str());
+        server_queue q;
+        queue_trace  tr;
+        bool done   = false;
+        bool ready  = false;
+        bool paused = true;
+        bool fn_ran = false;
+        q.on_test_point([&](const char * p) { tr.add(p); });
+        q.on_new_task([&](server_task && task, bool /*yielding*/) {
+            if (task.id == 1) {
+                tr.add("task 1 start");
+                if (tr.wait("pause")) {
+                    tr.add("terminate");
+                    q.terminate();
+                }
+            }
+            return true;
+        });
+        q.on_update_slots([&] {
+            if (done) {
+                return;
+            }
+            done = true;
+            q.yield_to_queue([&] {
+                if (entry) {
+                    tr.add("terminate");
+                    q.terminate();
+                    ready = tr.wait("idle");
+                } else {
+                    server_task task1(SERVER_TASK_TYPE_METRICS);
+                    task1.id = 1;
+                    q.post(std::move(task1));
+                    ready = tr.wait("task 1 start");
+                }
+                if (ready) {
+                    paused = q.pause_yield([&] { fn_ran = true; });
+                }
+            });
+            // the loop ends also when a wait timed out before the planned terminate() (a second call changes nothing)
+            q.terminate();
+        });
+        q.start_loop();
+        const std::vector<std::string> head = entry ? std::vector<std::string>{ "terminate", "idle" } :
+                                                      std::vector<std::string>{ "task 1 start", "pause", "terminate", "idle" };
+        t.assert_true("arm " + arm + ": the events come in the planned order", starts_with_events(tr.get(), head));
+        t.assert_true("arm " + arm + ": no pause after terminate(), fn does not run", ready && !paused && !fn_ran);
+        t.assert_equal("arm " + arm + ": no wait timed out", std::string(), tr.timeouts());
+    }
+}
+
+// pause_yield() and a task that throws while yielding: no pause, fn does not run, the yield rethrows the exception of the task. Arm
+// "during": the pause request comes first, the task throws after it; arm "entry": the task throws first, pause_yield() once the worker
+// ended its yield with the exception kept
+static void test_queue_pause_exception(testing & t) {
+    for (const bool entry : { false, true }) {
+        const std::string arm = entry ? "entry" : "during";
+        arm_line("queue_pause_exception", arm.c_str());
+        server_queue q;
+        queue_trace  tr;
+        bool done   = false;
+        bool ready  = false;
+        bool paused = true;
+        bool fn_ran = false;
+        std::string rethrown;
+        q.on_test_point([&](const char * p) { tr.add(p); });
+        q.on_new_task([&](server_task && task, bool yielding) -> bool {
+            if (yielding && task.id == 1) {
+                tr.add("task 1 start");
+                if (entry || tr.wait("pause")) {
+                    tr.add("throw");
+                    throw std::runtime_error("task failed");
+                }
+            }
+            return true;
+        });
+        q.on_update_slots([&] {
+            if (done) {
+                return;
+            }
+            done = true;
+            try {
+                q.yield_to_queue([&] {
+                    server_task task(SERVER_TASK_TYPE_METRICS);
+                    task.id = 1;
+                    q.post(std::move(task));
+                    ready = entry ? tr.wait("idle") : tr.wait("task 1 start");
+                    if (ready) {
+                        paused = q.pause_yield([&] { fn_ran = true; });
+                    }
+                });
+            } catch (const std::exception & e) {
+                rethrown = e.what();
+            }
+            q.terminate();
+        });
+        q.start_loop();
+        const std::vector<std::string> head = entry ? std::vector<std::string>{ "task 1 start", "throw", "idle" } :
+                                                      std::vector<std::string>{ "task 1 start", "pause", "throw", "idle" };
+        t.assert_true("arm " + arm + ": the events come in the planned order", starts_with_events(tr.get(), head));
+        t.assert_true("arm " + arm + ": no pause after the exception of a task, fn does not run", ready && !paused && !fn_ran);
+        t.assert_equal("arm " + arm + ": the yield rethrows it", std::string("task failed"), rethrown);
+        t.assert_equal("arm " + arm + ": no wait timed out", std::string(), tr.timeouts());
+    }
+}
+
+// terminate() while fn runs: fn completes, the yield is not started again (a new yield would end with a second "idle"), the loop ends
+static void test_queue_pause_terminate_in_fn(testing & t) {
+    server_queue q;
+    queue_trace  tr;
+    bool done   = false;
+    bool paused = false;
+    q.on_test_point([&](const char * p) { tr.add(p); });
+    q.on_new_task([&](server_task &&, bool) { return true; });
+    q.on_update_slots([&] {
+        if (done) {
+            return;
+        }
+        done = true;
+        q.yield_to_queue([&] {
+            paused = q.pause_yield([&] {
+                tr.add("fn");
+                q.terminate();
+            });
+        });
+        // the loop ends also when fn did not run (a second terminate() changes nothing)
+        q.terminate();
+    });
+    q.start_loop();
+    const std::vector<std::string> expected = { "pause", "idle", "fn" };
+    t.assert_true("fn ran, the loop ended", paused);
+    t.assert_true("the worker stopped before fn and ended one yield only (no new yield after terminate() in fn)", tr.get() == expected);
+}
+
+// tasks declined before a pause and a cancel posted during it: after the yield, each is processed once, the cancel first
+static void test_queue_pause_declined(testing & t) {
+    server_queue q;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done   = false;
+    bool paused = false;
+    bool seen8  = false;
+    bool waited = true; // every wait ended in time
+    std::vector<std::string> events;
+    q.on_new_task([&](server_task && task, bool yielding) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (yielding && task.type != SERVER_TASK_TYPE_METRICS) {
+            events.push_back("declined " + std::to_string(task.id));
+            cv.notify_all();
+            return false;
+        }
+        events.push_back((yielding ? "yield " : "main ") + std::to_string(task.id));
+        seen8 = seen8 || task.id == 8;
+        cv.notify_all();
+        if (!yielding && std::count_if(events.begin(), events.end(), [](const std::string & e) { return e.rfind("main ", 0) == 0; }) == 2) {
+            q.terminate();
+        }
+        return true;
+    });
+    q.on_update_slots([&] {
+        if (done) {
+            return;
+        }
+        done = true;
+        q.yield_to_queue([&] {
+            server_task task7(SERVER_TASK_TYPE_COMPLETION);
+            task7.id = 7;
+            q.post(std::move(task7));
+            server_task task8(SERVER_TASK_TYPE_METRICS);
+            task8.id = 8;
+            q.post(std::move(task8));
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                waited = cv.wait_for(lock, std::chrono::seconds(5), [&] { return seen8; }) && waited;
+            }
+            paused = q.pause_yield([&] {
+                // the target of the cancel is no task of this queue: a cancel of task 7 would remove it
+                server_task cancel(SERVER_TASK_TYPE_CANCEL);
+                cancel.id        = 9;
+                cancel.id_target = 70;
+                q.post(std::move(cancel), true);
+            });
+            std::unique_lock<std::mutex> lock(mutex);
+            waited = cv.wait_for(lock, std::chrono::seconds(5), [&] { return std::find(events.begin(), events.end(), "declined 9") != events.end(); }) && waited;
+        });
+    });
+    // the loop ends after the second task of the main thread; a watchdog ends it after 10 s otherwise
+    std::atomic<bool> finished(false);
+    std::thread wd([&] {
+        for (int i = 0; i < 1000 && !finished; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        q.terminate();
+    });
+    q.start_loop();
+    finished = true;
+    wd.join();
+    const std::vector<std::string> expected = { "declined 7", "yield 8", "declined 9", "main 9", "main 7" };
+    t.assert_true("paused", paused);
+    t.assert_true("declined and cancelled tasks are processed once after the yield, the cancel first", events == expected);
+    t.assert_true("no wait timed out", waited);
+}
+
+#ifndef _WIN32
+// the input monitor of a router child (server_monitor_lines) on a pipe. A router that holds the pipe open and sends nothing: the stop
+// ends the wait (a child that ends after a fatal error does not depend on the router); the lines of one write up to the line that ends
+// it; a line in two writes and a last line without a newline at the end of the input
+static void test_server_monitor(testing & t) {
+    // the monitor on the read end of a new pipe, in a thread; lines and the end under the mutex
+    struct mon {
+        int fd[2] = { -1, -1 };
+        std::atomic<bool>        stop{false};
+        std::mutex               mutex;
+        std::condition_variable  cv;
+        std::vector<std::string> lines;
+        bool                     ended = false;
+        server_monitor_end       end   = SERVER_MONITOR_EOF;
+        std::thread              th;
+
+        mon() {
+            if (pipe(fd) != 0) {
+                return;
+            }
+            th = std::thread([this] {
+                const server_monitor_end e = server_monitor_lines(fd[0], stop, 50, [this](const std::string & l) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    lines.push_back(l);
+                    cv.notify_all();
+                    return l != "exit";
+                });
+                std::lock_guard<std::mutex> lock(mutex);
+                end   = e;
+                ended = true;
+                cv.notify_all();
+            });
+        }
+
+        bool put(const std::string & s) {
+            return th.joinable() && write(fd[1], s.data(), s.size()) == (ssize_t) s.size();
+        }
+
+        void close_w() {
+            if (fd[1] >= 0) {
+                close(fd[1]);
+                fd[1] = -1;
+            }
+        }
+
+        // true once pred holds (with the mutex), at most 2 s
+        bool wait(const std::function<bool()> & pred) {
+            std::unique_lock<std::mutex> lock(mutex);
+            return cv.wait_for(lock, std::chrono::seconds(2), pred);
+        }
+
+        ~mon() {
+            close_w(); // a monitor that did not end sees the end of the input
+            if (th.joinable()) {
+                th.join();
+            }
+            if (fd[0] >= 0) {
+                close(fd[0]);
+            }
+        }
+    };
+    {
+        mon m;
+        const bool seen  = m.put("hello\n") && m.wait([&] { return m.lines.size() == 1; });
+        m.stop = true;
+        const bool ended = m.wait([&] { return m.ended; });
+        t.assert_true("quiet router: the monitor ends within 2 s of the stop", seen && ended);
+        t.assert_true("quiet router: it ends by the stop, after the one line", ended && m.end == SERVER_MONITOR_STOP && m.lines == std::vector<std::string>{ "hello" });
+    }
+    {
+        mon m;
+        const bool ended = m.put("a\nb\nexit\nc\n") && m.wait([&] { return m.ended; });
+        t.assert_true("the lines of one write, in order, up to the line that ends it", ended && m.end == SERVER_MONITOR_LINE &&
+                m.lines == std::vector<std::string>{ "a", "b", "exit" });
+    }
+    {
+        mon m;
+        const bool wrote = m.put("par") && m.put("tial\nlast");
+        m.close_w();
+        const bool ended = wrote && m.wait([&] { return m.ended; });
+        t.assert_true("a line in two writes and a last line without a newline, then the end of the input", ended && m.end == SERVER_MONITOR_EOF &&
+                m.lines == std::vector<std::string>{ "partial", "last" });
+    }
+}
+#endif
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1654,6 +2514,18 @@ int main(int argc, char ** argv) {
     }
 
     t.test("queue_cancel_order", test_queue_cancel_order);
+    t.test("server_response_send", test_server_response_send);
+    t.test("server_response_stop_readers", test_server_response_stop_readers);
+    t.test("server_response_stop_window", test_server_response_stop_window);
+    t.test("queue_pause_yield", test_queue_pause_yield);
+    t.test("queue_pause_backlog", test_queue_pause_backlog);
+    t.test("queue_pause_shutdown", test_queue_pause_shutdown);
+    t.test("queue_pause_exception", test_queue_pause_exception);
+    t.test("queue_pause_declined", test_queue_pause_declined);
+    t.test("queue_pause_terminate_in_fn", test_queue_pause_terminate_in_fn);
+#ifndef _WIN32
+    t.test("server_monitor", test_server_monitor);
+#endif
     t.test("server_tokens", test_server_tokens);
     t.test("utf8",          test_utf8);
     t.test("sse",           test_sse);
@@ -1663,6 +2535,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_ckpt_kept", test_server_ckpt_kept);
+    t.test("server_sched_split", test_server_sched_split);
     t.test("tokens_same_text", test_tokens_same_text);
     t.test("common_state_pool", test_common_state_pool);
     t.test("ready_settle", test_ready_settle);

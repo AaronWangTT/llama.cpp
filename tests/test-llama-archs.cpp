@@ -11,29 +11,42 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-io.h"
+#include "../src/llama-memory-hybrid-idx.h"
+#include "../src/llama-memory-hybrid-iswa.h"
+#include "../src/llama-batch.h"
+#include "../src/llama-context.h"
 #include "ggml-kperf.h"
 #include "ggml-q35moe-ffn.h"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cinttypes>
+#include <csignal>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <new>
 #include <random>
 #include <regex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -212,10 +225,15 @@ static void usage(char ** argv) {
     LOG("  --mtp-reserve            Check that the compute buffers of an MTP draft and its target do not grow (CPU only)\n");
     LOG("  --qsa-window             Check that a qwen4exp request gives the same logits alone and next to another sequence (CPU only)\n");
     LOG("  --ple-order              Check that qwen4exp marks the SUM_ROWS of its PLE query for one summation order (CPU only)\n");
+    LOG("  --poolshare              Check that qwen4exp seq_rm takes only a suffix or all of a sequence, seq_cp only an empty one (CPU only)\n");
     LOG("  --ckpt-staged            Check the copies of context checkpoints with host.ckpt_staged (CPU only)\n");
     LOG("  --prewarm                Check the full-ubatch warm-up of host.prewarm against the default one (CPU only)\n");
     LOG("  --eh-pairs               Check that the guards of qwen4.mtp_eh_pairs keep the MTP eh_proj per token (CPU)\n");
     LOG("  --eh-pairs-gpu           The same on the ROCm device, where the reference case must take the products of 2 tokens\n");
+    LOG("  --one-seq-rows           Check the output rows of a qwen4exp call split per sequence (ubatch_one_seq) by batch index (CPU only)\n");
+    LOG("  --one-seq-split          Check when a qwen4exp context splits its calls per sequence: forced, requested, the test override (CPU only)\n");
+    LOG("  --sched-check            Check the creation check of a qwen4exp context under sched_invariant and its test arms (CPU only)\n");
+    LOG("  --one-owner              Check that a qwen4exp context under sched_invariant refuses a token of two sequences and a repeated position (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2689,6 +2707,886 @@ static int test_qsa_window(const size_t seed, const float stdev) {
     return ok ? 0 : 1;
 }
 
+// --one-seq-rows: with ubatch_one_seq the call [A0, B0, A1] (A = seq 0, B = seq 1) is computed as the ubatches [A0 A1] and [B0], so its rows
+// come in the order [0, 2, 1]. The logits (by batch index, also negative, with sparse outputs) and the unmasked h_nextn rows (every row)
+// must be those of the same rows decoded in a call of A and then a call of B, which take the same cells.
+static int test_one_seq_rows(const size_t seed, const float stdev) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 0, 1);
+    llama_model_params mparams = llama_model_default_params();
+    ggml_backend_dev_t no_devs[] = { nullptr };
+    mparams.devices           = no_devs;
+    mparams.progress_callback = silent_model_load_progress;
+    mparams.load_mtp          = true;
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, mparams));
+    if (!model) {
+        throw std::runtime_error("failed to create llama model");
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const int64_t  n_embd  = llama_model_n_embd_out(model.get());
+    const std::vector<llama_token> tok = get_tokens(64, n_vocab, seed);
+
+    struct row_t {
+        llama_seq_id s;
+        llama_pos    pos;
+        bool         out;
+    };
+    // the rows of a call: logits (empty without an output) and h_nextn of each row, by batch index; also the logits of index -1 and -2
+    struct res_t {
+        std::vector<std::vector<float>> logits, h;
+        std::vector<float> last, last2;
+    };
+    auto make_ctx = [&]() {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 256;
+        cparams.n_batch         = 64;
+        cparams.n_ubatch        = 64;
+        cparams.n_seq_max       = 2;
+        cparams.kv_unified      = true;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.ubatch_one_seq  = true;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create the llama context");
+        }
+        llama_set_embeddings_nextn(ctx.get(), true, /*masked*/ false);
+        return ctx;
+    };
+    auto decode = [&](llama_context * ctx, const std::vector<row_t> & rows) {
+        common_batch batch(ctx);
+        for (const auto & r : rows) {
+            batch.add(tok[r.s*32 + r.pos], r.pos, r.s, r.out);
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            throw std::runtime_error("failed to decode");
+        }
+        res_t res;
+        int n_out = 0;
+        for (size_t i = 0; i < rows.size(); i++) {
+            const float * h = llama_get_embeddings_nextn_ith(ctx, (int32_t) i);
+            if (h == nullptr) {
+                throw std::runtime_error("no h_nextn row");
+            }
+            res.h.emplace_back(h, h + n_embd);
+            res.logits.emplace_back();
+            if (rows[i].out) {
+                const float * l = llama_get_logits_ith(ctx, (int32_t) i);
+                if (l == nullptr) {
+                    throw std::runtime_error("no logits row");
+                }
+                res.logits.back().assign(l, l + n_vocab);
+                n_out++;
+            }
+        }
+        if (n_out > 0) {
+            const float * l1 = llama_get_logits_ith(ctx, -1);
+            res.last.assign(l1, l1 + n_vocab);
+        }
+        if (n_out > 1) {
+            const float * l2 = llama_get_logits_ith(ctx, -2);
+            res.last2.assign(l2, l2 + n_vocab);
+        }
+        return res;
+    };
+    auto same = [](const std::vector<float> & a, const std::vector<float> & b) {
+        return a.size() == b.size() && memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+    };
+
+    bool ok = true;
+    // outputs of A0, B0, A1
+    for (const auto & o : std::vector<std::array<bool, 3>>{ { false, true, true }, { true, true, true }, { true, false, true }, { false, true, false } }) {
+        std::vector<row_t> pre_a, pre_b;
+        for (llama_pos p = 0; p < 8; p++) {
+            pre_a.push_back({ 0, p, p == 7 });
+            pre_b.push_back({ 1, p, p == 7 });
+        }
+        const row_t a0 = { 0, 8, o[0] }, b0 = { 1, 8, o[1] }, a1 = { 0, 9, o[2] };
+
+        llama_context_ptr ctx = make_ctx();
+        decode(ctx.get(), pre_a);
+        decode(ctx.get(), pre_b);
+        const res_t mix = decode(ctx.get(), { a0, b0, a1 });
+
+        llama_context_ptr ref = make_ctx();
+        decode(ref.get(), pre_a);
+        decode(ref.get(), pre_b);
+        const res_t ra = decode(ref.get(), { a0, a1 });
+        const res_t rb = decode(ref.get(), { b0 });
+
+        // batch index -> (reference call, its index)
+        const std::pair<const res_t *, int> map[3] = { { &ra, 0 }, { &rb, 0 }, { &ra, 1 } };
+        bool ok_l = true, ok_h = true;
+        std::vector<const std::vector<float> *> outs;
+        for (int i = 0; i < 3; i++) {
+            ok_l = ok_l && same(mix.logits[i], map[i].first->logits[map[i].second]);
+            ok_h = ok_h && same(mix.h[i], map[i].first->h[map[i].second]);
+            if (o[i]) {
+                outs.push_back(&map[i].first->logits[map[i].second]);
+            }
+        }
+        const bool ok_neg = !outs.empty() && same(mix.last, *outs.back()) && (outs.size() < 2 || same(mix.last2, *outs[outs.size() - 2]));
+        LOG("qwen4exp: one-seq rows, outputs A0 %d B0 %d A1 %d: logits by batch index %s, h_nextn rows %s, logits of index -1 / -2 %s\n",
+            o[0], o[1], o[2], ok_l ? "OK" : "FAIL", ok_h ? "OK" : "FAIL", ok_neg ? "OK" : "FAIL");
+        ok = ok && ok_l && ok_h && ok_neg;
+    }
+    LOG("qwen4exp: one-seq rows: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// --one-seq-split: when a qwen4exp context splits a call per sequence. Part 1 (CPU device, decodes): the ubatches of the call
+// [A0, B0, A1, B1] (one of both sequences, or one per sequence) and the reason of the creation line; nothing is forced on the CPU, the
+// split comes from ubatch_one_seq or sched_invariant; LLAMA_TEST_ONE_SEQ_OFF=1 turns it off only with LLAMA_TEST_FLAG=1 (else a
+// warning). Part 2 (creation only): a copy of the CPU device under a registry named "ROCm" stands for the ROCm device and
+// ggml_kperf_set_device_ok for gfx1103; the creation line shows the forced split of a target and an MTP draft context and each
+// configuration that keeps it off.
+#ifndef _WIN32
+struct one_seq_log {
+    int         n_ubatch = 0;  // "added ubatch to split" lines (LLAMA_BATCH_DEBUG=1)
+    std::string why;           // the creation line of ubatch_one_seq
+    bool        ignored = false;
+    std::string witness;       // the witness line (LLAMA_CTX_WITNESS) of the context
+};
+
+static void one_seq_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    GGML_UNUSED(level);
+    one_seq_log * log = static_cast<one_seq_log *>(user_data);
+    if (strstr(text, "added ubatch to split") != nullptr) {
+        log->n_ubatch++;
+    }
+    if (const char * p = strstr(text, "ubatch_one_seq        = ")) {
+        log->why = p + strlen("ubatch_one_seq        = ");
+        while (!log->why.empty() && log->why.back() == '\n') {
+            log->why.pop_back();
+        }
+    }
+    if (strstr(text, "LLAMA_TEST_ONE_SEQ_OFF is ignored") != nullptr) {
+        log->ignored = true;
+    }
+    if (strncmp(text, "LLAMA_CTX_WITNESS ", 18) == 0) {
+        log->witness = text;
+    }
+}
+
+static const char * one_seq_reg_name(ggml_backend_reg_t) {
+    return "ROCm";
+}
+
+// what the "ROCm" copy of the CPU device answers to the per-device gfx1103 query of the backend: 1 gfx1103, 0 another device, -1 a build
+// without the gfx1103 specialization
+static bool g_fake_gfx1103 = false;
+static bool g_fake_no_spec = false;
+
+static int one_seq_dev_gfx1103(ggml_backend_dev_t) {
+    return g_fake_no_spec ? -1 : g_fake_gfx1103 ? 1 : 0;
+}
+
+static void * one_seq_reg_proc(ggml_backend_reg_t, const char * name) {
+    return strcmp(name, "ggml_backend_dev_gfx1103") == 0 ? (void *) one_seq_dev_gfx1103 : nullptr;
+}
+
+static const char * one_seq_dev_name(ggml_backend_dev_t) {
+    return "ROCm0";
+}
+
+// two devices whose names are a prefix of each other (attn_devs names each device once, by handle, not by text)
+static const char * one_seq_dev_name10(ggml_backend_dev_t) {
+    return "ROCm10";
+}
+
+static const char * one_seq_dev_name1(ggml_backend_dev_t) {
+    return "ROCm1";
+}
+
+static bool one_seq_eval_cb(struct ggml_tensor *, bool, void *) {
+    return true;
+}
+
+static int test_one_seq_split(const size_t seed, const float stdev) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 0, 1);
+    llama_model_params mparams = llama_model_default_params();
+    ggml_backend_dev_t no_devs[] = { nullptr };
+    mparams.devices           = no_devs;
+    mparams.progress_callback = silent_model_load_progress;
+    mparams.load_mtp          = true;
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, mparams));
+    if (!model) {
+        throw std::runtime_error("failed to create llama model");
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tok = get_tokens(16, n_vocab, seed);
+
+    struct case_t {
+        const char * name;
+        bool sched_inv, one_seq;
+        const char * flag, * off; // LLAMA_TEST_FLAG, LLAMA_TEST_ONE_SEQ_OFF (nullptr: unset)
+        int n_ub;                 // expected ubatches of the call
+        const char * why;         // expected start of the reason
+        bool ignored;             // expected warning: the override without the flag
+    };
+    const case_t cases[] = {
+        { "default (CPU: not forced)",                false, false, nullptr, nullptr, 1, "false (not forced: qwen4exp with an attention layer not on a gfx1103", false },
+        { "ubatch_one_seq",                           false, true,  nullptr, nullptr, 2, "true (requested)",                      false },
+        { "sched_invariant",                          true,  false, "1",     nullptr, 2, "true (sched_invariant)",                false },
+        { "ubatch_one_seq, override without flag",    false, true,  nullptr, "1",     2, "true (requested)",                      true  },
+        { "sched_invariant, override with flag",      true,  false, "1",     "1",     1, "false (off: test override",             false },
+        { "ubatch_one_seq, override with flag",       false, true,  "1",     "1",     1, "false (off: test override",             false },
+        { "ubatch_one_seq, flag without override",    false, true,  "1",     nullptr, 2, "true (requested)",                      false },
+        { "sched_invariant, override 0 with flag",    true,  false, "1",     "0",     2, "true (sched_invariant)",                false },
+        { "sched_invariant, override 2 with flag",    true,  false, "1",     "2",     2, "true (sched_invariant)",                false },
+        { "ubatch_one_seq, override with flag 2",     false, true,  "2",     "1",     2, "true (requested)",                      true  },
+    };
+    // a qwen4exp context under sched_invariant on the CPU is made only under the scheduler-only test arm (with the flag)
+
+    bool ok = true;
+    setenv("LLAMA_BATCH_DEBUG", "1", 1);
+    for (const auto & c : cases) {
+        auto env = [](const char * name, const char * v) { if (v) { setenv(name, v, 1); } else { unsetenv(name); } };
+        env("LLAMA_TEST_FLAG", c.flag);
+        env("LLAMA_TEST_ONE_SEQ_OFF", c.off);
+        env("LLAMA_TEST_SCHED_ARM", c.sched_inv ? "sched-only" : nullptr);
+        one_seq_log log;
+        llama_log_set(one_seq_log_cb, &log);
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 256;
+        cparams.n_batch         = 64;
+        cparams.n_ubatch        = 64;
+        cparams.n_seq_max       = 2;
+        cparams.kv_unified      = true;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.sched_invariant = c.sched_inv;
+        cparams.ubatch_one_seq  = c.one_seq;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            llama_log_set(nullptr, nullptr);
+            throw std::runtime_error("failed to create the llama context");
+        }
+        common_batch batch(ctx.get());
+        for (int i = 0; i < 4; i++) {
+            batch.add(tok[i], i / 2, i % 2, true); // A0 B0 A1 B1
+        }
+        log.n_ubatch = 0;
+        const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        llama_log_set(nullptr, nullptr);
+        const bool ok_c = rc == 0 && log.n_ubatch == c.n_ub && log.why.rfind(c.why, 0) == 0 && log.ignored == c.ignored;
+        LOG("qwen4exp: one-seq split, %-40s: ubatches %d (expected %d), \"%s\", warning %d (expected %d): %s\n", c.name, log.n_ubatch, c.n_ub,
+            log.why.c_str(), (int) log.ignored, (int) c.ignored, ok_c ? "OK" : "FAIL");
+        ok = ok && ok_c;
+    }
+    unsetenv("LLAMA_BATCH_DEBUG");
+    unsetenv("LLAMA_TEST_FLAG");
+    unsetenv("LLAMA_TEST_ONE_SEQ_OFF");
+    unsetenv("LLAMA_TEST_SCHED_ARM");
+
+    // part 2: the forced split, on the "ROCm" copy of the CPU device
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_reg rocm_reg = {};
+    rocm_reg.api_version    = GGML_BACKEND_API_VERSION;
+    rocm_reg.iface.get_name = one_seq_reg_name;
+    rocm_reg.iface.get_proc_address = one_seq_reg_proc;
+    ggml_backend_device rocm_dev = { cpu_dev->iface, &rocm_reg, cpu_dev->context };
+    rocm_dev.iface.get_name = one_seq_dev_name;
+    // n_gpu_layers counts the output layer: 2 puts only the last layer (the MTP block) and the output on dev
+    // a model of 4 layers + the MTP block (attention layers 1 and 3): 3 puts layer 3, the MTP block and the output on dev, layer 1 on
+    // the CPU, so the target's attention layers are on two devices
+    gguf_context_ptr gguf_ctx4 = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 4, 1);
+    auto load = [&](ggml_backend_dev_t dev, int32_t n_gpu_layers = -1, gguf_context * g = nullptr, ggml_backend_dev_t dev2 = nullptr) {
+        ggml_backend_dev_t devs[] = { dev, dev2, nullptr };
+        llama_model_params mp = llama_model_default_params();
+        mp.devices           = devs;
+        mp.n_gpu_layers      = n_gpu_layers;
+        mp.progress_callback = silent_model_load_progress;
+        mp.load_mtp          = true;
+        llama_model_ptr m(llama_model_init_from_user(g ? g : gguf_ctx.get(), set_tensor_data, &tensor_params, mp));
+        if (!m) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        return m;
+    };
+    const llama_model_ptr model_rocm = load(&rocm_dev);
+    const llama_model_ptr model_cpu  = load(cpu_dev);
+    const llama_model_ptr model_mtp_rocm = load(&rocm_dev, 2);
+    // a "ROCm" copy whose registry has no per-device query: no answer = class U
+    ggml_backend_reg rocm_reg_noproc = rocm_reg;
+    rocm_reg_noproc.iface.get_proc_address = nullptr;
+    ggml_backend_device rocm_dev_noproc = rocm_dev;
+    rocm_dev_noproc.reg = &rocm_reg_noproc;
+    const llama_model_ptr model_noproc = load(&rocm_dev_noproc);
+    const llama_model_ptr model_mixed  = load(&rocm_dev, 3, gguf_ctx4.get());
+    // the 4-layer model on two "ROCm" copies named ROCm10 and ROCm1 (layers split between them: attention layer 1 on the first, 3 on
+    // the second)
+    ggml_backend_device rocm_dev10 = rocm_dev;
+    rocm_dev10.iface.get_name = one_seq_dev_name10;
+    ggml_backend_device rocm_dev1 = rocm_dev;
+    rocm_dev1.iface.get_name = one_seq_dev_name1;
+    const llama_model_ptr model_two = load(&rocm_dev10, -1, gguf_ctx4.get(), &rocm_dev1);
+    const bool device_ok = ggml_kperf_device_ok();
+
+    struct fcase_t {
+        const char * name;
+        llama_model * model;
+        bool gfx1103, offload_kqv, unified, cb, mtp;
+        ggml_type tk, tv;
+        llama_flash_attn_type fa;
+        const char * flag, * off;
+        const char * why;
+        bool ignored;
+        bool no_spec = false;     // the query answers -1 (a build without the gfx1103 specialization)
+    };
+    const auto Q8 = GGML_TYPE_Q8_0, F16 = GGML_TYPE_F16;
+    const auto FA_ON = LLAMA_FLASH_ATTN_TYPE_ENABLED, FA_OFF = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    const fcase_t fcases[] = {
+        { "target, gfx1103, FA, Q8_0, unified",       model_rocm.get(), true,  true,  true,  false, false, Q8,  Q8,  FA_ON,  nullptr, nullptr, "true (forced: qwen4exp on gfx1103)", false },
+        { "MTP draft of that target",                 model_rocm.get(), true,  true,  true,  false, true,  Q8,  Q8,  FA_ON,  nullptr, nullptr, "true (forced: qwen4exp on gfx1103)", false },
+        { "target, F16 K and V",                      model_rocm.get(), true,  true,  true,  false, false, F16, F16, FA_ON,  nullptr, nullptr, "true (forced: qwen4exp on gfx1103)", false },
+        { "target, override with flag",               model_rocm.get(), true,  true,  true,  false, false, Q8,  Q8,  FA_ON,  "1",     "1",     "false (off: test override", false },
+        { "MTP draft, override with flag",            model_rocm.get(), true,  true,  true,  false, true,  Q8,  Q8,  FA_ON,  "1",     "1",     "false (off: test override", false },
+        { "target, override without flag",            model_rocm.get(), true,  true,  true,  false, false, Q8,  Q8,  FA_ON,  nullptr, "1",     "true (forced: qwen4exp on gfx1103)", true },
+        { "target, its ROCm device not gfx1103 (a gfx1103 in the process)", model_rocm.get(), false, true,  true,  false, false, Q8,  Q8,  FA_ON,  nullptr, nullptr, "false (not forced: qwen4exp with an attention layer not on a gfx1103 wave32 device)", false },
+        { "target, layers on the CPU (a gfx1103 in the process)", model_cpu.get(),  true,  true,  true,  false, false, Q8,  Q8,  FA_ON,  nullptr, nullptr, "false (not forced: qwen4exp with an attention layer not on a gfx1103 wave32 device)", false },
+        { "target, no offload_kqv",                   model_rocm.get(), true,  false, true,  false, false, Q8,  Q8,  FA_ON,  nullptr, nullptr, "false (not forced: qwen4exp with an attention layer not on a gfx1103 wave32 device)", false },
+        { "target, no flash attention (F16 K and V)", model_rocm.get(), true,  true,  true,  false, false, F16, F16, FA_OFF, nullptr, nullptr, "false (not forced: qwen4exp with no flash attention)", false },
+        { "target, an eval callback",                 model_rocm.get(), true,  true,  true,  true,  false, Q8,  Q8,  FA_ON,  nullptr, nullptr, "false (not forced: qwen4exp with an eval callback)", false },
+        { "target, 2 KV streams",                     model_rocm.get(), true,  true,  false, false, false, Q8,  Q8,  FA_ON,  nullptr, nullptr, "false (not forced: qwen4exp with more than one KV stream)", false },
+        { "target, Q8_0 K and F16 V",                 model_rocm.get(), true,  true,  true,  false, false, Q8,  F16, FA_ON,  nullptr, nullptr, "false (not forced: qwen4exp with K and V not both Q8_0 or both F16)", false },
+        { "target, only the MTP block on ROCm",       model_mtp_rocm.get(), true, true, true, false, false, Q8,  Q8,  FA_ON,  nullptr, nullptr, "false (not forced: qwen4exp with an attention layer not on a gfx1103 wave32 device)", false },
+        { "MTP draft, only the MTP block on ROCm",    model_mtp_rocm.get(), true, true, true, false, true,  Q8,  Q8,  FA_ON,  nullptr, nullptr, "true (forced: qwen4exp on gfx1103)", false },
+        { "target, override 1 with flag 2",           model_rocm.get(), true,  true,  true,  false, false, Q8,  Q8,  FA_ON,  "2",     "1",     "true (forced: qwen4exp on gfx1103)", true },
+        { "target, a ROCm registry without the device query", model_noproc.get(), true, true, true, false, false, Q8, Q8, FA_ON, nullptr, nullptr, "false (not forced: qwen4exp with an attention layer not on a gfx1103 wave32 device)", false },
+        { "MTP draft, a ROCm registry without the device query", model_noproc.get(), true, true, true, false, true, Q8, Q8, FA_ON, nullptr, nullptr, "false (not forced: qwen4exp with an attention layer not on a gfx1103 wave32 device)", false },
+        { "target, attention layers on the CPU and on a gfx1103 device", model_mixed.get(), true, true, true, false, false, Q8, Q8, FA_ON, nullptr, nullptr, "false (not forced: qwen4exp with an attention layer not on a gfx1103 wave32 device)", false },
+        { "MTP draft of that model (nextn block on the gfx1103 device)", model_mixed.get(), true, true, true, false, true, Q8, Q8, FA_ON, nullptr, nullptr, "true (forced: qwen4exp on gfx1103)", false },
+        { "target, attention layers on ROCm10 and ROCm1 (not gfx1103)", model_two.get(), false, true, true, false, false, Q8, Q8, FA_ON, nullptr, nullptr, "false (not forced: qwen4exp with an attention layer not on a gfx1103 wave32 device)", false },
+        { "target, a build without the gfx1103 specialization", model_rocm.get(), true, true, true, false, false, Q8, Q8, FA_ON, nullptr, nullptr, "false (not forced: qwen4exp with a build that does not include the gfx1103 specialization)", false, true },
+        { "MTP draft, a build without the gfx1103 specialization", model_rocm.get(), true, true, true, false, true, Q8, Q8, FA_ON, nullptr, nullptr, "false (not forced: qwen4exp with a build that does not include the gfx1103 specialization)", false, true },
+    };
+    for (const auto & c : fcases) {
+        auto env = [](const char * name, const char * v) { if (v) { setenv(name, v, 1); } else { unsetenv(name); } };
+        env("LLAMA_TEST_FLAG", c.flag);
+        env("LLAMA_TEST_ONE_SEQ_OFF", c.off);
+        auto make = [&](llama_context_type type, llama_context * other) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 256;
+            cp.n_batch         = 64;
+            cp.n_ubatch        = 64;
+            cp.n_seq_max       = 2;
+            cp.kv_unified      = c.unified;
+            cp.n_threads       = 4;
+            cp.n_threads_batch = 4;
+            cp.flash_attn_type = c.fa;
+            cp.type_k          = c.tk;
+            cp.type_v          = c.tv;
+            cp.offload_kqv     = c.offload_kqv;
+            cp.cb_eval         = c.cb ? one_seq_eval_cb : nullptr;
+            cp.ctx_type        = type;
+            cp.ctx_other       = other;
+            return llama_context_ptr(llama_init_from_model(c.model, cp));
+        };
+        // a gfx1103 device is in the process; the device of the layers answers for itself
+        ggml_kperf_set_device_ok(true);
+        g_fake_gfx1103 = c.gfx1103;
+        g_fake_no_spec = c.no_spec;
+        one_seq_log tlog;
+        llama_log_set(one_seq_log_cb, &tlog);
+        llama_context_ptr tgt = make(LLAMA_CONTEXT_TYPE_DEFAULT, nullptr);
+        one_seq_log log = tlog;
+        llama_context_ptr dft;
+        if (c.mtp && tgt) {
+            log = {};
+            llama_log_set(one_seq_log_cb, &log);
+            dft = make(LLAMA_CONTEXT_TYPE_MTP, tgt.get());
+        }
+        llama_log_set(nullptr, nullptr);
+        ggml_kperf_set_device_ok(device_ok);
+        g_fake_no_spec = false;
+        const bool made = tgt && (!c.mtp || dft);
+        // the mixed model: the witness line names the devices the decision saw, per role
+        const char * want_devs = c.no_spec ? "attn_devs=ROCm0(no gfx1103 build) " : c.model == model_two.get() ? "attn_devs=ROCm10,ROCm1 " :
+            c.model != model_mixed.get() ? nullptr : c.mtp ? "attn_devs=ROCm0(gfx1103) " : "attn_devs=CPU,ROCm0(gfx1103) ";
+        const bool ok_w = want_devs == nullptr || log.witness.find(want_devs) != std::string::npos;
+        const bool ok_c = made && log.why.rfind(c.why, 0) == 0 && log.ignored == c.ignored && ok_w;
+        LOG("qwen4exp: one-seq split, %-40s: %s\"%s\", warning %d (expected %d)%s%s: %s\n", c.name, made ? "" : "NOT CREATED, ", log.why.c_str(),
+            (int) log.ignored, (int) c.ignored, want_devs ? ", witness " : "", want_devs ? (ok_w ? want_devs : ("NOT the expected one: " + log.witness).c_str()) : "",
+            ok_c ? "OK" : "FAIL");
+        ok = ok && ok_c;
+    }
+    unsetenv("LLAMA_TEST_FLAG");
+    unsetenv("LLAMA_TEST_ONE_SEQ_OFF");
+    LOG("qwen4exp: one-seq split: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+#endif
+
+// --sched-check: a qwen4exp context under sched_invariant is made only in the configuration of the switch: each reason alone refuses
+// it with exactly that reason, several reasons are all printed; another architecture is not checked. On a copy of the CPU device named
+// "ROCm" with the gfx1103 flag (ggml_kperf_set_device_ok). The test arms (LLAMA_TEST_SCHED_ARM, only with LLAMA_TEST_FLAG=1):
+// sched-only skips the device, flash attention, F16 target K/V and n_stream > 1 of 2 sequences in 2 streams only; observe skips an
+// eval callback and a draft without mtpstore when the eval callback is its only reason; without the flag an arm is ignored (CPU only)
+#ifndef _WIN32
+struct sched_check_log {
+    std::string line;    // "sched_invariant check = ..."
+    std::string witness; // "LLAMA_CTX_WITNESS ..."
+    bool        warn_ignored = false;
+};
+
+static void sched_check_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    GGML_UNUSED(level);
+    auto * l = static_cast<sched_check_log *>(user_data);
+    if (const char * p = strstr(text, "sched_invariant check = ")) {
+        l->line = p + strlen("sched_invariant check = ");
+        while (!l->line.empty() && l->line.back() == '\n') {
+            l->line.pop_back();
+        }
+    }
+    if (strstr(text, "LLAMA_TEST_SCHED_ARM") != nullptr && strstr(text, "ignored") != nullptr) {
+        l->warn_ignored = true;
+    }
+    if (strncmp(text, "LLAMA_CTX_WITNESS ", 18) == 0) {
+        l->witness = text;
+        while (!l->witness.empty() && l->witness.back() == '\n') {
+            l->witness.pop_back();
+        }
+    }
+}
+
+static int test_sched_check(const size_t seed, const float stdev) {
+    bool ok = true;
+    auto check = [&](bool cond, const std::string & what) {
+        LOG("%s: %s\n", cond ? "OK  " : "FAIL", what.c_str());
+        ok = ok && cond;
+    };
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_reg rocm_reg = {};
+    rocm_reg.api_version    = GGML_BACKEND_API_VERSION;
+    rocm_reg.iface.get_name = one_seq_reg_name;
+    rocm_reg.iface.get_proc_address = one_seq_reg_proc;
+    ggml_backend_device rocm_dev = { cpu_dev->iface, &rocm_reg, cpu_dev->context };
+    rocm_dev.iface.get_name = one_seq_dev_name;
+
+    tensor_data_params tensor_params = { seed, stdev };
+    std::vector<gguf_context_ptr> ggufs;
+    auto load = [&](llm_arch arch, ggml_backend_dev_t dev, uint32_t kpool) {
+        ggufs.push_back(get_gguf_ctx(arch, moe_mandatory(arch), 0, arch == LLM_ARCH_QWEN4EXP ? 1 : 0));
+        if (kpool > 0) {
+            // the k-pool of qwen4exp is the compress ratio of its QSA layers (one for the whole model; it must divide the top-k)
+            gguf_context * g = ggufs.back().get();
+            const std::string key = llama_arch_kv_name(arch, LLM_KV_ATTENTION_COMPRESS_RATIOS);
+            const int64_t id = gguf_find_key(g, key.c_str());
+            GGML_ASSERT(id >= 0);
+            const std::vector<uint32_t> ratios(gguf_get_arr_n(g, id), kpool);
+            gguf_set_arr_data(g, key.c_str(), GGUF_TYPE_UINT32, ratios.data(), ratios.size());
+            gguf_set_val_u32(g, llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+        }
+        ggml_backend_dev_t devs[] = { dev, nullptr };
+        llama_model_params mp = llama_model_default_params();
+        mp.devices           = devs;
+        mp.n_gpu_layers      = -1;
+        mp.progress_callback = silent_model_load_progress;
+        mp.load_mtp          = arch == LLM_ARCH_QWEN4EXP;
+        llama_model_ptr m(llama_model_init_from_user(ggufs.back().get(), set_tensor_data, &tensor_params, mp));
+        if (!m) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        return m;
+    };
+    const llama_model_ptr q4_rocm  = load(LLM_ARCH_QWEN4EXP, &rocm_dev, 0);
+    const llama_model_ptr q4_cpu   = load(LLM_ARCH_QWEN4EXP, cpu_dev, 0);
+    const llama_model_ptr q4_k8    = load(LLM_ARCH_QWEN4EXP, &rocm_dev, 8);
+    ggml_backend_reg rocm_reg_noproc = rocm_reg;
+    rocm_reg_noproc.iface.get_proc_address = nullptr;
+    ggml_backend_device rocm_dev_noproc = rocm_dev;
+    rocm_dev_noproc.reg = &rocm_reg_noproc;
+    const llama_model_ptr q4_noproc = load(LLM_ARCH_QWEN4EXP, &rocm_dev_noproc, 0);
+    const llama_model_ptr llama_m  = load(LLM_ARCH_LLAMA, cpu_dev, 0);
+    const bool device_ok = ggml_kperf_device_ok();
+
+    struct cfg_t {
+        bool gfx1103 = true, unified = true, cb = false, mtp = false, embd = false, no_spec = false;
+        uint32_t n_seq = 2;
+        ggml_type tk = GGML_TYPE_Q8_0, tv = GGML_TYPE_Q8_0;
+        llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        const char * flag = nullptr, * arm = nullptr, * off = nullptr; // LLAMA_TEST_FLAG, LLAMA_TEST_SCHED_ARM, LLAMA_TEST_ONE_SEQ_OFF
+    };
+    // creates the context (an MTP draft next to a target of the same model made under the base configuration); the check line of
+    // the checked context, "" when it has none
+    auto make = [&](const llama_model_ptr & model, const cfg_t & c, sched_check_log & log) {
+        auto params = [&](const cfg_t & k, llama_context_type type, llama_context * other) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 256;
+            cp.n_batch         = 64;
+            cp.n_ubatch        = 64;
+            cp.n_seq_max       = k.n_seq;
+            cp.kv_unified      = k.unified;
+            cp.n_threads       = 4;
+            cp.n_threads_batch = 4;
+            cp.flash_attn_type = k.fa;
+            cp.type_k          = k.tk;
+            cp.type_v          = k.tv;
+            cp.cb_eval         = k.cb ? one_seq_eval_cb : nullptr;
+            cp.embeddings      = k.embd;
+            cp.ctx_type        = type;
+            cp.ctx_other       = other;
+            cp.sched_invariant = true;
+            return cp;
+        };
+        auto env = [](const char * name, const char * v) { if (v) { setenv(name, v, 1); } else { unsetenv(name); } };
+        // a gfx1103 device is in the process; the device of the layers answers for itself
+        ggml_kperf_set_device_ok(true);
+        g_fake_gfx1103 = c.gfx1103;
+        g_fake_no_spec = c.no_spec;
+        llama_context_ptr tgt;
+        if (c.mtp) {
+            env("LLAMA_TEST_FLAG", nullptr);
+            env("LLAMA_TEST_SCHED_ARM", nullptr);
+            sched_check_log tl;
+            llama_log_set(sched_check_log_cb, &tl);
+            tgt.reset(llama_init_from_model(model.get(), params(cfg_t{}, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr)));
+        }
+        env("LLAMA_TEST_FLAG", c.flag);
+        env("LLAMA_TEST_SCHED_ARM", c.arm);
+        env("LLAMA_TEST_ONE_SEQ_OFF", c.off);
+        log = {};
+        llama_log_set(sched_check_log_cb, &log);
+        llama_context_ptr ctx;
+        if (!c.mtp || tgt) {
+            ctx.reset(llama_init_from_model(model.get(), params(c, c.mtp ? LLAMA_CONTEXT_TYPE_MTP : LLAMA_CONTEXT_TYPE_DEFAULT, tgt.get())));
+        }
+        llama_log_set(nullptr, nullptr);
+        g_fake_no_spec = false;
+        ggml_kperf_set_device_ok(device_ok);
+        unsetenv("LLAMA_TEST_FLAG");
+        unsetenv("LLAMA_TEST_SCHED_ARM");
+        unsetenv("LLAMA_TEST_ONE_SEQ_OFF");
+        return ctx != nullptr;
+    };
+    // a case: the expected check line exactly ("refused (test arm none): ..." or "passed (test arm none)" ...); made = not refused
+    auto run = [&](const char * name, const llama_model_ptr & model, const cfg_t & c, const std::string & want, bool want_warn = false) {
+        sched_check_log log;
+        const bool made = make(model, c, log);
+        const bool want_made = want.rfind("passed", 0) == 0;
+        check(made == want_made && log.line == want && log.warn_ignored == want_warn,
+                std::string(name) + ": " + (made ? "made" : "refused") + ", \"" + log.line + "\"" + (log.warn_ignored ? ", arm ignored (warning)" : ""));
+        return log.witness;
+    };
+    // the witness line of a context holds each of the fields
+    auto has = [](const std::string & w, const std::vector<std::string> & fields) {
+        return std::all_of(fields.begin(), fields.end(), [&](const std::string & f) { return w.find(f) != std::string::npos; });
+    };
+    const auto F16 = GGML_TYPE_F16, Q8 = GGML_TYPE_Q8_0;
+    const auto FA_OFF = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    auto C = [](std::function<void(cfg_t &)> f) { cfg_t c; f(c); return c; };
+
+    {
+        const std::string w = run("target, the configuration of the switch",  q4_rocm, cfg_t{}, "passed (test arm none)");
+        check(has(w, { "arch=qwen4exp ctx=target attn_devs=ROCm0(gfx1103) sched_invariant=1 ubatch_one_seq=1 (sched_invariant) override=off flash_attn=1", " test_flag=0 ",
+                "class=U (qsa_tok not built) cfg_u=none qsa_tok=absent qsa_tok_body=absent mode_force=absent test_arm=none check=passed" }),
+                "witness line of that target: " + w);
+    }
+    run("MTP draft, the configuration of the switch", q4_rocm, C([](cfg_t & c) { c.mtp = true; }), "passed (test arm none)");
+    {
+        const std::string w = run("target, its ROCm device not gfx1103 (a gfx1103 in the process)", q4_rocm, C([](cfg_t & c) { c.gfx1103 = false; }), "refused (test arm none): not gfx1103 / wave32");
+        check(has(w, { "arch=qwen4exp ctx=target attn_devs=ROCm0 ", "cfg_u=an attention layer not on a gfx1103 wave32 device", "check=refused: not gfx1103 / wave32" }),
+                "witness line of the refused target: " + w);
+    }
+    run("target, layers on the CPU (a gfx1103 in the process)", q4_cpu, cfg_t{}, "refused (test arm none): not gfx1103 / wave32");
+    run("draft, no flash attention",    q4_rocm, C([&](cfg_t & c) { c.mtp = true; c.fa = FA_OFF; c.tk = c.tv = F16; }), "refused (test arm none): no flash attention");
+    run("target, an eval callback",     q4_rocm, C([](cfg_t & c) { c.cb = true; }), "refused (test arm none): an eval callback");
+    run("draft, an eval callback",      q4_rocm, C([](cfg_t & c) { c.mtp = true; c.cb = true; }), "refused (test arm none): an eval callback, a draft context without mtpstore");
+    run("target, 2 KV streams",         q4_rocm, C([](cfg_t & c) { c.unified = false; }), "refused (test arm none): n_stream > 1");
+    run("draft, Q8_0 K and F16 V",      q4_rocm, C([&](cfg_t & c) { c.mtp = true; c.tv = F16; }), "refused (test arm none): K/V types outside the supported set (both Q8_0 or both F16)");
+    run("target, Q8_0 K and F16 V",     q4_rocm, C([&](cfg_t & c) { c.tv = F16; }), "refused (test arm none): K/V types outside the supported set (both Q8_0 or both F16), F16 target K/V");
+    run("target, F16 K and V",          q4_rocm, C([&](cfg_t & c) { c.tk = c.tv = F16; }), "refused (test arm none): F16 target K/V");
+    run("draft, F16 K and V",           q4_rocm, C([&](cfg_t & c) { c.mtp = true; c.tk = c.tv = F16; }), "passed (test arm none)");
+    run("draft, embeddings (no mtpstore)", q4_rocm, C([](cfg_t & c) { c.mtp = true; c.embd = true; }), "refused (test arm none): a draft context without mtpstore");
+    run("target, a k-pool of 8 cells",  q4_k8,   cfg_t{}, "refused (test arm none): kpool > 4");
+    // the split override of the tests: a refusal comes before it, its witness line says override=off; applied, override=on
+    {
+        const std::string w = run("target, 2 KV streams, the split override with the flag", q4_rocm,
+                C([](cfg_t & c) { c.unified = false; c.flag = "1"; c.off = "1"; }), "refused (test arm none): n_stream > 1");
+        check(has(w, { " override=off ", "check=refused: n_stream > 1" }), "witness line of the target refused before the split override: " + w);
+    }
+    {
+        const std::string w = run("target, the configuration of the switch, the split override with the flag", q4_rocm,
+                C([](cfg_t & c) { c.flag = "1"; c.off = "1"; }), "passed (test arm none)");
+        check(has(w, { "ubatch_one_seq=0 (off: test override LLAMA_TEST_ONE_SEQ_OFF) override=on ", "check=passed" }),
+                "witness line of the target with the split override applied: " + w);
+    }
+    run("target, a ROCm registry without the device query", q4_noproc, cfg_t{}, "refused (test arm none): not gfx1103 / wave32");
+    {
+        const std::string w = run("target, a build without the gfx1103 specialization", q4_rocm, C([](cfg_t & c) { c.no_spec = true; }),
+                "refused (test arm none): this build does not include the gfx1103 specialization");
+        check(has(w, { "arch=qwen4exp ctx=target attn_devs=ROCm0(no gfx1103 build) ", "cfg_u=a build that does not include the gfx1103 specialization ",
+                "check=refused: this build does not include the gfx1103 specialization" }), "witness line of that target: " + w);
+    }
+    run("target, not gfx1103, no flash attention, F16", q4_rocm, C([&](cfg_t & c) { c.gfx1103 = false; c.fa = FA_OFF; c.tk = c.tv = F16; }),
+            "refused (test arm none): not gfx1103 / wave32, no flash attention, F16 target K/V");
+    {
+        sched_check_log log;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 256; cp.n_threads = 4; cp.n_threads_batch = 4; cp.sched_invariant = true;
+        llama_log_set(sched_check_log_cb, &log);
+        llama_context_ptr ctx(llama_init_from_model(llama_m.get(), cp));
+        llama_log_set(nullptr, nullptr);
+        check(ctx != nullptr && log.line.empty(), "llama under sched_invariant: made, not checked (scheduler invariance only)");
+        check(has(log.witness, { "arch=llama ctx=target attn_devs=", " sched_invariant=1 ", "override=n/a", "class=n/a cfg_u=n/a qsa_tok=n/a qsa_tok_body=n/a mode_force=n/a test_arm=n/a check=n/a" }),
+                "witness line of llama: the Qwen4-only fields n/a: " + log.witness);
+    }
+    // the scheduler-only arm: the CPU fixture (CPU device, F16 K / V of common)
+    const auto CPU_F16 = [&](cfg_t & c) { c.gfx1103 = false; c.tk = c.tv = F16; c.flag = "1"; c.arm = "sched-only"; };
+    {
+        const std::string w = run("sched-only: CPU, F16, unified", q4_cpu, C(CPU_F16), "passed (test arm sched-only, skipped: not gfx1103 / wave32, F16 target K/V)");
+        check(has(w, { " test_flag=1 ", "test_arm=sched-only check=passed" }), "witness line under the sched-only arm: " + w);
+    }
+    run("sched-only: CPU, F16, 2 sequences in 2 streams", q4_cpu, C([&](cfg_t & c) { CPU_F16(c); c.unified = false; }),
+            "passed (test arm sched-only, skipped: not gfx1103 / wave32, n_stream > 1, F16 target K/V)");
+    run("sched-only: CPU, F16, 3 sequences in 3 streams", q4_cpu, C([&](cfg_t & c) { CPU_F16(c); c.unified = false; c.n_seq = 3; }),
+            "refused (test arm sched-only): n_stream > 1");
+    run("no arm: CPU, F16, 2 sequences in 2 streams", q4_cpu, C([&](cfg_t & c) { CPU_F16(c); c.unified = false; c.flag = nullptr; c.arm = nullptr; }),
+            "refused (test arm none): not gfx1103 / wave32, n_stream > 1, F16 target K/V");
+    run("sched-only: CPU, F16, an eval callback",   q4_cpu, C([&](cfg_t & c) { CPU_F16(c); c.cb = true; }), "refused (test arm sched-only): an eval callback");
+    run("sched-only: a k-pool of 8 cells",          q4_k8,  C([](cfg_t & c) { c.flag = "1"; c.arm = "sched-only"; }), "refused (test arm sched-only): kpool > 4");
+    run("sched-only: CPU, no flash attention",      q4_cpu, C([&](cfg_t & c) { CPU_F16(c); c.fa = FA_OFF; }),
+            "passed (test arm sched-only, skipped: not gfx1103 / wave32, no flash attention, F16 target K/V)");
+    run("sched-only without the flag: CPU, F16",    q4_cpu, C([&](cfg_t & c) { CPU_F16(c); c.flag = nullptr; }),
+            "refused (test arm none): not gfx1103 / wave32, F16 target K/V", true);
+    // the observation arm
+    run("observe: target, an eval callback",        q4_rocm, C([](cfg_t & c) { c.cb = true; c.flag = "1"; c.arm = "observe"; }), "passed (test arm observe, skipped: an eval callback)");
+    run("observe: draft, an eval callback",         q4_rocm, C([](cfg_t & c) { c.mtp = true; c.cb = true; c.flag = "1"; c.arm = "observe"; }),
+            "passed (test arm observe, skipped: an eval callback, a draft context without mtpstore)");
+    run("observe: draft, an eval callback and embeddings", q4_rocm, C([](cfg_t & c) { c.mtp = true; c.cb = true; c.embd = true; c.flag = "1"; c.arm = "observe"; }),
+            "refused (test arm observe): a draft context without mtpstore");
+    run("observe: target, F16 K and V",             q4_rocm, C([&](cfg_t & c) { c.tk = c.tv = F16; c.flag = "1"; c.arm = "observe"; }), "refused (test arm observe): F16 target K/V");
+    run("observe: CPU (not gfx1103)",               q4_cpu,  C([](cfg_t & c) { c.cb = true; c.flag = "1"; c.arm = "observe"; }), "refused (test arm observe): not gfx1103 / wave32");
+    run("observe without the flag: an eval callback", q4_rocm, C([](cfg_t & c) { c.cb = true; c.arm = "observe"; }), "refused (test arm none): an eval callback", true);
+    run("an unknown arm with the flag",             q4_rocm, C([](cfg_t & c) { c.cb = true; c.flag = "1"; c.arm = "all"; }), "refused (test arm none): an eval callback", true);
+    GGML_UNUSED(Q8);
+
+    LOG("qwen4exp: sched_invariant check: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+#endif
+
+// setenv / unsetenv in the parts of the tests that are compiled on Windows too (MSVC: _putenv_s, an empty value removes the variable)
+static void test_set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// --one-owner: a qwen4exp context with sched_invariant refuses a call with a token of two sequences or with a position twice in a
+// sequence (-1 with a log line) and leaves its memory as it was: the next call gives the logits of a context that never got the
+// refused calls, in the unified layout and after a copy of a sequence to another KV stream. Without the switch qwen4exp still refuses
+// the token of two sequences (its PLE n-gram input reads one sequence per token) but accepts a position twice; a fork (a copied prefix,
+// then rows of one sequence each) is accepted with and without the switch; llama accepts the token of two sequences (CPU only)
+struct one_owner_log {
+    std::string errors;
+};
+
+static void one_owner_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        static_cast<one_owner_log *>(user_data)->errors += text;
+    }
+}
+
+static int test_one_owner(const size_t seed, const float stdev) {
+    bool ok = true;
+    auto check = [&](bool cond, const std::string & what) {
+        LOG("%s: %s\n", cond ? "OK  " : "FAIL", what.c_str());
+        ok = ok && cond;
+    };
+    ggml_backend_dev_t no_devs[] = { nullptr };
+    tensor_data_params tensor_params = { seed, stdev };
+    auto load = [&](llm_arch arch, gguf_context_ptr & g) {
+        g = get_gguf_ctx(arch, moe_mandatory(arch));
+        llama_model_params mparams = llama_model_default_params();
+        mparams.devices           = no_devs;
+        mparams.progress_callback = silent_model_load_progress;
+        llama_model_ptr m(llama_model_init_from_user(g.get(), set_tensor_data, &tensor_params, mparams));
+        if (!m) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        return m;
+    };
+    gguf_context_ptr g_q4, g_llama;
+    llama_model_ptr model = load(LLM_ARCH_QWEN4EXP, g_q4);
+    llama_model_ptr model_llama = load(LLM_ARCH_LLAMA, g_llama);
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tok = get_tokens(32, n_vocab, seed);
+
+    struct row_t {
+        std::vector<llama_seq_id> seqs;
+        llama_pos pos;
+    };
+    auto make_ctx = [&](llama_model * m, bool sched_inv, bool unified) {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 256;
+        cparams.n_batch         = 64;
+        cparams.n_ubatch        = 64;
+        cparams.n_seq_max       = 2;
+        cparams.kv_unified      = unified;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.sched_invariant = sched_inv;
+        llama_context_ptr ctx(llama_init_from_model(m, cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create the llama context");
+        }
+        return ctx;
+    };
+    // the rc of a call, its error lines and the logits of its rows (all are outputs)
+    auto decode = [&](llama_context * ctx, const std::vector<row_t> & rows, std::string * errors, std::vector<std::vector<float>> * logits) {
+        common_batch batch(ctx);
+        for (const auto & r : rows) {
+            batch.add(tok[r.pos % 32], r.pos, r.seqs, true);
+        }
+        one_owner_log log;
+        llama_log_set(one_owner_log_cb, &log);
+        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        llama_log_set(nullptr, nullptr);
+        if (errors) {
+            *errors = log.errors;
+        }
+        if (logits && rc == 0) {
+            for (size_t i = 0; i < rows.size(); i++) {
+                const float * l = llama_get_logits_ith(ctx, (int32_t) i);
+                if (l == nullptr) {
+                    // missing evidence: the caller's row count no longer matches
+                    printf("one-owner: no logits for row %zu\n", i);
+                    break;
+                }
+                logits->emplace_back(l, l + n_vocab);
+            }
+        }
+        return rc;
+    };
+    // the rows as float bits (the sign of zero counts)
+    auto same_bits = [](const std::vector<std::vector<float>> & a, const std::vector<std::vector<float>> & b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.size(); i++) {
+            if (a[i].size() != b[i].size() || memcmp(a[i].data(), b[i].data(), a[i].size() * sizeof(float)) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // control of the compare: -0 and +0 differ (operator== takes them as equal), a missing row is a difference
+    check(!same_bits({ { 0.0f } }, { { -0.0f } }) && std::vector<float>({ 0.0f }) == std::vector<float>({ -0.0f }) && !same_bits({ { 1.0f } }, {}),
+            "one-owner: the row compare tells -0 from +0 (operator== does not) and a missing row from a present one");
+    auto prefix = [&](llama_context * ctx, llama_seq_id s) {
+        std::vector<row_t> rows;
+        for (llama_pos p = 0; p < 8; p++) {
+            rows.push_back({ { s }, p });
+        }
+        if (decode(ctx, rows, nullptr, nullptr) != 0) {
+            throw std::runtime_error("prefix decode failed");
+        }
+    };
+    auto positions = [&](llama_context * ctx) {
+        llama_memory_t mem = llama_get_memory(ctx);
+        return std::vector<llama_pos>{ llama_memory_seq_pos_min(mem, 0), llama_memory_seq_pos_max(mem, 0), llama_memory_seq_pos_min(mem, 1),
+                                       llama_memory_seq_pos_max(mem, 1) };
+    };
+
+    const std::vector<std::pair<std::string, std::vector<row_t>>> refused = {
+        { "a token of seq 0 and 1",                  { { { 0, 1 }, 8 } } },
+        { "seq 0 at position 8 twice",               { { { 0 }, 8 }, { { 0 }, 8 } } },
+        { "seq 0 at position 8 next to a token of seq 0 and 1", { { { 0 }, 8 }, { { 0, 1 }, 9 } } },
+        { "seq 0 at positions 9, 8 (decreasing)",    { { { 0 }, 9 }, { { 0 }, 8 } } },
+    };
+    const char * reason[] = { "belongs to 2 sequences", "has position 8 twice", "belongs to 2 sequences", "positions are decreasing" };
+    const std::vector<row_t> next = { { { 0 }, 8 }, { { 1 }, 8 } };
+    // the CPU contexts of qwen4exp under sched_invariant: the scheduler-only test arm (one KV stream, or one per sequence of 2)
+    test_set_env("LLAMA_TEST_FLAG", "1");
+    test_set_env("LLAMA_TEST_SCHED_ARM", "sched-only");
+
+    for (const bool unified : { true, false }) {
+        const char * layout = unified ? "unified" : "2 streams, after a copy of seq 0 to seq 1";
+        llama_context_ptr ctx = make_ctx(model.get(), true, unified);
+        llama_context_ptr ref = make_ctx(model.get(), true, unified);
+        for (llama_context * c : { ctx.get(), ref.get() }) {
+            prefix(c, 0);
+            if (unified) {
+                prefix(c, 1);
+            } else {
+                llama_memory_seq_cp(llama_get_memory(c), 0, 1, -1, -1);
+            }
+        }
+        const std::vector<llama_pos> pos0 = positions(ctx.get());
+        for (size_t k = 0; k < refused.size(); k++) {
+            std::string err;
+            const int rc = decode(ctx.get(), refused[k].second, &err, nullptr);
+            check(rc == -1 && err.find(reason[k]) != std::string::npos && positions(ctx.get()) == pos0,
+                    std::string(layout) + ": " + refused[k].first + ": refused (rc " + std::to_string(rc) + ", \"" + reason[k] + "\"), memory positions unchanged");
+        }
+        std::vector<std::vector<float>> l_ctx, l_ref;
+        const int rc1 = decode(ctx.get(), next, nullptr, &l_ctx);
+        const int rc2 = decode(ref.get(), next, nullptr, &l_ref);
+        check(rc1 == 0 && rc2 == 0 && l_ctx.size() == 2 && same_bits(l_ctx, l_ref) && positions(ctx.get()) == positions(ref.get()),
+                std::string(layout) + ": the next call after the refused ones gives the logits and positions of a context without them");
+    }
+    {
+        // qwen4exp without the switch: the token of two sequences is refused (memory unchanged), a position twice is accepted
+        llama_context_ptr ctx = make_ctx(model.get(), false, true);
+        llama_context_ptr ref = make_ctx(model.get(), false, true);
+        for (llama_context * c : { ctx.get(), ref.get() }) {
+            prefix(c, 0);
+            llama_memory_seq_cp(llama_get_memory(c), 0, 1, -1, -1);
+        }
+        const std::vector<llama_pos> pos0 = positions(ctx.get());
+        std::string err;
+        const int rc = decode(ctx.get(), refused[0].second, &err, nullptr);
+        check(rc == -1 && err.find(reason[0]) != std::string::npos && positions(ctx.get()) == pos0,
+                "qwen4exp without sched_invariant: a token of seq 0 and 1 is refused (rc " + std::to_string(rc) + "), memory positions unchanged");
+        // a fork: the prefix of seq 0 copied to seq 1, then a row of each sequence
+        std::vector<std::vector<float>> l_ctx, l_ref;
+        const int rc1 = decode(ctx.get(), next, nullptr, &l_ctx);
+        const int rc2 = decode(ref.get(), next, nullptr, &l_ref);
+        check(rc1 == 0 && rc2 == 0 && l_ctx.size() == 2 && same_bits(l_ctx, l_ref),
+                "qwen4exp without sched_invariant: a fork (copied prefix, then a row of each sequence) is accepted, the logits of a context without the refused call");
+        std::string err2;
+        const int rc3 = decode(ctx.get(), { { { 0 }, 9 }, { { 0 }, 9 } }, &err2, nullptr);
+        check(rc3 == 0, "qwen4exp without sched_invariant: seq 0 at position 9 twice is accepted (rc " + std::to_string(rc3) + ")");
+    }
+    {
+        // a fork under the switch, after a refused call, against a context that never got the refused call
+        llama_context_ptr ctx = make_ctx(model.get(), true, true);
+        llama_context_ptr ref = make_ctx(model.get(), true, true);
+        for (llama_context * c : { ctx.get(), ref.get() }) {
+            prefix(c, 0);
+            llama_memory_seq_cp(llama_get_memory(c), 0, 1, -1, -1);
+        }
+        const int rc0 = decode(ctx.get(), refused[0].second, nullptr, nullptr);
+        std::vector<std::vector<float>> l_ctx, l_ref;
+        const int rc1 = decode(ctx.get(), next, nullptr, &l_ctx);
+        const int rc2 = decode(ref.get(), next, nullptr, &l_ref);
+        check(rc0 == -1 && rc1 == 0 && rc2 == 0 && l_ctx.size() == 2 && same_bits(l_ctx, l_ref),
+                "qwen4exp with sched_invariant: a fork (copied prefix, then a row of each sequence) after a refused call is accepted, the logits of a context without the refused call");
+    }
+    for (const bool sched_inv : { true, false }) {
+        // llama: the token of two sequences is accepted, with and without the switch
+        llama_context_ptr ctx = make_ctx(model_llama.get(), sched_inv, true);
+        prefix(ctx.get(), 0);
+        llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
+        std::string err;
+        const int rc = decode(ctx.get(), refused[0].second, &err, nullptr);
+        check(rc == 0, std::string("llama ") + (sched_inv ? "with" : "without") + " sched_invariant: a token of seq 0 and 1 is accepted (rc " + std::to_string(rc) + ")");
+    }
+    test_set_env("LLAMA_TEST_FLAG", nullptr);
+    test_set_env("LLAMA_TEST_SCHED_ARM", nullptr);
+    LOG("qwen4exp: one owner per token: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 // --spec-draft-target-io: a qwen4exp MTP draft model loaded with no_tok_embd_output has no token embedding and no output head and
 // takes those of the model of ctx_other; the context constructor refuses what it cannot take (no MTP context, no ctx_other, a model
 // of another n_embd or vocabulary, a model without them) with an error, before the graphs are reserved; --fit measures such a draft
@@ -3518,9 +4416,12 @@ static int test_ple_mlock(const char *, const size_t, const float) {
 
 #ifndef _WIN32
 // the output of `self <mode> <fd> [args] -s seed -d stdev` as a child process on the CPU (with gpu: with the GPU backends of the
-// build), with the variables of env set (the kperf variables of the caller are unset first); the child writes its results to the fd
+// build), with the variables of env set (the kperf variables of the caller are unset first); the child writes its results to the fd.
+// With wstatus the wait status of the child is stored there and the output is returned as it is, also when the child failed;
+// a failed read of the output or wait for the child then throws (without wstatus it is a failed child)
 static std::string run_check_child(const char * self, const char * mode, const size_t seed, const float stdev,
-        const std::vector<std::pair<std::string, std::string>> & env, const std::vector<std::string> & args = {}, const bool gpu = false) {
+        const std::vector<std::pair<std::string, std::string>> & env, const std::vector<std::string> & args = {}, const bool gpu = false,
+        int * wstatus = nullptr) {
     int fds[2];
     GGML_ASSERT(pipe(fds) == 0);
     fflush(stdout);
@@ -3554,12 +4455,30 @@ static std::string run_check_child(const char * self, const char * mode, const s
     std::string res;
     char buf[4096];
     ssize_t n;
-    while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
-        res.append(buf, (size_t) n);
+    while ((n = read(fds[0], buf, sizeof(buf))) != 0) {
+        if (n > 0) {
+            res.append(buf, (size_t) n);
+        } else if (errno != EINTR) {
+            break;
+        }
     }
+    const int read_errno = n < 0 ? errno : 0;
     close(fds[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
+    pid_t w;
+    while ((w = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {
+    }
+    if (read_errno != 0 || w != pid) {
+        const std::string what = "reading the output of or waiting for the child failed: " + std::string(strerror(read_errno ? read_errno : errno));
+        if (wstatus != nullptr) {
+            throw std::runtime_error(what);
+        }
+        return "child failed, " + what + "\n";
+    }
+    if (wstatus != nullptr) {
+        *wstatus = status;
+        return res;
+    }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         return "child failed, status " + std::to_string(status) + "\n";
     }
@@ -4090,6 +5009,2514 @@ static int test_eh_pairs(const char *, const size_t, const float, const bool) {
 }
 #endif
 
+// qwen4exp seq_rm takes only a suffix or all of a sequence. In a unified cache a full fork shares the cells, and the pooled key
+// of a pool sits in the cell of its last member: P = [0..7], C = fork of P, delete [2, 6) in C and append 8 gives P the pool
+// [4, 5, 6, 7] and C the pool [0, 1, 6, 7] on the same cell 7, and C's re-pool overwrites P's pooled key. A refused range
+// leaves the memory as it was; suffixes (rollbacks), whole sequences, an empty-child fork and ranges that hold no position
+// (empty, in a hole, or after the last position) still work, and a suffix still meets the rollback limits of the recurrent
+// cache. seq_cp into a sequence with cells of its own aborts before any cache changes: in a child process, whose abort callback
+// runs in the thread of the call before abort() (not in a signal handler) and records the memory at that point.
+// The first ubatch of a call clears the stale marks of every sequence, so it must re-pool the stale pools of every sequence, not
+// only of its own (stale-cross): B with other bytes in the pooled keys of its pools and the mark of a restore without a usable
+// record, then a call of P alone must give B back its memory and keep no mark.
+// A call aborted in its second piece (abort-first / abort-mid) must leave no cell of the call: the recurrent cache cannot take back
+// only that piece, so its sequence goes as a whole, the other sequence keeps its memory, the sequence decodes again from 0 as in a
+// reference without the abort, and the other sequence's next token is the reference's. With an attention cache only (abort-kv, a llama
+// model, every token in two sequences) the cleanup takes back the second piece of both sequences and keeps the first. An exception
+// from the second piece (abort-throw) leaves the memory as the abort does. With a memory that refuses every seq_rm (a test hook), the
+// failed call returns -3 and the context stays unusable: later decode and encode calls return -3, state saves and loads fail (latch).
+// The cleanup itself is exception safe: with a seq_rm that throws, fail_owners tries every owner and leaves the context unusable, and
+// a later cleanup that removes every owner, or none, does not make it usable again (helper-throw); a log callback that throws skips no
+// removal (log-throw); an allocation that fails at any allocation of the cleanup leaves the context unusable all the same (oom-latch);
+// the caller of a failed call gets the original exception (exc-original); an unusable context refuses the legacy entries, every C
+// state function before it synchronizes and the staging reserve, without touching the caller's outputs, also when every allocation
+// of the refusal fails (state-entry); a batch with the position INT32_MAX is invalid (pos-max), also when automatic positions reach
+// it: their step stops at INT32_MAX (pos-step), a token decodes at INT32_MAX - 1 and the next one is refused (pos-decode). A failed
+// short ubatch whose M-RoPE positions repeat loses its owner as a whole in a memory with a recurrent state: a trim by position would
+// roll back the state to a slot the failed graph did not write (rs-dup). A recurrent state names the layout of its cells (with or
+// without the pending inputs of rs_replay) in a format word: a reader of the other layout refuses it by name before any recurrent cell,
+// and a state without the word (written before it) loads only with rs_replay off (rs-format, a clover-moe model: rs_replay is on with
+// n_rs_seq > 0 in every build). An allocation that fails while the memory places the ubatches of a call (init_batch, before any
+// graph) leaves the memory as it was, at each allocation of init_batch in turn, for a sequence that goes on and for a new one
+// (prep-throw, prep-throw-new; in a child process, as a broken restore can crash it).
+// The k-pool record of a state has the same bytes for the same meaning: a sequence saved before or after a call of another sequence
+// (whose first ubatch clears every mark, record-o1), a never used sequence and one removed as a whole (record-empty); and records
+// that older writers left (INT32_MAX, or a position after the last one), patched into states of the current format, still load
+// (read-max, read-12; not states written by each released version). record-bound checks the canonical position at the int32 limit.
+// M-RoPE embeddings continued at the last position of a sequence can take cells with lower indices than the sequence's cells at that
+// position: the pools of the sequence then regroup without an edit, and every pool must re-pool (dup-regroup, unified cache only: a
+// stream of its own gives a sequence no lower free cell). Sequences that share cells after a whole seq_cp must not get pools with one
+// rep and other members: M-RoPE rows of the copy at its last position that sort before a common cell, and a token of several
+// sequences, are refused before the memory changes, and the pooled keys of both stay those of their own history (pshare, unified).
+// "The memory" is what the attention, recurrent and indexer caches write as their state, and the public state: a comparison
+// of these serialized parts in these cases, not of every internal field or of every rollback result. Each export must hold rows
+// where the sequence has positions. Each case runs in a context of its own, with the unified cache in F16 and Q8_0 and with one
+// stream per sequence. Not on Windows (the parts are read through the internal memory types): there it returns 77, not a pass.
+#ifndef _WIN32
+// the allocations of this program: a test can make the at-th allocation of its thread throw std::bad_alloc (n counts them while at > 0)
+struct poolshare_alloc_fault {
+    int64_t at = 0;
+    int64_t n  = 0;
+};
+
+static thread_local poolshare_alloc_fault poolshare_alloc;
+
+void * operator new(std::size_t size) {
+    if (poolshare_alloc.at > 0 && ++poolshare_alloc.n == poolshare_alloc.at) {
+        throw std::bad_alloc();
+    }
+    if (void * p = std::malloc(size > 0 ? size : 1)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void * p) noexcept {
+    std::free(p);
+}
+
+void operator delete(void * p, std::size_t) noexcept {
+    std::free(p);
+}
+
+struct poolshare_log {
+    int n_refused = 0; // refusal lines of seq_rm
+    int n_whole   = 0; // whole-sequence removals of the cleanup of a failed decode call
+    int n_trim    = 0; // trims of the cleanup of a failed decode call
+    int n_staging = 0; // refusals of llama_state_staging_reserve
+    std::string load_err; // the last "error loading state" line
+};
+
+static void poolshare_log_cb(ggml_log_level level, const char * text, void * user_data) {
+    auto * pl = (poolshare_log *) user_data;
+    if (strstr(text, "removes only a suffix or the whole sequence")) {
+        pl->n_refused++;
+    }
+    if (strstr(text, "removing the whole sequence")) {
+        pl->n_whole++;
+    }
+    if (strstr(text, "removing memory module entries")) {
+        pl->n_trim++;
+    }
+    if (strstr(text, "llama_state_staging_reserve: the context is unusable")) {
+        pl->n_staging++;
+    }
+    if (strstr(text, "error loading state")) {
+        pl->load_err = text;
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+// log-throw: throws at the first line of the cleanup of a failed call
+static void poolshare_log_throw_cb(ggml_log_level level, const char * text, void * user_data) {
+    if (strstr(text, "removing memory module entries")) {
+        throw std::runtime_error("poolshare: a log callback that throws");
+    }
+    poolshare_log_cb(level, text, user_data);
+}
+
+struct poolshare_cfg {
+    const char * name;
+    bool         unified;
+    ggml_type    type_kv;
+};
+
+static const poolshare_cfg poolshare_cfgs[] = {
+    { "unified f16",  true,  GGML_TYPE_F16  },
+    { "unified q8_0", true,  GGML_TYPE_Q8_0 },
+    { "split f16",    false, GGML_TYPE_F16  },
+};
+
+struct poolshare_io : llama_io_write_i {
+    std::vector<uint8_t> buf;
+
+    void write(const void * src, size_t size) override {
+        buf.insert(buf.end(), (const uint8_t *) src, (const uint8_t *) src + size);
+    }
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        const size_t n = buf.size();
+        buf.resize(n + size);
+        ggml_backend_tensor_get(tensor, buf.data() + n, offset, size);
+    }
+    size_t n_bytes() override {
+        return buf.size();
+    }
+};
+
+// the parts of the memory of one sequence (all of them if seq < 0): the attention, recurrent and indexer caches as each writes
+// its state, and the public state of the sequence or of the whole context
+static const char * const poolshare_parts[] = { "attention", "recurrent", "indexer", "public state" };
+
+struct poolshare_snap {
+    std::vector<uint8_t> part[4];
+};
+
+static llama_memory_hybrid_idx * poolshare_mem(llama_context * ctx) {
+    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+    if (mem == nullptr || mem->get_mem_idx() == nullptr) {
+        throw std::runtime_error("the memory is not a hybrid-idx memory with an indexer cache");
+    }
+    return mem;
+}
+
+static poolshare_snap poolshare_export(llama_context * ctx, llama_seq_id seq) {
+    llama_synchronize(ctx);
+    const llama_memory_hybrid_idx * mem = poolshare_mem(ctx);
+    const llama_memory_i * caches[3] = { mem->get_mem_attn(), mem->get_mem_recr(), mem->get_mem_idx() };
+    poolshare_snap res;
+    for (int i = 0; i < 3; i++) {
+        poolshare_io io;
+        caches[i]->state_write(io, seq);
+        res.part[i] = std::move(io.buf);
+    }
+    std::vector<uint8_t> & st = res.part[3];
+    st.resize(seq < 0 ? llama_state_get_size(ctx) : llama_state_seq_get_size(ctx, seq));
+    st.resize(seq < 0 ? llama_state_get_data(ctx, st.data(), st.size()) : llama_state_seq_get_data(ctx, st.data(), st.size(), seq));
+    return res;
+}
+
+// "same", or per part that differs its differing bytes and the first one; an export without rows (not longer than the export
+// of an empty sequence, empty) never compares the same
+static std::string poolshare_diff(const poolshare_snap & a, const poolshare_snap & b, const poolshare_snap & empty) {
+    std::string res;
+    for (int i = 0; i < 4; i++) {
+        const std::vector<uint8_t> & x = a.part[i];
+        const std::vector<uint8_t> & y = b.part[i];
+        std::string d;
+        if (x.size() <= empty.part[i].size() || y.size() <= empty.part[i].size()) {
+            d = "no rows (" + std::to_string(x.size()) + " and " + std::to_string(y.size()) + " bytes, empty sequence " +
+                std::to_string(empty.part[i].size()) + ")";
+        } else if (x.size() != y.size()) {
+            d = "size " + std::to_string(x.size()) + " -> " + std::to_string(y.size());
+        } else {
+            size_t n = 0;
+            size_t first = 0;
+            for (size_t j = 0; j < x.size(); j++) {
+                if (x[j] != y[j] && n++ == 0) {
+                    first = j;
+                }
+            }
+            if (n > 0) {
+                d = std::to_string(n) + " of " + std::to_string(x.size()) + " bytes differ, first at " + std::to_string(first);
+            }
+        }
+        if (!d.empty()) {
+            res += (res.empty() ? "" : "; ") + std::string(poolshare_parts[i]) + ": " + d;
+        }
+    }
+    return res.empty() ? "same" : res;
+}
+
+// the last position of seq in each cache, "attention a, recurrent r, indexer i"
+static std::string poolshare_pos(llama_context * ctx, llama_seq_id seq) {
+    const llama_memory_hybrid_idx * mem = poolshare_mem(ctx);
+    return "attention " + std::to_string(mem->get_mem_attn()->seq_pos_max(seq)) + ", recurrent " +
+        std::to_string(mem->get_mem_recr()->seq_pos_max(seq)) + ", indexer " + std::to_string(mem->get_mem_idx()->seq_pos_max(seq));
+}
+
+static std::string poolshare_pos_all(llama_pos p) {
+    return "attention " + std::to_string(p) + ", recurrent " + std::to_string(p) + ", indexer " + std::to_string(p);
+}
+
+static llama_context_ptr poolshare_ctx(llama_model * model, const poolshare_cfg & cfg, uint32_t n_ubatch = 16,
+        ggml_backend_sched_eval_callback cb_eval = nullptr, void * cb_eval_data = nullptr) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.cb_eval           = cb_eval;
+    cparams.cb_eval_user_data = cb_eval_data;
+    cparams.n_ctx           = 256;
+    cparams.n_batch         = 16;
+    cparams.n_ubatch        = n_ubatch;
+    cparams.n_seq_max       = 2;
+    cparams.n_rs_seq        = 4;
+    cparams.kv_unified      = cfg.unified;
+    cparams.type_k          = cfg.type_kv;
+    cparams.type_v          = cfg.type_kv;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cparams.n_threads       = 4;
+    cparams.n_threads_batch = 4;
+    llama_context_ptr ctx(llama_init_from_model(model, cparams));
+    if (!ctx) {
+        throw std::runtime_error("failed to create the llama context");
+    }
+    return ctx;
+}
+
+// tokens [i_tok, i_tok + n) of the sequences seqs at positions pos0.., one batch, the last token with logits: the return code
+static int poolshare_decode_rc(llama_context * ctx, const std::vector<llama_token> & tokens, const std::vector<llama_seq_id> & seqs, size_t i_tok, uint32_t n, llama_pos pos0) {
+    common_batch batch(ctx);
+    for (uint32_t i = 0; i < n; i++) {
+        batch.add(tokens.at(i_tok + i), pos0 + (llama_pos) i, seqs, i + 1 == n);
+    }
+    return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+}
+
+static bool poolshare_decode(llama_context * ctx, const std::vector<llama_token> & tokens, llama_seq_id s, size_t i_tok, uint32_t n, llama_pos pos0) {
+    return poolshare_decode_rc(ctx, tokens, { s }, i_tok, n, pos0) == 0;
+}
+
+// "same", or per cache (attention, recurrent, indexer) that differs its sizes or differing bytes: an exact comparison, also of exports
+// without rows (for a sequence that must be empty)
+static std::string poolshare_diff_caches(const poolshare_snap & a, const poolshare_snap & b) {
+    std::string res;
+    for (int i = 0; i < 3; i++) {
+        const std::vector<uint8_t> & x = a.part[i];
+        const std::vector<uint8_t> & y = b.part[i];
+        std::string d;
+        if (x.empty() || y.empty()) {
+            d = "no export (" + std::to_string(x.size()) + " and " + std::to_string(y.size()) + " bytes)";
+        } else if (x.size() != y.size()) {
+            d = "size " + std::to_string(x.size()) + " -> " + std::to_string(y.size());
+        } else if (x != y) {
+            size_t n = 0;
+            for (size_t j = 0; j < x.size(); j++) {
+                n += x[j] != y[j];
+            }
+            d = std::to_string(n) + " of " + std::to_string(x.size()) + " bytes differ";
+        }
+        if (!d.empty()) {
+            res += (res.empty() ? "" : "; ") + std::string(poolshare_parts[i]) + ": " + d;
+        }
+    }
+    return res.empty() ? "same" : res;
+}
+
+// "same", or the sizes or the number of differing bytes of two non-empty byte strings
+static std::string poolshare_bytes_diff(const std::vector<uint8_t> & a, const std::vector<uint8_t> & b) {
+    if (a.empty() || b.empty()) {
+        return "no bytes (" + std::to_string(a.size()) + " and " + std::to_string(b.size()) + ")";
+    }
+    if (a.size() != b.size()) {
+        return "size " + std::to_string(a.size()) + " -> " + std::to_string(b.size());
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+        n += a[i] != b[i];
+    }
+    return n == 0 ? "same" : std::to_string(n) + " of " + std::to_string(a.size()) + " bytes differ";
+}
+
+// the offset of the valid position in the k-pool record of a public state of seq: the state must hold the record magic "QKPP" once,
+// followed by a version, the size 28, five header words with one entry, then seq and the position (else the fixture is broken)
+static size_t poolshare_record_off(const std::vector<uint8_t> & st, llama_seq_id seq) {
+    static const uint8_t magic[4] = { 'Q', 'K', 'P', 'P' };
+    size_t off = 0;
+    int    n   = 0;
+    for (size_t i = 0; i + sizeof(magic) <= st.size(); i++) {
+        if (memcmp(st.data() + i, magic, sizeof(magic)) == 0) {
+            off = i;
+            n++;
+        }
+    }
+    uint32_t w[8] = {}; // version, size, kpool, key size, row size, order mode, n, seq
+    if (n == 1 && off + 40 <= st.size()) {
+        memcpy(w, st.data() + off + 4, sizeof(w));
+    }
+    if (n != 1 || off + 40 > st.size() || w[1] != 28 || w[6] != 1 || (int32_t) w[7] != seq) {
+        throw std::runtime_error("the state of sequence " + std::to_string(seq) + " does not hold one k-pool record of it (" +
+            std::to_string(n) + " record magics in " + std::to_string(st.size()) + " bytes)");
+    }
+    return off + 36;
+}
+
+static llama_pos poolshare_record(const std::vector<uint8_t> & st, llama_seq_id seq) {
+    llama_pos res;
+    memcpy(&res, st.data() + poolshare_record_off(st, seq), sizeof(res));
+    return res;
+}
+
+// the logits of the last output of the last call
+// the pooled keys of the pools of seq in every indexer layer, in pool order (the layout of the last ubatch)
+static std::vector<uint8_t> poolshare_pooled(llama_context * ctx, llama_seq_id seq) {
+    llama_synchronize(ctx);
+    const llama_memory_hybrid_idx * mem = poolshare_mem(ctx);
+    std::vector<uint8_t> res;
+    for (const uint32_t il : mem->get_mem_idx()->get_layer_ids()) {
+        const std::vector<uint8_t> r = mem->kpool_pooled_rows(seq, (int32_t) il);
+        res.insert(res.end(), r.begin(), r.end());
+    }
+    return res;
+}
+
+static std::vector<float> poolshare_logits(llama_context * ctx) {
+    const float * l = llama_get_logits_ith(ctx, -1);
+    if (l == nullptr) {
+        throw std::runtime_error("no logits of the last token");
+    }
+    return std::vector<float>(l, l + llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))));
+}
+
+// the same bits (a float comparison takes -0 for 0 and never a NaN for itself)
+static bool poolshare_same_bits(const std::vector<float> & a, const std::vector<float> & b) {
+    return !a.empty() && a.size() == b.size() && memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+}
+
+// the abort callback of a call of seq whose second piece ends at pos_last: once the memory holds pos_last of seq (the second piece is
+// placed), it aborts at its at-th call (one per node the CPU computes), at < 0: at half the calls of the first piece
+struct poolshare_abort {
+    llama_context * ctx       = nullptr;
+    llama_seq_id    seq       = 0;
+    llama_pos       pos_last  = 0;
+    int64_t         at        = 1;
+    bool            armed     = false;
+    llama_pos       pos_first = -1; // the last position of seq before the second piece was placed
+    int64_t         n_first   = 0;  // calls before the second piece was placed
+    int64_t         n_second  = 0;  // calls after it
+    int             n_fired   = 0;
+};
+
+static bool poolshare_abort_cb(void * data) {
+    auto * ab = (poolshare_abort *) data;
+    if (!ab->armed) {
+        return false;
+    }
+    const llama_pos pos = llama_memory_seq_pos_max(llama_get_memory(ab->ctx), ab->seq);
+    if (pos < ab->pos_last) {
+        ab->pos_first = std::max(ab->pos_first, pos);
+        ab->n_first++;
+        return false;
+    }
+    if (++ab->n_second < (ab->at > 0 ? ab->at : std::max<int64_t>(1, ab->n_first/2))) {
+        return false;
+    }
+    ab->n_fired++;
+    return true;
+}
+
+// the eval callback of abort-throw: it asks for no data, and throws where poolshare_abort_cb would abort (the asks of a graph come
+// before its nodes compute, so the first one of the second piece comes before any node of it)
+static bool poolshare_throw_cb(ggml_tensor *, bool ask, void * data) {
+    if (ask && poolshare_abort_cb(data)) {
+        throw std::runtime_error("poolshare: an exception in the second piece of the call");
+    }
+    return !ask;
+}
+
+// the abort came exactly once, in the second piece, after a first piece that computed and ended at pos_split
+static void poolshare_abort_control(const poolshare_abort & ab, const char * name, int rc, llama_pos pos_split) {
+    if (ab.n_fired != 1 || ab.n_first == 0 || ab.n_second == 0 || ab.pos_first != pos_split) {
+        throw std::runtime_error(std::string(name) + ": the abort did not come once in the second piece of the call (fired " +
+            std::to_string(ab.n_fired) + " times, " + std::to_string(ab.n_first) + " calls in the first piece, which ended at " +
+            std::to_string(ab.pos_first) + ", " + std::to_string(ab.n_second) + " in the second, rc " + std::to_string(rc) + ")");
+    }
+}
+
+// other bytes in the pooled half of the rows of the pools of seq in every indexer layer, as rows that a restore cannot trust; seq
+// must hold one cell per position from 0, so that its pools are the cells of positions kpool*i .. kpool*i + kpool - 1. Throws when
+// these are not the rows the memory reads the pooled keys from (kpool_pooled_rows); returns the rows written
+static size_t poolshare_untrust(llama_context * ctx, llama_seq_id seq) {
+    llama_synchronize(ctx);
+    llama_memory_hybrid_idx * mem = poolshare_mem(ctx);
+    const llama_kv_cache * idx = mem->get_mem_idx();
+    const uint32_t kpool = mem->get_kpool();
+    if (kpool == 0) {
+        throw std::runtime_error("the indexer cache has no pools");
+    }
+
+    std::vector<size_t> reps; // the global row of the last member of each pool
+    llama_pos pos_next = 0;
+    for (const auto & [pos, cell] : idx->get_cells(seq).seq_pos_get(seq)) {
+        if (pos != pos_next++) {
+            throw std::runtime_error("the untrusted rows need one cell per position from 0");
+        }
+        if ((pos + 1) % (llama_pos) kpool == 0) {
+            reps.push_back((size_t) idx->get_stream(seq)*idx->get_size() + cell);
+        }
+    }
+
+    size_t n = 0;
+    for (const uint32_t il : idx->get_layer_ids()) {
+        ggml_tensor * k = idx->get_k_storage((int32_t) il);
+        // qwen4exp rows are the key, then the pooled key of the same size
+        if (k->ne[0] % 2 != 0) {
+            throw std::runtime_error("odd indexer row in layer " + std::to_string(il));
+        }
+        const size_t off   = ggml_row_size(k->type, k->ne[0]/2);
+        const size_t n_row = ggml_row_size(k->type, k->ne[0]/2);
+        std::vector<uint8_t> rows;
+        for (const size_t r : reps) {
+            const size_t n0 = rows.size();
+            rows.resize(n0 + n_row);
+            ggml_backend_tensor_get(k, rows.data() + n0, r*k->nb[1] + off, n_row);
+        }
+        if (rows.empty() || rows != mem->kpool_pooled_rows(seq, (int32_t) il)) {
+            throw std::runtime_error("the untrusted rows are not the pooled keys of the memory in layer " + std::to_string(il));
+        }
+        // every byte changes, and an F16 or Q8_0 value stays finite
+        for (uint8_t & b : rows) {
+            b = b == 0x3c ? 0x3d : 0x3c;
+        }
+        for (size_t i = 0; i < reps.size(); i++) {
+            ggml_backend_tensor_set(k, rows.data() + i*n_row, reps[i]*k->nb[1] + off, n_row);
+            n++;
+        }
+    }
+    // a write outside a graph drops the compact copies
+    mem->kcmp_invalidate();
+    return n;
+}
+
+static llama_context * poolshare_cp_ctx = nullptr;
+static int             poolshare_cp_fd  = -1;
+
+// the size and a hash of each part of the memory of seq (all of it if seq < 0), "size:hash" per part
+static std::string poolshare_sums(llama_context * ctx, llama_seq_id seq) {
+    const poolshare_snap snap = poolshare_export(ctx, seq);
+    std::string res;
+    for (const std::vector<uint8_t> & part : snap.part) {
+        uint64_t h = 1469598103934665603ULL;
+        for (const uint8_t b : part) {
+            h = (h ^ b) * 1099511628211ULL;
+        }
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%s%zu:%016" PRIx64, res.empty() ? "" : " ", part.size(), h);
+        res += buf;
+    }
+    return res;
+}
+
+// the abort of seq_cp: the memory at that point and the message
+static void poolshare_cp_abort(const char * msg) {
+    const std::string sums = poolshare_sums(poolshare_cp_ctx, -1);
+    dprintf(poolshare_cp_fd, "abort %s\nmessage %s\n", sums.c_str(), msg);
+}
+
+// P at positions 0..7 and C with 4 tokens of its own at 0..3, then seq_cp(P, C) (the order pools of C would rank two cells at one
+// position by their index): it must abort before any cache changes. The memory goes to the fd before the call and at the abort
+static int test_poolshare_cp_child(const size_t seed, const float stdev, const int fd, const int i_cfg) {
+    // the abort can cut a line of this process's log: its own output goes to /dev/null, the results to fd
+    const int fd_null = open("/dev/null", O_WRONLY);
+    if (fd_null >= 0) {
+        fflush(stdout);
+        fflush(stderr);
+        dup2(fd_null, STDOUT_FILENO);
+        dup2(fd_null, STDERR_FILENO);
+        close(fd_null);
+    }
+    if (i_cfg < 0 || i_cfg >= (int) std::size(poolshare_cfgs)) {
+        return 1;
+    }
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(64, n_vocab, seed);
+    llama_context_ptr ctx = poolshare_ctx(model.get(), poolshare_cfgs[i_cfg]);
+    dprintf(fd, "empty %s\n", poolshare_sums(ctx.get(), 1).c_str());
+    if (!poolshare_decode(ctx.get(), tokens, 0, 0, 8, 0) || !poolshare_decode(ctx.get(), tokens, 1, 16, 4, 0)) {
+        return 1;
+    }
+    poolshare_cp_ctx = ctx.get();
+    poolshare_cp_fd  = fd;
+    dprintf(fd, "before %s\n", poolshare_sums(ctx.get(), -1).c_str());
+    ggml_set_abort_callback(poolshare_cp_abort);
+    llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
+    ggml_set_abort_callback(nullptr);
+    dprintf(fd, "returned %s\n", poolshare_sums(ctx.get(), -1).c_str());
+    return 0;
+}
+
+// the field of the "key value" line of a child's output, empty if no line starts with the key; a key on more than one line
+// throws (the fixture is broken)
+static std::string poolshare_field(const std::string & out, const std::string & key) {
+    std::string res;
+    int n = 0;
+    size_t a = 0;
+    while (a < out.size()) {
+        const size_t e = std::min(out.find('\n', a), out.size());
+        if (out.compare(a, key.size() + 1, key + " ") == 0) {
+            res = out.substr(a + key.size() + 1, e - a - key.size() - 1);
+            n++;
+        }
+        a = e + 1;
+    }
+    if (n > 1) {
+        throw std::runtime_error("the seq_cp child wrote the record '" + key + "' " + std::to_string(n) + " times");
+    }
+    return res;
+}
+
+using poolshare_sums_t = std::vector<std::pair<size_t, std::string>>;
+
+// the 4 fields "<size>:<16 hex digits>" of a digest record of the seq_cp child; anything else throws (the fixture is broken)
+static poolshare_sums_t poolshare_sums_parse(const std::string & s, const char * what) {
+    poolshare_sums_t res;
+    size_t a = 0;
+    while (a < s.size()) {
+        size_t e = s.find(' ', a);
+        e = e == std::string::npos ? s.size() : e;
+        const std::string f = s.substr(a, e - a);
+        const size_t c = f.find(':');
+        const bool ok = c != std::string::npos && c > 0 && c <= 19 && f.size() == c + 17 &&
+            f.find_first_not_of("0123456789") == c && f.find_first_not_of("0123456789abcdef", c + 1) == std::string::npos;
+        if (!ok) {
+            throw std::runtime_error(std::string("malformed digest of the seq_cp child (") + what + "): '" + s + "'");
+        }
+        res.emplace_back(std::stoull(f.substr(0, c)), f.substr(c + 1));
+        a = e + 1;
+    }
+    if (res.size() != 4) {
+        throw std::runtime_error(std::string("the seq_cp child wrote ") + std::to_string(res.size()) + " digests (" + what + "), not 4");
+    }
+    return res;
+}
+
+// "same" when the memory at the abort is the memory before the call, every part longer than the part of an empty sequence;
+// else what differs, per part
+static std::string poolshare_sums_diff(const poolshare_sums_t & b, const poolshare_sums_t & x, const poolshare_sums_t & z) {
+    std::string res;
+    for (int i = 0; i < 4; i++) {
+        std::string d;
+        if (b[i].first <= z[i].first || x[i].first <= z[i].first) {
+            d = "no rows";
+        } else if (b[i] != x[i]) {
+            d = std::to_string(b[i].first) + ":" + b[i].second + " -> " + std::to_string(x[i].first) + ":" + x[i].second;
+        }
+        if (!d.empty()) {
+            res += (res.empty() ? "" : "; ") + std::string(poolshare_parts[i]) + ": " + d;
+        }
+    }
+    return res.empty() ? "same" : res;
+}
+
+// the seq_cp child of config i_cfg ends by SIGABRT with the message of the check, and the memory at the abort is the memory before
+// the call. The baselines are read first; a child that returned from seq_cp (exit 0, no record at an abort) fails the memory check;
+// a child that lost the record at the abort, or wrote a record twice or malformed, throws (the fixture is broken)
+static void poolshare_cp_arm(const char * self, const size_t seed, const float stdev, const int i_cfg,
+        const std::function<void(bool, const std::string &)> & check) {
+    int status = 0;
+    const std::string out = run_check_child(self, "--poolshare-cp-child", seed, stdev, {}, { std::to_string(i_cfg) }, false, &status);
+    const std::string s_empty  = poolshare_field(out, "empty");
+    const std::string s_before = poolshare_field(out, "before");
+    if (s_empty.empty() || s_before.empty()) {
+        throw std::runtime_error("the seq_cp child did not reach the call (wait status " + std::to_string(status) + ")");
+    }
+    const poolshare_sums_t z = poolshare_sums_parse(s_empty,  "empty");
+    const poolshare_sums_t b = poolshare_sums_parse(s_before, "before");
+    const std::string s_at = poolshare_field(out, "abort");
+    const std::string msg  = poolshare_field(out, "message");
+    const bool returned = !poolshare_field(out, "returned").empty();
+    const bool sig = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+    check(sig, "seq_cp(0, 1) into C with cells of its own: the child " +
+        (WIFSIGNALED(status) ? "ends by signal " + std::to_string(WTERMSIG(status)) : "exits with " + std::to_string(WEXITSTATUS(status))) +
+        (returned ? " after seq_cp returned" : ""));
+    check(msg.find("seq_cp into a non-empty sequence") != std::string::npos, "abort message: " + (msg.empty() ? std::string("none") : msg));
+    if (returned && s_at.empty() && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        check(false, "memory at the abort: none, seq_cp returned");
+        return;
+    }
+    if (returned || s_at.empty()) {
+        throw std::runtime_error("the seq_cp child lost the record of the memory at the abort (wait status " + std::to_string(status) +
+            (returned ? ", seq_cp returned" : "") + ")");
+    }
+    const std::string diff = poolshare_sums_diff(b, poolshare_sums_parse(s_at, "abort"), z);
+    check(diff == "same", "memory at the abort: " + diff);
+}
+
+// prep-throw: P at 0..7, then a call of 16 tokens (two ubatches of 8) of P at 8..23 (is_new 0) or of the new sequence C at 0..15
+// (is_new 1). Each allocation of init_batch fails once in turn, and the memory must be as it was after each; the call then decodes as
+// in a context without the failures. A child process: a restore that breaks the cells can crash it. Results to fd
+static int test_poolshare_prep_child(const size_t seed, const float stdev, const int fd, const int i_cfg, const int is_new) {
+    const int fd_null = open("/dev/null", O_WRONLY);
+    if (fd_null >= 0) {
+        fflush(stdout);
+        fflush(stderr);
+        dup2(fd_null, STDOUT_FILENO);
+        dup2(fd_null, STDERR_FILENO);
+        close(fd_null);
+    }
+    if (i_cfg < 0 || i_cfg >= (int) std::size(poolshare_cfgs) || (is_new != 0 && is_new != 1)) {
+        return 1;
+    }
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(64, n_vocab, seed);
+    const llama_seq_id s    = is_new ? 1 : 0;
+    const llama_pos    pos0 = is_new ? 0 : 8;
+
+    llama_context_ptr ref = poolshare_ctx(model.get(), poolshare_cfgs[i_cfg], 8);
+    llama_context_ptr ctx = poolshare_ctx(model.get(), poolshare_cfgs[i_cfg], 8);
+    for (llama_context * lc : { ref.get(), ctx.get() }) {
+        if (!poolshare_decode(lc, tokens, 0, 0, 8, 0)) {
+            return 1;
+        }
+    }
+    if (poolshare_decode_rc(ref.get(), tokens, { s }, 16, 16, pos0) != 0) {
+        return 1;
+    }
+    const poolshare_snap empty = poolshare_export(ctx.get(), 1);
+
+    common_batch batch(ctx.get());
+    for (uint32_t i = 0; i < 16; i++) {
+        batch.add(tokens[16 + i], pos0 + (llama_pos) i, s, i == 15);
+    }
+    llama_batch_allocr balloc((uint32_t) batch.get()->n_pos_per_embd);
+    if (!balloc.init(*batch.get(), *llama_model_get_vocab(model.get()), false)) {
+        return 1;
+    }
+    llama_memory_i * mem = llama_get_memory(ctx.get());
+    const poolshare_snap before = poolshare_export(ctx.get(), -1);
+
+    // allocation k fails in call k, until a call makes fewer than k allocations: then each one has failed once
+    int64_t k       = 0;
+    int64_t n_threw = 0;
+    for (;;) {
+        k++;
+        bool threw = false;
+        int  status  = -1;
+        int  n_first = -1;
+        poolshare_alloc = { k, 0 };
+        try {
+            llama_memory_context_ptr mctx = mem->init_batch(balloc, 8, false);
+            status  = (int) mctx->get_status();
+            n_first = mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS ? (int) mctx->get_ubatch().n_tokens : -1;
+        } catch (...) {
+            threw = true;
+        }
+        const int64_t n_alloc = poolshare_alloc.n;
+        poolshare_alloc = {};
+        if (n_alloc < k) {
+            dprintf(fd, "split status %d, first ubatch %d of 16 tokens\n", status, n_first);
+            break;
+        }
+        n_threw += threw;
+        const std::string d = poolshare_diff(before, poolshare_export(ctx.get(), -1), empty);
+        if (d != "same") {
+            dprintf(fd, "differ %lld: %s\n", (long long) k, d.c_str());
+            return 0;
+        }
+    }
+    dprintf(fd, "sweep %lld %lld\n", (long long) (k - 1), (long long) n_threw);
+
+    const int rc = poolshare_decode_rc(ctx.get(), tokens, { s }, 16, 16, pos0);
+    const std::string d = rc == 0 ? poolshare_diff(poolshare_export(ref.get(), -1), poolshare_export(ctx.get(), -1), empty) : "-";
+    dprintf(fd, "after rc %d, usable %s, memory vs a context without the failures: %s\n", rc, llama_context_usable(ctx.get()) ? "true" : "false",
+        d.c_str());
+    return 0;
+}
+
+static void poolshare_prep_arm(const char * self, const size_t seed, const float stdev, const int i_cfg, const int is_new,
+        const std::function<void(bool, const std::string &)> & check) {
+    int status = 0;
+    const std::string out = run_check_child(self, "--poolshare-prep-child", seed, stdev, {},
+        { std::to_string(i_cfg), std::to_string(is_new) }, false, &status);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the child of the call " +
+        (WIFSIGNALED(status) ? "ends by signal " + std::to_string(WTERMSIG(status)) : "exits with " + std::to_string(WEXITSTATUS(status))));
+    const std::string split  = poolshare_field(out, "split");
+    const std::string sweep  = poolshare_field(out, "sweep");
+    const std::string differ = poolshare_field(out, "differ");
+    const std::string after  = poolshare_field(out, "after");
+    const std::string split_ok = "status " + std::to_string((int) LLAMA_MEMORY_STATUS_SUCCESS) + ", first ubatch 8 of 16 tokens";
+    check(split == split_ok, "init_batch of the call without a failure: " + (split.empty() ? std::string("no result") : split));
+    long long n_tried = 0;
+    long long n_threw = 0;
+    if (!sweep.empty() && (sscanf(sweep.c_str(), "%lld %lld", &n_tried, &n_threw) != 2 || n_tried <= 0)) {
+        // no allocation of init_batch was counted: the operator new of this program does not reach the library
+        throw std::runtime_error("prep-throw: the sweep counted no allocation of init_batch: " + sweep);
+    }
+    check(!sweep.empty() && differ.empty(), "a failed allocation at each allocation of init_batch leaves the memory as it was: " +
+        (!differ.empty() ? "no, at allocation " + differ : sweep.empty() ? std::string("no result") :
+            "yes, " + std::to_string(n_tried) + " allocations (" + std::to_string(n_threw) + " threw)"));
+    check(after == "rc 0, usable true, memory vs a context without the failures: same", "the call after them: " +
+        (after.empty() ? std::string("no result") : after));
+}
+
+// rs-load: the kind of the memory of ctx and the last position of seq in each of its parts
+static std::string rsload_parts(llama_context * ctx, llama_seq_id seq, std::string * kind = nullptr) {
+    llama_memory_i * mem = llama_get_memory(ctx);
+    std::string k = "other";
+    std::string res;
+    if (auto * mi = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
+        k   = "hybrid-idx";
+        res = "attention " + std::to_string(mi->get_mem_attn()->seq_pos_max(seq)) + ", recurrent " +
+            std::to_string(mi->get_mem_recr()->seq_pos_max(seq)) + ", indexer " +
+            (mi->get_mem_idx() ? std::to_string(mi->get_mem_idx()->seq_pos_max(seq)) : std::string("none"));
+    } else if (auto * mh = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        k   = "hybrid";
+        res = "attention " + std::to_string(mh->get_mem_attn()->seq_pos_max(seq)) + ", recurrent " +
+            std::to_string(mh->get_mem_recr()->seq_pos_max(seq));
+    } else if (auto * ms = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        k   = "hybrid-iswa";
+        res = "attention base " + std::to_string(ms->get_mem_attn()->get_base()->seq_pos_max(seq)) + ", swa " +
+            std::to_string(ms->get_mem_attn()->get_swa()->seq_pos_max(seq)) + ", recurrent " +
+            std::to_string(ms->get_mem_recr()->seq_pos_max(seq));
+    } else if (auto * mr = dynamic_cast<llama_memory_recurrent *>(mem)) {
+        k   = "recurrent";
+        res = "recurrent " + std::to_string(mr->seq_pos_max(seq));
+    }
+    if (kind) {
+        *kind = k;
+    }
+    return res;
+}
+
+// tok: P at 0..3, a whole seq_cp P -> C, then a token of P and C at 4. It must be refused by name before any state change - by the
+// memory, or before it by the batch allocator (qwen4exp takes one sequence per token) - (the qwen4exp graph asserts on a token of
+// several sequences: a child process), and the next token of P must be taken
+static int test_poolshare_tok_child(const size_t seed, const float stdev, const int fd, const int i_cfg) {
+    const int fd_null = open("/dev/null", O_WRONLY);
+    if (fd_null >= 0) {
+        fflush(stdout);
+        fflush(stderr);
+        dup2(fd_null, STDOUT_FILENO);
+        dup2(fd_null, STDERR_FILENO);
+        close(fd_null);
+    }
+    if (i_cfg < 0 || i_cfg >= (int) std::size(poolshare_cfgs)) {
+        return 1;
+    }
+    // the reason of the refusal line of decode (the memory's), or of the batch allocator
+    static std::string reason;
+    llama_log_set([](ggml_log_level, const char * text, void *) {
+        const std::string t   = text;
+        const std::string key = "the memory refuses the batch: ";
+        const size_t      a   = t.find(key);
+        if (a != std::string::npos) {
+            reason += t.substr(a + key.size(), t.find_last_not_of('\n') + 1 - a - key.size());
+        } else if (t.find("one sequence per token is required") != std::string::npos) {
+            const size_t b = t.find("token ");
+            reason += t.substr(b, t.find_last_not_of('\n') + 1 - b);
+        }
+    }, nullptr);
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(64, n_vocab, seed);
+
+    llama_context_ptr ctx = poolshare_ctx(model.get(), poolshare_cfgs[i_cfg]);
+    const poolshare_snap empty = poolshare_export(ctx.get(), 1);
+    if (!poolshare_decode(ctx.get(), tokens, 0, 0, 4, 0)) {
+        return 1;
+    }
+    llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
+    const poolshare_snap before = poolshare_export(ctx.get(), -1);
+    const int rc = poolshare_decode_rc(ctx.get(), tokens, { 0, 1 }, 4, 1, 4);
+    const std::string d = poolshare_diff(before, poolshare_export(ctx.get(), -1), empty);
+    dprintf(fd, "tok rc %d, memory after it: %s, usable %s, reason: %s\n", rc, d.c_str(), llama_context_usable(ctx.get()) ? "true" : "false",
+        reason.empty() ? "none" : reason.c_str());
+    dprintf(fd, "next rc %d\n", poolshare_decode_rc(ctx.get(), tokens, { 0 }, 4, 1, 4));
+    return 0;
+}
+
+static void poolshare_tok_arm(const char * self, const size_t seed, const float stdev, const int i_cfg,
+        const std::function<void(bool, const std::string &)> & check) {
+    int status = 0;
+    const std::string out = run_check_child(self, "--poolshare-tok-child", seed, stdev, {}, { std::to_string(i_cfg) }, false, &status);
+    const std::string tok  = poolshare_field(out, "tok");
+    const std::string next = poolshare_field(out, "next");
+    // either refusal names the input: the memory's, or the batch allocator's before it
+    const std::string tok_ok    = "rc -1, memory after it: same, usable true, reason: a token of several sequences (order pools need one sequence per token)";
+    const std::string tok_alloc = "rc -1, memory after it: same, usable true, reason: token 0 belongs to 2 sequences, one sequence per token is required";
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0 && (tok == tok_ok || tok == tok_alloc) && next == "rc 0", "the child of a token of P and C at 4 " +
+        (WIFSIGNALED(status) ? "ends by signal " + std::to_string(WTERMSIG(status)) : "exits with " + std::to_string(WEXITSTATUS(status))) +
+        "; the token: " + (tok.empty() ? std::string("no result") : tok) + "; the next token of P: " + (next.empty() ? std::string("no result") : next));
+}
+
+static int test_poolshare(const char * self, const size_t seed, const float stdev) {
+    poolshare_log pl;
+    llama_log_set(poolshare_log_cb, &pl);
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(64, n_vocab, seed);
+
+    const llama_seq_id P = 0;
+    const llama_seq_id C = 1;
+
+    int n_checks = 0;
+    int n_failed = 0;
+    auto check = [&](const poolshare_cfg & cfg, const char * name, bool ok, const std::string & what) {
+        LOG("%s: qwen4exp poolshare, %s, %s: %s\n", ok ? "OK  " : "FAIL", cfg.name, name, what.c_str());
+        n_checks++;
+        n_failed += !ok;
+    };
+
+    for (const poolshare_cfg & cfg : poolshare_cfgs) {
+        llama_context_ptr ctx;
+        poolshare_snap empty; // the export of the empty sequence C of a new context
+        auto decode = [&](llama_seq_id s, size_t i_tok, uint32_t n, llama_pos pos0) {
+            return poolshare_decode(ctx.get(), tokens, s, i_tok, n, pos0);
+        };
+        // a new context with P at positions 0..7 (with a hole: 0..3 and 10..13), without (fork false) or with a full fork into C
+        auto start = [&](bool fork, bool hole = false) {
+            ctx.reset();
+            ctx = poolshare_ctx(model.get(), cfg);
+            empty = poolshare_export(ctx.get(), C);
+            if (!(hole ? decode(P, 0, 4, 0) && decode(P, 4, 4, 10) : decode(P, 0, 8, 0))) {
+                throw std::runtime_error("failed to decode P");
+            }
+            if (fork) {
+                llama_memory_seq_cp(llama_get_memory(ctx.get()), P, C, -1, -1);
+            }
+        };
+        auto mem = [&]() { return llama_get_memory(ctx.get()); };
+        auto rm = [&](llama_seq_id s, llama_pos p0, llama_pos p1, bool & res) {
+            res = llama_memory_seq_rm(mem(), s, p0, p1);
+            return "seq_rm(" + std::to_string(s) + ", " + std::to_string(p0) + ", " + std::to_string(p1) + ") returns " + (res ? "true" : "false");
+        };
+        // a call that must leave the memory as it was: its result, the memory of the context, the refusal lines (n_refused)
+        auto unchanged = [&](const char * name, llama_seq_id s, llama_pos p0, llama_pos p1, bool want, int n_refused) {
+            const poolshare_snap before = poolshare_export(ctx.get(), -1);
+            const int n0 = pl.n_refused;
+            bool res = false;
+            const std::string call = rm(s, p0, p1, res);
+            const std::string diff = poolshare_diff(before, poolshare_export(ctx.get(), -1), empty);
+            check(cfg, name, res == want, call);
+            check(cfg, name, diff == "same", "memory after it: " + diff);
+            check(cfg, name, pl.n_refused - n0 == n_refused, "refusal lines " + std::to_string(pl.n_refused - n0));
+        };
+
+        // an empty-child fork, then C appends: P keeps its state
+        {
+            start(true);
+            check(cfg, "fork", poolshare_pos(ctx.get(), C) == poolshare_pos_all(7), "last position of C after the fork: " + poolshare_pos(ctx.get(), C));
+            const poolshare_snap st_p = poolshare_export(ctx.get(), P);
+            check(cfg, "fork", decode(C, 8, 1, 8), "C decodes position 8");
+            const std::string diff = poolshare_diff(st_p, poolshare_export(ctx.get(), P), empty);
+            check(cfg, "fork", diff == "same", "state of P after C's position 8: " + diff);
+        }
+
+        // the counterexample: delete [2, 6) in C, then C appends position 8
+        {
+            start(true);
+            const poolshare_snap st_p = poolshare_export(ctx.get(), P);
+            unchanged("mid", C, 2, 6, false, 1);
+            check(cfg, "mid", decode(C, 8, 1, 8), "C decodes position 8");
+            const std::string diff = poolshare_diff(st_p, poolshare_export(ctx.get(), P), empty);
+            check(cfg, "mid", diff == "same", "state of P after C's position 8: " + diff);
+        }
+
+        // a prefix of C, a range that keeps only the last position of C, a middle range of P
+        start(true);
+        unchanged("prefix", C, 0, 2, false, 1);
+        start(true);
+        unchanged("keeplast", C, 2, 7, false, 1);
+        start(true);
+        unchanged("parent", P, 3, 5, false, 1);
+
+        // ranges with no position of the sequence remove nothing: empty, inside the hole 4..9 of P, and after the last position of P
+        // alone (no shared cell, no stale pool: a stale mark would show in the kpool record of the public state)
+        start(true);
+        unchanged("noop-empty", C, 5, 5, true, 0);
+        start(false, true);
+        unchanged("noop-hole", P, 5, 9, true, 0);
+        start(false);
+        unchanged("noop-end", P, 8, -1, true, 0);
+        start(false);
+        unchanged("noop-end-empty", P, 8, 8, true, 0);
+
+        // a suffix of C while C shares its recurrent cell with P: the recurrent cache refuses the rollback (not a refusal of the range)
+        start(true);
+        unchanged("suffix-shared", C, 6, -1, false, 0);
+
+        // a rollback of C after a batch of 4: to the end, and with an end past the last position
+        for (const llama_pos p1 : { -1, 1000 }) {
+            const char * name = p1 < 0 ? "suffix" : "suffix-finite";
+            start(true);
+            if (!decode(C, 8, 4, 8)) {
+                throw std::runtime_error("failed to decode C");
+            }
+            const poolshare_snap st_p = poolshare_export(ctx.get(), P);
+            bool res = false;
+            const std::string call = rm(C, 10, p1, res);
+            check(cfg, name, res, call);
+            check(cfg, name, poolshare_pos(ctx.get(), C) == poolshare_pos_all(9), "last position of C: " + poolshare_pos(ctx.get(), C));
+            if (p1 < 0) {
+                const std::string diff = poolshare_diff(st_p, poolshare_export(ctx.get(), P), empty);
+                check(cfg, name, diff == "same", "state of P after the rollback of C: " + diff);
+            }
+        }
+
+        // a rollback of the last position of C only
+        {
+            start(true);
+            if (!decode(C, 8, 4, 8)) {
+                throw std::runtime_error("failed to decode C");
+            }
+            bool res = false;
+            const std::string call = rm(C, 11, -1, res);
+            check(cfg, "suffix-last", res, call);
+            check(cfg, "suffix-last", poolshare_pos(ctx.get(), C) == poolshare_pos_all(10), "last position of C: " + poolshare_pos(ctx.get(), C));
+        }
+
+        // all of C, also with an end past the last position
+        for (const llama_pos p1 : { -1, 8 }) {
+            const char * name = p1 < 0 ? "whole" : "whole-finite";
+            start(true);
+            bool res = false;
+            const std::string call = rm(C, p1 < 0 ? -1 : 0, p1, res);
+            check(cfg, name, res, call);
+            check(cfg, name, poolshare_pos(ctx.get(), C) == poolshare_pos_all(-1), "last position of C: " + poolshare_pos(ctx.get(), C));
+        }
+
+        // stale-cross: P and B (= C) from the same start, the same 8 tokens in cells of their own; B's pooled keys untrusted and marked;
+        // then a call of P alone, of 1 token (a scored ubatch) or of 8 (a prompt ubatch)
+        for (const uint32_t n_p : { 1u, 8u }) {
+            const char * name = n_p == 1 ? "stale-cross-decode" : "stale-cross-prompt";
+            start(false);
+            if (!decode(C, 0, 8, 0)) {
+                throw std::runtime_error("failed to decode B");
+            }
+            const poolshare_snap st_b = poolshare_export(ctx.get(), C);
+            llama_memory_hybrid_idx * hm = poolshare_mem(ctx.get());
+            const size_t n_rows = poolshare_untrust(ctx.get(), C);
+            hm->kpool_repool_all(C);
+            const std::string untrusted = poolshare_diff(st_b, poolshare_export(ctx.get(), C), empty);
+            // the untrusted rows must show in the indexer cache and in the public state of B as other bytes in exports of the same size
+            // ("N of M bytes differ": not missing rows, not another size), and in no other cache
+            auto differs = [&](const std::string & part) {
+                const size_t i = untrusted.find(part + ": ");
+                if (i == std::string::npos) {
+                    return false;
+                }
+                const size_t j = i + part.size() + 2;
+                const size_t e = untrusted.find("; ", j);
+                const std::string d = untrusted.substr(j, e == std::string::npos ? std::string::npos : e - j);
+                return !d.empty() && d[0] >= '0' && d[0] <= '9' && d.find(" bytes differ") != std::string::npos;
+            };
+            if (hm->mem_idx_stale_get()[C] != 0 || !differs("indexer") || !differs("public state") ||
+                    untrusted.find("attention:") != std::string::npos || untrusted.find("recurrent:") != std::string::npos) {
+                throw std::runtime_error(std::string(name) + ": B is not marked from 0 or its untrusted rows (" + std::to_string(n_rows) +
+                    ") are not where they must be (other bytes of the same size in the indexer and the public state, no other cache): " +
+                    untrusted);
+            }
+            LOG("      qwen4exp poolshare, %s, %s: %zu untrusted rows of B: %s\n", cfg.name, name, n_rows, untrusted.c_str());
+            if (!decode(P, 8, n_p, 8)) {
+                throw std::runtime_error("failed to decode P");
+            }
+            std::string kept;
+            for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; s++) {
+                const llama_pos m = hm->mem_idx_stale_get()[s];
+                if (m != llama_memory_hybrid_idx::POS_CLEAN) {
+                    kept += (kept.empty() ? "" : ", ") + std::to_string(s) + " at " + std::to_string(m);
+                }
+            }
+            check(cfg, name, kept.empty(), "marks kept after the call of P: " + (kept.empty() ? std::string("none") : kept));
+            const std::string diff = poolshare_diff(st_b, poolshare_export(ctx.get(), C), empty);
+            check(cfg, name, diff == "same", "memory of B after the call of P: " + diff);
+        }
+
+        // abort-first / abort-mid: B (= C) at 0..7, then a call of P at 0..15 in two pieces of 8, aborted in its second piece after
+        // its first node / in the middle of its nodes. The reference: the same calls without the abort, then P removed (seq_rm whole)
+        {
+            llama_context_ptr ref = poolshare_ctx(model.get(), cfg, 8);
+            if (!poolshare_decode(ref.get(), tokens, C, 0, 8, 0) || !poolshare_decode(ref.get(), tokens, P, 16, 16, 0) ||
+                    !llama_memory_seq_rm(llama_get_memory(ref.get()), P, -1, -1) || !poolshare_decode(ref.get(), tokens, P, 16, 16, 0)) {
+                throw std::runtime_error("failed to decode the reference of the aborted call");
+            }
+            const poolshare_snap ref_p = poolshare_export(ref.get(), P);
+            if (!poolshare_decode(ref.get(), tokens, C, 8, 1, 8)) {
+                throw std::runtime_error("failed to decode the next token of B in the reference");
+            }
+            const std::vector<float> ref_logits = poolshare_logits(ref.get());
+            const poolshare_snap     ref_b      = poolshare_export(ref.get(), C);
+
+            for (const int64_t at : { 1, -1 }) {
+                const char * name = at > 0 ? "abort-first" : "abort-mid";
+                ctx.reset();
+                ctx = poolshare_ctx(model.get(), cfg, 8);
+                empty = poolshare_export(ctx.get(), P);
+                poolshare_abort ab;
+                ab.ctx      = ctx.get();
+                ab.seq      = P;
+                ab.pos_last = 15;
+                ab.at       = at;
+                llama_set_abort_callback(ctx.get(), poolshare_abort_cb, &ab);
+                if (!decode(C, 0, 8, 0)) {
+                    throw std::runtime_error("failed to decode B");
+                }
+                const poolshare_snap st_b = poolshare_export(ctx.get(), C);
+                const int n_whole0 = pl.n_whole;
+                ab.armed = true;
+                const int rc = poolshare_decode_rc(ctx.get(), tokens, { P }, 16, 16, 0);
+                ab.armed = false;
+                poolshare_abort_control(ab, name, rc, 7);
+                LOG("      qwen4exp poolshare, %s, %s: abort at call %lld of the second piece, %lld calls in the first\n",
+                    cfg.name, name, (long long) ab.n_second, (long long) ab.n_first);
+                check(cfg, name, rc == 2, "the failed call of P returns " + std::to_string(rc));
+                check(cfg, name, poolshare_pos(ctx.get(), P) == poolshare_pos_all(-1), "last position of P after the failed call: " + poolshare_pos(ctx.get(), P));
+                const std::string cells = poolshare_diff_caches(empty, poolshare_export(ctx.get(), P));
+                check(cfg, name, cells == "same", "caches of P after the failed call vs an empty sequence: " + cells);
+                const std::string diff_b = poolshare_diff(st_b, poolshare_export(ctx.get(), C), empty);
+                check(cfg, name, diff_b == "same", "memory of B after the failed call: " + diff_b);
+                check(cfg, name, pl.n_whole - n_whole0 == 1, "whole-sequence removals logged: " + std::to_string(pl.n_whole - n_whole0));
+                const int rc_again = poolshare_decode_rc(ctx.get(), tokens, { P }, 16, 16, 0);
+                check(cfg, name, rc_again == 0, "the call of P again returns " + std::to_string(rc_again));
+                const std::string reuse = poolshare_diff(ref_p, poolshare_export(ctx.get(), P), empty);
+                check(cfg, name, reuse == "same", "memory of P after the call again vs the reference: " + reuse);
+                const int rc_b = poolshare_decode_rc(ctx.get(), tokens, { C }, 8, 1, 8);
+                const bool logits_same = rc_b == 0 && poolshare_same_bits(poolshare_logits(ctx.get()), ref_logits);
+                const std::string diff_bn = rc_b == 0 ? poolshare_diff(ref_b, poolshare_export(ctx.get(), C), empty) : std::string("-");
+                check(cfg, name, logits_same && diff_bn == "same", "next token of B vs the reference: rc " + std::to_string(rc_b) +
+                    ", logits " + (logits_same ? "same" : "differ") + ", memory " + diff_bn);
+                llama_set_abort_callback(ctx.get(), nullptr, nullptr);
+            }
+        }
+
+        // abort-throw: the call of abort-first with an exception from the eval callback (before the first node of the second piece)
+        {
+            const char *    name = "abort-throw";
+            poolshare_abort ab;
+            ab.seq      = P;
+            ab.pos_last = 15;
+            ab.at       = 1;
+            ctx.reset();
+            ctx = poolshare_ctx(model.get(), cfg, 8, poolshare_throw_cb, &ab);
+            ab.ctx = ctx.get();
+            empty = poolshare_export(ctx.get(), P);
+            if (!decode(C, 0, 8, 0)) {
+                throw std::runtime_error("failed to decode B");
+            }
+            const poolshare_snap st_b = poolshare_export(ctx.get(), C);
+            std::string what = "none";
+            ab.armed = true;
+            try {
+                poolshare_decode_rc(ctx.get(), tokens, { P }, 16, 16, 0);
+            } catch (const std::exception & e) {
+                what = e.what();
+            }
+            ab.armed = false;
+            poolshare_abort_control(ab, name, 0, 7);
+            check(cfg, name, what == "poolshare: an exception in the second piece of the call", "the exception of the call of P: " + what);
+            check(cfg, name, poolshare_pos(ctx.get(), P) == poolshare_pos_all(-1), "last position of P after the failed call: " + poolshare_pos(ctx.get(), P));
+            const std::string cells = poolshare_diff_caches(empty, poolshare_export(ctx.get(), P));
+            check(cfg, name, cells == "same", "caches of P after the failed call vs an empty sequence: " + cells);
+            const std::string diff_b = poolshare_diff(st_b, poolshare_export(ctx.get(), C), empty);
+            check(cfg, name, diff_b == "same", "memory of B after the failed call: " + diff_b);
+            ctx.reset();
+        }
+
+        // latch (unified F16): the call of abort-first while the memory refuses every seq_rm: the call returns -3, and the context stays
+        // unusable - a later decode and encode return -3 and change nothing, state saves and loads fail, also after the memory is cleared
+        if (&cfg == &poolshare_cfgs[0]) {
+            const char * name = "latch";
+            ctx.reset();
+            ctx = poolshare_ctx(model.get(), cfg, 8);
+            poolshare_abort ab;
+            ab.ctx      = ctx.get();
+            ab.seq      = P;
+            ab.pos_last = 15;
+            ab.at       = 1;
+            llama_set_abort_callback(ctx.get(), poolshare_abort_cb, &ab);
+            if (!decode(C, 0, 8, 0)) {
+                throw std::runtime_error("failed to decode B");
+            }
+            std::vector<uint8_t> st_saved(llama_state_seq_get_size(ctx.get(), C));
+            if (st_saved.empty() || llama_state_seq_get_data(ctx.get(), st_saved.data(), st_saved.size(), C) != st_saved.size()) {
+                throw std::runtime_error("latch: the state of B does not save before the failure");
+            }
+            const poolshare_snap st_b = poolshare_export(ctx.get(), C);
+            llama_memory_hybrid_idx * hm = poolshare_mem(ctx.get());
+            hm->test_refuse_seq_rm(true);
+            ab.armed = true;
+            const int rc = poolshare_decode_rc(ctx.get(), tokens, { P }, 16, 16, 0);
+            ab.armed = false;
+            hm->test_refuse_seq_rm(false);
+            poolshare_abort_control(ab, name, rc, 7);
+            check(cfg, name, rc == -3, "the failed call of P with a memory that refuses seq_rm returns " + std::to_string(rc));
+            const int rc_dec = poolshare_decode_rc(ctx.get(), tokens, { C }, 8, 1, 8);
+            const std::string diff_b = poolshare_diff_caches(st_b, poolshare_export(ctx.get(), C));
+            check(cfg, name, rc_dec == -3 && diff_b == "same", "a later decode of B returns " + std::to_string(rc_dec) + ", caches of B " + diff_b);
+            // encode runs only on a context that refuses decode (this decoder graph has no encoder input)
+            int rc_enc = 0;
+            if (rc_dec == -3) {
+                common_batch be(ctx.get());
+                be.add(tokens[9], 9, C, true);
+                rc_enc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, be.get());
+            }
+            check(cfg, name, rc_enc == -3, rc_dec == -3 ? "a later encode returns " + std::to_string(rc_enc) : std::string("a later encode: not run, the context still decodes"));
+            const size_t n_state = llama_state_get_size(ctx.get());
+            const size_t n_seq   = llama_state_seq_get_size(ctx.get(), C);
+            const size_t n_load  = llama_state_seq_set_data(ctx.get(), st_saved.data(), st_saved.size(), C);
+            check(cfg, name, n_state == 0 && n_seq == 0 && n_load == 0, "state size " + std::to_string(n_state) + ", state size of B " +
+                std::to_string(n_seq) + ", load of B's saved state " + std::to_string(n_load));
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            const int rc_clr = poolshare_decode_rc(ctx.get(), tokens, { C }, 0, 8, 0);
+            check(cfg, name, rc_clr == -3, "a decode of B from 0 after the memory is cleared returns " + std::to_string(rc_clr));
+            llama_set_abort_callback(ctx.get(), nullptr, nullptr);
+            ctx.reset();
+        }
+
+        // record-o1: P at 0..11 (the last 4 in one call), then the suffix from 10 removed (mark 10, P holds 0..9); its public state saved
+        // at once, and in a second context after a call of B (= C) of one token, whose first ubatch clears the mark of P. Both must hold
+        // the record 10
+        std::vector<uint8_t> st_o1; // P's public state of the second history, for the reads below
+        {
+            auto hist = [&](bool other) {
+                start(false);
+                if (!decode(P, 8, 4, 8) || !llama_memory_seq_rm(mem(), P, 10, -1) || (other && !decode(C, 32, 1, 0))) {
+                    throw std::runtime_error("failed to make the history of record-o1");
+                }
+                return poolshare_export(ctx.get(), P).part[3];
+            };
+            const std::vector<uint8_t> h1 = hist(false);
+            st_o1 = hist(true);
+            const llama_pos r1 = poolshare_record(h1, P);
+            const llama_pos r2 = poolshare_record(st_o1, P);
+            const std::string d = poolshare_bytes_diff(h1, st_o1);
+            check(cfg, "record-o1", d == "same" && r1 == 10 && r2 == 10, "public state of P saved at once vs after a call of B: " + d +
+                ", records " + std::to_string(r1) + " and " + std::to_string(r2));
+        }
+
+        // record-empty: the public state of P never used vs P after 8 tokens and a whole removal (mark 0): both record 0
+        {
+            start(false);
+            bool res = false;
+            rm(P, -1, -1, res);
+            const std::vector<uint8_t> st_rm = poolshare_export(ctx.get(), P).part[3];
+            const std::string pos_rm = poolshare_pos(ctx.get(), P);
+            ctx.reset();
+            ctx = poolshare_ctx(model.get(), cfg);
+            const std::vector<uint8_t> st_new = poolshare_export(ctx.get(), P).part[3];
+            const llama_pos r_new = poolshare_record(st_new, P);
+            const llama_pos r_rm  = poolshare_record(st_rm, P);
+            const std::string d = poolshare_bytes_diff(st_new, st_rm);
+            check(cfg, "record-empty", res && pos_rm == poolshare_pos_all(-1) && d == "same" && r_new == 0 && r_rm == 0,
+                "public state of P never used vs removed (" + pos_rm + "): " + d + ", records " + std::to_string(r_new) + " and " +
+                std::to_string(r_rm));
+        }
+
+        // read-max / read-12: the state of record-o1 (current format) with the record patched to what an older writer left (INT32_MAX:
+        // the mark was cleared; 12: a position after the last one) loads into a new context as the state as written: the same state after the load (the
+        // record written again), the same logits and memory after P's next token
+        {
+            auto load = [&](const std::vector<uint8_t> & st, poolshare_snap & after, std::vector<float> & logits) {
+                ctx.reset();
+                ctx = poolshare_ctx(model.get(), cfg);
+                const size_t n = llama_state_seq_set_data(ctx.get(), st.data(), st.size(), P);
+                const std::vector<uint8_t> loaded = poolshare_export(ctx.get(), P).part[3];
+                if (n > 0 && poolshare_decode(ctx.get(), tokens, P, 10, 1, 10)) {
+                    after  = poolshare_export(ctx.get(), P);
+                    logits = poolshare_logits(ctx.get());
+                }
+                return std::make_pair(n, loaded);
+            };
+            poolshare_snap     ref_after;
+            std::vector<float> ref_logits;
+            const auto ref = load(st_o1, ref_after, ref_logits);
+            if (ref.first == 0 || ref_logits.empty()) {
+                throw std::runtime_error("the state of record-o1 does not load as written");
+            }
+            for (const llama_pos v : { std::numeric_limits<llama_pos>::max(), 12 }) {
+                const char * name = v == 12 ? "read-12" : "read-max";
+                std::vector<uint8_t> st = st_o1;
+                memcpy(st.data() + poolshare_record_off(st, P), &v, sizeof(v));
+                poolshare_snap     after;
+                std::vector<float> logits;
+                const auto got = load(st, after, logits);
+                const std::string d_load = poolshare_bytes_diff(ref.second, got.second);
+                const std::string d_next = logits.empty() ? std::string("-") : poolshare_diff(ref_after, after, empty);
+                const bool logits_same = poolshare_same_bits(logits, ref_logits);
+                check(cfg, name, got.first == st.size() && d_load == "same" && logits_same && d_next == "same",
+                    "load of the record " + std::to_string(v) + " reads " + std::to_string(got.first) + " of " + std::to_string(st.size()) +
+                    " bytes, state after the load vs the state as written: " + d_load + ", next token: logits " +
+                    (logits_same ? "same" : "differ") + ", memory " + d_next);
+            }
+        }
+
+        // dup-regroup: C at 0..3 in cells 0..3, P at positions 0, 1, 2, 3, 4, 4, 4, 4, 4, 4 in cells 4..13, C removed, then two
+        // embedding rows of P at position 4 take cells 0 and 1. In (position, cell) order they come first at position 4, so the
+        // pools of P are [0..3], {0, 1, 8, 9} and {10, 11, 12, 13}: the last one holds no new cell and was no pool before. The
+        // reference marks every pool of P for the re-pool (kpool_repool_all) before the embeddings; P's memory must be the reference's
+        if (cfg.unified) {
+            const char *  name   = "dup-regroup";
+            const int64_t n_embd = llama_model_n_embd_inp(model.get());
+            std::vector<float> rows(2*n_embd);
+            for (size_t i = 0; i < rows.size(); i++) {
+                rows[i] = 0.01f*(float) ((int) (i % 13) - 6);
+            }
+            auto run = [&](bool repool_all, std::string & at4, std::vector<float> & logits) {
+                ctx.reset();
+                ctx = poolshare_ctx(model.get(), cfg);
+                empty = poolshare_export(ctx.get(), C);
+                common_batch b(ctx.get());
+                const llama_pos pos_p[10] = { 0, 1, 2, 3, 4, 4, 4, 4, 4, 4 };
+                for (int i = 0; i < 10; i++) {
+                    b.add(tokens[40 + i], pos_p[i], P, i == 9);
+                }
+                if (!decode(C, 0, 4, 0) || llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0 ||
+                        !llama_memory_seq_rm(mem(), C, -1, -1)) {
+                    throw std::runtime_error(std::string(name) + ": failed to decode P and C");
+                }
+                if (repool_all) {
+                    poolshare_mem(ctx.get())->kpool_repool_all(P);
+                }
+                common_batch e(ctx.get());
+                const llama_pos pos_e[4] = { 4, 4, 4, 0 };
+                for (int k = 0; k < 2; k++) {
+                    e.add_embd({ rows.data() + k*n_embd, 1, (size_t) n_embd }, pos_e, P, k == 1);
+                }
+                if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, e.get()) != 0) {
+                    throw std::runtime_error(std::string(name) + ": failed to decode the embeddings of P");
+                }
+                logits = poolshare_logits(ctx.get());
+                // the cells of P at position 4 in (position, cell) order: the two new ones (0 and 1) first, else this is not the case
+                std::vector<uint32_t> c4;
+                const llama_kv_cache * idx = poolshare_mem(ctx.get())->get_mem_idx();
+                for (const auto & [pos, cell] : idx->get_cells(P).seq_pos_get(P)) {
+                    if (pos == 4) {
+                        c4.push_back(cell);
+                    }
+                }
+                at4.clear();
+                for (const uint32_t c : c4) {
+                    at4 += (at4.empty() ? "" : " ") + std::to_string(c);
+                }
+                if (c4.size() != 8 || c4[0] != 0 || c4[1] != 1 || c4[2] < 2) {
+                    throw std::runtime_error(std::string(name) + ": the cells of P at position 4 are not the new cells 0 and 1 first: " + at4);
+                }
+                return poolshare_export(ctx.get(), P);
+            };
+            std::string        at4_ref, at4;
+            std::vector<float> logits_ref, logits;
+            const poolshare_snap ref = run(true, at4_ref, logits_ref);
+            const poolshare_snap got = run(false, at4, logits);
+            LOG("      qwen4exp poolshare, %s, %s: cells of P at position 4: %s (reference %s), logits %s\n", cfg.name, name, at4.c_str(),
+                at4_ref.c_str(), poolshare_same_bits(logits, logits_ref) ? "same" : "differ");
+            const std::string d = poolshare_diff(ref, got, empty);
+            check(cfg, name, d == "same", "memory of P after the embeddings at position 4 vs the reference that re-pools every pool: " + d);
+        }
+
+        // pshare: C at 0..3, P at 0..3 in cells 4..7 (pool [4, 5, 6, 7], rep 7), C removed, a whole seq_cp P -> C, then four
+        // embedding rows of C at its last position 3. They would take the free cells 0..3 and sort before C's common cell 7: C's pools
+        // [4, 5, 6, 0] and [1, 2, 3, 7], the second with P's rep 7 and other members. The call must be refused with
+        // the memory, the context state and the counters unchanged, and P's pooled keys must stay those of a context with P's history
+        // alone. Then the paths that keep the common pools stay accepted and equal single-history contexts (placed the same): (a) text
+        // tokens of P and C at 4 (the next valid calls), (b) a suffix removal of C and new tokens after it. A token of P and C: in a child
+        if (cfg.unified) {
+            const char *  name   = "pshare";
+            const int64_t n_embd = llama_model_n_embd_inp(model.get());
+            std::vector<float> rows(4*n_embd);
+            for (size_t i = 0; i < rows.size(); i++) {
+                rows[i] = 0.01f*(float) ((int) (i % 7) - 3);
+            }
+            const llama_pos pos_e[4] = { 3, 3, 3, 0 };
+            // s at 0..3 in cells 4..7 (other at 0..3 first, then removed)
+            auto history = [&](llama_context * lc, llama_seq_id s, llama_seq_id other) {
+                if (!poolshare_decode(lc, tokens, other, 32, 4, 0) || !poolshare_decode(lc, tokens, s, 0, 4, 0) ||
+                        !llama_memory_seq_rm(llama_get_memory(lc), other, -1, -1)) {
+                    throw std::runtime_error(std::string(name) + ": failed to decode a history");
+                }
+            };
+            auto rows_rc = [&](llama_context * lc, llama_seq_id s) {
+                common_batch e(lc);
+                for (int k = 0; k < 4; k++) {
+                    e.add_embd({ rows.data() + k*n_embd, 1, (size_t) n_embd }, pos_e, s, k == 3);
+                }
+                return llama_process(lc, LLAMA_PROCESS_TYPE_DECODE, e.get());
+            };
+            auto counters = [](llama_context * lc) {
+                const llama_perf_context_data d = llama_perf_context(lc);
+                return std::to_string(d.n_p_eval) + "/" + std::to_string(d.n_eval) + "/" + std::to_string(d.n_reused) + "/" +
+                    std::to_string(d.n_reallocs_same) + "/" + std::to_string(d.n_reallocs_diff);
+            };
+            ctx.reset();
+            ctx = poolshare_ctx(model.get(), cfg);
+            empty = poolshare_export(ctx.get(), C);
+            history(ctx.get(), P, C);
+            llama_memory_seq_cp(mem(), P, C, -1, -1);
+            const poolshare_snap before = poolshare_export(ctx.get(), -1);
+            const std::string    cnt0   = counters(ctx.get());
+            const int rc = rows_rc(ctx.get(), C);
+            const std::string d    = poolshare_diff(before, poolshare_export(ctx.get(), -1), empty);
+            const std::string cnt1 = counters(ctx.get());
+            const bool        use  = llama_context_usable(ctx.get());
+            check(cfg, name, rc == -1 && d == "same" && cnt1 == cnt0 && use, "the embedding rows of the fork C at its last position return " +
+                std::to_string(rc) + ", memory and context state after it: " + d + ", counters " + (cnt1 == cnt0 ? "same" : cnt0 + " -> " + cnt1) +
+                ", usable " + (use ? "true" : "false"));
+
+            // a context with the history of s alone, then steps (C: with the rows if the call took them)
+            auto solo = [&](llama_seq_id s, const std::function<void(llama_context *)> & steps) {
+                llama_context_ptr lc = poolshare_ctx(model.get(), cfg);
+                history(lc.get(), s, s == P ? C : P);
+                if (s == C && rc == 0 && rows_rc(lc.get(), C) != 0) {
+                    throw std::runtime_error(std::string(name) + ": failed to decode the rows of C alone");
+                }
+                steps(lc.get());
+                return lc;
+            };
+            auto must = [&](bool ok) {
+                if (!ok) {
+                    throw std::runtime_error(std::string(name) + ": a reference step failed");
+                }
+            };
+            auto same = [](const std::vector<uint8_t> & a, const std::vector<uint8_t> & b) {
+                return std::string(a.empty() ? "none" : a == b ? "same" : "differ");
+            };
+            {
+                llama_context_ptr ref = solo(P, [](llama_context *) {});
+                const std::string sp = same(poolshare_pooled(ctx.get(), P), poolshare_pooled(ref.get(), P));
+                check(cfg, name, sp == "same", "pooled keys of P after it vs a context with P alone: " + sp);
+            }
+
+            // (a) text tokens at 4: P first (the same cell as in its reference), then C
+            const int rc_pa = poolshare_decode_rc(ctx.get(), tokens, { P }, 4, 1, 4);
+            const std::vector<float> lp = rc_pa == 0 ? poolshare_logits(ctx.get()) : std::vector<float>();
+            const int rc_ca = poolshare_decode_rc(ctx.get(), tokens, { C }, 4, 1, 4);
+            {
+                llama_context_ptr ref_p = solo(P, [&](llama_context * lc) { must(poolshare_decode(lc, tokens, P, 4, 1, 4)); });
+                const bool lsame = poolshare_same_bits(lp, poolshare_logits(ref_p.get()));
+                llama_context_ptr ref_c = solo(C, [&](llama_context * lc) { must(poolshare_decode(lc, tokens, C, 4, 1, 4)); });
+                const std::string sc = same(poolshare_pooled(ctx.get(), C), poolshare_pooled(ref_c.get(), C));
+                check(cfg, name, rc_pa == 0 && rc_ca == 0 && lsame && sc == "same", "(a) text tokens of P and C at 4 return " + std::to_string(rc_pa) +
+                    " and " + std::to_string(rc_ca) + ", next token of P vs P alone: logits " + (lsame ? "same" : "differ") +
+                    ", pooled keys of C vs C alone: " + sc);
+            }
+
+            // (b) a suffix removal: C decodes 5..8 in one call, removes 7.. and decodes 7, 8 again with other tokens
+            const int  rc_c5 = poolshare_decode_rc(ctx.get(), tokens, { C }, 12, 4, 5);
+            const bool rm_ok = rc_c5 == 0 && llama_memory_seq_rm(mem(), C, 7, -1);
+            const int  rc_cb = rm_ok ? poolshare_decode_rc(ctx.get(), tokens, { C }, 20, 2, 7) : -9;
+            {
+                llama_context_ptr ref_c = solo(C, [&](llama_context * lc) {
+                    must(poolshare_decode(lc, tokens, C, 4, 1, 4) && poolshare_decode(lc, tokens, C, 12, 4, 5) &&
+                         llama_memory_seq_rm(llama_get_memory(lc), C, 7, -1) && poolshare_decode(lc, tokens, C, 20, 2, 7));
+                });
+                llama_context_ptr ref_p = solo(P, [&](llama_context * lc) { must(poolshare_decode(lc, tokens, P, 4, 1, 4)); });
+                const std::string sc = same(poolshare_pooled(ctx.get(), C), poolshare_pooled(ref_c.get(), C));
+                const std::string sp = same(poolshare_pooled(ctx.get(), P), poolshare_pooled(ref_p.get(), P));
+                check(cfg, name, rc_c5 == 0 && rm_ok && rc_cb == 0 && sc == "same" && sp == "same", "(b) C at 5..8 returns " +
+                    std::to_string(rc_c5) + ", removes 7.. (" + (rm_ok ? "true" : "false") + ") and decodes 7, 8 again: returns " +
+                    std::to_string(rc_cb) + ", pooled keys of C vs C alone: " + sc + ", of P vs P alone: " + sp);
+            }
+
+            // the same rows at the last position of a sequence without a copy are taken
+            llama_context_ptr nocp = poolshare_ctx(model.get(), cfg);
+            history(nocp.get(), P, C);
+            const int rc_nocp = rows_rc(nocp.get(), P);
+            check(cfg, name, rc_nocp == 0, "control: the rows at the last position of P without a copy return " + std::to_string(rc_nocp));
+
+            // a token of P and C (the qwen4exp PLE graph asserts on one: in a child process)
+            poolshare_tok_arm(self, seed, stdev, (int) (&cfg - poolshare_cfgs),
+                [&](bool ok, const std::string & what) { check(cfg, name, ok, what); });
+        }
+
+        // wimport: a whole state is checked when it is read. The layout of pshare that decode refuses (C's pools [4, 5, 6, 0] and
+        // [1, 2, 3, 7] next to P's [4, 5, 6, 7], rep 7), placed through the memory without decode as an older writer could have left
+        // it: its whole state is refused by name in a new context, which is empty afterwards, usable, and decodes. A good shared
+        // prefix (P at 0..7, a whole copy to C, C appends 8, 9) imports as written
+        if (cfg.unified) {
+            const char *  name   = "wimport";
+            const int64_t n_embd = llama_model_n_embd_inp(model.get());
+            std::vector<float> rows(4*n_embd);
+            for (size_t i = 0; i < rows.size(); i++) {
+                rows[i] = 0.01f*(float) ((int) (i % 7) - 3);
+            }
+            const llama_pos pos_e[4] = { 3, 3, 3, 0 };
+            auto whole_state = [](llama_context * lc) {
+                std::vector<uint8_t> st(llama_state_get_size(lc));
+                st.resize(llama_state_get_data(lc, st.data(), st.size()));
+                return st;
+            };
+
+            llama_context_ptr src = poolshare_ctx(model.get(), cfg);
+            if (!poolshare_decode(src.get(), tokens, C, 32, 4, 0) || !poolshare_decode(src.get(), tokens, P, 0, 4, 0) ||
+                    !llama_memory_seq_rm(llama_get_memory(src.get()), C, -1, -1)) {
+                throw std::runtime_error(std::string(name) + ": failed to decode the history");
+            }
+            llama_memory_seq_cp(llama_get_memory(src.get()), P, C, -1, -1);
+            {
+                common_batch e(src.get());
+                for (int k = 0; k < 4; k++) {
+                    e.add_embd({ rows.data() + k*n_embd, 1, (size_t) n_embd }, pos_e, C, k == 3);
+                }
+                llama_batch_allocr balloc((uint32_t) e.get()->n_pos_per_embd);
+                if (!balloc.init(*e.get(), *llama_model_get_vocab(model.get()), false)) {
+                    throw std::runtime_error(std::string(name) + ": the rows do not make a batch");
+                }
+                llama_memory_context_ptr mctx = llama_get_memory(src.get())->init_batch(balloc, 16, false);
+                if (mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+                    throw std::runtime_error(std::string(name) + ": the memory does not place the rows");
+                }
+                do {
+                    if (!mctx->apply()) {
+                        throw std::runtime_error(std::string(name) + ": the memory does not place the rows");
+                    }
+                } while (mctx->next());
+            }
+            const std::vector<uint8_t> bad = whole_state(src.get());
+
+            llama_context_ptr dst = poolshare_ctx(model.get(), cfg);
+            pl.load_err.clear();
+            const size_t n_bad = llama_state_set_data(dst.get(), bad.data(), bad.size());
+            std::string err = pl.load_err;
+            while (!err.empty() && err.back() == '\n') {
+                err.pop_back();
+            }
+            const std::string pos_p = poolshare_pos(dst.get(), P);
+            const std::string pos_c = poolshare_pos(dst.get(), C);
+            const bool        use   = llama_context_usable(dst.get());
+            const int         rc_d  = poolshare_decode_rc(dst.get(), tokens, { P }, 0, 4, 0);
+            const std::string why   = "the state is refused: sequences 0 and 1 have pools that end on cell 7 of stream 0 with other members";
+            check(cfg, name, n_bad == 0 && err.find(why) != std::string::npos && pos_p == poolshare_pos_all(-1) && pos_c == poolshare_pos_all(-1) &&
+                use && rc_d == 0, "the whole state of the layout decode refuses, read into a new context, returns " + std::to_string(n_bad) +
+                ": " + (err.empty() ? std::string("no error line") : err.substr(err.find(": ") == std::string::npos ? 0 : err.find(": ") + 2)) +
+                "; P after it: " + pos_p + ", C: " + pos_c + ", usable " + (use ? "true" : "false") + ", a decode of P from 0 returns " +
+                std::to_string(rc_d));
+
+            llama_context_ptr good = poolshare_ctx(model.get(), cfg);
+            if (!poolshare_decode(good.get(), tokens, P, 0, 8, 0)) {
+                throw std::runtime_error(std::string(name) + ": failed to decode P");
+            }
+            llama_memory_seq_cp(llama_get_memory(good.get()), P, C, -1, -1);
+            if (!poolshare_decode(good.get(), tokens, C, 40, 2, 8)) {
+                throw std::runtime_error(std::string(name) + ": failed to decode C");
+            }
+            const std::vector<uint8_t> st_good = whole_state(good.get());
+            llama_context_ptr dst2 = poolshare_ctx(model.get(), cfg);
+            const size_t n_good = llama_state_set_data(dst2.get(), st_good.data(), st_good.size());
+            const std::string g_p = poolshare_pos(dst2.get(), P);
+            const std::string g_c = poolshare_pos(dst2.get(), C);
+            // the next token of C in the writer and in the reader
+            const bool next_ok = poolshare_decode(good.get(), tokens, C, 42, 1, 10) && poolshare_decode(dst2.get(), tokens, C, 42, 1, 10);
+            const bool lsame   = next_ok && poolshare_same_bits(poolshare_logits(good.get()), poolshare_logits(dst2.get()));
+            check(cfg, name, n_good == st_good.size() && g_p == poolshare_pos_all(7) && g_c == poolshare_pos_all(9) && lsame,
+                "the whole state of a good shared prefix (P at 0..7, C a whole copy with 8, 9) returns " + std::to_string(n_good) + " of " +
+                std::to_string(st_good.size()) + " bytes; P after it: " + g_p + ", C: " + g_c + "; the next token of C vs the writer: " +
+                (!next_ok ? "a decode failed" : lsame ? "logits same" : "logits differ"));
+        }
+
+        // prep-throw, prep-throw-new: an allocation that fails in init_batch leaves the memory as it was (in a child process)
+        for (const int is_new : { 0, 1 }) {
+            poolshare_prep_arm(self, seed, stdev, (int) (&cfg - poolshare_cfgs), is_new,
+                [&](bool ok, const std::string & what) { check(cfg, is_new ? "prep-throw-new" : "prep-throw", ok, what); });
+        }
+
+        // seq_cp into C with cells of its own (the fork of every case above is the copy into an empty C)
+        poolshare_cp_arm(self, seed, stdev, (int) (&cfg - poolshare_cfgs),
+            [&](bool ok, const std::string & what) { check(cfg, "cp-nonempty", ok, what); });
+    }
+
+    // the cleanup under exceptions and the entries of an unusable context, unified F16
+    {
+        const poolshare_cfg & cfg = poolshare_cfgs[0];
+
+        // helper-throw: fail_owners of P (from 3) and C (from 2) while every seq_rm throws: no exception leaves it, both owners are tried,
+        // it returns false and the context is unusable
+        {
+            const char * name = "helper-throw";
+            llama_context_ptr lc = poolshare_ctx(model.get(), cfg, 8);
+            if (!poolshare_decode(lc.get(), tokens, P, 0, 8, 0) || !poolshare_decode(lc.get(), tokens, C, 16, 8, 0)) {
+                throw std::runtime_error(std::string(name) + ": failed to decode P and C");
+            }
+            const bool usable0 = llama_context_usable(lc.get());
+            llama_memory_hybrid_idx * hm = poolshare_mem(lc.get());
+            hm->test_refuse_seq_rm(2);
+            std::string what = "none";
+            int ret = -1; // stays -1 if the call writes no value
+            try {
+                ret = lc->fail_owners({ { P, 3 }, { C, 2 } }) ? 1 : 0;
+            } catch (const std::exception & e) {
+                what = e.what();
+            }
+            const int n_calls = hm->test_seq_rm_calls();
+            hm->test_refuse_seq_rm(0);
+            const bool usable1 = llama_context_usable(lc.get());
+            check(cfg, name, ret == 0 && what == "none", "fail_owners returns " + std::to_string(ret) + (ret < 0 ? " (no value)" : "") +
+                ", exception: " + what);
+            check(cfg, name, n_calls == 2, "seq_rm calls of the cleanup: " + std::to_string(n_calls));
+            check(cfg, name, usable0 && !usable1, std::string("llama_context_usable before / after: ") + (usable0 ? "true" : "false") + " / " +
+                (usable1 ? "true" : "false"));
+            // the latch stays: a later cleanup without owners, and one that removes C (seq_rm works again)
+            int ret_empty = -1;
+            int ret_c     = -1;
+            try {
+                ret_empty = lc->fail_owners({}) ? 1 : 0;
+                ret_c     = lc->fail_owners({ { C, -1 } }) ? 1 : 0;
+            } catch (const std::exception &) {
+            }
+            const std::string pos_c   = poolshare_pos(lc.get(), C);
+            const bool        usable2 = llama_context_usable(lc.get());
+            check(cfg, name, ret_empty == 0 && ret_c == 0 && pos_c == poolshare_pos_all(-1) && !usable2, "a later empty cleanup returns " +
+                std::to_string(ret_empty) + ", one that removes C returns " + std::to_string(ret_c) + " (C: " + pos_c + "), llama_context_usable " +
+                (usable2 ? "true" : "false"));
+        }
+
+        // log-throw: fail_owners of P (from 3) while every seq_rm refuses and the log callback throws at the first line: both removals are
+        // tried, no exception leaves it, it returns 0
+        {
+            const char * name = "log-throw";
+            llama_context_ptr lc = poolshare_ctx(model.get(), cfg, 8);
+            if (!poolshare_decode(lc.get(), tokens, P, 0, 8, 0)) {
+                throw std::runtime_error(std::string(name) + ": failed to decode P");
+            }
+            llama_memory_hybrid_idx * hm = poolshare_mem(lc.get());
+            hm->test_refuse_seq_rm(1);
+            llama_log_set(poolshare_log_throw_cb, &pl);
+            std::string what = "none";
+            int ret = -1;
+            try {
+                ret = lc->fail_owners({ { P, 3 } }) ? 1 : 0;
+            } catch (const std::exception & e) {
+                what = e.what();
+            }
+            llama_log_set(poolshare_log_cb, &pl);
+            const int n_calls = hm->test_seq_rm_calls();
+            hm->test_refuse_seq_rm(0);
+            check(cfg, name, ret == 0 && what == "none" && n_calls == 2, "with a log callback that throws, fail_owners returns " +
+                std::to_string(ret) + ", exception: " + what + ", seq_rm calls " + std::to_string(n_calls));
+        }
+
+        // oom-latch: the call of helper-throw with allocation k of fail_owners failing (k = 1, 2, ..., a context of its own each, until a
+        // call makes fewer than k allocations): the context is unusable at every k, also after a later empty cleanup
+        {
+            const char * name = "oom-latch";
+            std::string bad;
+            int64_t k = 0;
+            for (;;) {
+                k++;
+                if (k > 10000) {
+                    throw std::runtime_error(std::string(name) + ": no end after 10000 allocations");
+                }
+                llama_context_ptr lc = poolshare_ctx(model.get(), cfg, 8);
+                if (!poolshare_decode(lc.get(), tokens, P, 0, 8, 0) || !poolshare_decode(lc.get(), tokens, C, 16, 8, 0)) {
+                    throw std::runtime_error(std::string(name) + ": failed to decode P and C");
+                }
+                llama_memory_hybrid_idx * hm = poolshare_mem(lc.get());
+                hm->test_refuse_seq_rm(2);
+                int  ret   = -1;
+                bool threw = false;
+                // the owners before the fault is armed: their vector allocates
+                const std::vector<std::pair<llama_seq_id, llama_pos>> owners = { { P, 3 }, { C, 2 } };
+                poolshare_alloc = { k, 0 };
+                try {
+                    ret = lc->fail_owners(owners) ? 1 : 0;
+                } catch (...) {
+                    threw = true;
+                }
+                const int64_t n_alloc = poolshare_alloc.n;
+                poolshare_alloc = {};
+                hm->test_refuse_seq_rm(0);
+                const bool usable1 = llama_context_usable(lc.get());
+                int ret_empty = -1;
+                try {
+                    ret_empty = lc->fail_owners({}) ? 1 : 0;
+                } catch (...) {
+                }
+                const bool usable2 = llama_context_usable(lc.get());
+                if (threw || ret != 0 || usable1 || ret_empty != 0 || usable2) {
+                    bad = "no, at allocation " + std::to_string(k) + ": returns " + std::to_string(ret) + (threw ? " (an exception)" : "") + ", usable " +
+                        (usable1 ? "true" : "false") + ", after an empty cleanup " + std::to_string(ret_empty) + " / usable " + (usable2 ? "true" : "false");
+                    break;
+                }
+                if (n_alloc < k) {
+                    break;
+                }
+            }
+            if (bad.empty() && k == 1) {
+                throw std::runtime_error(std::string(name) + ": no allocation of fail_owners was counted, the test cannot fail one");
+            }
+            check(cfg, name, bad.empty(), "an allocation that fails at each allocation of fail_owners leaves the context unusable, also after a " +
+                std::string("later empty cleanup: ") + (bad.empty() ? "yes, " + std::to_string(k - 1) + " allocations" : bad));
+        }
+
+        // exc-original: the call of abort-throw (the eval callback throws in the second piece) while every seq_rm throws: the caller gets
+        // the eval callback's exception, the context is unusable, and a later decode, llama_decode and llama_encode return -3; state-entry:
+        // then a probe of a saved sequence state and a load of a saved state fail at their entry and leave the caller's outputs alone
+        {
+            const char *    name = "exc-original";
+            poolshare_abort ab;
+            ab.seq      = P;
+            ab.pos_last = 15;
+            ab.at       = 1;
+            llama_context_ptr lc = poolshare_ctx(model.get(), cfg, 8, poolshare_throw_cb, &ab);
+            ab.ctx = lc.get();
+            if (!poolshare_decode(lc.get(), tokens, C, 0, 8, 0)) {
+                throw std::runtime_error(std::string(name) + ": failed to decode B");
+            }
+            const std::filesystem::path dir = std::filesystem::temp_directory_path();
+            const std::string f_seq = (dir / ("test-qwen4-poolshare-" + std::to_string(getpid()) + "-seq.bin")).string();
+            const std::string f_all = (dir / ("test-qwen4-poolshare-" + std::to_string(getpid()) + "-all.bin")).string();
+            if (llama_state_seq_save_file(lc.get(), f_seq.c_str(), C, tokens.data(), 8) == 0 ||
+                    !llama_state_save_file(lc.get(), f_all.c_str(), tokens.data(), 8)) {
+                throw std::runtime_error(std::string(name) + ": the states do not save before the failure");
+            }
+            llama_memory_hybrid_idx * hm = poolshare_mem(lc.get());
+            hm->test_refuse_seq_rm(2);
+            std::string what = "none";
+            ab.armed = true;
+            try {
+                poolshare_decode_rc(lc.get(), tokens, { P }, 16, 16, 0);
+            } catch (const std::exception & e) {
+                what = e.what();
+            }
+            ab.armed = false;
+            hm->test_refuse_seq_rm(0);
+            poolshare_abort_control(ab, name, 0, 7);
+            check(cfg, name, what == "poolshare: an exception in the second piece of the call", "the exception the caller gets: " + what);
+            const bool usable1 = llama_context_usable(lc.get());
+            check(cfg, name, !usable1, std::string("llama_context_usable after it: ") + (usable1 ? "true" : "false"));
+            // the legacy entries run only on a context that refuses decode (this decoder graph has no encoder input)
+            const int rc_dec = poolshare_decode_rc(lc.get(), tokens, { C }, 8, 1, 8);
+            std::string legacy = "not run, the context still decodes";
+            bool legacy_ok = false;
+            if (rc_dec == -3) {
+                llama_token tok = tokens[8];
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+                const int rc_ldec = llama_decode(lc.get(), llama_batch_get_one(&tok, 1));
+                const int rc_lenc = llama_encode(lc.get(), llama_batch_get_one(&tok, 1));
+#pragma GCC diagnostic pop
+                legacy    = "llama_decode " + std::to_string(rc_ldec) + ", llama_encode " + std::to_string(rc_lenc);
+                legacy_ok = rc_ldec == -3 && rc_lenc == -3;
+            }
+            check(cfg, name, rc_dec == -3 && legacy_ok, "a later decode returns " + std::to_string(rc_dec) + "; " + legacy);
+            // the C state functions refuse before they synchronize: a synchronize would count the tokens of the failed call as evaluated
+            // (n_p_eval); each returns 0 / false and leaves the caller's outputs alone
+            std::string wrap_bad;
+            if (!llama_context_usable(lc.get())) {
+                std::vector<uint8_t> buf(64, 0xa5);
+                uint8_t * const       blocks[1]  = { buf.data() };
+                const uint8_t * const cblocks[1] = { buf.data() };
+                std::vector<llama_token> toks_w(8, -5);
+                size_t n_w = 777;
+                const std::string f_tmp = (dir / ("test-qwen4-poolshare-" + std::to_string(getpid()) + "-wrap.bin")).string();
+                std::filesystem::remove(f_tmp);
+                const std::pair<const char *, std::function<size_t()>> calls[] = {
+                    { "llama_state_get_data",            [&]() { return llama_state_get_data(lc.get(), buf.data(), buf.size()); } },
+                    { "llama_state_set_data",            [&]() { return llama_state_set_data(lc.get(), buf.data(), buf.size()); } },
+                    { "llama_state_load_file",           [&]() { return (size_t) llama_state_load_file(lc.get(), f_all.c_str(), toks_w.data(), toks_w.size(), &n_w); } },
+                    { "llama_state_save_file",           [&]() { return (size_t) llama_state_save_file(lc.get(), f_tmp.c_str(), tokens.data(), 8); } },
+                    { "llama_state_seq_get_data",        [&]() { return llama_state_seq_get_data(lc.get(), buf.data(), buf.size(), C); } },
+                    { "llama_state_seq_set_data",        [&]() { return llama_state_seq_set_data(lc.get(), buf.data(), buf.size(), C); } },
+                    { "llama_state_seq_get_data_blocks", [&]() { return llama_state_seq_get_data_blocks(lc.get(), blocks, buf.size(), buf.size(), C, 0); } },
+                    { "llama_state_seq_set_data_blocks", [&]() { return llama_state_seq_set_data_blocks(lc.get(), cblocks, buf.size(), buf.size(), C, 0); } },
+                    { "llama_state_seq_save_file",       [&]() { return llama_state_seq_save_file(lc.get(), f_tmp.c_str(), C, tokens.data(), 8); } },
+                    { "llama_state_seq_load_file",       [&]() { return llama_state_seq_load_file(lc.get(), f_seq.c_str(), C, toks_w.data(), toks_w.size(), &n_w); } },
+                };
+                for (const auto & c : calls) {
+                    const int    n0 = llama_perf_context(lc.get()).n_p_eval;
+                    const size_t r  = c.second();
+                    const int    n1 = llama_perf_context(lc.get()).n_p_eval;
+                    if (r != 0 || n1 != n0) {
+                        wrap_bad += (wrap_bad.empty() ? "" : "; ") + std::string(c.first) + " returns " + std::to_string(r) + ", n_p_eval " +
+                            std::to_string(n0) + " -> " + std::to_string(n1);
+                    }
+                }
+                const bool untouched = std::all_of(buf.begin(), buf.end(), [](uint8_t b) { return b == 0xa5; }) &&
+                    std::all_of(toks_w.begin(), toks_w.end(), [](llama_token t) { return t == -5; }) && n_w == 777 && !std::filesystem::exists(f_tmp);
+                if (!untouched) {
+                    wrap_bad += (wrap_bad.empty() ? "" : "; ") + std::string("outputs written");
+                }
+                std::filesystem::remove(f_tmp);
+            } else {
+                wrap_bad = "not run, the context is usable";
+            }
+            check(cfg, "state-entry", wrap_bad.empty(), "the C state functions on the unusable context: " +
+                (wrap_bad.empty() ? std::string("all 10 return 0 / false before they synchronize, outputs untouched") : wrap_bad));
+            const int  n_st0 = pl.n_staging;
+            const bool st    = llama_state_staging_reserve(lc.get());
+            check(cfg, "state-entry", !st && pl.n_staging - n_st0 == 1, std::string("llama_state_staging_reserve on the unusable context returns ") +
+                (st ? "true" : "false") + ", refusal lines " + std::to_string(pl.n_staging - n_st0));
+            // each entry refuses with allocation k of its refusal failing (k = 1, 2, ... until a call makes fewer than k): the promised
+            // result, no exception
+            std::string diag_bad;
+            if (!llama_context_usable(lc.get())) {
+                common_batch bd(lc.get());
+                bd.add(tokens[8], 8, C, true);
+                llama_batch_ext * bde = bd.get();
+                llama_token tok = tokens[8];
+                std::vector<uint8_t> dbuf(64);
+                size_t n_d = 777;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+                const std::tuple<const char *, long long, std::function<long long()>> dcalls[] = {
+                    { "llama_process decode",        -3, [&]() { return (long long) llama_process(lc.get(), LLAMA_PROCESS_TYPE_DECODE, bde); } },
+                    { "llama_process encode",        -3, [&]() { return (long long) llama_process(lc.get(), LLAMA_PROCESS_TYPE_ENCODE, bde); } },
+                    { "llama_decode",                -3, [&]() { return (long long) llama_decode(lc.get(), llama_batch_get_one(&tok, 1)); } },
+                    { "llama_encode",                -3, [&]() { return (long long) llama_encode(lc.get(), llama_batch_get_one(&tok, 1)); } },
+                    { "llama_state_get_size",         0, [&]() { return (long long) llama_state_get_size(lc.get()); } },
+                    { "llama_state_get_data",         0, [&]() { return (long long) llama_state_get_data(lc.get(), dbuf.data(), dbuf.size()); } },
+                    { "llama_state_seq_get_size",     0, [&]() { return (long long) llama_state_seq_get_size(lc.get(), C); } },
+                    { "llama_state_seq_get_data",     0, [&]() { return (long long) llama_state_seq_get_data(lc.get(), dbuf.data(), dbuf.size(), C); } },
+                    { "llama_state_seq_load_file",    0, [&]() { return (long long) llama_state_seq_load_file(lc.get(), f_seq.c_str(), C, nullptr, 0, &n_d); } },
+                    { "llama_state_load_file",        0, [&]() { return (long long) llama_state_load_file(lc.get(), f_all.c_str(), nullptr, 0, &n_d); } },
+                    { "llama_state_staging_reserve",  0, [&]() { return (long long) llama_state_staging_reserve(lc.get()); } },
+                };
+#pragma GCC diagnostic pop
+                for (const auto & [dname, want, fn] : dcalls) {
+                    for (int64_t k = 1; k <= 10000; k++) {
+                        long long r     = 0;
+                        bool      threw = false;
+                        poolshare_alloc = { k, 0 };
+                        try {
+                            r = fn();
+                        } catch (...) {
+                            threw = true;
+                        }
+                        const int64_t n_alloc = poolshare_alloc.n;
+                        poolshare_alloc = {};
+                        if (threw || r != want) {
+                            diag_bad += (diag_bad.empty() ? "" : "; ") + std::string(dname) + " at allocation " + std::to_string(k) + ": " +
+                                (threw ? std::string("an exception") : "returns " + std::to_string(r));
+                            break;
+                        }
+                        if (n_alloc < k) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                diag_bad = "not run, the context is usable";
+            }
+            check(cfg, "state-entry", diag_bad.empty(), "the refusals with every allocation in them failing in turn: " +
+                (diag_bad.empty() ? std::string("all 11 entries refuse, no exception") : diag_bad));
+            size_t n_seq_out = 777;
+            const size_t n_probe = llama_state_seq_load_file(lc.get(), f_seq.c_str(), C, nullptr, 0, &n_seq_out);
+            check(cfg, "state-entry", n_probe == 0 && n_seq_out == 777, "a probe of the saved sequence state returns " +
+                std::to_string(n_probe) + ", token count out " + std::to_string(n_seq_out));
+            std::vector<llama_token> toks_out(8, -5);
+            size_t n_all_out = 777;
+            const bool loaded = llama_state_load_file(lc.get(), f_all.c_str(), toks_out.data(), toks_out.size(), &n_all_out);
+            const bool untouched = std::all_of(toks_out.begin(), toks_out.end(), [](llama_token t) { return t == -5; });
+            check(cfg, "state-entry", !loaded && untouched && n_all_out == 777, std::string("a load of the saved state returns ") +
+                (loaded ? "true" : "false") + ", tokens out " + (untouched ? "untouched" : "written") + ", token count out " +
+                std::to_string(n_all_out));
+            std::filesystem::remove(f_seq);
+            std::filesystem::remove(f_all);
+        }
+
+        // pos-max: a batch with the position INT32_MAX is invalid when the batch is validated (no decode), INT32_MAX - 1 is not
+        {
+            llama_context_ptr lc = poolshare_ctx(model.get(), cfg);
+            auto accepted = [&](llama_pos pos) {
+                common_batch b(lc.get());
+                b.add(tokens[0], pos, P, true);
+                llama_batch_ext * be = b.get();
+                llama_batch_allocr ba((uint32_t) be->n_pos_per_embd);
+                return ba.init(*be, *llama_model_get_vocab(model.get()), false);
+            };
+            const llama_pos imax = std::numeric_limits<llama_pos>::max();
+            const bool a_max   = accepted(imax);
+            const bool a_below = accepted(imax - 1);
+            check(cfg, "pos-max", !a_max && a_below, std::string("a batch at position 2147483647 is ") + (a_max ? "accepted" : "refused") +
+                ", at 2147483646 " + (a_below ? "accepted" : "refused"));
+        }
+
+        // pos-step: the automatic position after p (llama_batch_compat, positions read at run time), host only
+        {
+            const llama_pos imax = std::numeric_limits<llama_pos>::max();
+            const std::vector<llama_pos> ps = { -1, 0, imax - 2, imax - 1, imax };
+            std::string got;
+            for (const llama_pos p : ps) {
+                got += (got.empty() ? "" : ", ") + std::to_string(llama_batch_compat::pos_after(p));
+            }
+            check(cfg, "pos-step", got == "0, 1, 2147483646, 2147483647, 2147483647", "the automatic positions after -1, 0, 2147483645, 2147483646, "
+                "2147483647: " + got);
+        }
+
+        // pos-decode: P with one token at 2147483645, then llama_decode with automatic positions: the token at 2147483646 decodes, the
+        // next one (2147483647) is refused (-1) and changes nothing, the context stays usable
+        {
+            llama_context_ptr lc = poolshare_ctx(model.get(), cfg);
+            const llama_pos imax = std::numeric_limits<llama_pos>::max();
+            common_batch b(lc.get());
+            b.add(tokens[0], imax - 2, P, true);
+            if (llama_process(lc.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+                throw std::runtime_error("pos-decode: failed to decode P at 2147483645");
+            }
+            llama_token tok[2] = { tokens[1], tokens[2] };
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+            const int rc1 = llama_decode(lc.get(), llama_batch_get_one(&tok[0], 1));
+            const std::string pos1 = poolshare_pos(lc.get(), P);
+            const int rc2 = llama_decode(lc.get(), llama_batch_get_one(&tok[1], 1));
+#pragma GCC diagnostic pop
+            const std::string pos2 = poolshare_pos(lc.get(), P);
+            const bool usable = llama_context_usable(lc.get());
+            check(cfg, "pos-decode", rc1 == 0 && pos1 == poolshare_pos_all(imax - 1) && rc2 == -1 && pos2 == pos1 && usable,
+                "the automatic positions after 2147483645: the first returns " + std::to_string(rc1) + " (P: " + pos1 + "), the next returns " +
+                std::to_string(rc2) + " (P: " + pos2 + "), llama_context_usable " + (usable ? "true" : "false"));
+        }
+
+        // rs-dup: P at 0..7, then three embedding rows of P at the M-RoPE positions 8, 8, 9 (one short ubatch) aborted before its first
+        // node. The trim from 8 would roll the recurrent state back by two positions = two rows, to a slot the graph did not write; P must
+        // go as a whole. Then P decodes again (from 0 if it is empty) and its next token at 8 gives the logits of a context without the
+        // failure
+        {
+            const char *  name   = "rs-dup";
+            const int64_t n_embd = llama_model_n_embd_inp(model.get());
+            std::vector<float> rows(3*n_embd);
+            for (size_t i = 0; i < rows.size(); i++) {
+                rows[i] = 0.01f*(float) ((int) (i % 11) - 5);
+            }
+            llama_context_ptr ref = poolshare_ctx(model.get(), cfg, 8);
+            if (!poolshare_decode(ref.get(), tokens, P, 0, 8, 0) || !poolshare_decode(ref.get(), tokens, P, 8, 1, 8)) {
+                throw std::runtime_error(std::string(name) + ": failed to decode the reference");
+            }
+            const std::vector<float> ref_logits = poolshare_logits(ref.get());
+
+            llama_context_ptr lc = poolshare_ctx(model.get(), cfg, 8);
+            poolshare_abort ab;
+            ab.ctx      = lc.get();
+            ab.seq      = P;
+            ab.pos_last = 9;
+            ab.at       = 1;
+            llama_set_abort_callback(lc.get(), poolshare_abort_cb, &ab);
+            if (!poolshare_decode(lc.get(), tokens, P, 0, 8, 0)) {
+                throw std::runtime_error(std::string(name) + ": failed to decode P");
+            }
+            common_batch e(lc.get());
+            const llama_pos pos_e[3][4] = { { 8, 8, 8, 0 }, { 8, 8, 8, 0 }, { 9, 9, 9, 0 } };
+            for (int k = 0; k < 3; k++) {
+                e.add_embd({ rows.data() + k*n_embd, 1, (size_t) n_embd }, pos_e[k], P, k == 2);
+            }
+            const int n_trim0  = pl.n_trim;
+            const int n_whole0 = pl.n_whole;
+            ab.armed = true;
+            const int rc = llama_process(lc.get(), LLAMA_PROCESS_TYPE_DECODE, e.get());
+            ab.armed = false;
+            llama_set_abort_callback(lc.get(), nullptr, nullptr);
+            if (ab.n_fired != 1 || ab.n_first != 0) {
+                throw std::runtime_error(std::string(name) + ": the abort did not fire at the first node of the call of the rows (" +
+                    std::to_string(ab.n_fired) + " aborts, " + std::to_string(ab.n_first) + " nodes before)");
+            }
+            const std::string pos = poolshare_pos(lc.get(), P);
+            check(cfg, name, rc == 2 && pos == poolshare_pos_all(-1), "the call of the rows at 8, 8, 9 returns " + std::to_string(rc) +
+                ", last position of P after it: " + pos);
+            check(cfg, name, pl.n_trim - n_trim0 == 0 && pl.n_whole - n_whole0 == 1, "cleanup lines: removing memory module entries " +
+                std::to_string(pl.n_trim - n_trim0) + ", removing the whole sequence " + std::to_string(pl.n_whole - n_whole0));
+            const bool again  = llama_memory_seq_pos_max(llama_get_memory(lc.get()), P) < 0;
+            const bool dec_ok = (!again || poolshare_decode(lc.get(), tokens, P, 0, 8, 0)) && poolshare_decode(lc.get(), tokens, P, 8, 1, 8);
+            const bool same   = dec_ok && poolshare_same_bits(poolshare_logits(lc.get()), ref_logits);
+            check(cfg, name, same, std::string("P decoded again ") + (again ? "from 0" : "from 8 only") + ", next token at 8 vs a context without the " +
+                "failure: " + (!dec_ok ? "a decode failed" : same ? "logits same" : "logits differ"));
+        }
+    }
+
+    // record-bound: the canonical valid position (kpool_valid_canon) at the int32 limit and below it, host only: (position, last
+    // position of the sequence) -> record
+    {
+        const llama_pos imax = std::numeric_limits<llama_pos>::max();
+        const llama_pos cases[][3] = {
+            { imax, imax,     imax }, { imax, imax - 1, imax }, { 5, imax, 5 }, { imax, 9, 10 }, { 12, 9, 10 }, { 10, 9, 10 },
+            { 8, 9, 8 }, { imax, -1, 0 }, { 0, -1, 0 },
+        };
+        for (const auto & c : cases) {
+            const llama_pos got = llama_memory_hybrid_idx::kpool_valid_canon(c[0], c[1]);
+            check(poolshare_cfgs[0], "record-bound", got == c[2], "record of position " + std::to_string(c[0]) + " with last position " +
+                std::to_string(c[1]) + ": " + std::to_string(got));
+        }
+    }
+
+    // rs-format: the states of sequence 0 (positions 0..7) of a clover-moe context with rs_replay (n_rs_seq 4) and of one without it
+    // (n_rs_seq 0), loaded into fresh contexts of both kinds
+    {
+        const poolshare_cfg & cfg  = poolshare_cfgs[0];
+        const char *          name = "rs-format";
+        gguf_context_ptr gguf_rs  = get_gguf_ctx(LLM_ARCH_CLOVER_MOE, true);
+        llama_model_ptr  model_rs = get_model(gguf_rs.get(), nullptr, seed, stdev, {});
+        const std::vector<llama_token> tokens_rs = get_tokens(8, llama_vocab_n_tokens(llama_model_get_vocab(model_rs.get())), seed);
+        auto ctx_rs = [&](uint32_t n_rs_seq) {
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = 256;
+            cparams.n_batch         = 16;
+            cparams.n_ubatch        = 16;
+            cparams.n_seq_max       = 1;
+            cparams.n_rs_seq        = n_rs_seq;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            llama_context_ptr lc(llama_init_from_model(model_rs.get(), cparams));
+            if (!lc) {
+                throw std::runtime_error(std::string(name) + ": failed to create a context");
+            }
+            return lc;
+        };
+        auto state_of = [&](uint32_t n_rs_seq) {
+            llama_context_ptr lc = ctx_rs(n_rs_seq);
+            if (!poolshare_decode(lc.get(), tokens_rs, 0, 0, 8, 0)) {
+                throw std::runtime_error(std::string(name) + ": failed to decode the writer");
+            }
+            std::vector<uint8_t> st(llama_state_seq_get_size(lc.get(), 0));
+            if (st.empty() || llama_state_seq_get_data(lc.get(), st.data(), st.size(), 0) != st.size()) {
+                throw std::runtime_error(std::string(name) + ": the writer's state does not save");
+            }
+            return st;
+        };
+        // the bytes read by a fresh reader, and its error line
+        auto load = [&](uint32_t n_rs_seq, const std::vector<uint8_t> & st, std::string & err) {
+            llama_context_ptr lc = ctx_rs(n_rs_seq);
+            pl.load_err.clear();
+            const size_t n = llama_state_seq_set_data(lc.get(), st.data(), st.size(), 0);
+            err = pl.load_err;
+            while (!err.empty() && err.back() == '\n') {
+                err.pop_back();
+            }
+            return n;
+        };
+        const std::vector<uint8_t> st_on  = state_of(4);
+        const std::vector<uint8_t> st_off = state_of(0);
+        // the format word, little endian: flags, version 1, 'S', 'R' - once in each state
+        auto word_at = [](const std::vector<uint8_t> & st, uint8_t flags, int & n_found) {
+            const uint8_t w[4] = { flags, 1, 'S', 'R' };
+            size_t at = 0;
+            n_found = 0;
+            for (size_t i = 0; i + 4 <= st.size(); i++) {
+                if (memcmp(st.data() + i, w, 4) == 0) {
+                    at = i;
+                    n_found++;
+                }
+            }
+            return at;
+        };
+        int n_on  = 0;
+        int n_off = 0;
+        word_at(st_on, 1, n_on);
+        const size_t at_off = word_at(st_off, 0, n_off);
+        check(cfg, name, n_on == 1 && n_off == 1, "format words in the state with rs_replay (flags 1): " + std::to_string(n_on) +
+            ", without (flags 0): " + std::to_string(n_off));
+        std::string err;
+        const size_t n_cross = load(0, st_on, err);
+        check(cfg, name, n_cross == 0 && err.find("the recurrent state was written with rs_replay on, this context has rs_replay off") != std::string::npos,
+            "the state with rs_replay into a reader without it returns " + std::to_string(n_cross) + ": " + (err.empty() ? "no error line" : err));
+        std::string err_on, err_off;
+        const size_t n_on_on   = load(4, st_on, err_on);
+        const size_t n_off_off = load(0, st_off, err_off);
+        check(cfg, name, n_on_on == st_on.size() && n_off_off == st_off.size(), "the same layout: rs_replay -> rs_replay returns " +
+            std::to_string(n_on_on) + " of " + std::to_string(st_on.size()) + " bytes, without -> without " + std::to_string(n_off_off) + " of " +
+            std::to_string(st_off.size()));
+        // a state written before the format word: the one without rs_replay with its word removed (as it is if it holds none)
+        std::vector<uint8_t> st_old = st_off;
+        if (n_off == 1) {
+            st_old.erase(st_old.begin() + at_off, st_old.begin() + at_off + 4);
+        }
+        std::string err_old_on, err_old_off;
+        const size_t n_old_off = load(0, st_old, err_old_off);
+        const size_t n_old_on  = load(4, st_old, err_old_on);
+        check(cfg, name, n_old_off == st_old.size() && n_old_on == 0 &&
+            err_old_on.find("a recurrent state without its format word is read only with rs_replay off") != std::string::npos,
+            "a state without the format word: a reader without rs_replay returns " + std::to_string(n_old_off) + " of " +
+            std::to_string(st_old.size()) + " bytes, one with rs_replay " + std::to_string(n_old_on) + ": " +
+            (err_old_on.empty() ? "no error line" : err_old_on));
+    }
+
+    // rs-load: for each memory with a recurrent part, a refused state read into sequence 0 while it holds cells (0..5), next to
+    // sequence 1 (0..3) in the same unified cache: the recurrent format word of the state names version 2, or (memories with an
+    // attention part) the state comes from a Q8_0 cache and the F16 cache refuses its keys. Rule: a refused read leaves the
+    // destination empty in every part and the other sequence as it was, and the destination decodes again; a whole-context state
+    // refused the same way leaves the whole memory empty
+    for (const llm_arch arch : { LLM_ARCH_CLOVER_MOE, LLM_ARCH_LFM2, LLM_ARCH_QWEN4EXP, LLM_ARCH_MAMBA }) {
+        const poolshare_cfg & cfg  = poolshare_cfgs[0];
+        gguf_context_ptr gguf_rl  = get_gguf_ctx(arch, moe_mandatory(arch));
+        llama_model_ptr  model_rl = get_model(gguf_rl.get(), nullptr, seed, stdev, {});
+        const std::vector<llama_token> tokens_rl = get_tokens(16, llama_vocab_n_tokens(llama_model_get_vocab(model_rl.get())), seed);
+        // a context (the K and V cache in type_kv, flash attention as the default resolves it), with 0 at 0..5 and 1 at 0..3 if fill
+        auto ctx_rl = [&](ggml_type type_kv, bool fill = true) {
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = 256;
+            cparams.n_batch         = 16;
+            cparams.n_ubatch        = 16;
+            cparams.n_seq_max       = 2;
+            cparams.kv_unified      = true;
+            cparams.type_k          = type_kv;
+            cparams.type_v          = type_kv;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            llama_context_ptr lc(llama_init_from_model(model_rl.get(), cparams));
+            if (!lc) {
+                throw std::runtime_error("rs-load: failed to create a context");
+            }
+            if (fill && (!poolshare_decode(lc.get(), tokens_rl, 0, 0, 6, 0) || !poolshare_decode(lc.get(), tokens_rl, 1, 8, 4, 0))) {
+                throw std::runtime_error("rs-load: failed to decode the sequences");
+            }
+            return lc;
+        };
+        auto seq_state = [](llama_context * lc, llama_seq_id seq) {
+            std::vector<uint8_t> st(llama_state_seq_get_size(lc, seq));
+            st.resize(llama_state_seq_get_data(lc, st.data(), st.size(), seq));
+            return st;
+        };
+        // the recurrent format word (little endian: flags 0 or 1, version 1, 'S', 'R') once in st, with version 2
+        auto version_2 = [](std::vector<uint8_t> st) {
+            size_t at = 0;
+            int    n  = 0;
+            for (size_t i = 0; i + 4 <= st.size(); i++) {
+                if (st[i] <= 1 && st[i + 1] == 1 && st[i + 2] == 'S' && st[i + 3] == 'R') {
+                    at = i;
+                    n++;
+                }
+            }
+            if (n != 1) {
+                throw std::runtime_error("rs-load: " + std::to_string(n) + " recurrent format words in a state");
+            }
+            st[at + 1] = 2;
+            return st;
+        };
+        std::string kind;
+        const std::string empty = rsload_parts(ctx_rl(GGML_TYPE_F16, false).get(), 0, &kind);
+        const std::string name  = "rs-load " + kind;
+
+        // a refused read of st into 0
+        auto refused = [&](const char * what, const std::vector<uint8_t> & st) {
+            llama_context_ptr lc = ctx_rl(GGML_TYPE_F16);
+            const std::string          before = rsload_parts(lc.get(), 0);
+            const std::vector<uint8_t> other  = seq_state(lc.get(), 1);
+            const size_t      rc    = llama_state_seq_set_data(lc.get(), st.data(), st.size(), 0);
+            const std::string after = rsload_parts(lc.get(), 0);
+            const bool        same  = seq_state(lc.get(), 1) == other;
+            const int         rc_d  = poolshare_decode_rc(lc.get(), tokens_rl, { 0 }, 0, 4, 0);
+            check(cfg, name.c_str(), rc == 0 && after == empty && same && rc_d == 0, std::string(what) + " into 0 (" + before + ") returns " +
+                std::to_string(rc) + "; 0 after it: " + after + "; 1 (the other sequence): " + (same ? "same" : "differ") +
+                "; 0 decodes again from 0: " + std::to_string(rc_d));
+        };
+        refused("a state of 0 with the recurrent format version 2", version_2(seq_state(ctx_rl(GGML_TYPE_F16).get(), 0)));
+        {
+            llama_context_ptr lc = ctx_rl(GGML_TYPE_F16);
+            std::vector<uint8_t> st(llama_state_get_size(lc.get()));
+            st.resize(llama_state_get_data(lc.get(), st.data(), st.size()));
+            st = version_2(st);
+            const size_t      rc = llama_state_set_data(lc.get(), st.data(), st.size());
+            const std::string a0 = rsload_parts(lc.get(), 0);
+            const std::string a1 = rsload_parts(lc.get(), 1);
+            check(cfg, name.c_str(), rc == 0 && a0 == empty && a1 == empty, "a whole state with the recurrent format version 2 returns " +
+                std::to_string(rc) + "; 0 after it: " + a0 + "; 1 after it: " + a1);
+        }
+        if (kind != "recurrent") {
+            refused("a state of 0 from a Q8_0 cache", seq_state(ctx_rl(GGML_TYPE_Q8_0).get(), 0));
+        }
+
+        // rs-load, a state that ends inside the recurrent metadata (an exception in state_read_meta): a whole state after the first cell
+        // and 6 bytes of the second, so one cell already holds its position and owner, leaves the whole memory empty (every recurrent
+        // cell too) and 0 decodes from 0; a state of 0 that ends inside its cell leaves 0 empty and 1 as it was
+        auto cut_meta = [](const std::vector<uint8_t> & st, bool whole) {
+            size_t at = 0;
+            int    n  = 0;
+            for (size_t i = 0; i + 4 <= st.size(); i++) {
+                if (st[i] <= 1 && st[i + 1] == 1 && st[i + 2] == 'S' && st[i + 3] == 'R') {
+                    at = i;
+                    n++;
+                }
+            }
+            if (n != 1 || at + 8 > st.size()) {
+                throw std::runtime_error("rs-load: " + std::to_string(n) + " recurrent format words in a state");
+            }
+            // after the word: the cell count, then per cell its position, its owner count, its owners (whole states), its pending count
+            // (rs_replay, flag 1)
+            uint32_t n_cells = 0;
+            memcpy(&n_cells, st.data() + at + 4, sizeof(n_cells));
+            size_t end = at + 8 + 6;
+            if (whole) {
+                uint32_t n_seq = 0;
+                if (n_cells < 2 || at + 16 > st.size()) {
+                    throw std::runtime_error("rs-load: a whole state with " + std::to_string(n_cells) + " recurrent cells");
+                }
+                memcpy(&n_seq, st.data() + at + 12, sizeof(n_seq));
+                end = at + 8 + 8 + 4*(size_t) n_seq + (st[at] & 1 ? 4 : 0) + 6;
+            }
+            if (end > st.size()) {
+                throw std::runtime_error("rs-load: the cut is after the end of the state");
+            }
+            return std::vector<uint8_t>(st.begin(), st.begin() + end);
+        };
+        {
+            llama_context_ptr lc = ctx_rl(GGML_TYPE_F16);
+            std::vector<uint8_t> st(llama_state_get_size(lc.get()));
+            st.resize(llama_state_get_data(lc.get(), st.data(), st.size()));
+            st = cut_meta(st, true);
+            const size_t      rc = llama_state_set_data(lc.get(), st.data(), st.size());
+            const std::string a0 = rsload_parts(lc.get(), 0);
+            const std::string a1 = rsload_parts(lc.get(), 1);
+            // the recurrent part: used cells, and cells with a position, an owner or a tail
+            llama_memory_i *         mem = llama_get_memory(lc.get());
+            llama_memory_recurrent * mr  = dynamic_cast<llama_memory_recurrent *>(mem);
+            if (auto * mi = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
+                mr = mi->get_mem_recr();
+            } else if (auto * mh = dynamic_cast<llama_memory_hybrid *>(mem)) {
+                mr = mh->get_mem_recr();
+            } else if (auto * ms = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+                mr = ms->get_mem_recr();
+            }
+            // taken before the decode below, which uses a cell
+            int n_set = 0;
+            for (uint32_t i = 0; mr && i < mr->size; i++) {
+                n_set += mr->cells[i].pos != -1 || !mr->cells[i].seq_id.empty() || mr->cells[i].tail != -1;
+            }
+            const int64_t     used  = mr ? (int64_t) mr->used : -1;
+            const std::string cells = mr ? "used " + std::to_string(used) + ", cells with a position, owner or tail " + std::to_string(n_set) :
+                std::string("no recurrent part");
+            const int rc_d = poolshare_decode_rc(lc.get(), tokens_rl, { 0 }, 0, 4, 0);
+            check(cfg, name.c_str(), rc == 0 && a0 == empty && a1 == empty && used == 0 && n_set == 0 && rc_d == 0,
+                "a whole state that ends inside the recurrent metadata returns " + std::to_string(rc) + "; 0 after it: " + a0 + "; 1 after it: " +
+                a1 + "; recurrent part: " + cells + "; 0 decodes from 0: " + std::to_string(rc_d));
+        }
+        refused("a state of 0 that ends inside the recurrent metadata", cut_meta(seq_state(ctx_rl(GGML_TYPE_F16).get(), 0), false));
+    }
+
+    // swa-load: an LFM2 (hybrid-iswa, SWA window 32, an SWA cache of 256 cells), sequence 1 with positions 0..15 in cells 184..199 and
+    // 16..63 in cells 16..63, cells 0..15 free and the search head at 0 (sequences 2 and 3 placed and removed). A state of sequence 0
+    // (32 cells, written by another context) loaded into 0 takes cells 0..15 and the cells of 1 outside its window from 16 on
+    // (positions 16..31), and removes 0..15 of 1 below them. Control: accepted, 1 loses those cells. Refused by the recurrent format
+    // version 2 (after the SWA part) or by a state that ends inside the rows of the SWA part: the whole context state (every cell of
+    // every part with its rows, masked ones too) is as before (0 was empty), and after a token of 1 at 64 in this context and in one
+    // without the load the two whole states are the same; with flash attention on and off (V transposed)
+    {
+        const poolshare_cfg & cfg   = poolshare_cfgs[0];
+        gguf_context_ptr gguf_sw  = get_gguf_ctx(LLM_ARCH_LFM2, moe_mandatory(LLM_ARCH_LFM2));
+        llama_model_ptr  model_sw = get_model(gguf_sw.get(), nullptr, seed, stdev, {});
+        const std::vector<llama_token> tokens_sw = get_tokens(256, llama_vocab_n_tokens(llama_model_get_vocab(model_sw.get())), seed);
+        for (const bool fa : { true, false }) {
+            const std::string name = std::string("swa-load fa ") + (fa ? "on" : "off");
+            auto ctx_sw = [&](bool setup) {
+                llama_context_params cparams = llama_context_default_params();
+                cparams.n_ctx           = 256;
+                cparams.n_batch         = 256;
+                cparams.n_ubatch        = 16;
+                cparams.n_seq_max       = 4;
+                cparams.kv_unified      = true;
+                cparams.type_k          = GGML_TYPE_F16;
+                cparams.type_v          = GGML_TYPE_F16;
+                cparams.flash_attn_type = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                cparams.n_threads       = 4;
+                cparams.n_threads_batch = 4;
+                llama_context_ptr lc(llama_init_from_model(model_sw.get(), cparams));
+                if (!lc) {
+                    throw std::runtime_error("swa-load: failed to create a context");
+                }
+                llama_memory_t mem = llama_get_memory(lc.get());
+                // 2 in cells 0..15, 3 in 16..183, 1 at 0..15 in 184..199; without 3, 1 at 16..63 in 16..63; without 2 (a removal moves
+                // the search head down to the first cell it frees)
+                const bool ok = !setup || (
+                    poolshare_decode(lc.get(), tokens_sw, 2, 0, 16, 0) && poolshare_decode(lc.get(), tokens_sw, 3, 16, 168, 0) &&
+                    poolshare_decode(lc.get(), tokens_sw, 1, 184, 16, 0) && llama_memory_seq_rm(mem, 3, -1, -1) &&
+                    poolshare_decode(lc.get(), tokens_sw, 1, 200, 48, 16) && llama_memory_seq_rm(mem, 2, -1, -1));
+                if (!ok) {
+                    throw std::runtime_error("swa-load: failed to build the cache");
+                }
+                return lc;
+            };
+            auto whole = [](llama_context * lc) {
+                std::vector<uint8_t> st(llama_state_get_size(lc));
+                st.resize(llama_state_get_data(lc, st.data(), st.size()));
+                return st;
+            };
+            // sequence 1 in the SWA cache: its positions and cells
+            auto swa_1 = [](llama_context * lc) {
+                auto * ms = dynamic_cast<llama_memory_hybrid_iswa *>(llama_get_memory(lc));
+                if (!ms) {
+                    throw std::runtime_error("swa-load: the memory is not hybrid-iswa");
+                }
+                const llama_kv_cache * kv = ms->get_mem_attn()->get_swa();
+                return std::to_string(kv->seq_pos_min(1)) + ".." + std::to_string(kv->seq_pos_max(1)) + " (" +
+                    std::to_string(kv->get_cells(1).seq_pos_get(1).size()) + " cells)";
+            };
+            std::vector<uint8_t> st0;
+            {
+                llama_context_ptr src = ctx_sw(false);
+                if (!poolshare_decode(src.get(), tokens_sw, 0, 32, 32, 0)) {
+                    throw std::runtime_error("swa-load: failed to decode the state of 0");
+                }
+                st0.resize(llama_state_seq_get_size(src.get(), 0));
+                st0.resize(llama_state_seq_get_data(src.get(), st0.data(), st0.size(), 0));
+            }
+            // the recurrent format word in st0 (as version_2 of rs-load)
+            size_t at = 0;
+            int    n_at = 0;
+            for (size_t i = 0; i + 4 <= st0.size(); i++) {
+                if (st0[i] <= 1 && st0[i + 1] == 1 && st0[i + 2] == 'S' && st0[i + 3] == 'R') {
+                    at = i;
+                    n_at++;
+                }
+            }
+            if (n_at != 1 || at == 0) {
+                throw std::runtime_error("swa-load: " + std::to_string(n_at) + " recurrent format words in the state of 0");
+            }
+            {
+                llama_context_ptr lc = ctx_sw(true);
+                const std::string b  = swa_1(lc.get());
+                const size_t      rc = llama_state_seq_set_data(lc.get(), st0.data(), st0.size(), 0);
+                const std::string a  = swa_1(lc.get());
+                check(cfg, name.c_str(), rc == st0.size() && a != b, "control: the state of 0 accepted returns " + std::to_string(rc) +
+                    " of " + std::to_string(st0.size()) + " bytes; 1 in the SWA cache: " + b + " -> " + a);
+            }
+            auto refused_sw = [&](const char * what, const std::vector<uint8_t> & st) {
+                llama_context_ptr lc     = ctx_sw(true);
+                llama_context_ptr ref    = ctx_sw(true);
+                const std::vector<uint8_t> before = whole(lc.get());
+                const std::string b  = swa_1(lc.get());
+                const size_t      rc = llama_state_seq_set_data(lc.get(), st.data(), st.size(), 0);
+                const std::string a  = swa_1(lc.get());
+                const bool same = whole(lc.get()) == before;
+                check(cfg, name.c_str(), rc == 0 && same && a == b, std::string(what) + " returns " + std::to_string(rc) +
+                    "; the whole state after it vs before: " + (same ? "same" : "differ") + "; 1 in the SWA cache: " + b + " -> " + a);
+                const int  rc_l = poolshare_decode_rc(lc.get(),  tokens_sw, { 1 }, 248, 1, 64);
+                const int  rc_r = poolshare_decode_rc(ref.get(), tokens_sw, { 1 }, 248, 1, 64);
+                const bool next = whole(lc.get()) == whole(ref.get());
+                check(cfg, name.c_str(), rc_l == 0 && rc_r == 0 && next, std::string("then a token of 1 at 64 returns ") +
+                    std::to_string(rc_l) + " (without the load " + std::to_string(rc_r) + "), the whole state vs without the load: " +
+                    (next ? "same" : "differ") + " (" + what + ")");
+            };
+            {
+                std::vector<uint8_t> st = st0;
+                st[at + 1] = 2;
+                refused_sw("the state of 0 with the recurrent format version 2", st);
+            }
+            refused_sw("the state of 0 that ends inside the rows of its SWA part", std::vector<uint8_t>(st0.begin(), st0.begin() + at - 1));
+        }
+    }
+
+    // rs-legacy: qwen4exp refuses a state whose recurrent part has no format word (written before it; such a state is the one with the
+    // word removed), of a sequence or whole, by name: the destination (whole: the memory) is empty afterwards, the other sequence as
+    // it was, and the context decodes; the same states with the word load, and the next token equals a context that decoded it. Other
+    // models keep the rule of rs-format (a state without the word is read with rs_replay off)
+    {
+        const poolshare_cfg & cfg  = poolshare_cfgs[0];
+        const char *          name = "rs-legacy";
+        // a qwen4exp context, unified F16, with 0 at 0..5 and 1 at 0..3 if fill
+        auto ctx_lg = [&](bool fill) {
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = 256;
+            cparams.n_batch         = 16;
+            cparams.n_ubatch        = 16;
+            cparams.n_seq_max       = 2;
+            cparams.kv_unified      = true;
+            cparams.type_k          = GGML_TYPE_F16;
+            cparams.type_v          = GGML_TYPE_F16;
+            cparams.n_threads       = 4;
+            cparams.n_threads_batch = 4;
+            llama_context_ptr lc(llama_init_from_model(model.get(), cparams));
+            if (!lc) {
+                throw std::runtime_error("rs-legacy: failed to create a context");
+            }
+            if (fill && (!poolshare_decode(lc.get(), tokens, 0, 0, 6, 0) || !poolshare_decode(lc.get(), tokens, 1, 8, 4, 0))) {
+                throw std::runtime_error("rs-legacy: failed to decode the sequences");
+            }
+            return lc;
+        };
+        // st without its recurrent format word (flags 0 or 1, version 1, 'S', 'R'; once in st)
+        auto old_writer = [](std::vector<uint8_t> st) {
+            size_t at = 0;
+            int    n  = 0;
+            for (size_t i = 0; i + 4 <= st.size(); i++) {
+                if (st[i] <= 1 && st[i + 1] == 1 && st[i + 2] == 'S' && st[i + 3] == 'R') {
+                    at = i;
+                    n++;
+                }
+            }
+            if (n != 1) {
+                throw std::runtime_error("rs-legacy: " + std::to_string(n) + " recurrent format words in a state");
+            }
+            st.erase(st.begin() + at, st.begin() + at + 4);
+            return st;
+        };
+        auto last_err = [&]() {
+            std::string err = pl.load_err;
+            while (!err.empty() && err.back() == '\n') {
+                err.pop_back();
+            }
+            return err.empty() ? std::string("no error line") : err;
+        };
+        // the logits of a token of 0 at 6 (the token after the history of 0)
+        auto next_logits = [&](llama_context * lc) {
+            if (!poolshare_decode(lc, tokens, 0, 6, 1, 6)) {
+                return std::vector<float>();
+            }
+            const float * l = llama_get_logits_ith(lc, -1);
+            return std::vector<float>(l, l + n_vocab);
+        };
+        const std::string reason = "a qwen4exp state without the recurrent format word comes from an older writer and is refused";
+        std::vector<uint8_t> st_new;
+        {
+            llama_context_ptr writer = ctx_lg(true);
+            st_new.resize(llama_state_seq_get_size(writer.get(), 0));
+            st_new.resize(llama_state_seq_get_data(writer.get(), st_new.data(), st_new.size(), 0));
+        }
+        {
+            const std::vector<uint8_t> st = old_writer(st_new);
+            llama_context_ptr lc = ctx_lg(true);
+            const std::string          before = rsload_parts(lc.get(), 0);
+            std::vector<uint8_t>       other(llama_state_seq_get_size(lc.get(), 1));
+            other.resize(llama_state_seq_get_data(lc.get(), other.data(), other.size(), 1));
+            pl.load_err.clear();
+            const size_t      rc    = llama_state_seq_set_data(lc.get(), st.data(), st.size(), 0);
+            const std::string err   = last_err();
+            const std::string after = rsload_parts(lc.get(), 0);
+            std::vector<uint8_t> other_after(llama_state_seq_get_size(lc.get(), 1));
+            other_after.resize(llama_state_seq_get_data(lc.get(), other_after.data(), other_after.size(), 1));
+            const bool same = other_after == other;
+            const int  rc_d = poolshare_decode_rc(lc.get(), tokens, { 0 }, 0, 4, 0);
+            check(cfg, name, rc == 0 && err.find(reason) != std::string::npos && after == "attention -1, recurrent -1, indexer -1" && same && rc_d == 0,
+                "the state of 0 without the format word into 0 (" + before + ") returns " + std::to_string(rc) + ": " + err + "; 0 after it: " +
+                after + "; 1: " + (same ? "same" : "differ") + "; 0 decodes again from 0: " + std::to_string(rc_d));
+        }
+        {
+            llama_context_ptr ref = ctx_lg(false);
+            if (!poolshare_decode(ref.get(), tokens, 0, 0, 6, 0)) {
+                throw std::runtime_error("rs-legacy: failed to decode the reference");
+            }
+            const std::vector<float> l_ref = next_logits(ref.get());
+            llama_context_ptr lc = ctx_lg(false);
+            const size_t      rc    = llama_state_seq_set_data(lc.get(), st_new.data(), st_new.size(), 0);
+            const std::string after = rsload_parts(lc.get(), 0);
+            const std::vector<float> l = next_logits(lc.get());
+            const bool same = !l.empty() && l.size() == l_ref.size() && memcmp(l.data(), l_ref.data(), l.size()*sizeof(float)) == 0;
+            check(cfg, name, rc == st_new.size() && same, "the state of 0 with the format word into a new context returns " + std::to_string(rc) +
+                " of " + std::to_string(st_new.size()) + " bytes; 0 after it: " + after + "; its next token vs a context that decoded 0: logits " +
+                (l.empty() ? std::string("none") : same ? "same" : "differ"));
+        }
+        std::vector<uint8_t> wst_new;
+        std::vector<float>   l_writer;
+        {
+            llama_context_ptr writer = ctx_lg(true);
+            wst_new.resize(llama_state_get_size(writer.get()));
+            wst_new.resize(llama_state_get_data(writer.get(), wst_new.data(), wst_new.size()));
+            l_writer = next_logits(writer.get());
+        }
+        {
+            const std::vector<uint8_t> st = old_writer(wst_new);
+            llama_context_ptr lc = ctx_lg(true);
+            pl.load_err.clear();
+            const size_t      rc   = llama_state_set_data(lc.get(), st.data(), st.size());
+            const std::string err  = last_err();
+            const std::string a0   = rsload_parts(lc.get(), 0);
+            const std::string a1   = rsload_parts(lc.get(), 1);
+            const int         rc_d = poolshare_decode_rc(lc.get(), tokens, { 0 }, 0, 4, 0);
+            check(cfg, name, rc == 0 && err.find(reason) != std::string::npos && a0 == "attention -1, recurrent -1, indexer -1" && a1 == a0 && rc_d == 0,
+                "the whole state without the format word returns " + std::to_string(rc) + ": " + err + "; 0 after it: " + a0 + "; 1 after it: " +
+                a1 + "; 0 decodes from 0: " + std::to_string(rc_d));
+        }
+        {
+            llama_context_ptr lc = ctx_lg(false);
+            const size_t      rc = llama_state_set_data(lc.get(), wst_new.data(), wst_new.size());
+            const std::string a0 = rsload_parts(lc.get(), 0);
+            const std::string a1 = rsload_parts(lc.get(), 1);
+            const std::vector<float> l = next_logits(lc.get());
+            const bool same = !l.empty() && l.size() == l_writer.size() && memcmp(l.data(), l_writer.data(), l.size()*sizeof(float)) == 0;
+            check(cfg, name, rc == wst_new.size() && same, "the whole state with the format word into a new context returns " + std::to_string(rc) +
+                " of " + std::to_string(wst_new.size()) + " bytes; 0 after it: " + a0 + "; 1 after it: " + a1 +
+                "; the next token of 0 vs the writer: logits " + (l.empty() ? std::string("none") : same ? "same" : "differ"));
+        }
+    }
+
+    // seq-set-alloc: llama_state_seq_set_data() whose first allocation (its reader) fails returns 0 with an error line and throws
+    // nothing; the reader is made before any change, so 0 and 1 are as before, and the same state then loads
+    {
+        const poolshare_cfg & cfg  = poolshare_cfgs[0];
+        const char *          name = "seq-set-alloc";
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 256;
+        cparams.n_batch         = 16;
+        cparams.n_ubatch        = 16;
+        cparams.n_seq_max       = 2;
+        cparams.kv_unified      = true;
+        cparams.type_k          = GGML_TYPE_F16;
+        cparams.type_v          = GGML_TYPE_F16;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        llama_context_ptr lc(llama_init_from_model(model.get(), cparams));
+        if (!lc || !poolshare_decode(lc.get(), tokens, 0, 0, 6, 0) || !poolshare_decode(lc.get(), tokens, 1, 8, 4, 0)) {
+            throw std::runtime_error("seq-set-alloc: failed to create or fill a context");
+        }
+        std::vector<uint8_t> st(llama_state_seq_get_size(lc.get(), 0));
+        st.resize(llama_state_seq_get_data(lc.get(), st.data(), st.size(), 0));
+        const std::string p0 = rsload_parts(lc.get(), 0);
+        const std::string p1 = rsload_parts(lc.get(), 1);
+        pl.load_err.clear();
+        size_t      rc = 1;
+        std::string threw;
+        poolshare_alloc = { 1, 0 };
+        try {
+            rc = llama_state_seq_set_data(lc.get(), st.data(), st.size(), 0);
+        } catch (const std::exception & e) {
+            threw = std::string("threw ") + e.what();
+        } catch (...) {
+            threw = "threw an exception that is not a std::exception";
+        }
+        const int64_t n_alloc = poolshare_alloc.n;
+        poolshare_alloc = {};
+        std::string err = pl.load_err;
+        while (!err.empty() && err.back() == '\n') {
+            err.pop_back();
+        }
+        const std::string a0 = rsload_parts(lc.get(), 0);
+        const std::string a1 = rsload_parts(lc.get(), 1);
+        check(cfg, name, n_alloc >= 1 && threw.empty() && rc == 0 && err.find("state_seq_set_data: error loading state: ") != std::string::npos &&
+            a0 == p0 && a1 == p1, "the state of 0 into 0 with its first allocation failing: " + (threw.empty() ? "returns " + std::to_string(rc) : threw) +
+            "; " + (err.empty() ? std::string("no error line") : err) + "; 0: " + (a0 == p0 ? "as before" : a0) + "; 1: " + (a1 == p1 ? "as before" : a1));
+        const size_t      rc2  = llama_state_seq_set_data(lc.get(), st.data(), st.size(), 0);
+        const std::string b0   = rsload_parts(lc.get(), 0);
+        const int         rc_d = poolshare_decode_rc(lc.get(), tokens, { 0 }, 6, 1, 6);
+        check(cfg, name, rc2 == st.size() && b0 == p0 && rc_d == 0, "the same state then returns " + std::to_string(rc2) + " of " +
+            std::to_string(st.size()) + " bytes; 0 after it: " + (b0 == p0 ? "as before" : b0) + "; 0 decodes at 6: " + std::to_string(rc_d));
+    }
+
+    // abort-kv: a llama model (attention cache only), unified F16, every token in the sequences 0 and 1: a call at 0..15 in two pieces
+    // of 8 aborted after the first node of its second piece keeps the first piece of both sequences; the rest goes on from 8
+    {
+        const poolshare_cfg & cfg  = poolshare_cfgs[0];
+        const char *          name = "abort-kv";
+        gguf_context_ptr gguf_kv  = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+        llama_model_ptr  model_kv = get_model(gguf_kv.get(), nullptr, seed, stdev, {});
+        const std::vector<llama_token> tokens_kv = get_tokens(16, llama_vocab_n_tokens(llama_model_get_vocab(model_kv.get())), seed);
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 256;
+        cparams.n_batch         = 16;
+        cparams.n_ubatch        = 8;
+        cparams.n_seq_max       = 2;
+        cparams.kv_unified      = true;
+        cparams.type_k          = GGML_TYPE_F16;
+        cparams.type_v          = GGML_TYPE_F16;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        llama_context_ptr kv(llama_init_from_model(model_kv.get(), cparams));
+        if (!kv) {
+            throw std::runtime_error("failed to create the llama context of abort-kv");
+        }
+        llama_memory_t mem_kv = llama_get_memory(kv.get());
+        if (dynamic_cast<llama_kv_cache *>(mem_kv) == nullptr) {
+            throw std::runtime_error("abort-kv: the memory is not an attention cache only");
+        }
+        auto span = [&](llama_seq_id s) {
+            return "[" + std::to_string(llama_memory_seq_pos_min(mem_kv, s)) + ", " + std::to_string(llama_memory_seq_pos_max(mem_kv, s)) + "]";
+        };
+        poolshare_abort ab;
+        ab.ctx      = kv.get();
+        ab.seq      = 0;
+        ab.pos_last = 15;
+        ab.at       = 1;
+        llama_set_abort_callback(kv.get(), poolshare_abort_cb, &ab);
+        const int n_whole0 = pl.n_whole;
+        ab.armed = true;
+        const int rc = poolshare_decode_rc(kv.get(), tokens_kv, { 0, 1 }, 0, 16, 0);
+        ab.armed = false;
+        poolshare_abort_control(ab, name, rc, 7);
+        LOG("      qwen4exp poolshare, %s, %s: abort at call %lld of the second piece, %lld calls in the first\n",
+            cfg.name, name, (long long) ab.n_second, (long long) ab.n_first);
+        check(cfg, name, rc == 2, "the failed call of 0 and 1 returns " + std::to_string(rc));
+        check(cfg, name, span(0) == "[0, 7]", "positions of 0 after the failed call: " + span(0));
+        check(cfg, name, span(1) == "[0, 7]", "positions of 1 after the failed call: " + span(1));
+        check(cfg, name, pl.n_whole - n_whole0 == 0, "whole-sequence removals logged: " + std::to_string(pl.n_whole - n_whole0));
+        const int rc_again = poolshare_decode_rc(kv.get(), tokens_kv, { 0, 1 }, 8, 8, 8);
+        check(cfg, name, rc_again == 0 && span(0) == "[0, 15]" && span(1) == "[0, 15]", "the call again of 8..15 returns " +
+            std::to_string(rc_again) + ", positions of 0 " + span(0) + ", of 1 " + span(1));
+        llama_set_abort_callback(kv.get(), nullptr, nullptr);
+    }
+
+    LOG("qwen4exp poolshare: %d checks, %d failed\n", n_checks, n_failed);
+
+    llama_log_set(nullptr, nullptr);
+    return n_failed == 0 && n_checks > 0 ? 0 : 1;
+}
+#else
+static int test_poolshare_cp_child(const size_t, const float, const int, const int) {
+    return 1;
+}
+
+static int test_poolshare_prep_child(const size_t, const float, const int, const int, const int) {
+    return 1;
+}
+
+static int test_poolshare(const char *, const size_t, const float) {
+    LOG("--poolshare reads the internal memory types and forks, not on Windows: skipped, not a pass\n");
+    return 77;
+}
+#endif
+
 // a K-shift is correct if decoding at [d, d+n) and shifting by -d gives the same probe logits as decoding at [0, n)
 static int test_kv_shift(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
     struct user_data_t {
@@ -4305,6 +7732,18 @@ int main(int argc, char ** argv) {
     bool mtp_reserve = false;
     bool qsa_window = false;
     bool ple_order = false;
+    bool poolshare = false;
+    int  poolshare_cp_child_fd  = -1;
+    int  poolshare_cp_child_cfg = -1;
+    int  poolshare_prep_child_fd  = -1;
+    int  poolshare_prep_child_cfg = -1;
+    int  poolshare_prep_child_new = -1;
+    int  poolshare_tok_child_fd   = -1;
+    int  poolshare_tok_child_cfg  = -1;
+    bool one_seq_rows = false;
+    bool one_seq_split = false;
+    bool one_owner = false;
+    bool sched_chk = false;
     bool ckpt_staged = false;
     int  ckpt_staged_child_fd = -1;
     bool prewarm = false;
@@ -4409,6 +7848,41 @@ int main(int argc, char ** argv) {
             qsa_window = true;
         } else if (strcmp(argv[i], "--ple-order") == 0) {
             ple_order = true;
+        } else if (strcmp(argv[i], "--poolshare") == 0) {
+            poolshare = true;
+        } else if (strcmp(argv[i], "--poolshare-cp-child") == 0) {
+            if (i + 2 < argc) {
+                poolshare_cp_child_fd  = std::stoi(argv[++i]);
+                poolshare_cp_child_cfg = std::stoi(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--poolshare-tok-child") == 0) {
+            if (i + 2 < argc) {
+                poolshare_tok_child_fd  = std::stoi(argv[++i]);
+                poolshare_tok_child_cfg = std::stoi(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--poolshare-prep-child") == 0) {
+            if (i + 3 < argc) {
+                poolshare_prep_child_fd  = std::stoi(argv[++i]);
+                poolshare_prep_child_cfg = std::stoi(argv[++i]);
+                poolshare_prep_child_new = std::stoi(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--one-seq-rows") == 0) {
+            one_seq_rows = true;
+        } else if (strcmp(argv[i], "--one-seq-split") == 0) {
+            one_seq_split = true;
+        } else if (strcmp(argv[i], "--one-owner") == 0) {
+            one_owner = true;
+        } else if (strcmp(argv[i], "--sched-check") == 0) {
+            sched_chk = true;
         } else if (strcmp(argv[i], "--ckpt-staged") == 0) {
             ckpt_staged = true;
         } else if (strcmp(argv[i], "--ckpt-staged-child") == 0) {
@@ -4497,6 +7971,32 @@ int main(int argc, char ** argv) {
         if (ple_order) {
             return test_ple_order(seed, stdev);
         }
+        if (poolshare_cp_child_fd >= 0) {
+            return test_poolshare_cp_child(seed, stdev, poolshare_cp_child_fd, poolshare_cp_child_cfg);
+        }
+        if (poolshare_tok_child_fd >= 0) {
+            return test_poolshare_tok_child(seed, stdev, poolshare_tok_child_fd, poolshare_tok_child_cfg);
+        }
+        if (poolshare_prep_child_fd >= 0) {
+            return test_poolshare_prep_child(seed, stdev, poolshare_prep_child_fd, poolshare_prep_child_cfg, poolshare_prep_child_new);
+        }
+        if (poolshare) {
+            return test_poolshare(argv[0], seed, stdev);
+        }
+        if (one_seq_rows) {
+            return test_one_seq_rows(seed, stdev);
+        }
+        if (one_owner) {
+            return test_one_owner(seed, stdev);
+        }
+#ifndef _WIN32
+        if (sched_chk) {
+            return test_sched_check(seed, stdev);
+        }
+        if (one_seq_split) {
+            return test_one_seq_split(seed, stdev);
+        }
+#endif
         if (ckpt_staged_child_fd >= 0) {
             return test_ckpt_staged_child(seed, stdev, ckpt_staged_child_fd);
         }
