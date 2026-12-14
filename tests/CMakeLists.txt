@@ -478,6 +478,8 @@ llama_build_and_test(test-log.cpp  LABEL behavior)
 llama_build_and_test(test-speculative-shortlist.cpp  LABEL behavior)
 llama_build_and_test(test-tok-cache.cpp  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
 llama_build_and_test(test-backend-staged.cpp  LABEL behavior LINK ggml-base)
+# the copy paths of the CUDA / HIP backend (ggml/src/ggml-cuda/cpy-path.h) on the host
+llama_build_and_test(test-cuda-cpy-path.cpp  LABEL behavior LINK ggml-base)
 if (NOT WIN32)
     # the table reads the environment once per process: every case runs in a forked child
     llama_build_and_test(test-kperf.cpp  LABEL behavior LINK ggml-base)

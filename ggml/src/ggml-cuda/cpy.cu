@@ -1,4 +1,5 @@
 #include "cpy.cuh"
+#include "cpy-path.h"
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
@@ -386,44 +387,58 @@ static void ggml_cpy_f32_iq4_nl_cuda(
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
-// check if a same-type copy reduces to a 2D strided copy (height rows of width
-// contiguous bytes), so it can use cudaMemcpy2DAsync instead of the scalar kernel
-static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
-        size_t & width, size_t & height, size_t & spitch, size_t & dpitch) {
-    // require matching shape: a reshaped copy maps elements by flat order, which the
-    // prefix walk below does not handle
-    if (src0->type != src1->type || !ggml_are_same_shape(src0, src1)) {
-        return false;
+#ifdef GGML_USE_HIP
+// T: 4-byte words when the pointers, pitches and width allow it, else bytes
+// the bytes go through a memcpy of constant size into a local T, never through a T lvalue over the tensor data
+template <typename T>
+static __global__ void k_memcpy_2d(char * dst, const size_t dpitch, const char * src, const size_t spitch, const size_t width, const size_t height) {
+    const size_t n = width / sizeof(T);
+    for (size_t r = blockIdx.y; r < height; r += gridDim.y) {
+        const char * s = src + r*spitch;
+        char *       d = dst + r*dpitch;
+        for (size_t i = (size_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x*blockDim.x) {
+            T v;
+            memcpy(&v, __builtin_assume_aligned(s + i*sizeof(T), sizeof(T)), sizeof(T));
+            memcpy(__builtin_assume_aligned(d + i*sizeof(T), sizeof(T)), &v, sizeof(T));
+        }
     }
+}
+#endif // GGML_USE_HIP
 
-    // grow the contiguous prefix block shared by both tensors
-    size_t block_nb = ggml_element_size(src0);
-    int d = 0;
-    for (; d < GGML_MAX_DIMS; ++d) {
-        if (src0->nb[d] != block_nb || src1->nb[d] != block_nb) {
+void ggml_cuda_memcpy_2d_d2d(void * dst, size_t dpitch, const void * src, size_t spitch, size_t width, size_t height, cudaStream_t stream) {
+#ifdef GGML_USE_HIP
+    // a device to device hipMemcpy2DAsync that a stream capture records sometimes copies other bytes on the first launch of the graph
+    // (gfx1103: a row of the copy lands in the buffer of another tensor); a capture records a copy kernel, other launches keep the runtime copy
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    switch (status) {
+        case cudaStreamCaptureStatusNone:
             break;
+        case cudaStreamCaptureStatusActive: {
+            GGML_ASSERT(spitch >= width && dpitch >= width);
+            if (width == 0 || height == 0) {
+                return;
+            }
+            const int    threads = 256;
+            const bool   words   = (((uintptr_t) dst | (uintptr_t) src | dpitch | spitch | width) % 4) == 0;
+            const size_t n       = words ? width/4 : width;
+            const dim3   grid((unsigned) std::min<size_t>((n + threads - 1)/threads, 64), (unsigned) std::min<size_t>(height, 65535));
+            if (words) {
+                k_memcpy_2d<uint32_t><<<grid, threads, 0, stream>>>((char *) dst, dpitch, (const char *) src, spitch, width, height);
+            } else {
+                k_memcpy_2d<uint8_t><<<grid, threads, 0, stream>>>((char *) dst, dpitch, (const char *) src, spitch, width, height);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
         }
-        block_nb *= src0->ne[d];
+        case cudaStreamCaptureStatusInvalidated:
+            // the capture failed before this call: nothing can be recorded and the runtime copy would not run either
+            GGML_ABORT("%s: the capture of the stream is invalidated", __func__);
+        default:
+            GGML_ABORT("%s: unknown capture status %d", __func__, (int) status);
     }
-
-    // d == 0: nothing contiguous; d == GGML_MAX_DIMS: fully contiguous (handled by memcpy)
-    if (d == 0 || d == GGML_MAX_DIMS) {
-        return false;
-    }
-
-    // dim d carries the rows; everything above it must be a single element
-    for (int i = d + 1; i < GGML_MAX_DIMS; ++i) {
-        if (src0->ne[i] != 1) {
-            return false;
-        }
-    }
-
-    width  = block_nb;
-    height = src0->ne[d];
-    spitch = src0->nb[d];
-    dpitch = src1->nb[d];
-
-    return spitch >= width && dpitch >= width;
+#endif // GGML_USE_HIP
+    CUDA_CHECK(cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice, stream));
 }
 
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
@@ -475,8 +490,7 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
             CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
         }
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
-        CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
-                                     mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
+        ggml_cuda_memcpy_2d_d2d(src1_ddc, mc_dpitch, src0_ddc, mc_spitch, mc_width, mc_height, main_stream);
     } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F8_E4M3) {
         ggml_cpy_scalar_cuda<uint8_t, uint8_t>
             (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);

@@ -1,4 +1,5 @@
 #include "argsort.cuh"
+#include "cpy.cuh"
 #include "top-k.cuh"
 #include "top-k-rows.cuh"
 
@@ -335,8 +336,7 @@ static void top_k_argsort_cuda(
             // ties by the lower column, so the set is the one of the radix path and does not depend on where the values sit in the row
             argsort_f32_i32_cuda_bitonic(src, tmp, ncols, iter_nrows, GGML_SORT_ORDER_DESC, stream);
         }
-        CUDA_CHECK(cudaMemcpy2DAsync(dst, k * sizeof(int), tmp, ncols * sizeof(int), k * sizeof(int), iter_nrows,
-                                     cudaMemcpyDeviceToDevice, stream));
+        ggml_cuda_memcpy_2d_d2d(dst, k * sizeof(int), tmp, ncols * sizeof(int), k * sizeof(int), iter_nrows, stream);
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
