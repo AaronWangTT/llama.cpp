@@ -3,16 +3,21 @@
 // counts in the exit code; no HIP device or no hook is a failure, not a skip. A request whose tensors cannot be allocated, a refusal
 // where a launch is expected and an output of the wrong size are failures, never passes.
 // The builders take the picks of a selector (top_k), the pool range {p0, nv} of each token, the pool table and the tail slots. A pick
-// is valid when it is in [p0, p0 + nv), whatever its score; the other slots are fill. A token must get min(nv, n_top) distinct valid
-// picks, else its list has a fault (QWEN4_QSA_TOK_FAULT_*).
-//   builder: v4 and BM against a host model of the list and of its fault bits on synthetic inputs (clean selector outputs, and messy
-//            ones: a pick twice, a valid pick replaced by fill, ranges past the table, members -1 or the n_kv sentinel, tail slots out
-//            of order or -1, empty lists; kpool 1 to 4, n_top 1 to 1024, n_tail 0 to 32): the bytes of rows (the list, then -1), n_t,
-//            fault, mask and kv_max; each fault bit is seen. The counters against host counts. Twins: the host model with the tails in
-//            ascending k, and the host model that takes every pick of the table (foreign pools too), must differ.
+// is valid when it is in [p0, p0 + nv), whatever its score; -1 and the other pools of the table are fill (the fill of the selectors:
+// -1 of qwen4.qsa_indexer_topk, masked pools of ggml_top_k); any other id (past the table, below -1) no selector writes: it is not
+// read and is a RANGE fault. A token must get min(nv, n_top) distinct valid picks, else its list has a fault
+// (QWEN4_QSA_TOK_FAULT_*).
+//   builder: v4 and BM against a host model of the list and of its fault bits on synthetic inputs (clean selector outputs - fill -1 and
+//            pools of the table out of the range -, and messy ones: a pick twice, a valid pick replaced by fill, a pick outside the
+//            table (n_pool and above, below -1, INT_MIN, INT_MAX), ranges past the table, members -1 or the n_kv sentinel, tail slots
+//            out of order or -1, empty lists; kpool 1 to 4, n_top 1 to 1024, n_tail 0 to 32): the bytes of rows (the list, then -1),
+//            n_t, fault, mask and kv_max; each fault bit is seen, RANGE also from a pick outside the table alone. The counters against
+//            host counts. Twins: the host model with the tails in ascending k, and the host model that takes every pick of the table
+//            (foreign pools too), must differ.
 //   witness: fixed small inputs, one token per case, one check per case and builder: picks out of pool order, a picked pool without 4
 //            live members, too few distinct picks, a pick before the range, the last pool of the range picked, a tail cell after a
-//            sentinel, three live tails, a pick twice.
+//            sentinel, three live tails, a pick twice; fill of a masked pool and -1 (no fault), a pick of n_pool, of -2, of INT_MIN and
+//            INT_MAX (RANGE, the list of the valid picks unchanged).
 //   guards:  every limit of the builders (qwen4_qsa_tok_build_refusal) at the limit and past it, with and without the checks, on the
 //            host (no tensors, no launch): the memory limits (the LDS arrays, the block size, the int sort key, the int arguments)
 //            refuse also without the checks; builder ids other than 0 and 1. Through the launcher: a memory limit refuses a request
@@ -126,7 +131,8 @@ struct hl {
 };
 
 // the list of token t: the distinct valid picks (in [p0, p0 + nv)) with the pool ids ascending, their members k = 0..kpool-1 that are
-// cells in [0, n_kv), then the tail slots k = n_tail-1..0 that are cells in [0, n_kv); and its fault bits
+// cells in [0, n_kv), then the tail slots k = n_tail-1..0 that are cells in [0, n_kv); and its fault bits (RANGE also for a pick that
+// is neither -1 nor a pool of the table)
 static hl host_list(const synth & s, int t, int64_t n_pack, const model & m = model()) {
     hl h;
     const int32_t p0 = s.range[2*t + 0], nv = s.range[2*t + 1];
@@ -140,6 +146,9 @@ static hl host_list(const synth & s, int t, int64_t n_pack, const model & m = mo
         const int32_t p = s.top_k[(size_t) t*s.n_top + i];
         if (m.all_live ? (p >= 0 && p < s.n_pool) : (p >= lo && p < hi)) {
             picks.push_back(p);
+        }
+        if (p < -1 || p >= s.n_pool) {
+            h.fault |= F_RANGE;
         }
     }
     const size_t n_val = picks.size();
@@ -229,9 +238,10 @@ static std::vector<int32_t> distinct_of(std::mt19937_64 & g, int lo, int n_range
 
 // Synthetic inputs. Pools of kpool cells (consecutive, or random cells, some of them in two pools, when messy_cells); per token a pool
 // range {p0, nv} and n_top pick slots. A clean token holds min(nv, n_top) distinct picks of its range in a random order, the other
-// slots fill (-1, pools out of the range, ids past the table), and tail slots of live cells then the n_kv sentinel, never an empty
+// slots legal fill (-1, pools of the table out of the range), and tail slots of live cells then the n_kv sentinel, never an empty
 // list. mode 1: members -1, the n_kv sentinel or past n_kv now and then, and half of the tokens messy: a pick twice, a valid pick
-// replaced by fill, a range past the table or negative, a tail slot -1 or a cell after a sentinel, an empty list.
+// replaced by fill, a pick outside the table (n_pool and above, below -1, INT_MIN, INT_MAX), a range past the table or negative, a
+// tail slot -1 or a cell after a sentinel, an empty list.
 // pick_hi > 0: half of the ranges end at the last pool (the high words of the bitmap of BM).
 static synth make_synth(std::mt19937_64 & g, int n_tok, int n_pool, int n_top, int kpool, int n_tail, int mode, int pick_hi = -1,
         bool messy_cells = false) {
@@ -272,7 +282,7 @@ static synth make_synth(std::mt19937_64 & g, int n_tok, int n_pool, int n_top, i
         while ((int) slots.size() < n_top) {
             const uint64_t r = g() % 3;
             if (r == 0 || nv == n_pool) {
-                slots.push_back(r == 0 ? -1 : n_pool + (int32_t) (g() % 7));
+                slots.push_back(-1); // a range of the whole table leaves no pool of the table out of it
             } else {
                 const int32_t q = (int32_t) (g() % (uint64_t) (n_pool - nv));
                 slots.push_back(q < p0 ? q : q + nv);
@@ -293,9 +303,13 @@ static synth make_synth(std::mt19937_64 & g, int n_tok, int n_pool, int n_top, i
             int32_t * tl = s.tail.data() + (size_t) t*n_tail;
             for (int c = 0, n_c = 1 + (int) (g() % 3); c < n_c; ++c) {
                 const int a = (int) (g() % (uint64_t) n_top), b = (int) (g() % (uint64_t) n_top);
-                switch (g() % 7) {
+                switch (g() % 8) {
                     case 0: tk[a] = tk[b]; break;                                        // a pick twice (when tk[b] is valid)
                     case 1: tk[a] = -1; break;                                           // a valid pick replaced by fill
+                    case 7: {                                                            // an id outside the table
+                        const int32_t out[] = { n_pool + (int32_t) (g() % 7), -2 - (int32_t) (g() % 5), INT_MIN, INT_MAX };
+                        tk[a] = out[g() % 4];
+                    } break;
                     case 2: s.range[2*t + 1] = nv + 1 + (int) (g() % 3); break;          // a longer range, maybe past the table
                     case 3: s.range[2*t + (g() % 2)] = -1 - (int) (g() % 2); break;      // a negative p0 or nv
                     case 4: if (n_tail > 0) { tl[g() % (uint64_t) n_tail] = -1; } break; // a tail slot -1
@@ -545,6 +559,7 @@ static std::vector<int64_t> host_counts(const synth & s, int64_t n_pack) {
 static void part_builder(ggml_backend_t be) {
     std::mt19937_64 g(20261211);
     std::map<int, int> seen; // fault bit -> tokens of the messy inputs (host model)
+    int seen_pick_out = 0;   // of them, RANGE with the range in the table: a pick outside the table alone
     for (int b : { BLD_V4, BLD_BM }) {
         int n_case = 0, n_bad = 0, n_tok = 0, n_clean_fault = 0;
         for (int kp = 1; kp <= 4; ++kp) {
@@ -563,6 +578,8 @@ static void part_builder(ggml_backend_t be) {
                             for (int bit = 1; bit <= F_EMPTY; bit <<= 1) {
                                 seen[bit] += b == BLD_V4 && mode == 1 && (f & bit) != 0;
                             }
+                            const int64_t p0 = s.range[2*t + 0], nv = s.range[2*t + 1];
+                            seen_pick_out += b == BLD_V4 && mode == 1 && (f & F_RANGE) != 0 && p0 >= 0 && nv >= 0 && p0 + nv <= s.n_pool;
                         }
                         if (bad != 0) {
                             ++n_bad;
@@ -602,9 +619,11 @@ static void part_builder(ggml_backend_t be) {
               "builder %s twins: host model with ascending tails differs on %d of %d tokens (expected %d), taking the picks out of the range on %d (expected %d)",
               bld_name(b), w_asc, s.n_tok, n_asc, w_dead, n_dead);
     }
-    check(seen[F_RANGE] > 0 && seen[F_SHORT] > 0 && seen[F_DUP] > 0 && seen[F_MEMBER] > 0 && seen[F_TAIL] > 0 && seen[F_EMPTY] > 0,
-          "builder fault bits seen in the messy inputs (tokens): range %d short %d dup %d member %d tail %d empty %d (pack: guards part)",
-          seen[F_RANGE], seen[F_SHORT], seen[F_DUP], seen[F_MEMBER], seen[F_TAIL], seen[F_EMPTY]);
+    check(seen[F_RANGE] > 0 && seen_pick_out > 0 && seen[F_SHORT] > 0 && seen[F_DUP] > 0 && seen[F_MEMBER] > 0 && seen[F_TAIL] > 0 &&
+          seen[F_EMPTY] > 0,
+          "builder fault bits seen in the messy inputs (tokens): range %d (%d of them by a pick outside the table alone) short %d dup %d "
+          "member %d tail %d empty %d (pack: guards part)",
+          seen[F_RANGE], seen_pick_out, seen[F_SHORT], seen[F_DUP], seen[F_MEMBER], seen[F_TAIL], seen[F_EMPTY]);
 }
 
 // Fixed small inputs, one token per case, one check per case and builder. Each case has one property that a wrong builder can get
@@ -628,6 +647,10 @@ static void part_witness(ggml_backend_t be) {
         { "tailgap", 0, 8, { 0, 1, 2, 3 },   { 64, 53, 64 }, F_TAIL },                     // a tail cell after a sentinel
         { "tailord", 0, 8, { 0, 1, 2, 3 },   { 54, 55, 56 }, 0 },                          // three live tails: k = 2, 1, 0
         { "dup",     0, 8, { 6, 6, -1, -1 }, { 57, 64, 64 }, F_DUP | F_SHORT | F_MEMBER }, // a pick twice
+        { "fill",    2, 2, { 7, 2, -1, 3 },  { 58, 64, 64 }, 0 },                          // fill: a masked pool of the table and -1
+        { "npool",   0, 3, { 2, 8, 0, 1 },   { 59, 64, 64 }, F_RANGE },                    // a pick of n_pool (no selector writes it)
+        { "neg2",    0, 3, { 1, -2, 2, 0 },  { 60, 64, 64 }, F_RANGE },                    // a pick of -2
+        { "intext",  2, 2, { INT_MIN, 3, INT_MAX, 2 }, { 61, 64, 64 }, F_RANGE },          // picks of INT_MIN and INT_MAX
     };
     synth s;
     s.n_tok = (int) (sizeof(cases)/sizeof(cases[0]));

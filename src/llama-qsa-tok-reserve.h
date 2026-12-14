@@ -27,6 +27,34 @@ static inline bool llama_qsa_sel_topk_shape(int64_t n_tokens, int64_t n_pool, in
     return n_tokens >= LLAMA_QSA_SEL_TOPK_MIN_T && n_pool >= std::max<int64_t>(LLAMA_QSA_SEL_TOPK_MIN_POOL, 4*n_top);
 }
 
+// whether the selector of a SCORED graph tries the fused top-k indexer (qwen4exp_try_qsa_custom): its switches (topk_on: fused
+// TOP_K_MASK, no eval callback, the entry qwen4.qsa_indexer_topk on and the lossy qwen4.qsa_indexer_wmma off), the shape and at most
+// ggml_qwen4_qsa_indexer_topk_max_k picks (the HIP device takes no more). supports_op of the device still comes on top. Else, from
+// ggml_qwen4_qsa_vec_max_t tokens on, the selector is the score path. The reserve list splits its graphs by the shape alone
+// (llama_qsa_tok_reserve_topk); a graph whose selector refuses the top-k indexer is built through the probe as the score path it is.
+static inline bool llama_qsa_sel_topk(int64_t n_tokens, int64_t n_pool, int64_t n_top, bool topk_on) {
+    return topk_on && llama_qsa_sel_topk_shape(n_tokens, n_pool, n_top) && n_top <= ggml_qwen4_qsa_indexer_topk_max_k;
+}
+
+// Where the builder of a qwen4.qsa_tok call (class F) reads the pool range {p0, nv} of each token, the rule of qwen4exp's probe and graph:
+// ROWS_ONLY and a SCORED selector that takes the I32 range (qwen4.qsa_indexer, qwen4.qsa_indexer_topk) share the pool-mask input;
+// a SCORED selector on the F16 pool mask that is the stock lightning indexer + TOP_K (T >= 8 below the top-k indexer's shape, where
+// qwen4.qsa_indexer takes no T >= 8 without the lossy qwen4.qsa_indexer_wmma) gives the op an own I32 [2, T] range input, filled as the
+// ROWS_ONLY range. The builders take a pick only inside [p0, p0 + nv), so the picks of masked pools that TOP_K returns when a token sees
+// fewer than n_top pools are fill. Any other SCORED selector: no range, the probe refuses (class U).
+enum llama_qsa_tok_range : uint8_t {
+    LLAMA_QSA_TOK_RANGE_NONE = 0,
+    LLAMA_QSA_TOK_RANGE_MASK = 1, // the pool-mask input is the I32 range
+    LLAMA_QSA_TOK_RANGE_OWN  = 2, // an own I32 range input of qwen4.qsa_tok next to the F16 pool mask of the stock selector
+};
+
+static inline llama_qsa_tok_range llama_qsa_tok_range_of(bool rows_only, bool sel_range, bool sel_stock) {
+    if (rows_only || sel_range) {
+        return LLAMA_QSA_TOK_RANGE_MASK;
+    }
+    return sel_stock ? LLAMA_QSA_TOK_RANGE_OWN : LLAMA_QSA_TOK_RANGE_NONE;
+}
+
 // qwen4.mtp_eh_pairs (qwen4exp's MTP graph): eh_proj in products of g = LLAMA_QWEN4_EH_MAX_COLS / hc tokens; from g tokens on the
 // tokens after the last full group take their own product and a concat - another topology than a T without remainder
 static constexpr int64_t LLAMA_QWEN4_EH_MAX_COLS = 8; // MMVQ_MAX_BATCH_SIZE of ggml-cuda/mmvq.cuh
@@ -133,7 +161,8 @@ static inline uint32_t llama_qsa_tok_score_pools(const llama_qsa_tok_reserve_sha
 // list stride and the allocation of each qwen4.qsa_tok op (output and workspace). The list:
 // - T: the edges of the ranges of the form selector and of the selector paths, 1, 2, 3, 4, 5, ggml_qwen4_qsa_vec_max_t - 1 and
 //   ggml_qwen4_qsa_vec_max_t, LLAMA_QSA_SEL_TOPK_MIN_T - 1 and LLAMA_QSA_SEL_TOPK_MIN_T, 16, 17, T_W - 1, T_W and the largest ubatch
-//   s.n_tokens (none above it);
+//   s.n_tokens (none above it), and every T of 2 .. s.rs_t_max (the replay graph of a verification ubatch has other recurrent nodes
+//   than the graph of the next T past it; each T, also in the ROWS_ONLY list from s.rows_min_t on);
 // - SCORED at the cells of the cache with its pools (the widest lists), then at one pool where the selector chooses another form there
 //   (T 1: Yp1 below the cells of Yb2), then at the largest window at or below the gf4n cap with the pools that window holds where the
 //   selector chooses another form there (gf4n from 5 tokens with Q8_0); where the pools of such a graph take the fused top-k indexer,
@@ -200,6 +229,9 @@ static inline std::vector<llama_qsa_tok_reserve_alt> llama_qsa_tok_reserve_list(
     };
     auto edges = [&](std::vector<uint32_t> ts, uint32_t t_min) {
         ts.push_back(s.n_tokens);
+        for (uint32_t t = 2; t <= s.rs_t_max; ++t) {
+            ts.push_back(t);
+        }
         std::vector<uint32_t> out;
         for (uint32_t t : ts) {
             if (t >= t_min && t <= s.n_tokens && std::find(out.begin(), out.end(), t) == out.end()) {

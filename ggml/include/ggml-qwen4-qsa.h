@@ -143,7 +143,8 @@ GGML_API bool ggml_qwen4_is_ple_conv(const ggml_tensor * op);
 //   src[3] pool_range : I32 [2, n_tok] contiguous, {p0, nv} of each token
 //   src[4] pool_idxs  : I32 [kpool, n_pool] contiguous, the member cells of each pool (n_kv in a padded pool)
 //   src[5] tail_idxs  : I32 [n_tail, n_tok] contiguous, the live tail cells of each token, then the n_kv sentinel
-//   src[6] top_k      : I32 [n_top, n_tok] contiguous, SCORED only: the picks (a pick outside [p0, p0 + nv) is fill)
+//   src[6] top_k      : I32 [n_top, n_tok] contiguous, SCORED only: the picks (a pool of the table outside [p0, p0 + nv) or -1 is
+//                       fill; any other id is a list fault, RANGE)
 // n_top: the most pools of an own list (SCORED: top_k->ne[0]); n_pack: the stride of an own list, at least kpool*n_top + n_tail.
 // Output:
 //   dst               : F32 [D, n_head, n_tok] (the layout of q)
@@ -221,6 +222,8 @@ constexpr int32_t ggml_qwen4_qsa_ws_flag    = 1;
 constexpr int32_t ggml_qwen4_qsa_ws_granted = 2;
 // token count from which the qwen4.qsa_indexer vec kernel (and qwen4.qsa_kcompact) is not used
 constexpr int ggml_qwen4_qsa_vec_max_t = 8;
+// the most picks (n_top) of qwen4.qsa_indexer_topk on the HIP device (its streaming LDS top-k): supports_op refuses more
+constexpr int ggml_qwen4_qsa_indexer_topk_max_k = 512;
 // qwen4.qsa_tok: the list mode, the form id, the builder (-1 in ROWS_ONLY), n_top, n_pack, the scale, the workspace (qwen4.qsa_ws_alloc)
 constexpr int ggml_qwen4_qsa_tok_slot_mode    = 8;
 constexpr int ggml_qwen4_qsa_tok_slot_form    = 9;

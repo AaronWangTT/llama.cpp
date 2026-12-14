@@ -132,9 +132,29 @@ llama_memory_context_ptr llama_memory_hybrid::init_full() {
 std::vector<llama_memory_reserve> llama_memory_hybrid::init_full_alt() {
     std::vector<llama_memory_reserve> res;
     if (mem_attn->get_n_stream() == 1 && mem_attn->get_n_seq_max() > 1) {
-        res.push_back({ init_full(), 1 });
+        push_recr_alt(res, [this](bool one_seq) { return one_seq ? init_full_one_seq() : init_full(); });
     }
     return res;
+}
+
+void llama_memory_hybrid::push_recr_alt(std::vector<llama_memory_reserve> & res, const std::function<llama_memory_context_ptr(bool)> & make) const {
+    res.push_back({ make(true), 1 });
+    if (!mem_recr->has_layers()) {
+        return;
+    }
+    for (uint32_t t = 2; t <= mem_recr->rs_replay_t_max(); ++t) {
+        res.push_back({ make(true), 1, t });
+    }
+    for (uint32_t k = 2; k < mem_recr->size; ++k) {
+        res.push_back({ make(false), k });
+        if (mem_recr->n_rs_seq > 0) {
+            res.push_back({ make(false), k, k*(mem_recr->n_rs_seq + 1) });
+        }
+    }
+}
+
+llama_memory_context_ptr llama_memory_hybrid::init_full_one_seq() {
+    return std::make_unique<llama_memory_hybrid_context>(this, 0, true);
 }
 
 llama_memory_context_ptr llama_memory_hybrid::init_update(llama_context * lctx, bool optimize) {
@@ -235,9 +255,9 @@ llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
 
-llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem, uint32_t n_kv_max) :
+llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem, uint32_t n_kv_max, bool one_seq) :
     ctx_attn(new llama_kv_cache_context(mem->get_mem_attn(), n_kv_max)),
-    ctx_recr(mem->get_mem_recr()->init_full()),
+    ctx_recr(new llama_memory_recurrent_context(mem->get_mem_recr(), one_seq)),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
 }
 

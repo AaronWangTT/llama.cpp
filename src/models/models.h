@@ -3194,6 +3194,7 @@ struct llama_model_qwen4exp : public llama_model_base {
             uint32_t miss      = UINT32_MAX; // not decided: class U
             bool     draft     = false;      // an MTP draft graph: never ROWS_ONLY
             bool     rows_only = false;
+            bool     own_range = false;      // SCORED with the stock selector: an own pool range input (LLAMA_QSA_TOK_RANGE_OWN)
             int32_t  form    = -1;
             int32_t  builder = -1;
             int32_t  n_pack  = 0;

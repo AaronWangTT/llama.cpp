@@ -63,6 +63,7 @@ static __global__ void qwen4_qsa_tok_rows_v4(
     const int  p  = i < n_top  ? top_k[int64_t(t)*n_top + i]  : -1;
     const int  tl = i < n_tail ? tail[int64_t(t)*n_tail + i] : -1;
     const bool valid = p >= lo && p < hi;
+    const bool pout  = qwen4_qsa_tok_pick_out(p, n_pool); // an id no selector writes: RANGE, never read
     int4 m = make_int4(-1, -1, -1, -1);
     if (valid) {
         if (kpool == 4) {
@@ -105,15 +106,19 @@ static __global__ void qwen4_qsa_tok_rows_v4(
     mm.w = (mm.w >= 0 && mm.w < n_kv) ? mm.w : -1;
     const int cnt = (mm.x >= 0) + (mm.y >= 0) + (mm.z >= 0) + (mm.w >= 0);
     {
-        // the valid and the distinct picks, and a member that is not a cell
+        // the valid and the distinct picks, a member that is not a cell, and a pick outside the table
         const int n_val  = __popcll(__ballot(key != INT_MAX));
         const int n_dist = __popcll(__ballot(ok));
         const bool mbad  = __ballot(ok && cnt < min(kpool, 4)) != 0;
+        const bool obad  = __ballot(pout) != 0;
         if (lane == 0) {
             atomicAdd(&s_nval, n_val);
             atomicAdd(&s_ndist, n_dist);
             if (mbad) {
                 atomicOr(&s_flags, QWEN4_QSA_TOK_FAULT_MEMBER);
+            }
+            if (obad) {
+                atomicOr(&s_flags, QWEN4_QSA_TOK_FAULT_RANGE);
             }
         }
     }
@@ -240,11 +245,13 @@ static __global__ void qwen4_qsa_tok_rows_bm(
     bool bad  = false;
     bool dup  = false;
     bool mbad = false;
+    bool pout = false;
 #pragma unroll
     for (int j = 0; j < PPT; ++j) {
         const int  k     = i + j*NTH;
         const int  p     = k < n_top ? top_k[int64_t(t)*n_top + k] : -1;
         const bool valid = p >= lo && p < hi;
+        pout |= qwen4_qsa_tok_pick_out(p, n_pool); // an id no selector writes: RANGE, never read
         pp[j]  = valid ? p : -1;
         own[j] = false;
         mem[j] = make_int4(-1, -1, -1, -1);
@@ -284,6 +291,9 @@ static __global__ void qwen4_qsa_tok_rows_bm(
     }
     if (mbad) {
         atomicOr(&s_flags, QWEN4_QSA_TOK_FAULT_MEMBER);
+    }
+    if (pout) {
+        atomicOr(&s_flags, QWEN4_QSA_TOK_FAULT_RANGE);
     }
     __syncthreads();
     // popcount of the words of this thread, block exclusive scan -> pre[i]

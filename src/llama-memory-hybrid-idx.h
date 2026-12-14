@@ -218,6 +218,7 @@ struct llama_qsa_tok_reserve_shape {
     uint32_t top_k      = 0;
     bool     q8         = false; // Q8_0 K and V, else F16
     uint32_t rows_min_t = LLAMA_KPOOL_ROWS_MIN_T;
+    uint32_t rs_t_max   = 0;     // the most tokens of a replay ubatch of one sequence (llama_memory_recurrent::rs_replay_t_max), 0: none
 };
 
 // the padded pool count of a graph with n_pool complete pools (get_n_kpool): the last padded pool is always unused
@@ -396,6 +397,9 @@ public:
     // the next ubatch re-pools every pool of seq_id, as a restore without a usable record does
     void kpool_repool_all(llama_seq_id seq_id) { mem_idx_stale_set(seq_id, 0); }
 
+    // see llama_memory_hybrid::init_full_one_seq
+    llama_memory_context_ptr init_full_one_seq() override;
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -487,7 +491,8 @@ public:
 
     // used to create a full-cache context
     // shallow: the ubatch's sequences hold the pools of the top-k budget and get_kpool_dense_n_kv() cells (see init_full_alt)
-    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool shallow = false);
+    // one_seq: a ubatch of one sequence, its recurrent part spans one cell (see llama_memory_hybrid::init_full_one_seq)
+    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool shallow = false, bool one_seq = false);
 
     // used to create the full-cache context of a class-F topology of the reserve: alt.n_kv cells, alt.n_pool pools of the ubatch's
     // sequence and the pin of the class and the list mode of its graph (see init_full_alt)
@@ -554,12 +559,14 @@ public:
     //   ROWS_ONLY takes pool_idxs, tail_idxs and pool_mask as the I32 [2, n_tokens] range, for a ubatch of one sequence, and none of
     //   pool_cells, sel_mask and pool_slot (it plans no qwen4.qsa_kcompact copy, but stamps the rows the graph writes as the other
     //   modes do); SCORED takes pool_cells, pool_idxs, pool_mask and tail_idxs
+    // tok_range (I32 [2, n_tokens], can be null; SCORED with a dense pool_mask only): the range {p0, nv} of each token as ROWS_ONLY
+    //   writes it into an I32 pool_mask, for the per-token attention next to the dense mask of the stock selector (qwen4exp)
     void set_input_kpool(llama_kpool_mode mode,
                          ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos,
                          ggml_tensor * pool_slot, const ggml_tensor * k_idxs,
-                         uint32_t new_pool_chunk, uint32_t kv_c0, uint32_t kv_n) const;
+                         uint32_t new_pool_chunk, uint32_t kv_c0, uint32_t kv_n, ggml_tensor * tok_range = nullptr) const;
 
     // the SCORED inputs, see above
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
@@ -596,8 +603,8 @@ private:
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;
 
-    // the full-cache contexts above: n_kv_max cells (0: all), a shallow prompt, the class-F topology alt (nullptr: none)
-    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t n_kv_max, bool shallow, const llama_qsa_tok_reserve_alt * alt);
+    // the full-cache contexts above: n_kv_max cells (0: all), a shallow prompt, one sequence, the class-F topology alt (nullptr: none)
+    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t n_kv_max, bool shallow, bool one_seq, const llama_qsa_tok_reserve_alt * alt);
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;

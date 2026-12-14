@@ -6,6 +6,7 @@
 #include "llama-memory.h"
 #include "llama-memory-recurrent.h"
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -55,7 +56,7 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
-    // a prompt of one sequence (the recurrent layers have other kernels for it), with a single attention stream
+    // with a single attention stream, the recurrent topologies of decode other than n_seq_max sequences on all cells (push_recr_alt)
     std::vector<llama_memory_reserve> init_full_alt() override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
@@ -88,6 +89,22 @@ public:
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 
+    // the full context of a ubatch of one sequence (init_full_alt, llama_graph_reserve): its recurrent part spans one cell, as in decode
+    virtual llama_memory_context_ptr init_full_one_seq();
+
+    // appends the reserve states of the recurrent topologies a ubatch can have in decode besides n_seq_max sequences on all cells, each
+    // made by make(one_seq) (one_seq: the recurrent part spans one cell, else all cells):
+    // - one sequence (find_slot gives it one cell): a prompt (the ubatch of the reserve) and a verification ubatch of every T in
+    //   2 .. rs_replay_t_max() (the replay graph of qwen35moe.gdn_replay, the few-token graphs: other nodes than a prompt);
+    // - k sequences, 2 <= k < the cells: find_slot gives them the cells from the first to the last tail of their sequences, so up to all
+    //   cells, and the cells past the k sequences are extra rows whose states, snapshots and (gdn_replay) pend rows the graph gathers;
+    //   a state on all cells (the most extra rows) at the largest ubatch of k sequences, one per k (a larger k has more rows of its own
+    //   and fewer extra rows, no k bounds another); with rollback snapshots also one at n_rs_seq + 1 tokens per sequence, the longest
+    //   ubatch that keeps them (the delta net with n_rs_seq + 1 slots per sequence; a longer one takes the prompt kernel without them,
+    //   qwen35moe.gdnpf, so the largest ubatch does not bound it). For k >= 2 that is the bound, not rs_replay_t_max(): the few-token
+    //   limit only applies to one sequence. A context whose ubatches are all one sequence reserves none of these (llama_context)
+    void push_recr_alt(std::vector<llama_memory_reserve> & res, const std::function<llama_memory_context_ptr(bool one_seq)> & make) const;
+
 private:
     const llama_hparams & hparams;
 
@@ -103,8 +120,8 @@ public:
     explicit llama_memory_hybrid_context(llama_memory_status status);
 
     // init full
-    // n_kv_max > 0: the attention cells end there (see llama_kv_cache_context)
-    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem, uint32_t n_kv_max = 0);
+    // n_kv_max > 0: the attention cells end there (see llama_kv_cache_context); one_seq: a ubatch of one sequence (init_full_one_seq)
+    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem, uint32_t n_kv_max = 0, bool one_seq = false);
 
     // init update
     explicit llama_memory_hybrid_context(

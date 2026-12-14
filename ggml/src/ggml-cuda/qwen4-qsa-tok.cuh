@@ -7,7 +7,8 @@
 // The own list of each token for a per-token QSA attention: the members of its picks with the pool ids ascending (members in member
 // order), then its live tails from k = n_tail - 1 down to k = 0. With the k-pool layout of qwen4exp this is position order
 // (test-qwen4-kpool-layout). A pick p is valid when it is in the pool range [p0, p0 + nv) of its token; the score of a pick does not
-// matter (a visible NaN or -inf pick is kept), and any other value of a slot (-1, a pool of another sequence, padding) is fill.
+// matter (a visible NaN or -inf pick is kept). Any other pool of the table (masked, padding) and -1 are fill; an id outside the table
+// that is not -1 is not read and is a RANGE fault (qwen4_qsa_tok_pick_out).
 // A member must be a cell in [0, n_kv); a tail slot holds a cell in [0, n_kv) or the n_kv sentinel, the cells first.
 // Inputs: top_k I32 [n_top, n_tok], pool_range I32 [2, n_tok] ({p0, nv}), pool_idxs I32 [kpool, n_pool], tail_idxs I32 [n_tail, n_tok].
 // Outputs: rows I32 [n_pack, n_tok] (the list, then -1), n_t I32 [n_tok] (the list length), fault I32 [n_tok] (QWEN4_QSA_TOK_FAULT_*
@@ -16,7 +17,7 @@
 
 // list faults of a token; the list is still written from the valid parts
 enum {
-    QWEN4_QSA_TOK_FAULT_RANGE  = 1,  // p0 < 0, nv < 0 or p0 + nv > n_pool
+    QWEN4_QSA_TOK_FAULT_RANGE  = 1,  // p0 < 0, nv < 0 or p0 + nv > n_pool; or a pick that is neither -1 nor a pool of [0, n_pool)
     QWEN4_QSA_TOK_FAULT_SHORT  = 2,  // fewer than min(nv, n_top) distinct picks in [p0, p0 + nv)
     QWEN4_QSA_TOK_FAULT_DUP    = 4,  // a pick in [p0, p0 + nv) twice
     QWEN4_QSA_TOK_FAULT_MEMBER = 8,  // a member of a picked pool that is not a cell in [0, n_kv) (the n_kv sentinel, -1)

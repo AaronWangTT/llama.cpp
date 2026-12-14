@@ -1090,16 +1090,22 @@ void llama_memory_recurrent::rs_replay_fixed() {
     rs_fix = false;
 }
 
-bool llama_memory_recurrent::rs_replay_ubatch(const llama_ubatch & ubatch) const {
-    if (!gdn_replay || ubatch.n_seqs != 1 || ubatch.n_seq_tokens < 2 || ubatch.n_seq_tokens > n_rs_seq + 1) {
-        return false;
+uint32_t llama_memory_recurrent::rs_replay_t_max() const {
+    if (n_rs_seq == 0) {
+        return 0;
     }
 #ifdef GGML_HIP_GFX1103_FAST
     // the limit of the graph (build_layer_attn_linear_few)
-    if (ubatch.n_seq_tokens > (uint32_t) ggml_q35moe_gdn_few_max()) {
+    return std::min<uint32_t>(n_rs_seq + 1, (uint32_t) ggml_q35moe_gdn_few_max());
+#else
+    return n_rs_seq + 1;
+#endif
+}
+
+bool llama_memory_recurrent::rs_replay_ubatch(const llama_ubatch & ubatch) const {
+    if (!gdn_replay || ubatch.n_seqs != 1 || ubatch.n_seq_tokens < 2 || ubatch.n_seq_tokens > rs_replay_t_max()) {
         return false;
     }
-#endif
     // a token of several sequences shares the cell
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         if (ubatch.n_seq_id[i] != 1) {
@@ -1627,7 +1633,7 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
 llama_memory_recurrent_context::llama_memory_recurrent_context(llama_memory_status status) : status(status) {}
 
 llama_memory_recurrent_context::llama_memory_recurrent_context(
-        llama_memory_recurrent * mem) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), is_full(true) {
+        llama_memory_recurrent * mem, bool one_seq) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), is_full(true), one_seq(one_seq) {
 }
 
 llama_memory_recurrent_context::llama_memory_recurrent_context(
@@ -1673,7 +1679,7 @@ const llama_ubatch & llama_memory_recurrent_context::get_ubatch() const {
 }
 
 uint32_t llama_memory_recurrent_context::get_n_rs() const {
-    return is_full ? mem->size : mem->n;
+    return is_full ? (one_seq ? 1 : mem->size) : mem->n;
 }
 
 uint32_t llama_memory_recurrent_context::get_head() const {

@@ -18,7 +18,7 @@
 namespace {
 
 constexpr int QSA_IDX_EMBD    = 128;
-constexpr int QSA_CERT_K_CAP  = 512;
+constexpr int QSA_CERT_K_CAP  = ggml_qwen4_qsa_indexer_topk_max_k; // the host rule of the selector reads the same cap
 constexpr int QSA_CERT_B_CAP  = 2048;
 constexpr int QSA_GM          = 8;    // pools per group maximum written by the coarse kernel for qwen4.qsa_topk_stream2
 static_assert(QSA_GM % 8 == 0, "the top-k stage reads a group with 16 B loads");

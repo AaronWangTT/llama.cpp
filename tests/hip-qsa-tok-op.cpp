@@ -261,10 +261,11 @@ static layout make_layout(const set_def & d, uint32_t seed) {
     return l;
 }
 
-// the fault word of each token of l by the rules of the builders and the dz list (qwen4-qsa-tok.cuh, restated): RANGE for a bad range,
-// SHORT / DUP from the picks in [p0, p0 + nv) (SCORED), ROWS for more than n_top visible pools (ROWS_ONLY), MEMBER for a listed pool
-// with a member outside [0, n_kv), TAIL for a tail slot that is no cell and not the sentinel or a cell after the sentinel, PACK for a
-// list longer than the stride, EMPTY for an empty list
+// the fault word of each token of l by the rules of the builders and the dz list (qwen4-qsa-tok.cuh, restated): RANGE for a bad range
+// or a pick that is neither -1 nor a pool of the table (SCORED; the fill made here never is), SHORT / DUP from the picks in [p0, p0 +
+// nv) (SCORED), ROWS for more than n_top visible pools (ROWS_ONLY), MEMBER for a listed pool with a member outside [0, n_kv), TAIL for
+// a tail slot that is no cell and not the sentinel or a cell after the sentinel, PACK for a list longer than the stride, EMPTY for an
+// empty list
 static std::vector<int32_t> host_faults(const layout & l) {
     std::vector<int32_t> out(l.n_tok, 0);
     for (int t = 0; t < l.n_tok; ++t) {
@@ -275,6 +276,7 @@ static std::vector<int32_t> host_faults(const layout & l) {
             const int32_t * pk = l.top_k.data() + (size_t) l.n_top * t;
             for (int i = 0; i < l.n_top; ++i) {
                 if (pk[i] >= p0 && pk[i] < p0 + nv) listed.push_back(pk[i]);
+                if (pk[i] < -1 || pk[i] >= l.np) f |= FAULT_RANGE;
             }
             const size_t n_val = listed.size();
             std::sort(listed.begin(), listed.end());

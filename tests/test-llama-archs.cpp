@@ -223,6 +223,10 @@ static void usage(char ** argv) {
     LOG("  --kqv-wmma-warn          Check the warning of a context without flash attention on an F16/BF16 V cache on AMD WMMA (CPU only)\n");
     LOG("  --ple-mlock              Check the lock of the qwen4exp PLE table in RAM (qwen4.ple_mlock, CPU only, Linux)\n");
     LOG("  --mtp-reserve            Check that the compute buffers of an MTP draft and its target do not grow (CPU only)\n");
+    LOG("  --mtp-reserve-model <f>  The same on the model file f on the default devices, in the shape of the server (a device check)\n");
+    LOG("  --mtp-reserve-arm <a>    With --mtp-reserve-model: the arm, on or off, that qwen35moe.gdn_replay and the replay of the run must\n");
+    LOG("                           match (needed: a run without it, or that does not match it, is INVALID)\n");
+    LOG("  --mtp-reserve-fault span A negative check of --mtp-reserve(-model): observe a ubatch of another span (the run must not pass)\n");
     LOG("  --qsa-window             Check that a qwen4exp request gives the same logits alone and next to another sequence (CPU only)\n");
     LOG("  --qsa-tok-settle         Check that a qwen4exp ubatch whose eval callback cancels the compute counts as failed (CPU only)\n");
     LOG("  --ple-order              Check that qwen4exp marks the SUM_ROWS of its PLE query for one summation order (CPU only)\n");
@@ -2166,40 +2170,78 @@ static bool has_reserve(const std::vector<std::string> & lines, uint32_t n_token
     return false;
 }
 
-static int test_mtp_reserve(const size_t seed, const float stdev) {
+// model_path: the same on a model file on the default devices (the GPU), in the shape of the server (ubatch 1024, Q8_0 K and V, flash
+// attention), as a device check: one run with qwen35moe.gdn_replay on (arm "on") and one with it off (arm "off",
+// GGML_KPERF_OFF=qwen35moe.gdn_replay), whose outputs hashes and coverage counts must be equal; qwen4exp needs LLAMA_TEST_FLAG=1
+// LLAMA_TEST_ONE_SEQ_OFF=1 for the ubatch of two sequences. The arm is a precondition: the switch and the replay state that the run
+// observes must match it, else the run is INVALID (rc 2; a FAIL, rc 1, is never turned into INVALID). The checks of the synthetic
+// models only (the draft batch above the reserve, the dense shallow reserve) are left out.
+// fault "span" (a negative check, the run must not pass): the observed ubatch is the one of the sequences 0 and 2 (3 cells), not of
+// 0 and n_seq - 1. The machine-readable lines start with "MTPRSV <arch> ".
+static int test_mtp_reserve(const size_t seed, const float stdev, const char * model_path, const char * arm, const char * fault) {
     mtp_reserve_log ml;
     llama_log_set(mtp_reserve_log_cb, &ml);
 
     const uint32_t n_seq = 4;
     const int32_t  n_max = 3;
+    const bool     on_model = model_path != nullptr;
+    const bool     fault_span = fault != nullptr && strcmp(fault, "span") == 0;
+    // the replay state the arm asks for: 1 on, 0 off, -1 no arm given
+    const int      arm_replay = arm == nullptr ? -1 : strcmp(arm, "on") == 0 ? 1 : strcmp(arm, "off") == 0 ? 0 : -1;
 
     bool ok = true;
-    for (const llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP }) {
+    bool valid = true;
+    for (llm_arch arch : on_model ? std::vector<llm_arch>{ LLM_ARCH_UNKNOWN } : std::vector<llm_arch>{ LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP }) {
         ml = {};
 
-        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, 1);
-        llama_model_params mparams = llama_model_default_params();
-        ggml_backend_dev_t no_devs[] = { nullptr };
-        mparams.devices           = no_devs;
-        mparams.progress_callback = silent_model_load_progress;
-        mparams.load_mtp          = true;
-        tensor_data_params tensor_params = { seed, stdev };
-        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, mparams));
-        if (!model) {
-            throw std::runtime_error("failed to create llama model");
+        llama_model_ptr model;
+        if (on_model) {
+            llama_model_params mparams = llama_model_default_params();
+            mparams.n_gpu_layers      = 999;
+            mparams.progress_callback = silent_model_load_progress;
+            mparams.load_mtp          = true;
+            model.reset(llama_model_load_from_file(model_path, mparams));
+            if (!model) {
+                throw std::runtime_error(std::string("failed to load the model ") + model_path);
+            }
+            char arch_name[64] = {};
+            llama_model_meta_val_str(model.get(), "general.architecture", arch_name, sizeof(arch_name));
+            arch = llm_arch_from_string(arch_name);
+        } else {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, 1);
+            llama_model_params mparams = llama_model_default_params();
+            ggml_backend_dev_t no_devs[] = { nullptr };
+            mparams.devices           = no_devs;
+            mparams.progress_callback = silent_model_load_progress;
+            mparams.load_mtp          = true;
+            tensor_data_params tensor_params = { seed, stdev };
+            model.reset(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, mparams));
+            if (!model) {
+                throw std::runtime_error("failed to create llama model");
+            }
         }
         const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
 
         // the server: a unified cache of n_seq slots, the target keeps n_max rollback states, the draft one output per sequence
         llama_context_params cparams = llama_context_default_params();
-        cparams.n_ctx           = 1024;
-        cparams.n_batch         = 128;
-        cparams.n_ubatch        = 64;
+        cparams.n_ctx           = on_model ? 8192 : 1024;
+        cparams.n_batch         = on_model ? 2048 : 128;
+        cparams.n_ubatch        = on_model ? 1024 : 64;
         cparams.n_seq_max       = n_seq;
         cparams.kv_unified      = true;
         cparams.n_threads       = 4;
         cparams.n_threads_batch = 4;
         cparams.n_rs_seq        = n_max;
+        // the output limits of the server (server_output_limits): n_max + 1 per sequence, n_seq times that in all; the reserve sizes the
+        // outputs of its graphs from them (else from the batch), so the no-growth check below holds for the buffers the server reserves
+        const common_speculative_output_limits out_lim = common_speculative_get_output_limits((int32_t) cparams.n_batch, (int32_t) n_seq, n_max);
+        cparams.n_outputs_max         = (uint32_t) out_lim.total;
+        cparams.n_outputs_max_per_seq = (uint32_t) out_lim.per_seq;
+        if (on_model) {
+            cparams.type_k          = GGML_TYPE_Q8_0;
+            cparams.type_v          = GGML_TYPE_Q8_0;
+            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
         llama_context_ptr ctx_tgt(llama_init_from_model(model.get(), cparams));
         const std::vector<std::string> reserve_tgt = ml.reserve;
         ml.reserve.clear();
@@ -2225,6 +2267,301 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
             llm_arch_name(arch), n_seq, ok_one ? "OK" : "FAIL");
         ok = ok && ok_one;
 
+        // the reserve states of the target cover the recurrent topologies of decode (llama_memory_hybrid::push_recr_alt):
+        // - one sequence: the recurrent cells of such a ubatch in decode, one at 0 (the replay ubatch of gdn_replay, device only, is built on
+        //   one cell only; on n_seq cells the class-F reserve of qwen4exp aborted, GGML_ASSERT(!replay_ub)), and a state of every T of 2 to
+        //   rs_replay_t_max() tokens (the replay graph and the few-token graphs of a verification ubatch);
+        // - k sequences, 2 <= k < n_seq: all n_seq cells, the extra rows of a mixed ubatch (find_slot spans the cells from the first to the
+        //   last tail of its sequences), whose gathers no state with as many cells as sequences builds;
+        // - n_seq sequences on all cells.
+        // The class-F states are made here as a class-F context on the device makes them
+        auto * mem_hyb  = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx_tgt.get()));
+        auto * mem_recr = mem_hyb ? mem_hyb->get_mem_recr() : nullptr;
+        // the replay state of the context once it is made (the context sets it after its device check), before any decode
+        const int replay_ctx = mem_recr && mem_recr->gdn_replay ? 1 : 0;
+        {
+            auto * mem_hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem_hyb);
+            const bool set_rsv = mem_hyb_idx && mem_hyb_idx->get_qsa_tok_reserve_shape().n_tokens == 0;
+            if (set_rsv) {
+                mem_hyb_idx->set_qsa_tok_reserve(false, cparams.n_ubatch, ctx_tgt->get_cparams().n_outputs_max);
+            }
+            const uint32_t t_max = mem_recr ? std::min<uint32_t>(mem_recr->rs_replay_t_max(), cparams.n_ubatch) : 0;
+            std::vector<uint32_t> n_t(t_max + 1, 0);   // states of one sequence of T tokens
+            std::vector<uint32_t> n_k(n_seq, 0);       // states of k sequences over more cells than sequences
+            std::vector<int>      n_gather(n_seq, -1); // the moves of the extra rows in the reserved graph of such a state, the fewest
+            // the short states of k sequences: n_rs_seq + 1 tokens each, the longest ubatch that keeps its rollback states (a longer
+            // one does not), and the delta net nodes of their reserved graphs that keep them
+            const uint32_t t_short = cparams.n_rs_seq + 1;
+            std::vector<uint32_t> n_ks(n_seq, 0);
+            std::vector<int>      n_keep(n_seq, -1);   // keeping nodes of the short states, the fewest
+            std::vector<int>      n_keep_long(n_seq, -1); // keeping nodes of the states at the largest ubatch (none), the most
+            uint32_t n_states   = 0;
+            uint32_t n_one      = 0;
+            uint32_t n_all      = 0;
+            uint32_t n_bad      = 0;
+            uint32_t n_no_graph = 0; // the reserved graphs of the states that the checks below need and did not get
+            // a count over several states that checks each of them: the fewest or the most, -1 if the graph of one is missing
+            auto fewest = [](int acc, int n, bool first) { return first ? n : std::min(acc, n); };
+            auto most   = [](int acc, int n, bool first) { return first ? n : acc < 0 || n < 0 ? -1 : std::max(acc, n); };
+            // the recurrent rows of the cache: states, snapshots, pending inputs, pend rows
+            std::vector<const ggml_tensor *> rs_cache;
+            if (mem_recr) {
+                for (const auto * l : { &mem_recr->r_l, &mem_recr->s_l, &mem_recr->p_l, &mem_recr->spk_l, &mem_recr->spv_l, &mem_recr->spgb_l, &mem_recr->rp_l }) {
+                    rs_cache.insert(rs_cache.end(), l->begin(), l->end());
+                }
+            }
+            // rs_s_copy, a view of it, or a copy of either that the split makes for another backend (backend#name#copy, no view_src)
+            auto is_s_copy = [](const ggml_tensor * t) {
+                const ggml_tensor * v = t->view_src ? t->view_src : t;
+                return strcmp(v->name, "rs_s_copy") == 0 || (t->op == GGML_OP_NONE && !t->view_src && strstr(t->name, "#rs_s_copy"));
+            };
+            // the moves of the extra rows in the reserved graph of a state (only split, not allocated): a cpy into the cells after the
+            // ubatch (head + n_seqs and on) out of a gather by rs_s_copy, the copy of the extra states and the moves of their snapshot rows
+            // (build_rs) and pend rows (the settle of gdn_replay); 0 without extra rows. A cpy is a view of its destination in the cache, the
+            // split keeps both on the backend of the cache; the gather can read rs_s_copy through a copy made by the split
+            auto moves = [&](ggml_cgraph * gf, const llama_memory_recurrent_context * recr, uint32_t n_seqs) {
+                int n = 0;
+                for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                    const ggml_tensor * t   = ggml_graph_node(gf, i);
+                    const ggml_tensor * dst = t->view_src;
+                    if (t->op != GGML_OP_CPY || !dst || std::find(rs_cache.begin(), rs_cache.end(), dst) == rs_cache.end() || ggml_nelements(t) == 0 ||
+                        ggml_nrows(t) != t->ne[1] || t->nb[1] != dst->nb[1] || t->view_offs % dst->nb[1] != 0) {
+                        continue;
+                    }
+                    const ggml_tensor * rows = t->src[0]->view_src ? t->src[0]->view_src : t->src[0];
+                    n += rows->op == GGML_OP_GET_ROWS && is_s_copy(rows->src[1]) &&
+                         (t->view_offs / dst->nb[1]) % recr->get_size() >= recr->get_head() + n_seqs;
+                }
+                return n;
+            };
+            // the sources of the nodes (views excepted) that pick() selects read a tensor of the same layout, until undo; split: named as the
+            // copies of ggml_backend_sched_split_graph, else other indices
+            struct srcs_swap {
+                std::vector<std::pair<ggml_tensor **, ggml_tensor *>> srcs;
+                ggml_context_ptr ctx;
+            };
+            auto swap = [](ggml_cgraph * gf, bool split, const std::function<bool(const ggml_tensor *)> & pick) {
+                srcs_swap sw;
+                for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                    ggml_tensor * t = ggml_graph_node(gf, i);
+                    if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+                        continue;
+                    }
+                    for (auto & src : t->src) {
+                        if (src && pick(src)) {
+                            sw.srcs.emplace_back(&src, src);
+                        }
+                    }
+                }
+                sw.ctx.reset(ggml_init({(sw.srcs.size() + 1)*ggml_tensor_overhead(), nullptr, true}));
+                for (auto & [p, src] : sw.srcs) {
+                    ggml_tensor * other = ggml_dup_tensor(sw.ctx.get(), src);
+                    std::copy(src->nb, src->nb + GGML_MAX_DIMS, other->nb);
+                    if (split) {
+                        ggml_format_name(other, "split#%s#0", src->name);
+                    } else {
+                        ggml_set_name(other, "other_ids");
+                    }
+                    *p = other;
+                }
+                return sw;
+            };
+            auto undo = [](srcs_swap & sw) {
+                for (auto it = sw.srcs.rbegin(); it != sw.srcs.rend(); ++it) {
+                    *it->first = it->second;
+                }
+            };
+            auto is_input = [](const ggml_tensor * t) {
+                return (t->flags & GGML_TENSOR_FLAG_INPUT) || (t->view_src && (t->view_src->flags & GGML_TENSOR_FLAG_INPUT));
+            };
+            // the controls of a count: the same after a split onto another backend (every node but a view reads the inputs through copies),
+            // and 0 without the gather edge (the nodes that read rs_s_copy read other indices), before and after that split. Each state
+            // counts, and passes only with its graph and its own count: > 0 with extra rows (n_rs > n_seqs), else 0
+            uint32_t n_counts = 0;
+            uint32_t n_ctl_ok = 0;
+            auto gathers = [&](const llama_memory_context_i * mctx, const llama_memory_recurrent_context * recr, uint32_t n_seqs, uint32_t n_tokens) {
+                n_counts++;
+                ggml_cgraph * gf = ctx_tgt->graph_reserve(n_tokens, n_seqs, n_seqs, mctx, true);
+                if (!gf) {
+                    n_no_graph++;
+                    return -1;
+                }
+                const int n = moves(gf, recr, n_seqs);
+                srcs_swap cut = swap(gf, false, is_s_copy);
+                const int n_cut = moves(gf, recr, n_seqs);
+                undo(cut);
+                srcs_swap split = swap(gf, true, is_input);
+                const int n_split = moves(gf, recr, n_seqs);
+                srcs_swap split_cut = swap(gf, false, is_s_copy);
+                const int n_split_cut = moves(gf, recr, n_seqs);
+                undo(split_cut);
+                undo(split);
+                const bool extra = recr->get_n_rs() > n_seqs;
+                n_ctl_ok += (extra ? n > 0 : n == 0) && n_split == n && n_cut == 0 && n_split_cut == 0;
+                return n;
+            };
+            // the delta net nodes of n_seqs sequences that keep the states of their tokens for a rollback: the stock op with n_rs_seq + 1
+            // snapshot slots (op param 0, the device), or the replay op that keeps the inputs of its tokens (op params 1 and 2, the CPU)
+            auto keeping = [&](const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_tokens) {
+                ggml_cgraph * gf = ctx_tgt->graph_reserve(n_tokens, n_seqs, n_seqs, mctx, true);
+                int n = gf ? 0 : -1;
+                n_no_graph += gf == nullptr;
+                for (int i = 0; gf && i < ggml_graph_n_nodes(gf); ++i) {
+                    const ggml_tensor * t = ggml_graph_node(gf, i);
+                    if (t->op != GGML_OP_GATED_DELTA_NET || !t->src[2] || t->src[2]->ne[3] != (int64_t) n_seqs) {
+                        continue;
+                    }
+                    const int32_t * op_params = (const int32_t *) t->op_params;
+                    const int32_t   slots     = op_params[0];
+                    const bool      keep      = op_params[1] > 0 && op_params[2] == 1;
+                    n += (slots == (int32_t) t_short && slots > 1) || keep;
+                }
+                return n;
+            };
+            int n_gather_all = -1; // the moves of the states of n_seq sequences on all cells, the most
+            auto check = [&](const llama_memory_context_i * mctx, uint32_t n_seqs, uint32_t n_tokens) {
+                const auto * hctx = dynamic_cast<const llama_memory_hybrid_context *>(mctx);
+                const auto * recr = hctx ? hctx->get_recr() : nullptr;
+                const uint32_t want = n_seqs == 1 ? 1 : n_seq;
+                const uint32_t n_rs = recr ? recr->get_n_rs() : 0;
+                n_states++;
+                n_one += n_seqs == 1;
+                if (n_seqs == 1 && n_tokens >= 2 && n_tokens <= t_max) {
+                    n_t[n_tokens]++;
+                }
+                if (n_seqs >= 2 && n_seqs < n_seq && n_rs > n_seqs) {
+                    n_k[n_seqs]++;
+                    n_gather[n_seqs] = fewest(n_gather[n_seqs], gathers(mctx, recr, n_seqs, n_tokens), n_k[n_seqs] == 1);
+                    if (n_tokens == n_seqs*t_short && n_tokens < cparams.n_ubatch / n_seqs * n_seqs) {
+                        n_ks[n_seqs]++;
+                        n_keep[n_seqs] = fewest(n_keep[n_seqs], keeping(mctx, n_seqs, n_tokens), n_ks[n_seqs] == 1);
+                    } else {
+                        n_keep_long[n_seqs] = most(n_keep_long[n_seqs], keeping(mctx, n_seqs, n_tokens), n_k[n_seqs] - n_ks[n_seqs] == 1);
+                    }
+                }
+                if (n_seqs == n_seq && n_rs == n_seq) {
+                    n_all++;
+                    n_gather_all = most(n_gather_all, gathers(mctx, recr, n_seqs, n_tokens), n_all == 1);
+                }
+                if (!recr || n_rs != want || recr->get_head() != 0) {
+                    n_bad++;
+                    LOG("%s: mtp reserve: a state of %u sequences, %u tokens: %d recurrent cells at %d, want %u at 0\n", llm_arch_name(arch),
+                        n_seqs, n_tokens, recr ? (int) n_rs : -1, recr ? (int) recr->get_head() : -1, want);
+                }
+            };
+            if (mem_hyb) {
+                check(mem_hyb->init_full().get(), n_seq, cparams.n_ubatch);
+                for (const auto & alt : mem_hyb->init_full_alt()) {
+                    // as the context reserves it: a ubatch of 2 to n_seq - 1 sequences has as many tokens of each, at most the ubatch
+                    const uint32_t n_seqs_alt = alt.n_seqs > 0 ? alt.n_seqs : n_seq;
+                    const uint32_t n_tok_max  = n_seqs_alt < n_seq ? cparams.n_ubatch / n_seqs_alt * n_seqs_alt : cparams.n_ubatch;
+                    check(alt.mctx.get(), n_seqs_alt, alt.n_tokens > 0 ? std::min(alt.n_tokens, n_tok_max) : n_tok_max);
+                }
+            }
+            if (set_rsv) {
+                mem_hyb_idx->set_qsa_tok_reserve(false, 0, 0);
+            }
+            bool ok_t = t_max >= 2;
+            std::string str_t;
+            for (uint32_t t = 2; t <= t_max; t++) {
+                // the state and its reserved graph (the reserve lines of the context)
+                const bool ok_one_t = n_t[t] > 0 && has_reserve(reserve_tgt, t, 1);
+                str_t += (str_t.empty() ? "" : ", ") + std::to_string(t) + (ok_one_t ? "" : " (missing)");
+                ok_t = ok_t && ok_one_t;
+            }
+            bool ok_k = n_seq > 2 && n_gather_all == 0 && n_no_graph == 0;
+            std::string str_k;
+            for (uint32_t k = 2; k < n_seq; k++) {
+                // with rollback states, the short state is reserved too and its graph keeps them (the CPU checks the nodes; on the device
+                // they are printed: the delta net of a device may be another op)
+                const bool short_ok = cparams.n_rs_seq == 0 || k*t_short >= cparams.n_ubatch / k * k ||
+                                      (n_ks[k] > 0 && has_reserve(reserve_tgt, k*t_short, k) && (on_model || (n_keep[k] > 0 && n_keep_long[k] == 0)));
+                const bool ok_one_k = n_k[k] > 0 && n_gather[k] > 0 && has_reserve(reserve_tgt, cparams.n_ubatch / k * k, k) && short_ok;
+                str_k += (str_k.empty() ? "" : ", ") + std::to_string(k) + " (" + std::to_string(n_k[k]) + " states, " +
+                         std::to_string(n_gather[k]) + " extra-row nodes; " + std::to_string(n_ks[k]) + " at " + std::to_string(t_short) +
+                         " tokens each, " + std::to_string(n_keep[k]) + " nodes keeping the states, " + std::to_string(n_keep_long[k]) +
+                         " at the largest ubatch)";
+                ok_k = ok_k && ok_one_k;
+            }
+            const bool ok_rs = mem_hyb && n_bad == 0 && n_one > 0 && n_all > 0;
+            LOG("%s: mtp reserve: %u reserve states, %u of one sequence: recurrent cells 1 for one sequence, %u else: %s\n",
+                llm_arch_name(arch), n_states, n_one, n_seq, ok_rs ? "OK" : "FAIL");
+            LOG("%s: mtp reserve: one sequence on one cell at T = 2 to %u (the replay ubatches): %s: %s\n", llm_arch_name(arch), t_max,
+                str_t.empty() ? "none" : str_t.c_str(), ok_t ? "OK" : "FAIL");
+            LOG("%s: mtp reserve: k sequences on all %u cells (the extra rows of a mixed ubatch), k = %s; %u sequences on all cells: %u states, "
+                "%d extra-row nodes: %s\n", llm_arch_name(arch), n_seq, str_k.empty() ? "none" : str_k.c_str(), n_seq, n_all, n_gather_all,
+                ok_k ? "OK" : "FAIL");
+            // the controls of the extra-row counts above, per state (a k state has extra rows: its count > 0, and 0 without the gather edge;
+            // a state on as many cells as sequences counts 0; a state without its graph fails)
+            const bool ok_ctl = n_counts > 0 && n_ctl_ok == n_counts;
+            LOG("%s: mtp reserve: extra-row nodes of the %u states above: the same count after a split of the inputs, and 0 when the gathers "
+                "read other indices than rs_s_copy (with and without that split), in %u of them: %s\n", llm_arch_name(arch), n_counts, n_ctl_ok,
+                ok_ctl ? "OK" : "FAIL");
+            ok = ok && ok_rs && ok_t && ok_k && ok_ctl;
+        }
+
+#ifndef _WIN32
+        // a context whose every ubatch is one sequence (cparams.ubatch_one_seq, requested here; the forced split of qwen4exp on gfx1103
+        // is decided at the same point, in the first reserve before its first graph) reserves no graph of 2 .. n_seq - 1 sequences in any
+        // reserve. The test override of the split (LLAMA_TEST_ONE_SEQ_OFF), decided at that point too, gives them back: with the
+        // decision after the first reserve they would stay out (the CPU has one reserve)
+        if (!on_model) {
+            auto n_mixed = [&](const std::vector<std::string> & lines) {
+                int n = 0;
+                for (const auto & l : lines) {
+                    for (uint32_t k = 2; k < n_seq; k++) {
+                        char want[48];
+                        snprintf(want, sizeof(want), ", n_seqs = %2u, n_outputs = ", k);
+                        n += l.find(want) != std::string::npos;
+                    }
+                }
+                return n;
+            };
+            const std::vector<std::string> reserve_keep = ml.reserve;
+            auto make_one_seq = [&](bool split_off, int & n_lines, size_t & size, int & one_seq) {
+                const char * names[2] = { "LLAMA_TEST_FLAG", "LLAMA_TEST_ONE_SEQ_OFF" };
+                std::string old[2];
+                bool        had[2];
+                for (int i = 0; i < 2; i++) {
+                    const char * v = getenv(names[i]);
+                    had[i] = v != nullptr;
+                    old[i] = v ? v : "";
+                    if (split_off) {
+                        setenv(names[i], "1", 1);
+                    } else {
+                        unsetenv(names[i]);
+                    }
+                }
+                ml.reserve.clear();
+                llama_context_params cp = cparams;
+                cp.ubatch_one_seq = true;
+                llama_context_ptr c(llama_init_from_model(model.get(), cp));
+                n_lines = c ? n_mixed(ml.reserve) : -1;
+                size    = c ? compute_size(c.get()) : 0;
+                one_seq = c ? (c->get_cparams().ubatch_one_seq ? 1 : 0) : -1;
+                for (int i = 0; i < 2; i++) {
+                    if (had[i]) {
+                        setenv(names[i], old[i].c_str(), 1);
+                    } else {
+                        unsetenv(names[i]);
+                    }
+                }
+            };
+            int n_req = -1, n_off = -1, one_req = -1, one_off = -1;
+            size_t size_req = 0, size_off = 0;
+            make_one_seq(false, n_req, size_req, one_req);
+            make_one_seq(true,  n_off, size_off, one_off);
+            ml.reserve = reserve_keep;
+            const int    n_tgt    = n_mixed(reserve_tgt);
+            const size_t size_tgt = compute_size(ctx_tgt.get());
+            const bool ok_split = one_req == 1 && n_req == 0 && one_off == 0 && n_off > 0 && n_off == n_tgt && size_off == size_tgt;
+            LOG("%s: mtp reserve: graphs of 2 to %u sequences reserved: split requested %d (compute %zu bytes), split requested and "
+                "LLAMA_TEST_ONE_SEQ_OFF %d (compute %zu bytes), no split %d (compute %zu bytes): %s\n", llm_arch_name(arch), n_seq - 1, n_req,
+                size_req, n_off, size_off, n_tgt, size_tgt, ok_split ? "OK" : "FAIL");
+            ok = ok && ok_split;
+        }
+#endif
+
         common_params_speculative sparams;
         sparams.types               = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
         sparams.draft.n_max         = n_max;
@@ -2248,6 +2585,57 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
             const float * logits = llama_get_logits_ith(ctx_tgt.get(), idx);
             return (llama_token) (std::max_element(logits, logits + n_vocab) - logits);
         };
+        // FNV-1a of the outputs, paired by the device check with the run with gdn_replay off: h_tgt over every output row of the target
+        // (all n_vocab logits), h_dft over every draft as common_speculative_draft returns it (before the cut of an observed step): its
+        // sequence, its proposal ids and, per proposed token, every candidate (id, logit, p) of the draft distribution the verification
+        // reads. The full-vocabulary logits of the draft are not reachable: each draft decode call inside common_speculative_draft
+        // overwrites the logits of the draft context, and the call returns the candidates only (the top 10 after the temperature,
+        // spec_retune), so these are the draft probabilities hashed
+        uint64_t h_tgt    = 1469598103934665603ull;
+        uint64_t h_dft    = 1469598103934665603ull;
+        uint32_t n_h_rows = 0;
+        uint64_t * h_also = nullptr; // a second hash of the target rows (the rows of one step)
+        auto hash = [](uint64_t & h, const void * p, size_t n) {
+            for (size_t i = 0; i < n; i++) {
+                h = (h ^ ((const uint8_t *) p)[i])*1099511628211ull;
+            }
+        };
+        auto hash_row = [&](int32_t idx) {
+            hash(h_tgt, llama_get_logits_ith(ctx_tgt.get(), idx), n_vocab*sizeof(float));
+            if (h_also) {
+                hash(*h_also, llama_get_logits_ith(ctx_tgt.get(), idx), n_vocab*sizeof(float));
+            }
+            n_h_rows++;
+        };
+        // the drafts of the run: common_speculative_draft() returns false when a draft decode call failed (the sequences of that call
+        // get `failed` and no draft); a failed call, a failed sequence, a drafting sequence without a draft, a run without drafts or an
+        // observed ubatch without drafts fails the run
+        struct {
+            uint32_t calls        = 0; // calls of common_speculative_draft
+            uint32_t failed_calls = 0; // calls that returned false
+            uint32_t failed_seqs  = 0; // sequences with `failed` after a call
+            uint32_t asked        = 0; // drafting sequences over all calls
+            uint32_t empty        = 0; // drafting sequences, not failed, without a draft
+            uint32_t tokens       = 0; // proposal ids
+            uint32_t cand_rows    = 0; // candidate lists (one per proposal id when drafting is probabilistic)
+            uint32_t cands        = 0; // candidates
+            int32_t  obs_min      = -1; // the drafts of each sequence of the observed ubatch (the shortest)
+            uint32_t obs_cut      = 0;  // proposal ids cut at the observed ubatch (hashed before the cut)
+        } dc;
+        // the decoded sequences whose cell keeps its tokens in the replay form of qwen35moe.gdn_replay right after the decode (a replay
+        // ubatch ran): the observed replay state, > 0 with replay on, 0 with it off
+        uint32_t replay_kept = 0;
+        // the ubatches of two or more sequences that step() observes: their sequences, the tails of these sequences before the batch,
+        // and the recurrent cells of the ubatch (find_slot: from the first to the last tail) read back after it
+        struct mixed_ub {
+            std::vector<llama_seq_id> seqs;
+            std::vector<int32_t>      tails;
+            uint32_t n_tok;  // tokens per sequence
+            uint32_t n_rs;
+            uint32_t head;
+            int      replay; // gdn_replay at the ubatch
+        };
+        std::vector<mixed_ub> mixed;
         // a prompt chunk of each listed sequence in one batch, only the last token of a chunk has an output
         auto prompt = [&](const std::vector<std::pair<llama_seq_id, uint32_t>> & parts) {
             batch.clear();
@@ -2263,12 +2651,14 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
             }
             decode();
             for (const auto & [s, idx] : outs) {
+                hash_row(idx);
                 id_last[s] = argmax(idx);
                 common_speculative_begin(spec.get(), s, seq_tokens[s]);
             }
         };
         // a draft of each listed sequence, a target batch of the last tokens and the drafts, n_acc[s] drafts accepted
-        auto step = [&](const std::vector<llama_seq_id> & seqs, const int * n_acc) {
+        // observe: the drafts are cut to the shortest one, so the batch is one ubatch of all the sequences, whose cells are read back
+        auto step = [&](const std::vector<llama_seq_id> & seqs, const int * n_acc, bool observe = false) {
             llama_tokens draft[n_seq];
             std::vector<std::vector<llama_token_data>> draft_q[n_seq];
             for (llama_seq_id s : seqs) {
@@ -2284,9 +2674,49 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
                 dp.temp     = 0.6f;
                 dp.seed     = 1234;
             }
-            common_speculative_draft(spec.get());
+            dc.calls++;
+            dc.failed_calls += common_speculative_draft(spec.get()) ? 0 : 1;
+            for (llama_seq_id s : seqs) {
+                dc.asked++;
+                if (common_speculative_get_draft_params(spec.get(), s).failed) {
+                    dc.failed_seqs++;
+                } else if (draft[s].empty()) {
+                    dc.empty++;
+                }
+                const uint32_t n_d = (uint32_t) draft[s].size();
+                hash(h_dft, &s, sizeof(s));
+                hash(h_dft, &n_d, sizeof(n_d));
+                hash(h_dft, draft[s].data(), draft[s].size()*sizeof(llama_token));
+                for (const auto & q : draft_q[s]) {
+                    const uint32_t n_q = (uint32_t) q.size();
+                    hash(h_dft, &n_q, sizeof(n_q));
+                    for (const llama_token_data & td : q) {
+                        hash(h_dft, &td.id,    sizeof(td.id));
+                        hash(h_dft, &td.logit, sizeof(td.logit));
+                        hash(h_dft, &td.p,     sizeof(td.p));
+                    }
+                    dc.cands += n_q;
+                }
+                dc.tokens    += n_d;
+                dc.cand_rows += (uint32_t) draft_q[s].size();
+            }
             for (llama_seq_id s : seqs) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), s, (llama_pos) seq_tokens[s].size(), -1);
+            }
+            mixed_ub ub = {};
+            if (observe) {
+                size_t n_d = SIZE_MAX;
+                for (llama_seq_id s : seqs) {
+                    n_d = std::min(n_d, draft[s].size());
+                }
+                for (llama_seq_id s : seqs) {
+                    dc.obs_cut += (uint32_t) (draft[s].size() - n_d);
+                    draft[s].resize(n_d);
+                    ub.seqs.push_back(s);
+                    ub.tails.push_back(mem_recr ? mem_recr->cells[s].tail : -1);
+                }
+                ub.n_tok   = 1 + (uint32_t) n_d;
+                dc.obs_min = (int32_t) n_d;
             }
             batch.clear();
             int32_t i_beg[n_seq] = {};
@@ -2298,6 +2728,21 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
                 }
             }
             decode();
+            if (observe) {
+                ub.n_rs   = mem_recr ? mem_recr->n : 0;
+                ub.head   = mem_recr ? mem_recr->head : 0;
+                ub.replay = mem_recr && mem_recr->gdn_replay ? 1 : 0;
+                mixed.push_back(ub);
+            }
+            for (llama_seq_id s : seqs) {
+                const int32_t tail = mem_recr ? mem_recr->cells[s].tail : -1;
+                replay_kept += mem_recr && mem_recr->gdn_replay && tail >= 0 && mem_recr->cells[tail].rs_pend > 0;
+            }
+            for (llama_seq_id s : seqs) {
+                for (size_t i = 0; i <= draft[s].size(); i++) {
+                    hash_row(i_beg[s] + (int32_t) i);
+                }
+            }
             for (llama_seq_id s : seqs) {
                 const int n = std::min<int>(n_acc[s], (int) draft[s].size());
                 const llama_token next = argmax(i_beg[s] + n);
@@ -2324,7 +2769,19 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
             step({ 0, 1, 2, 3 }, n_acc[i]);
         }
         step({ 1 }, n_acc[0]);
-        step({ 0, 2 }, n_acc[1]);
+        step({ 0, 2 }, n_acc[1], fault_span);
+        // the tails of 0 and 3 at the first and the last cell: one ubatch of the two sequences over all cells, two of them extra rows
+        // (1 and 2, with the tokens their last steps kept), the topology of the reserve states of k sequences on all cells
+        step({ 0, 3 }, n_acc[2], !fault_span);
+        // the owners of the extra rows of that ubatch go on before the slots are cleared: their next outputs read the states the ubatch
+        // moved (the replay arm the pend rows of the settle, the reference the snapshot moves), so the pairing of these rows (also in
+        // h_tgt) compares the values of the displaced rows of both arms
+        uint64_t h_resume = 1469598103934665603ull;
+        const uint32_t n_rows_resume0 = n_h_rows;
+        h_also = &h_resume;
+        step({ 1, 2 }, n_acc[3]);
+        h_also = nullptr;
+        const uint32_t n_rows_resume = n_h_rows - n_rows_resume0;
 
         // one request for n_seq completions: the other slots take the cells of the prompt (copy_state_to of the server)
         common_memory mem;
@@ -2360,6 +2817,64 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
         LOG("%s: mtp reserve: draft compute %zu -> %zu bytes: %s; target compute %zu -> %zu bytes: %s; growth warnings %zu: %s\n",
             llm_arch_name(arch), size_dft0, size_dft1, ok_dft ? "OK" : "FAIL", size_tgt0, size_tgt1, ok_tgt ? "OK" : "FAIL",
             ml.grew.size(), ok_warn ? "OK" : "FAIL");
+        for (const auto & g : ml.grew) {
+            LOG("%s: mtp reserve: %s\n", llm_arch_name(arch), g.c_str());
+        }
+
+        const char * an = llm_arch_name(arch);
+        auto join = [](const auto & v) {
+            std::string s;
+            for (const auto & x : v) {
+                s += (s.empty() ? "" : ",") + std::to_string(x);
+            }
+            return s.empty() ? std::string("none") : s;
+        };
+
+        // the intended mixed span, read back: exactly one observed ubatch, of the sequences 0 and n_seq - 1 whose tails were the first and
+        // the last cell, over all n_seq cells from cell 0 (a ubatch of one sequence spans one cell, so n_rs n_seq also shows that the two
+        // sequences were in one ubatch)
+        const std::vector<llama_seq_id> want_seqs  = { 0, (llama_seq_id) n_seq - 1 };
+        const std::vector<int32_t>      want_tails = { 0, (int32_t) n_seq - 1 };
+        const mixed_ub ub_obs = mixed.size() == 1 ? mixed[0] : mixed_ub{ {}, {}, 0, 0, 0, -1 };
+        const bool ok_span = mixed.size() == 1 && ub_obs.seqs == want_seqs && ub_obs.tails == want_tails && ub_obs.n_rs == n_seq &&
+                             ub_obs.head == 0;
+        LOG("MTPRSV %s span observed=%zu seqs=%s tails=%s n_rs=%u head=%u tokens_per_seq=%u want_seqs=%s want_tails=%s want_n_rs=%u "
+            "want_head=0 status=%s\n", an, mixed.size(), join(ub_obs.seqs).c_str(), join(ub_obs.tails).c_str(), ub_obs.n_rs, ub_obs.head,
+            ub_obs.n_tok, join(want_seqs).c_str(), join(want_tails).c_str(), n_seq, ok_span ? "OK" : "FAIL");
+
+        const bool ok_drafts = dc.failed_calls == 0 && dc.failed_seqs == 0 && dc.empty == 0 && dc.tokens > 0 && dc.obs_min >= 1 &&
+                               dc.cand_rows == dc.tokens && dc.cands > 0;
+        LOG("MTPRSV %s drafts calls=%u failed_calls=%u failed_seqs=%u asked=%u empty=%u tokens=%u cand_rows=%u cands=%u observed_min=%d "
+            "observed_cut=%u status=%s\n", an, dc.calls, dc.failed_calls, dc.failed_seqs, dc.asked, dc.empty, dc.tokens, dc.cand_rows,
+            dc.cands, dc.obs_min, dc.obs_cut, ok_drafts ? "OK" : "FAIL");
+        LOG("MTPRSV %s outputs rows=%u drafts=%u cand_rows=%u cands=%u h_tgt=%016llx h_dft=%016llx\n", an, n_h_rows, dc.tokens,
+            dc.cand_rows, dc.cands, (unsigned long long) h_tgt, (unsigned long long) h_dft);
+        LOG("MTPRSV %s resume seqs=1,2 rows=%u h_resume=%016llx\n", an, n_rows_resume, (unsigned long long) h_resume);
+        ok = ok && ok_dft && ok_tgt && ok_warn && ok_span && ok_drafts;
+
+        // the device check: the arm locks the switch and the observed replay state (the context after it was made, the observed ubatch,
+        // the end of the run, and the replay ubatches that kept their tokens), and the run takes no draft test hook and no fault
+        if (on_model) {
+            const int kperf      = ggml_kperf_on_for(GGML_KPERF_QWEN35MOE_GDN_REPLAY, an) ? 1 : 0;
+            const int replay_end = mem_recr && mem_recr->gdn_replay ? 1 : 0;
+            std::string hooks;
+            for (const char * v : { "LLAMA_TEST_DRAFT_FAIL", "LLAMA_TEST_DRAFT_FULL", "LLAMA_TEST_DRAFT_PMIN", "LLAMA_TEST_FR_NO_RETRY" }) {
+                if (getenv(v) != nullptr) {
+                    hooks += (hooks.empty() ? "" : ",") + std::string(v);
+                }
+            }
+            const bool this_valid = arm_replay >= 0 && kperf == arm_replay && replay_ctx == arm_replay && ub_obs.replay == arm_replay &&
+                                    replay_end == arm_replay && (arm_replay == 1 ? replay_kept > 0 : replay_kept == 0) && hooks.empty() &&
+                                    fault == nullptr;
+            LOG("MTPRSV %s precondition arm=%s want_replay=%d kperf_gdn_replay=%d replay_ctx=%d replay_observed=%d replay_end=%d "
+                "replay_kept=%u rs_replay=%d draft_hooks=%s fault=%s status=%s\n", an, arm ? arm : "none", arm_replay, kperf, replay_ctx,
+                ub_obs.replay, replay_end, replay_kept, mem_recr && mem_recr->rs_replay ? 1 : 0, hooks.empty() ? "none" : hooks.c_str(),
+                fault ? fault : "none", this_valid ? "VALID" : "INVALID");
+            valid = valid && this_valid;
+            LOG("MTPRSV %s result precondition=%s checks=%s run=%s\n", an, valid ? "VALID" : "INVALID", ok ? "OK" : "FAIL",
+                !ok ? "FAIL" : !valid ? "INVALID" : "OK");
+            continue;
+        }
 
         // a draft graph that the reserve does not hold (the whole MTP block at n_ubatch tokens): decode names its ubatch
         const int32_t n_embd_h = llama_model_n_embd_out(model.get());
@@ -2378,7 +2893,31 @@ static int test_mtp_reserve(const size_t seed, const float stdev) {
         LOG("%s: mtp reserve: a draft batch above the reserve: draft compute %zu -> %zu bytes, warning '%s': %s\n", llm_arch_name(arch),
             size_dft1, compute_size(ctx_dft.get()), ml.grew.empty() ? "" : ml.grew.back().c_str(), ok_grew ? "OK" : "FAIL");
 
-        ok = ok && ok_dft && ok_tgt && ok_warn && ok_grew;
+        // the exported reserve (llama_graph_reserve) of one sequence takes the recurrent cells of such a ubatch, as the reserve states of
+        // the context do: one (T 1 to n_max + 1, the shapes of a replay ubatch among them); a graph of n_seq sequences keeps n_seq. The
+        // input rs_s_copy of the graph has get_n_rs() rows. Last in this loop: the call resets the scheduler of the target
+        bool ok_api = true;
+        for (const uint32_t n_seqs : { 1u, n_seq }) {
+            const uint32_t n_tokens_max = n_seqs == 1 ? (uint32_t) n_max + 1 : n_seq;
+            for (uint32_t n_tokens = n_seqs; n_tokens <= n_tokens_max; n_tokens++) {
+                ggml_cgraph * gf = llama_graph_reserve(ctx_tgt.get(), n_tokens, n_seqs, 1);
+                const ggml_tensor * s_copy = gf ? ggml_graph_get_tensor(gf, "rs_s_copy") : nullptr;
+                const int64_t want = n_seqs == 1 ? 1 : n_seq;
+                if (!s_copy || s_copy->ne[0] != want) {
+                    ok_api = false;
+                    LOG("%s: mtp reserve: llama_graph_reserve(%u tokens, %u sequences): %d recurrent cells, want %d\n", llm_arch_name(arch),
+                        n_tokens, n_seqs, s_copy ? (int) s_copy->ne[0] : -1, (int) want);
+                }
+            }
+        }
+        LOG("%s: mtp reserve: llama_graph_reserve, recurrent cells 1 for one sequence (1 to %d tokens), %u for %u sequences: %s\n",
+            llm_arch_name(arch), n_max + 1, n_seq, n_seq, ok_api ? "OK" : "FAIL");
+
+        ok = ok && ok_grew && ok_api;
+    }
+    if (on_model) {
+        LOG("mtp reserve on %s: %s\n", model_path, !ok ? "FAIL" : !valid ? "INVALID" : "OK");
+        return !ok ? 1 : !valid ? 2 : 0;
     }
 
     // qwen4.qsa_dense_shallow: the reserve takes the dense attention of a shallow prompt, its mask over the cells of the pools of the
@@ -5002,7 +5541,19 @@ static int test_kpool_pad_full(const size_t seed, const float stdev, const bool 
                     " ('" + pl.one_seq + "')");
             }
 
+            bool fill_ok = true;
+            for (uint32_t i0 = 0; i0 < n_fill; i0 += n_ub) {
+                batch.clear();
+                for (uint32_t i = i0; i < std::min(i0 + n_ub, n_fill); i++) {
+                    batch.add(tokens[i], (llama_pos) i, 0, i + 1 == n_fill);
+                }
+                fill_ok = fill_ok && llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            }
+            check(fill_ok, arm + ": sequence 0 takes " + std::to_string(n_fill) + " tokens");
+
             if (gpu && q4) {
+                // after the fill: llama_memory_get_tensors walks a state write, which visits the tensors of non-empty cells only
+                // (an empty cache gives no tensor)
                 int64_t n_idx = 0, n_dev = 0;
                 for (ggml_tensor * t : llama_memory_get_tensors(llama_get_memory(ctx.get()))) {
                     if (strncmp(t->name, "cache_idx_k_l", 13) == 0) {
@@ -5013,16 +5564,6 @@ static int test_kpool_pad_full(const size_t seed, const float stdev, const bool 
                 check(n_idx > 0 && n_dev == n_idx, arm + ": the " + std::to_string(n_idx) + " indexer K caches are in device buffers (" +
                     std::to_string(n_dev) + ")");
             }
-
-            bool fill_ok = true;
-            for (uint32_t i0 = 0; i0 < n_fill; i0 += n_ub) {
-                batch.clear();
-                for (uint32_t i = i0; i < std::min(i0 + n_ub, n_fill); i++) {
-                    batch.add(tokens[i], (llama_pos) i, 0, i + 1 == n_fill);
-                }
-                fill_ok = fill_ok && llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
-            }
-            check(fill_ok, arm + ": sequence 0 takes " + std::to_string(n_fill) + " tokens");
 
             auto seq0_state = [&]() {
                 std::vector<uint8_t> st(llama_state_seq_get_size(ctx.get(), 0));
@@ -10193,6 +10734,9 @@ int main(int argc, char ** argv) {
     bool leaves_child_fa = false;
     bool ple_mlock = false;
     bool mtp_reserve = false;
+    const char * mtp_reserve_model = nullptr;
+    const char * mtp_reserve_arm   = nullptr;
+    const char * mtp_reserve_fault = nullptr;
     bool qsa_window = false;
     bool qsa_tok_settle = false;
     bool ple_order = false;
@@ -10319,6 +10863,25 @@ int main(int argc, char ** argv) {
             ple_mlock = true;
         } else if (strcmp(argv[i], "--mtp-reserve") == 0) {
             mtp_reserve = true;
+        } else if (strcmp(argv[i], "--mtp-reserve-model") == 0) {
+            if (i + 1 >= argc) {
+                usage(argv);
+                return 1;
+            }
+            mtp_reserve       = true;
+            mtp_reserve_model = argv[++i];
+        } else if (strcmp(argv[i], "--mtp-reserve-arm") == 0) {
+            if (i + 1 >= argc || (strcmp(argv[i + 1], "on") != 0 && strcmp(argv[i + 1], "off") != 0)) {
+                usage(argv);
+                return 1;
+            }
+            mtp_reserve_arm = argv[++i];
+        } else if (strcmp(argv[i], "--mtp-reserve-fault") == 0) {
+            if (i + 1 >= argc || strcmp(argv[i + 1], "span") != 0) {
+                usage(argv);
+                return 1;
+            }
+            mtp_reserve_fault = argv[++i];
         } else if (strcmp(argv[i], "--qsa-window") == 0) {
             qsa_window = true;
         } else if (strcmp(argv[i], "--qsa-tok-settle") == 0) {
@@ -10469,7 +11032,7 @@ int main(int argc, char ** argv) {
             return test_ple_mlock(argv[0], seed, stdev);
         }
         if (mtp_reserve) {
-            return test_mtp_reserve(seed, stdev);
+            return test_mtp_reserve(seed, stdev, mtp_reserve_model, mtp_reserve_arm, mtp_reserve_fault);
         }
         if (qsa_window) {
             return test_qsa_window(seed, stdev);

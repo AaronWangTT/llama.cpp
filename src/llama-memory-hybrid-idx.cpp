@@ -340,13 +340,14 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_full() {
 }
 
 std::vector<llama_memory_reserve> llama_memory_hybrid_idx::init_full_alt() {
-    // the full state of one sequence (the base), then the shallow state of n_seq_max sequences and of one
+    // the recurrent topologies of the base (llama_memory_hybrid::push_recr_alt), then the shallow state of n_seq_max sequences and the
+    // shallow states of those topologies
     std::vector<llama_memory_reserve> res = llama_memory_hybrid::init_full_alt();
     if (mem_idx && get_kpool_budget() > 0) {
         const bool one = !res.empty();
         res.push_back({ std::make_unique<llama_memory_hybrid_idx_context>(this, true), 0 });
         if (one) {
-            res.push_back({ std::make_unique<llama_memory_hybrid_idx_context>(this, true), 1 });
+            push_recr_alt(res, [this](bool one_seq) { return std::make_unique<llama_memory_hybrid_idx_context>(this, true, one_seq); });
         }
         // qwen4.qsa_tok: the class-F topologies, one sequence each, their class and list mode pinned by the state
         if (qsa_tok_rsv) {
@@ -358,6 +359,10 @@ std::vector<llama_memory_reserve> llama_memory_hybrid_idx::init_full_alt() {
         }
     }
     return res;
+}
+
+llama_memory_context_ptr llama_memory_hybrid_idx::init_full_one_seq() {
+    return std::make_unique<llama_memory_hybrid_idx_context>(this, false, true);
 }
 
 void llama_memory_hybrid_idx::set_qsa_tok_reserve(bool mtp, uint32_t n_tokens, uint32_t n_outputs_max) {
@@ -1243,21 +1248,23 @@ llama_qsa_tok_reserve_shape llama_memory_hybrid_idx::get_qsa_tok_reserve_shape()
     s.kpool    = get_kpool();
     s.top_k    = hparams_idx.indexer_top_k;
     s.q8       = get_mem_attn()->type_k() == GGML_TYPE_Q8_0 && get_mem_attn()->type_v() == GGML_TYPE_Q8_0;
+    // the verification ubatches of the replay / few-token graph (0 without recurrent layers or rollback snapshots: an MTP draft context)
+    s.rs_t_max = get_mem_recr()->has_layers() ? get_mem_recr()->rs_replay_t_max() : 0;
     return s;
 }
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_status status) :
     llama_memory_hybrid_context(status) {}
 
-llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool shallow) :
-    llama_memory_hybrid_idx_context(mem, shallow ? mem->get_kpool_dense_n_kv() : 0, shallow, nullptr) {}
+llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool shallow, bool one_seq) :
+    llama_memory_hybrid_idx_context(mem, shallow ? mem->get_kpool_dense_n_kv() : 0, shallow, one_seq, nullptr) {}
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, const llama_qsa_tok_reserve_alt & alt) :
-    llama_memory_hybrid_idx_context(mem, alt.n_kv, false, &alt) {}
+    llama_memory_hybrid_idx_context(mem, alt.n_kv, false, true, &alt) {}
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
-        llama_memory_hybrid_idx * mem, uint32_t n_kv_max, bool shallow, const llama_qsa_tok_reserve_alt * alt) :
-    llama_memory_hybrid_context(mem, n_kv_max),
+        llama_memory_hybrid_idx * mem, uint32_t n_kv_max, bool shallow, bool one_seq, const llama_qsa_tok_reserve_alt * alt) :
+    llama_memory_hybrid_context(mem, n_kv_max, one_seq),
     mem(mem),
     // graph reservation walks a full context, and qwen4exp builds the sparse attention only when this is set
     // without it the reserved worst case is the dense graph, so ggml-alloc must grow the buffer on the first decode
@@ -1729,11 +1736,15 @@ void llama_memory_hybrid_idx_context::set_input_kpool(llama_kpool_mode mode,
         ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_slot, const ggml_tensor * k_idxs,
-        uint32_t new_pool_chunk, uint32_t kv_c0, uint32_t kv_n) const {
+        uint32_t new_pool_chunk, uint32_t kv_c0, uint32_t kv_n, ggml_tensor * tok_range) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(mode == LLAMA_KPOOL_STORE_ONLY || mode == LLAMA_KPOOL_ROWS_ONLY || mode == LLAMA_KPOOL_SCORED);
     const bool store_only = mode == LLAMA_KPOOL_STORE_ONLY;
     const bool rows_only  = mode == LLAMA_KPOOL_ROWS_ONLY;
+    // the own range of the per-token attention: only next to the dense pool mask of a SCORED graph (an I32 pool_mask is the range itself)
+    GGML_ASSERT(!tok_range || (mode == LLAMA_KPOOL_SCORED && pool_mask && pool_mask->type != GGML_TYPE_I32 &&
+            tok_range->type == GGML_TYPE_I32 && tok_range->ne[0] == 2 && tok_range->ne[1] == (int64_t) ubatch->n_tokens &&
+            ggml_is_contiguous(tok_range) && ggml_backend_buffer_is_host(tok_range->buffer)));
     if (store_only) {
         GGML_ASSERT(!pool_cells && !pool_idxs && !pool_mask && !tail_idxs && !sel_mask && !pool_slot && "STORE_ONLY takes no pool list");
     } else {
@@ -2079,18 +2090,23 @@ void llama_memory_hybrid_idx_context::set_input_kpool(llama_kpool_mode mode,
         }
     }
 
-    // a pool is visible when it belongs to the token's sequence and ends at or before it
+    // a pool is visible when it belongs to the token's sequence and ends at or before it: the range [p0, p0 + nv) of token i
+    auto range_of = [&](uint32_t i, uint32_t & p0, uint32_t & nv) {
+        const llama_seq_id s = ubatch->seq_id[i][0];
+        const llama_pos    p = ubatch->pos[i];
+
+        p0 = seq_pool_start[s];
+        const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+        nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+            (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+    };
     if (range_mask) {
         // Compact pool_range: I32 [2, n_tokens] storing {p0, nv} per token (0-ULP equivalent to [p0, p0+nv) = 0, else -inf).
         int32_t * pr = (int32_t *) pool_mask->data;
         for (uint32_t i = 0; i < n_tokens; ++i) {
-            const llama_seq_id s = ubatch->seq_id[i][0];
-            const llama_pos    p = ubatch->pos[i];
-
-            const uint32_t p0 = seq_pool_start[s];
-            const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
-            const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
-                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+            uint32_t p0 = 0;
+            uint32_t nv = 0;
+            range_of(i, p0, nv);
             pr[2*i + 0] = (int32_t) p0;
             pr[2*i + 1] = (int32_t) nv;
 
@@ -2102,23 +2118,25 @@ void llama_memory_hybrid_idx_context::set_input_kpool(llama_kpool_mode mode,
             }
         }
     } else {
+        // the own range of the per-token attention: the {p0, nv} of the I32 pool_mask above, next to the dense mask
+        int32_t * tr = tok_range != nullptr ? (int32_t *) tok_range->data : nullptr;
         auto fill_mask = [&](auto * data) {
             using T = std::remove_pointer_t<decltype(data)>;
             const T keep = llama_cast<T>(0.0f);
             const T drop = llama_cast<T>(-INFINITY);
 
             for (uint32_t i = 0; i < n_tokens; ++i) {
-                const llama_seq_id s = ubatch->seq_id[i][0];
-                const llama_pos    p = ubatch->pos[i];
-
                 T * row = data + (size_t) i*n_pool;
                 std::fill(row, row + n_pool, drop);
 
-                const uint32_t p0 = seq_pool_start[s];
-                const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
-                const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
-                    (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+                uint32_t p0 = 0;
+                uint32_t nv = 0;
+                range_of(i, p0, nv);
                 std::fill(row + p0, row + p0 + nv, keep);
+                if (tr != nullptr) {
+                    tr[2*i + 0] = (int32_t) p0;
+                    tr[2*i + 1] = (int32_t) nv;
+                }
 
                 // Finite visible pools occupy the first min(nv, n_top) ranked slots.
                 if (gm != nullptr) {

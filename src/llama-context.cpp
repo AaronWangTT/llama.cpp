@@ -37,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 //
 // llama_context
@@ -823,49 +824,73 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
-        sched_reserve();
-
-        // qwen4exp on gfx1103 with flash attention (known now), one KV stream, Q8_0 or F16 K and V and a k-pool of at most 4 cells:
+        // the split of the ubatches (cparams.ubatch_one_seq), decided once flash attention is resolved: the first sched_reserve runs
+        // split_decide after it resolves flash attention and before it reserves any graph, which gives every reserve of this context
+        // the final split (reserve_one_seq: a context whose every ubatch is one sequence reserves no graph of 2 .. n_seq_max - 1
+        // sequences, see sched_reserve; ggml-alloc keeps the high-water of every reserve). The constructor applies that decision after
+        // the first reserve in the order of before (the forced split, the sched_invariant check - a refusal comes before the test
+        // override -, the override); nothing changes the split later.
+        // qwen4exp on gfx1103 with flash attention, one KV stream, Q8_0 or F16 K and V and a k-pool of at most 4 cells:
         // the target and the MTP draft context split every call per sequence by default; other contexts only on request
         // the attention layers this context runs (the MTP draft its nextn block, the target the attention layers before it) must all
         // be on a device that the device's own backend reports as gfx1103 wave32 (answer 1); a device whose backend answers -1 runs a
         // build without the gfx1103 specialization (its own reason); attn_devs names them for the witness line
-        bool attn_gfx1103 = memory && cparams.offload_kqv;
-        bool attn_no_spec = false; // a device of the role answered -1
-        attn_devs.clear();
-        std::vector<ggml_backend_dev_t> attn_dev_seen; // attn_devs names each device once (by handle)
-        {
-            const bool is_mtp = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
-            const uint32_t il0 = is_mtp ? hparams.n_layer() : 0;
-            const uint32_t il1 = is_mtp ? hparams.n_layer_all : hparams.n_layer();
-            uint32_t n_attn = 0;
-            for (uint32_t il = il0; il < il1; ++il) {
-                if (!is_mtp && hparams.is_recr(il)) {
-                    continue;
-                }
-                n_attn++;
-                ggml_backend_dev_t dev = model.dev_layer(il);
-                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-                auto * is_gfx1103 = reg ? (int (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_gfx1103") : nullptr;
-                const int answer = is_gfx1103 ? is_gfx1103(dev) : 0;
-                const bool ok = answer == 1;
-                attn_no_spec = attn_no_spec || answer == -1;
-                attn_gfx1103 = attn_gfx1103 && (ok || answer == -1);
-                if (std::find(attn_dev_seen.begin(), attn_dev_seen.end(), dev) == attn_dev_seen.end()) {
-                    attn_dev_seen.push_back(dev);
-                    attn_devs += (attn_devs.empty() ? "" : ",") + std::string(dev ? ggml_backend_dev_name(dev) : "none") +
-                        (ok ? "(gfx1103)" : answer == -1 ? "(no gfx1103 build)" : "");
-                }
-            }
-            attn_gfx1103 = attn_gfx1103 && n_attn > 0;
-            if (!cparams.offload_kqv) {
-                attn_devs += attn_devs.empty() ? "CPU (no offload_kqv)" : " (no offload_kqv: CPU)";
-            }
-        }
         const uint32_t n_stream = cparams.kv_unified ? 1 : cparams.n_seq_max;
-        // the device reason only for a device that is not gfx1103 (or none); a build without the specialization has its own reason
-        const uint32_t cfg_u = llama_qwen4_cfg_u(attn_gfx1103, cparams.flash_attn, cparams.cb_eval != nullptr, n_stream,
-                params.type_k, params.type_v, hparams.indexer_kpool) | (attn_no_spec ? LLAMA_QWEN4_CFG_U_BUILD : 0u);
+        uint32_t cfg_u = 0;
+        bool     one_seq_off        = false; // the test override applies
+        bool     one_seq_off_ignored = false;
+        split_decide = [&]() {
+            bool attn_gfx1103 = memory && cparams.offload_kqv;
+            bool attn_no_spec = false; // a device of the role answered -1
+            attn_devs.clear();
+            std::vector<ggml_backend_dev_t> attn_dev_seen; // attn_devs names each device once (by handle)
+            {
+                const bool is_mtp = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+                const uint32_t il0 = is_mtp ? hparams.n_layer() : 0;
+                const uint32_t il1 = is_mtp ? hparams.n_layer_all : hparams.n_layer();
+                uint32_t n_attn = 0;
+                for (uint32_t il = il0; il < il1; ++il) {
+                    if (!is_mtp && hparams.is_recr(il)) {
+                        continue;
+                    }
+                    n_attn++;
+                    ggml_backend_dev_t dev = model.dev_layer(il);
+                    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                    auto * is_gfx1103 = reg ? (int (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_gfx1103") : nullptr;
+                    const int answer = is_gfx1103 ? is_gfx1103(dev) : 0;
+                    const bool ok = answer == 1;
+                    attn_no_spec = attn_no_spec || answer == -1;
+                    attn_gfx1103 = attn_gfx1103 && (ok || answer == -1);
+                    if (std::find(attn_dev_seen.begin(), attn_dev_seen.end(), dev) == attn_dev_seen.end()) {
+                        attn_dev_seen.push_back(dev);
+                        attn_devs += (attn_devs.empty() ? "" : ",") + std::string(dev ? ggml_backend_dev_name(dev) : "none") +
+                            (ok ? "(gfx1103)" : answer == -1 ? "(no gfx1103 build)" : "");
+                    }
+                }
+                attn_gfx1103 = attn_gfx1103 && n_attn > 0;
+                if (!cparams.offload_kqv) {
+                    attn_devs += attn_devs.empty() ? "CPU (no offload_kqv)" : " (no offload_kqv: CPU)";
+                }
+            }
+            // the device reason only for a device that is not gfx1103 (or none); a build without the specialization has its own reason
+            cfg_u = llama_qwen4_cfg_u(attn_gfx1103, cparams.flash_attn, cparams.cb_eval != nullptr, n_stream,
+                    params.type_k, params.type_v, hparams.indexer_kpool) | (attn_no_spec ? LLAMA_QWEN4_CFG_U_BUILD : 0u);
+            // tests only: the fail-before arms of the tests turn the split off, also under sched_invariant
+            const char * LLAMA_TEST_ONE_SEQ_OFF = getenv("LLAMA_TEST_ONE_SEQ_OFF");
+            if (LLAMA_TEST_ONE_SEQ_OFF && std::strcmp(LLAMA_TEST_ONE_SEQ_OFF, "1") == 0) {
+                one_seq_off         = llama_test_flag();
+                one_seq_off_ignored = !one_seq_off;
+            }
+            reserve_one_seq = (cparams.ubatch_one_seq || (model.arch == LLM_ARCH_QWEN4EXP && cfg_u == 0)) && !one_seq_off;
+        };
+
+        sched_reserve();
+
+        // a first reserve that did not run it (it always runs at construction; kept so that the split is never left undecided)
+        if (split_decide) {
+            std::exchange(split_decide, nullptr)();
+        }
+
         // the configuration part of the class of every qwen4exp graph of this context (0: class F unless a reason of the ubatch holds);
         // the graphs reserved above saw "not computed" (class U)
         if (model.arch == LLM_ARCH_QWEN4EXP) {
@@ -882,16 +907,15 @@ llama_context::llama_context(
         }
 
         // tests only: the fail-before arms of the tests turn the split off, also under sched_invariant
-        const char * LLAMA_TEST_ONE_SEQ_OFF = getenv("LLAMA_TEST_ONE_SEQ_OFF");
-        if (LLAMA_TEST_ONE_SEQ_OFF && std::strcmp(LLAMA_TEST_ONE_SEQ_OFF, "1") == 0) {
-            if (llama_test_flag()) {
-                cparams.ubatch_one_seq     = false;
-                cparams.ubatch_one_seq_why = "off: test override LLAMA_TEST_ONE_SEQ_OFF";
-                split_override             = true;
-            } else {
-                LLAMA_LOG_WARN("%s: LLAMA_TEST_ONE_SEQ_OFF is ignored without LLAMA_TEST_FLAG=1\n", __func__);
-            }
+        if (one_seq_off) {
+            cparams.ubatch_one_seq     = false;
+            cparams.ubatch_one_seq_why = "off: test override LLAMA_TEST_ONE_SEQ_OFF";
+            split_override             = true;
+        } else if (one_seq_off_ignored) {
+            LLAMA_LOG_WARN("%s: LLAMA_TEST_ONE_SEQ_OFF is ignored without LLAMA_TEST_FLAG=1\n", __func__);
         }
+        // the reserves took this split
+        GGML_ASSERT(cparams.ubatch_one_seq == reserve_one_seq);
         LLAMA_LOG_INFO("%s: ubatch_one_seq        = %s (%s)\n", __func__, cparams.ubatch_one_seq ? "true" : "false", cparams.ubatch_one_seq_why.c_str());
         log_witness(cfg_u);
 
@@ -1326,6 +1350,11 @@ void llama_context::sched_reserve() {
 
     resolve_fused_ops(mctx.get(), n_seqs);
 
+    // the split decision of the constructor, with flash attention resolved and before any graph is reserved (see split_decide)
+    if (split_decide) {
+        std::exchange(split_decide, nullptr)();
+    }
+
     // reserve worst-case graph
     int n_splits_pp        = -1;
     int n_nodes_pp         = -1;
@@ -1415,7 +1444,17 @@ void llama_context::sched_reserve() {
         std::vector<size_t> sizes(backend_buf_exp_size.size(), 0);
         for (const auto & alt : memory->init_full_alt()) {
             const uint32_t n_seqs_alt    = alt.n_seqs > 0 ? std::min(alt.n_seqs, n_seqs) : n_seqs;
-            const uint32_t n_tokens_alt  = alt.n_tokens > 0 ? std::min(alt.n_tokens, n_tokens) : n_tokens;
+            // every ubatch of a context with the split (cparams.ubatch_one_seq: requested, sched_invariant, or forced for qwen4exp on
+            // gfx1103; reserve_one_seq is the decision before the first graph of the first reserve, never changed; a class-U ubatch of
+            // such a context is one sequence too) holds one sequence: decode builds no graph of 2 .. n_seq_max - 1 sequences there, the
+            // reserve takes none
+            if (reserve_one_seq && n_seqs_alt >= 2 && n_seqs_alt < n_seqs) {
+                continue;
+            }
+            // a ubatch of fewer sequences than n_seq_max has as many tokens of each and at most n_tokens in all (graph_reserve would
+            // round up past the ubatch)
+            const uint32_t n_tokens_max  = n_seqs_alt < n_seqs ? std::max(n_tokens / n_seqs_alt, 1u)*n_seqs_alt : n_tokens;
+            const uint32_t n_tokens_alt  = alt.n_tokens > 0 ? std::min(alt.n_tokens, n_tokens_max) : n_tokens_max;
             const uint32_t n_outputs_alt = std::min(n_tokens_alt, alt.n_outputs >= 0 ? (uint32_t) alt.n_outputs :
                     n_seqs_alt < n_seqs ? std::min(n_outputs_pp, n_seqs_alt*cparams.n_outputs_max_per_seq) : n_outputs_pp);
             // the graphs of this state: (outputs, sequence of a one-sequence ubatch). A one-sequence state with its own outputs (an MTP
@@ -6644,7 +6683,10 @@ struct ggml_cgraph * llama_graph_reserve(
     auto memory = ctx->get_memory();
     llama_memory_context_ptr mctx;
     if (memory) {
-        mctx = memory->init_full();
+        // a graph of one sequence takes the full context of one sequence, as the reserve states of the context do (init_full_alt): its
+        // recurrent part spans one cell, as such a ubatch does in decode (the replay ubatch of gdn_replay is built on one cell only)
+        auto * mem_hyb = n_seqs == 1 ? dynamic_cast<llama_memory_hybrid *>(memory) : nullptr;
+        mctx = mem_hyb ? mem_hyb->init_full_one_seq() : memory->init_full();
     }
     return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
 }

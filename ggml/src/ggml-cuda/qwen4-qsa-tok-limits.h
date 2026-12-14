@@ -32,6 +32,14 @@ static inline QWEN4_QSA_TOK_HD bool qwen4_qsa_tok_visible(int p0, int nv, int n_
     return p0 < 0 || nv < 0 || pe > np;
 }
 
+// whether a pick slot holds an id that no selector writes (fault RANGE): neither a pool of the table [0, n_pool) nor -1. The fill of a
+// selector is one of the two: -1 (qwen4.qsa_indexer_topk, its certificate too) or a pool of the table outside the token's range (the
+// masked pools that ggml_top_k of the score path returns; it returns ids of the table only). Such an id is not in [lo, hi) of
+// qwen4_qsa_tok_visible, so it is never read as a pool; this only sets the fault.
+static inline QWEN4_QSA_TOK_HD bool qwen4_qsa_tok_pick_out(int p, int n_pool) {
+    return p < -1 || p >= n_pool;
+}
+
 // the bytes [p, p + n) of a tensor passed to the builders
 struct qwen4_qsa_tok_span {
     uintptr_t p;

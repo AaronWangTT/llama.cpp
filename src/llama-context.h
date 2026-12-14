@@ -16,6 +16,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -410,6 +411,11 @@ private:
     // the configuration witness line of this context (LLAMA_CTX_WITNESS ...)
     void log_witness(uint32_t cfg_u) const;
     std::string attn_devs;             // the devices of the attention layers of this context's role, as the split decision saw them
+    // the split decision of the constructor (the final cparams.ubatch_one_seq, the qwen4exp configuration): set by the constructor, run
+    // once by the first sched_reserve after flash attention is resolved and before any graph is reserved, so that no reserve sees another
+    // split; the constructor applies it after the first reserve
+    std::function<void()> split_decide;
+    bool reserve_one_seq = false; // the final cparams.ubatch_one_seq as split_decide decided it (the reserves skip the mixed states)
     std::string sched_arm   = "none";  // the test arm of the sched_invariant check
     bool        split_override = false; // tests: LLAMA_TEST_ONE_SEQ_OFF turned the split of this context off
     std::string sched_check = "n/a";   // its result

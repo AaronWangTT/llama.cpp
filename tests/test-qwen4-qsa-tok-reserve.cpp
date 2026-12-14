@@ -9,12 +9,19 @@
 // padded pools, picks, list stride, output and op workspace (the host plan of the HIP launch), MTP draft graphs with outputs up to the
 // ubatch of the reserve too. Every endpoint is clamped to the most pools the selector and the host plan admit (the selector's n_top
 // <= 1024 at a top-k budget above 1024 pools, the Y forms' list stride <= 2304): the admission of the reserve against the host plan on
-// the grid, and the clamped lists of two such contexts by hand; MTP lists with the T of the eh_pairs topologies (groups and remainder). Prints PASS / FAIL per check and the totals; rc 1 on a failed check.
+// the grid, and the clamped lists of two such contexts by hand; MTP lists with the T of the eh_pairs topologies (groups and remainder).
+// The probe against the reserve: the range rule of qwen4exp's probe (llama_qsa_tok_range_of) with the selector of the probe
+// (llama_qsa_sel_topk: the switches, the shape and the n_top cap of the HIP device) takes every reserved graph and every call the plan
+// admits as class F (on the hand lists and on the grid), the stock selector (T >= 8 where the fused top-k indexer is not taken: below its
+// shape - the 1984 / 1088 padded pools of the test lists -, above the device's n_top cap of 512 - kpool 2 with top-k 2048 -, and
+// with the top-k indexer off) with an own range input; the selector rule itself on its edges. Prints PASS / FAIL per check and the
+// totals; rc 1 on a failed check.
 #include "llama-qsa-tok-reserve.h"
 
 #include "ggml.h"
 #include "ggml-cuda/qwen4-qsa-tok-op.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <regex>
@@ -89,8 +96,11 @@ struct fsize {
     int64_t grp = 0, rest = 0;
 };
 
+// the switches of the fused top-k indexer in the selector of the probe (the default configuration: on); off in the topk-off cases
+static bool g_topk_on = true;
+
 // the op of the graph as the probe of qwen4exp makes it (Qwen4: D 256, 16 heads, 2 KV heads; the K / V rows of the cache), its sizes
-// from the plan of its launch
+// from the plan of its launch; its selector path by the rule of the probe (llama_qsa_sel_topk)
 static fsize fsize_of(const llama_qsa_tok_reserve_shape & s, uint32_t T, uint32_t n_kv, uint32_t n_pool, bool rows) {
     fsize r;
     r.rows   = rows;
@@ -99,7 +109,7 @@ static fsize fsize_of(const llama_qsa_tok_reserve_shape & s, uint32_t T, uint32_
     r.np     = llama_kpool_pad(n_pool);
     r.n_top  = std::min<int64_t>(r.np, s.top_k / s.kpool);
     r.vec    = !rows && (int64_t) T < ggml_qwen4_qsa_vec_max_t;
-    r.topk   = !rows && llama_qsa_sel_topk_shape(T, r.np, r.n_top);
+    r.topk   = !rows && llama_qsa_sel_topk(T, r.np, r.n_top, g_topk_on);
     const int64_t g = s.mtp ? s.eh_group : 0;
     if (g >= 2 && T >= g) {
         r.grp  = T / g;
@@ -135,6 +145,17 @@ static fsize fsize_of(const llama_qsa_tok_reserve_shape & s, uint32_t T, uint32_
     return r;
 }
 
+// The probe of qwen4exp (qwen4exp_tok_probe) on the HIP device (every QSA entry on, the lossy qwen4.qsa_indexer_wmma off): the selector
+// takes the I32 pool range below ggml_qwen4_qsa_vec_max_t tokens (qwen4.qsa_indexer) and where it takes the fused top-k indexer
+// (llama_qsa_sel_topk with g_topk_on: the shape and n_top <= 512); from ggml_qwen4_qsa_vec_max_t tokens on else no custom op takes the
+// F16 pool mask (qwen4.qsa_indexer takes no T >= 8 without wmma), so the selector is the stock lightning + TOP_K. The rule of the probe
+// (llama_qsa_tok_range_of) gives where the builder reads the range; NONE is class U (the probe refuses).
+static llama_qsa_tok_range probe_range(const fsize & c) {
+    const bool sel_range = !c.rows && (c.vec || c.topk);
+    const bool sel_stock = !c.rows && !sel_range && c.T >= ggml_qwen4_qsa_vec_max_t;
+    return llama_qsa_tok_range_of(c.rows, sel_range, sel_stock);
+}
+
 static bool dominates(const fsize & e, const fsize & c) {
     return e.ok && e.rows == c.rows && e.vec == c.vec && e.topk == c.topk && e.T >= c.T && e.n_kv >= c.n_kv && e.np >= c.np &&
            e.n_top >= c.n_top && e.n_pack >= c.n_pack && e.out >= c.out && e.ws >= c.ws && e.eh == c.eh && e.grp >= c.grp &&
@@ -146,7 +167,12 @@ struct cover_stats {
     // the admission of the reserve (llama_qsa_tok_reserve_form) against the host plan, on every descriptor of the grid; plan_refused: the
     // selector chooses a form but the plan refuses the call
     int64_t adm_agree = 0, adm_disagree = 0, plan_refused = 0;
-    std::string first, first_adm;
+    // the probe against the reserve: reserved graphs and class-F calls (by the plan) that the probe's range rule sends to class U (both
+    // must be 0), and of them those whose builder reads the own range (the stock selector)
+    int64_t rsv_graphs = 0, rsv_u = 0, rsv_own = 0, calls_u = 0, calls_own = 0;
+    // SCORED graphs and calls of T >= ggml_qwen4_qsa_vec_max_t (with the top-k indexer off each one must read the own range)
+    int64_t rsv_s8 = 0, rsv_s8_own = 0, calls_s8 = 0, calls_s8_own = 0;
+    std::string first, first_adm, first_probe;
 };
 
 // every class-F call of the context of shape s with at most t_max tokens against its reserve list
@@ -160,6 +186,20 @@ static void cover_config(const llama_qsa_tok_reserve_shape & s, uint32_t size, u
         const fsize e = fsize_of(s, a.n_tokens, a.n_kv, a.n_pool, llama_qsa_tok_rows_only_of(a.pin, s.mtp, false));
         if (e.ok) {
             ents.push_back(e);
+        }
+        // a reserved graph is class F: the probe must take it (its pin gives one owner and the list mode, the rest is the shape)
+        const llama_qsa_tok_range rg = probe_range(e);
+        st.rsv_graphs++;
+        st.rsv_u   += !e.ok || rg == LLAMA_QSA_TOK_RANGE_NONE ? 1 : 0;
+        st.rsv_own += e.ok && rg == LLAMA_QSA_TOK_RANGE_OWN ? 1 : 0;
+        if (e.ok && !e.rows && e.T >= ggml_qwen4_qsa_vec_max_t) {
+            st.rsv_s8++;
+            st.rsv_s8_own += rg == LLAMA_QSA_TOK_RANGE_OWN ? 1 : 0;
+        }
+        if ((!e.ok || rg == LLAMA_QSA_TOK_RANGE_NONE) && st.first_probe.empty()) {
+            st.first_probe = std::string(s.mtp ? "mtp" : "target") + " kpool " + std::to_string(s.kpool) + " top_k " +
+                             std::to_string(s.top_k) + ": reserved T " + std::to_string(a.n_tokens) + " n_kv " + std::to_string(a.n_kv) +
+                             " pools " + std::to_string(a.n_pool) + " plan " + std::to_string(e.ok) + " range " + std::to_string((int) rg);
         }
     }
     const uint32_t budget = s.top_k / s.kpool;
@@ -211,6 +251,19 @@ static void cover_config(const llama_qsa_tok_reserve_shape & s, uint32_t size, u
                     }
                     if (!c.ok) {
                         continue;
+                    }
+                    // a call the plan admits is class F only if the probe's range rule takes it
+                    const llama_qsa_tok_range rg = probe_range(c);
+                    st.calls_u   += rg == LLAMA_QSA_TOK_RANGE_NONE ? 1 : 0;
+                    st.calls_own += rg == LLAMA_QSA_TOK_RANGE_OWN ? 1 : 0;
+                    if (!rows && t >= (uint32_t) ggml_qwen4_qsa_vec_max_t) {
+                        st.calls_s8++;
+                        st.calls_s8_own += rg == LLAMA_QSA_TOK_RANGE_OWN ? 1 : 0;
+                    }
+                    if (rg == LLAMA_QSA_TOK_RANGE_NONE && st.first_probe.empty()) {
+                        st.first_probe = std::string(s.mtp ? "mtp" : "target") + " kpool " + std::to_string(s.kpool) + " top_k " +
+                                         std::to_string(s.top_k) + ": call T " + std::to_string(t) + " n_kv " + std::to_string(n_kv) +
+                                         " pools " + std::to_string(p) + (rows ? " ROWS_ONLY" : " SCORED") + " range NONE";
                     }
                     bool cov = false;
                     for (const auto & e : ents) {
@@ -279,7 +332,8 @@ static cover_stats cover_family(bool mtp, bool q8) {
     return st;
 }
 
-static void check_cover(const char * name, bool mtp, bool q8) {
+// all_s8_own: the fused top-k indexer is off, so every SCORED graph and call of T >= ggml_qwen4_qsa_vec_max_t must read the own range
+static void check_cover(const char * name, bool mtp, bool q8, bool all_s8_own = false) {
     const cover_stats st = cover_family(mtp, q8);
     // the grid must hold the calls the reserve has to cover: stored pools above the budget in ROWS_ONLY (a target), the vector selector
     // at 6 and 7 tokens, the score path with more pools than the budget outside the window, gf4n (Q8_0), and class-F calls whose window
@@ -291,6 +345,49 @@ static void check_cover(const char * name, bool mtp, bool q8) {
           std::to_string(st.rows_wide) + " ROWS_ONLY with more stored pools than the budget, " + std::to_string(st.vec67) +
           " vector selector at T 6-7, " + std::to_string(st.score_wide) + " score path above the budget, " + std::to_string(st.gf) +
           " gf4n, " + std::to_string(st.clamped) + " below a refused window, " + std::to_string(st.eh_rest) + " eh_pairs remainder)" + (st.first.empty() ? "" : "; first not covered: " + st.first));
+    // the probe agrees with the reserve: every reserved graph and every call the plan admits is class F by the probe's range rule, and
+    // the grid holds such graphs and calls of the stock selector (the own range)
+    const bool s8_ok = !all_s8_own || (st.rsv_s8 > 0 && st.rsv_s8_own == st.rsv_s8 && st.calls_s8 > 0 && st.calls_s8_own == st.calls_s8);
+    check(st.rsv_u == 0 && st.calls_u == 0 && st.rsv_own > 0 && st.calls_own > 0 && s8_ok, std::string(name) + "-probe",
+          std::to_string(st.rsv_graphs) + " reserved graphs, " + std::to_string(st.rsv_u) + " refused by the probe, " +
+          std::to_string(st.rsv_own) + " with the own range; " + std::to_string(st.calls) + " class-F calls, " + std::to_string(st.calls_u) +
+          " refused by the probe, " + std::to_string(st.calls_own) + " with the own range; SCORED from 8 tokens: " +
+          std::to_string(st.rsv_s8_own) + " of " + std::to_string(st.rsv_s8) + " graphs and " + std::to_string(st.calls_s8_own) + " of " +
+          std::to_string(st.calls_s8) + " calls with the own range" + (all_s8_own ? " (all wanted)" : "") +
+          (st.first_probe.empty() ? "" : "; first refused: " + st.first_probe));
+}
+
+// the reserved graphs of shape s whose builder reads the own range by the probe's rule (the stock selector), and that none is refused
+static void check_probe_list(const char * name, const llama_qsa_tok_reserve_shape & s, const std::vector<row> & want_own) {
+    std::vector<llama_qsa_tok_reserve_alt> own;
+    int n_none = 0;
+    for (const auto & a : llama_qsa_tok_reserve_list(s)) {
+        const llama_qsa_tok_range rg = probe_range(fsize_of(s, a.n_tokens, a.n_kv, a.n_pool, llama_qsa_tok_rows_only_of(a.pin, s.mtp, false)));
+        n_none += rg == LLAMA_QSA_TOK_RANGE_NONE ? 1 : 0;
+        if (rg == LLAMA_QSA_TOK_RANGE_OWN) {
+            own.push_back(a);
+        }
+    }
+    const std::vector<row> got = rows_of(own);
+    check(got == want_own && n_none == 0, name,
+          "own range: " + str_of(got) + (got == want_own ? "" : " want " + str_of(want_own)) + ", refused " + std::to_string(n_none));
+}
+
+// where the selector never takes the fused top-k indexer (n_top above the device's cap, or the indexer off) the builder of every SCORED
+// graph of T >= ggml_qwen4_qsa_vec_max_t reads the own range: the wanted list by hand from the reserve list; key: such a graph that the
+// shape alone gives the top-k indexer (so the case is the cap or the switch, not the shape) must be in the list
+static void check_probe_s8(const char * name, const llama_qsa_tok_reserve_shape & s, const row & key) {
+    std::vector<row> want;
+    for (const auto & r : rows_of(llama_qsa_tok_reserve_list(s))) {
+        if (std::get<3>(r) == 'S' && std::get<0>(r) >= (uint32_t) ggml_qwen4_qsa_vec_max_t) {
+            want.push_back(r);
+        }
+    }
+    const int64_t np = llama_kpool_pad(std::get<2>(key));
+    const bool key_ok = std::find(want.begin(), want.end(), key) != want.end() &&
+                        llama_qsa_sel_topk_shape(std::get<0>(key), np, std::min<int64_t>(np, s.top_k / s.kpool));
+    check(key_ok, std::string(name) + "-key", str_of({ key }) + " in the list and of the top-k shape: " + std::to_string((int) key_ok));
+    check_probe_list(name, s, want);
 }
 
 int main() {
@@ -329,6 +426,51 @@ int main() {
         { 1, KV, NP, 'S', true }, { 1, KV, 1, 'S', true }, { 2, KV, NP, 'S', true }, { 3, KV, NP, 'S', true }, { 4, KV, NP, 'S', true },
         { 5, KV, NP, 'S', true }, { 5, GF, PW, 'S', true }, { 7, KV, NP, 'S', true }, { 7, GF, PW, 'S', true },
         { 8, KV, NP, 'S', true }, { 8, KV, PS, 'S', true }, { 8, GF, PW, 'S', true } });
+    // the replay ubatches of a target with rollback snapshots (s.rs_t_max, llama_memory_recurrent::rs_replay_t_max): every T of 2 ..
+    // min(rs_t_max, the ubatch) has its SCORED graph at the cache's cells (and from rows_min_t on, a target, its ROWS_ONLY one) where a
+    // pool count is admitted there; the list without them is kept whole and rs_t_max < 2 changes nothing (Q8_0 / F16, target / MTP,
+    // several ubatches and rs_t_max, among them a T between two edges of the selector)
+    {
+        int n_bad = 0;
+        int n_t   = 0;
+        std::string first;
+        for (const bool q8 : { true, false }) {
+            for (const bool mtp : { false, true }) {
+                for (const uint32_t nt : { 4u, 6u, 9u, 1024u }) {
+                    for (const uint32_t tm : { 0u, 1u, 2u, 4u, 6u, 9u, 12u }) {
+                        llama_qsa_tok_reserve_shape s0 = shape(mtp, nt, KV, GF, NP, q8);
+                        llama_qsa_tok_reserve_shape s1 = s0;
+                        s1.rs_t_max = tm;
+                        const std::vector<row> l0 = rows_of(llama_qsa_tok_reserve_list(s0));
+                        const std::vector<row> l1 = rows_of(llama_qsa_tok_reserve_list(s1));
+                        bool ok = tm >= 2 || l0 == l1;
+                        for (const row & r : l0) {
+                            ok = ok && std::find(l1.begin(), l1.end(), r) != l1.end();
+                        }
+                        for (uint32_t t = 2; t <= std::min(tm, nt); t++) {
+                            for (const bool rows : { false, true }) {
+                                if ((rows && (mtp || t < s1.rows_min_t)) || llama_qsa_tok_reserve_pools(s1, t, KV, NP, rows) == 0) {
+                                    continue;
+                                }
+                                const char pin = rows ? 'R' : 'S';
+                                const bool has = std::any_of(l1.begin(), l1.end(), [&](const row & r) {
+                                    return std::get<0>(r) == t && std::get<1>(r) == KV && std::get<3>(r) == pin;
+                                });
+                                ok = ok && has;
+                                n_t++;
+                            }
+                        }
+                        if (!ok && n_bad++ == 0) {
+                            first = std::string(q8 ? "q8" : "f16") + (mtp ? " mtp" : " target") + " ubatch " + std::to_string(nt) +
+                                    " rs_t_max " + std::to_string(tm) + ": " + str_of(l1);
+                        }
+                    }
+                }
+            }
+        }
+        check(n_bad == 0 && n_t > 0, "list-rs-t", std::to_string(n_t) + " replay graphs checked, " + std::to_string(n_bad) + " lists wrong" +
+              (first.empty() ? "" : "; first: " + first));
+    }
     // a cache of 4096 cells (no window below it): gf4n from 5 tokens already at the cache's cells; 1024 pools never take the top-k indexer
     check_list("list-small-cache", shape(false, 512, 4096, 0, 1024, true), {
         { 1, 4096, 1024, 'S', false }, { 1, 4096, 1, 'S', false }, { 2, 4096, 1024, 'S', false }, { 3, 4096, 1024, 'S', false },
@@ -489,6 +631,55 @@ int main() {
               std::to_string(a) + " " + std::to_string(b) + " " + std::to_string(c) + " " + std::to_string(d) + " " + std::to_string(e));
     }
 
+    // the range rule of the probe: ROWS_ONLY and a selector that takes the range read the pool-mask input, the stock selector an own
+    // input, any other SCORED selector none (class U)
+    {
+        bool ok = true;
+        for (int i = 0; i < 8; ++i) {
+            const bool rows = i & 1, sel_range = i & 2, sel_stock = i & 4;
+            const llama_qsa_tok_range want = rows || sel_range ? LLAMA_QSA_TOK_RANGE_MASK :
+                                             sel_stock ? LLAMA_QSA_TOK_RANGE_OWN : LLAMA_QSA_TOK_RANGE_NONE;
+            ok = ok && llama_qsa_tok_range_of(rows, sel_range, sel_stock) == want;
+        }
+        check(ok, "probe-range-rule");
+    }
+    // the probe against the hand lists: the stock selector (T >= 8 below 2048 padded pools: PS at the cache's cells, PW at the window)
+    // reads the own range, every other graph the pool mask; none is refused (the near-cap SCORED gf4n band piece is class F)
+    {
+        std::vector<row> own;
+        for (uint32_t t : { 8u, 16u, 17u, 31u, 32u, 1024u }) {
+            own.emplace_back(t, KV, PS, 'S', false);
+            own.emplace_back(t, GF, PW, 'S', false);
+        }
+        check_probe_list("probe-prod-q8", shape(false, 1024, KV, GF, NP, true), own);
+    }
+    check_probe_list("probe-prod-f16", shape(false, 1024, KV, GF, NP, false), { { 8, KV, PS, 'S', false }, { 16, KV, PS, 'S', false } });
+    check_probe_list("probe-mtp-q8-t8", shape(true, 8, KV, GF, NP, true), { { 8, KV, PS, 'S', true }, { 8, GF, PW, 'S', true } });
+    check_probe_list("probe-mtp-f16", shape(true, 4, KV, GF, NP, false), {});
+    // the selector rule of the probe: the shape, the n_top cap of the HIP device (512) and the switches
+    {
+        const bool ok = ggml_qwen4_qsa_indexer_topk_max_k == 512 &&
+                        llama_qsa_sel_topk(8, 2048, 512, true) && !llama_qsa_sel_topk(8, 2048, 512, false) &&
+                        !llama_qsa_sel_topk(8, 1984, 512, true) && !llama_qsa_sel_topk(7, 131136, 512, true) &&
+                        llama_qsa_sel_topk(1024, 131136, 512, true) && llama_qsa_sel_topk(8, 2048, 256, true) &&
+                        llama_qsa_sel_topk_shape(8, 4160, 1024) && !llama_qsa_sel_topk(8, 4160, 1024, true) &&
+                        llama_qsa_sel_topk_shape(8, 4096, 513) && !llama_qsa_sel_topk(8, 4096, 513, true);
+        check(ok, "sel-topk-rule", "the shape, n_top <= 512 and the switches");
+    }
+    // n_top 1024 (kpool 2, top-k 2048), a cache of 8192 cells: 4096 pools (padded 4160) are of the top-k shape, but the device takes no
+    // n_top above 512, so every SCORED graph from 8 tokens on is the stock selector with the own range
+    {
+        auto s = shape(false, 1024, 8192, 4096, 4096, true);
+        s.kpool = 2;
+        s.top_k = 2048;
+        check_probe_s8("probe-ntop1024", s, { 8, 8192, 4096, 'S', false });
+    }
+    // the fused top-k indexer off (its entry, an eval callback, no fused TOP_K_MASK, or the lossy wmma indexer): the test lists
+    g_topk_on = false;
+    check_probe_s8("probe-topk-off-q8", shape(false, 1024, KV, GF, NP, true), { 8, KV, NP, 'S', false });
+    check_probe_s8("probe-topk-off-mtp-q8-t8", shape(true, 8, KV, GF, NP, true), { 8, KV, NP, 'S', true });
+    g_topk_on = true;
+
     // the class-rule inputs of a pinned reserve state
     {
         const auto a = llama_qsa_tok_ub_of(LLAMA_QSA_TOK_PIN_NONE, 5000, false);
@@ -564,6 +755,11 @@ int main() {
           std::to_string(adm_total.adm_agree) + " agree, " + std::to_string(adm_total.adm_disagree) + " differ, " +
           std::to_string(adm_total.plan_refused) + " chosen but refused by the plan" +
           (adm_total.first_adm.empty() ? "" : "; first difference: " + adm_total.first_adm));
+    // the fused top-k indexer off (after admits-plan, which counts the four families above): the coverage holds, and every SCORED graph
+    // and call from 8 tokens on reads the own range
+    g_topk_on = false;
+    check_cover("cover-target-q8-topk-off", false, true, true);
+    g_topk_on = true;
 
     printf("test-qwen4-qsa-tok-reserve: %d checks, %d failed\n", n_pass + n_fail, n_fail);
     return n_fail == 0 ? 0 : 1;

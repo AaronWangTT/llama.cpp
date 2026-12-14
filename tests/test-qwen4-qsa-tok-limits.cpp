@@ -9,6 +9,8 @@
 //     the rounding of kv_max;
 //   - the range read of the kernels: the offset of {p0, nv} of a token up to n_tok = INT_MAX, and the visible pool ids [lo, hi) of
 //     any p0, nv (sums past the int range too): always inside [0, n_pool], equal to the range cut to the table;
+//   - the picks no selector writes (qwen4_qsa_tok_pick_out, RANGE): every id but -1 and the pools of [0, n_pool), at the ends of the
+//     table and of the int range, for tables of 0 to INT_MAX pools;
 //   - the overlap test of the hook on the byte spans of its 10 parameters: an output that shares a byte with another parameter is
 //     found, also the same tensor passed as two parameters, two outputs, and spans at the top of the address space; inputs may share.
 //   - the forms of the per-token attention F (Om, Form S, the Y forms, the body forms, gf4n): every limit of qwen4_qsa_tok_f_refusal at
@@ -225,6 +227,51 @@ int main() {
             const bool f = qwen4_qsa_tok_visible(c.p0, c.nv, c.n_pool, lo, hi);
             snprintf(d, sizeof(d), "[%d, %d) fault %d", lo, hi, (int) f);
             check(f == c.f && lo == c.lo && hi == c.hi, c.what, d);
+        }
+    }
+
+    // the picks no selector writes: an id that is neither -1 (the fill of qwen4.qsa_indexer_topk) nor a pool of the table (the fill of
+    // ggml_top_k is a masked pool of the table) is RANGE; reference: the definition in int64
+    {
+        const int64_t IMN = INT_MIN;
+        int64_t n = 0, bad = 0, n_out = 0, n_in = 0;
+        char first[160] = "";
+        for (const int64_t np : { int64_t(0), int64_t(1), int64_t(64), int64_t(1984), int64_t(32)*QWEN4_QSA_TOK_BM_WORDS, (int64_t(1) << 21) - 1, IM }) {
+            for (const int64_t p : { IMN, IMN + 1, -np - 1, int64_t(-3), int64_t(-2), int64_t(-1), int64_t(0), int64_t(1), np - 2, np - 1, np,
+                                     np + 1, np + 7, int64_t(1000), IM - 1, IM }) {
+                if (p < IMN || p > IM) {
+                    continue;
+                }
+                const bool want = !(p == -1 || (p >= 0 && p < np));
+                const bool got  = qwen4_qsa_tok_pick_out((int) p, (int) np);
+                ++n;
+                (want ? n_out : n_in)++;
+                if (got != want && bad++ == 0) {
+                    snprintf(first, sizeof(first), "first: pick %lld n_pool %lld -> %d", (long long) p, (long long) np, (int) got);
+                }
+            }
+        }
+        char d[300];
+        snprintf(d, sizeof(d), "%lld of %lld wrong (%lld out of the table, %lld legal)%s%s", (long long) bad, (long long) n, (long long) n_out,
+                 (long long) n_in, first[0] ? "; " : "", first);
+        check(bad == 0 && n_out > 0 && n_in > 0, "pick out of the table: every id but -1 and [0, n_pool)", d);
+        struct pin { int p, n_pool; bool out; const char * what; };
+        const pin pins[] = {
+            { -1, 64, false, "pick -1 (the fill of qwen4.qsa_indexer_topk): legal" },
+            { 0, 64, false, "pick 0 of 64 pools: legal" },
+            { 63, 64, false, "pick 63 of 64 pools (the last, a masked pool for TOP_K): legal" },
+            { 64, 64, true, "pick n_pool (64): RANGE" },
+            { 65, 64, true, "pick n_pool + 1: RANGE" },
+            { 1000, 64, true, "pick 1000 of 64 pools: RANGE" },
+            { -2, 64, true, "pick -2: RANGE" },
+            { INT_MIN, 64, true, "pick INT_MIN: RANGE" },
+            { INT_MAX, 64, true, "pick INT_MAX: RANGE" },
+            { -1, 0, false, "pick -1 of an empty table: legal" },
+            { 0, 0, true, "pick 0 of an empty table: RANGE" },
+        };
+        for (const pin & c : pins) {
+            snprintf(d, sizeof(d), "%d", (int) qwen4_qsa_tok_pick_out(c.p, c.n_pool));
+            check(qwen4_qsa_tok_pick_out(c.p, c.n_pool) == c.out, c.what, d);
         }
     }
 

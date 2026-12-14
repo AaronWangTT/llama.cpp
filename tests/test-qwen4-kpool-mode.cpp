@@ -3,7 +3,11 @@
 //   bytes as SCORED, and leaves the buffers it does not take alone. The list a per-token attention reads in ROWS_ONLY (the members of
 //   the pools in the range [p0, p0 + nv) in pool order, then the tail slots from k = kpool - 2 down to 0) is the cells of the token's
 //   sequence sorted by position and cell up to its own cell: an oracle from the cells of the cache (seq_has, pos_get), not from the
-//   k-pool layout. Positions with holes, cells that do not rise, suffix removals and a state write / read are on the paths.
+//   k-pool layout. Positions with holes, cells that do not rise, suffix removals and a state write / read are on the paths. SCORED
+//   with the dense F16 pool mask of the stock selector and the own range of qwen4.qsa_tok (tok_range): the own range has the bytes of
+//   the ROWS_ONLY range, the mask is +0 exactly in it and -inf elsewhere, the other inputs are those of SCORED with the I32 range.
+//   Deep: one sequence of 2120 cells in a fresh memory, SCORED ubatches of T 1024, 1016, 16 and 64 whose rows see up to 530 pools; the
+//   own range must have been seen at nv 512, 513 and above at T >= 8 (the stock selector of class F scores rows past n_top 512).
 // stamps: with host records of qwen4.qsa_kcompact (llama_memory_hybrid_idx::kcmp_host_records_for_test), one call per ubatch as the
 //   graph makes it. A ROWS_ONLY call plans no slot (records, refresh count and inflight unchanged) and stamps every row the graph
 //   writes (k_idxs, the rep rows of new_pool_rep). A model of the device tables copies a row into a slot only in a SCORED step that
@@ -193,6 +197,8 @@ struct inputs {
     ggml_tensor * new_pos    = nullptr;
     ggml_tensor * pool_slot  = nullptr;
     ggml_tensor * k_idxs     = nullptr;
+    ggml_tensor * pool_mask  = nullptr; // F16 [n_pool, n_t]: the dense pool mask of the stock selector (SCORED)
+    ggml_tensor * tok_range  = nullptr; // I32 [2, n_t]: the own range of qwen4.qsa_tok next to it
 
     inputs(uint32_t kpool, uint32_t n_pool, uint32_t n_t, uint32_t n_new_g) {
         ggml_init_params ip = { ggml_tensor_overhead()*16, nullptr, true };
@@ -207,6 +213,8 @@ struct inputs {
         new_pos    = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4*n_new_g);
         pool_slot  = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_pool);
         k_idxs     = ggml_new_tensor_1d(c, GGML_TYPE_I64, n_t);
+        pool_mask  = ggml_new_tensor_2d(c, GGML_TYPE_F16, n_pool, n_t);
+        tok_range  = ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, n_t);
         buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(c, ggml_backend_cpu_buffer_type()));
         GGML_ASSERT(buf);
         ggml_backend_buffer_clear(buf.get(), 0x5a);
@@ -247,6 +255,9 @@ struct runner {
     uint64_t ver = 0;
 
     int step = 0;
+
+    // inputs part: the tokens of ubatches of T >= 8 whose own range (tok_range) has nv 512, 513, above 513
+    int64_t own_nv[3] = { 0, 0, 0 };
 
     runner(llama_model & model, bool records, const std::string & name) :
             model(model), records(records), kv_window(ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KV_WINDOW)), name(name),
@@ -306,6 +317,41 @@ struct runner {
         check(same, "inputs-same " + tag, "ROWS_ONLY and SCORED fill a shared input differently");
         check(inputs::poisoned(ro.pool_cells) && inputs::poisoned(ro.pool_slot), "inputs-untouched " + tag,
                 "ROWS_ONLY writes no pooled-key cell and no slot code");
+
+        // SCORED with the dense pool mask of the stock selector and the own range of qwen4.qsa_tok (qwen4exp, LLAMA_QSA_TOK_RANGE_OWN):
+        // the own range has the bytes of the ROWS_ONLY range, the mask of each token is +0 exactly in [p0, p0 + nv) of it and -inf
+        // elsewhere (bit for bit), every other input as the SCORED fill with the I32 range
+        {
+            inputs sd(kpool, n_pool, n_t, n_new_g);
+            ctx.set_input_kpool(LLAMA_KPOOL_SCORED, sd.pool_cells, sd.pool_idxs, sd.pool_mask, sd.tail_idxs, nullptr, sd.new_idxs,
+                    sd.new_rep, &ub, sd.new_pos, nullptr, nullptr, 0, c0, kv_n, sd.tok_range);
+            check(inputs::same(sd.tok_range, ro.pool_range), "inputs-own-range " + tag,
+                    "the own range next to the dense mask differs from the ROWS_ONLY range");
+            const int32_t     * tr = (const int32_t *) sd.tok_range->data;
+            const ggml_fp16_t * pm = (const ggml_fp16_t *) sd.pool_mask->data;
+            for (uint32_t i = 0; i < n_t && n_t >= 8; ++i) {
+                const int32_t nv = tr[2*i + 1];
+                own_nv[0] += nv == 512;
+                own_nv[1] += nv == 513;
+                own_nv[2] += nv > 513;
+            }
+            const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t drop = ggml_fp32_to_fp16(-INFINITY);
+            int n_mask_bad = 0;
+            for (uint32_t i = 0; i < n_t; ++i) {
+                const int64_t p0 = tr[2*i + 0];
+                const int64_t nv = tr[2*i + 1];
+                for (uint32_t ip = 0; ip < n_pool; ++ip) {
+                    const ggml_fp16_t want = (int64_t) ip >= p0 && (int64_t) ip < p0 + nv ? keep : drop;
+                    n_mask_bad += memcmp(&pm[(size_t) i*n_pool + ip], &want, sizeof(want)) != 0;
+                }
+            }
+            check(n_mask_bad == 0, "inputs-own-mask " + tag, std::to_string(n_mask_bad) + " mask entries differ from the own range");
+            const bool same_sc = inputs::same(sd.pool_cells, sc.pool_cells) && inputs::same(sd.pool_idxs, sc.pool_idxs) &&
+                inputs::same(sd.tail_idxs, sc.tail_idxs) && inputs::same(sd.new_idxs, sc.new_idxs) &&
+                inputs::same(sd.new_rep, sc.new_rep) && inputs::same(sd.new_pos, sc.new_pos);
+            check(same_sc, "inputs-own-same " + tag, "the dense-mask SCORED fill differs from the range SCORED fill in a shared input");
+        }
 
         // the oracle of every token: the cells of its sequence by (position, cell) up to its own cell
         const llama_seq_id s = ub.seq_id[0][0];
@@ -810,6 +856,15 @@ struct runner {
         decode(0, 11, 6, LLAMA_KPOOL_SCORED, "restored");
     }
 
+    // inputs part, deep: one sequence of 2120 cells (kpool 4: nv = (rank + 1) / 4), every ubatch SCORED and of T >= 8
+    void run_inputs_deep() {
+        decode(0, 2040, 1024, LLAMA_KPOOL_SCORED, "deep-prompt"); // T 1024, 1016: ranks 0 .. 2039, nv up to 510
+        decode(0, 16, 16, LLAMA_KPOOL_SCORED, "deep-512");        // ranks 2040 .. 2055: nv 510 .. 514
+        decode(0, 64, 64, LLAMA_KPOOL_SCORED, "deep-530");        // ranks 2056 .. 2119: nv 514 .. 530
+        check(own_nv[0] > 0 && own_nv[1] > 0 && own_nv[2] > 0, "inputs-deep-nv " + name, "tokens of T >= 8 with an own range of nv 512 " +
+                std::to_string(own_nv[0]) + ", 513 " + std::to_string(own_nv[1]) + ", above " + std::to_string(own_nv[2]));
+    }
+
     // pad part, each history in a fresh memory (cells from 0; kpool 4: a ubatch pads its re-pool to n_tokens / 4 + its sequences
     // entries; every pad on an empty cell). A: a pad with one sequence in the cache and with two, then four pads in a ubatch of three
     // sequences, with reps below them.
@@ -989,6 +1044,10 @@ int run_child(bool inc, bool window, int fd) {
     {
         runner r(*model, false, tag + " inputs");
         r.run_inputs();
+    }
+    {
+        runner r(*model, false, tag + " inputs");
+        r.run_inputs_deep();
     }
     {
         runner r(*model, true, tag + " stamps");

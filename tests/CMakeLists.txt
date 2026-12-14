@@ -216,6 +216,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         # coverage of the class-F calls (the sizes of the op from the host plan of its launch, ggml-cuda/qwen4-qsa-tok-op.h), on the CPU
         llama_build_and_test(test-qwen4-qsa-tok-reserve.cpp LABEL behavior)
         target_include_directories(test-qwen4-qsa-tok-reserve PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+        # the selection of class F with the stock selector (lightning indexer + TOP_K on the F16 pool mask) and the own pool range of
+        # qwen4.qsa_tok, against the range rule of the builders (a host header of the HIP backend), on the CPU
+        llama_build_and_test(test-qwen4-qsa-tok-stock.cpp LABEL behavior)
+        target_include_directories(test-qwen4-qsa-tok-stock PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+        set_property(TEST test-qwen4-qsa-tok-stock APPEND PROPERTY ENVIRONMENT "GGML_DISABLE_CUDA=1")
     endif()
     # the limits of the own-list builders of the HIP backend (a host header), on the CPU
     llama_build_and_test(test-qwen4-qsa-tok-limits.cpp LABEL behavior)

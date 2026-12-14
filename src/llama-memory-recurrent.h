@@ -94,8 +94,12 @@ public:
     // (rs_replay above is the replay of upstream #31669, which the gfx1103 build keeps off for qwen35moe)
     bool gdn_replay = false;
 
-    // true for a ubatch that the graph gives to the replay op: 2 to ggml_q35moe_gdn_few_max() tokens, at most n_rs_seq + 1, of one sequence
+    // true for a ubatch that the graph gives to the replay op: 2 to rs_replay_t_max() tokens of one sequence
     bool rs_replay_ubatch(const llama_ubatch & ubatch) const;
+
+    // the most tokens of a replay ubatch: n_rs_seq + 1, at most ggml_q35moe_gdn_few_max() (the limit of the few-token graph, gfx1103 build);
+    // 0 without rollback snapshots. Also the largest one-sequence ubatch the reserve takes for it (llama_memory_hybrid::init_full_alt)
+    uint32_t rs_replay_t_max() const;
 
     // seq_cp() shared a cell with kept tokens (mem_cell::rs_fix): the kept count belongs to one sequence, the rollback index of each sequence
     // names a snapshot. Before the next graph or state write the context gives such a cell the rows of the snapshot form (rs_fix_items()).
@@ -225,8 +229,9 @@ public:
     llama_memory_recurrent_context(llama_memory_status status);
 
     // used to create a full-cache or update context
+    // one_seq: the full context of a ubatch of one sequence (a reserve state), it spans one cell as such a ubatch does in decode
     llama_memory_recurrent_context(
-            llama_memory_recurrent * mem);
+            llama_memory_recurrent * mem, bool one_seq = false);
 
     // used to create a batch processing context from a batch
     llama_memory_recurrent_context(
@@ -290,4 +295,5 @@ private:
     //
 
     const bool is_full = false;
+    const bool one_seq = false;
 };
