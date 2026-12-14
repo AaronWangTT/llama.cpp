@@ -3780,7 +3780,13 @@ private:
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         if (ctx_dft != nullptr) {
-            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
+            // a state has a header: 0 bytes is a failed read of the draft state (also an allocation in libllama), not an empty one
+            const size_t size_dft = llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (size_dft == 0) {
+                SLT_WRN(slot, "failed to save the draft state for '%s': the draft context gives no state\n", filepath.c_str());
+                return false;
+            }
+            data_dft.resize(size_dft);
             if (llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
                 SLT_WRN(slot, "failed to save the draft state for '%s'\n", filepath.c_str());
                 return false;
