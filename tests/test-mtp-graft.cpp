@@ -176,8 +176,14 @@ int main(int argc, char ** argv) {
     std::error_code ec;
     fs::remove_all(work, ec);
     fs::create_directories(work / "in");
-    fs::path other = fs::temp_directory_path() / ("test-mtp-graft-" + std::to_string(getpid()));
-    fs::create_directories(other);
+    // a new directory, made by mkdtemp so that no other user can create it first
+    const std::string other_tmpl = (fs::temp_directory_path() / "test-mtp-graft-XXXXXX").string();
+    std::string other_buf = other_tmpl;
+    if (mkdtemp(other_buf.data()) == nullptr) {
+        fprintf(stderr, "cannot create %s\n", other_tmpl.c_str());
+        return 1;
+    }
+    const fs::path other = other_buf;
     const bool have_other = !same_device(work, other);
     if (!have_other) {
         printf("note: %s is on the filesystem of %s, the cases on another filesystem are skipped\n", other.c_str(), work.c_str());

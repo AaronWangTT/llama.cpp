@@ -979,9 +979,21 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
     return true;
 }
 
+// a new empty file in the temporary directory, made by mkstemps so that no other user can create it first (Windows: a counter)
 static std::string get_tmp_gguf_path() {
+#ifndef _WIN32
+    const std::string tmpl = (std::filesystem::temp_directory_path() / "test-llama-archs-XXXXXX.gguf").string();
+    std::string path = tmpl;
+    const int fd = mkstemps(path.data(), 5);
+    if (fd < 0) {
+        throw std::runtime_error("failed to create " + tmpl);
+    }
+    close(fd);
+    return path;
+#else
     static size_t id = 0;
     return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
+#endif
 }
 
 static llama_model_ptr get_model(

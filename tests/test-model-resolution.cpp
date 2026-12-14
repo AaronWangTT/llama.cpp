@@ -85,8 +85,7 @@ static common_params_model model_ref(const std::string & hf_repo, const std::str
     return m;
 }
 
-// the model cache is isolated under a temporary directory named after the
-// loopback port, so concurrent runs on a shared machine keep their own, and
+// the model cache is isolated under a new temporary directory made by mkdtemp (on Windows: named after the loopback port), so concurrent runs on a shared machine keep their own
 // the local path the handler wires for a file is snapshots/<commit>/<path>
 static std::filesystem::path cache_dir;
 
@@ -2906,9 +2905,17 @@ int main(void) {
 
     // isolate the cache, its location is read once so it is set
     // before anything else
+#ifndef _WIN32
+    // a new directory, made by mkdtemp so that no other user can create it first
+    std::string cache_tmpl = (std::filesystem::temp_directory_path() / "test-model-resolution-cache-XXXXXX").string();
+    const bool cache_made = mkdtemp(cache_tmpl.data()) != nullptr;
+    REQUIRE(cache_made);
+    cache_dir = cache_tmpl;
+#else
     cache_dir = std::filesystem::temp_directory_path() /
                 ("test-model-resolution-cache-" + std::to_string(port));
     std::filesystem::remove_all(cache_dir);
+#endif
     common_set_env("LLAMA_CACHE", cache_dir.string());
 
     std::thread server_thread([&server] { server.listen_after_bind(); });

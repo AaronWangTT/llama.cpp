@@ -6,13 +6,27 @@
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+// a new file in the temporary directory, made by mkstemps so that no other user can create it first (Windows: a fixed name)
 static std::filesystem::path write_ini(const std::string & name, const std::string & text) {
-    const auto path = std::filesystem::temp_directory_path() / name;
+#ifndef _WIN32
+    std::string path = (std::filesystem::temp_directory_path() / (name + "-XXXXXX.ini")).string();
+    const int fd = mkstemps(path.data(), 4);
+    assert(fd >= 0);
+    close(fd);
+#else
+    const auto path = std::filesystem::temp_directory_path() / (name + ".ini");
+#endif
     std::ofstream(path) << text;
     return path;
 }
@@ -20,9 +34,15 @@ static std::filesystem::path write_ini(const std::string & name, const std::stri
 // the presets of a file after the [*] cascade, as the router builds them
 static common_presets load(const common_preset_context & ctx, const std::string & text) {
     common_preset global;
-    const auto path = write_ini("test-preset-profile.ini", text);
-    common_presets presets = ctx.load_from_ini(path, global);
-    std::filesystem::remove(path);
+    // the file is removed also when the load throws
+    struct ini_file {
+        std::filesystem::path path;
+        ~ini_file() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } file { write_ini("test-preset-profile", text) };
+    common_presets presets = ctx.load_from_ini(file.path, global);
     return ctx.cascade(global, presets);
 }
 
