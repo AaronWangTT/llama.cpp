@@ -5441,15 +5441,16 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
                     string_format("restore: %s, %s: C sends the token and probabilities of the reference (first diff %d)", lay, arm, d));
             const llama_pos n_pos = (llama_pos) pc.size();
             check(a.ok && b.ok && a.tokens == pc && b.tokens == pc, string_format("restore: %s, %s: both slot files hold the %zu tokens of C", lay, arm, pc.size()));
-            std::string why;
-            check(a.ok && b.ok && same_seq_state(a.tgt, b.tgt, n_pos, why), string_format("restore: %s, %s: the target state is that of the reference (%zu, %zu bytes;%s)", lay, arm, a.tgt.size(), b.tgt.size(), why.c_str()));
+            std::string why_tgt;
+            const bool same_tgt = a.ok && b.ok && same_seq_state(a.tgt, b.tgt, n_pos, why_tgt);
+            check(same_tgt, string_format("restore: %s, %s: the target state is that of the reference (%zu, %zu bytes;%s)", lay, arm, a.tgt.size(), b.tgt.size(), why_tgt.c_str()));
             std::string d_ckpts;
             const bool ckpts_ok = same_ckpts(a, b, x_slot, d_ckpts);
             check(ckpts_ok, string_format("restore: %s, %s: the context checkpoints are those of the reference, each blob taken from its producer slot (%s)", lay, arm,
                         d_ckpts.c_str()));
             std::string why_dft;
-            check(a.has_draft && b.has_draft && same_seq_state(a.dft, b.dft, n_pos, why_dft),
-                    string_format("restore: %s, %s: the draft context state is that of the reference (%zu, %zu bytes;%s)", lay, arm, a.dft.size(), b.dft.size(), why_dft.c_str()));
+            const bool same_dft = a.has_draft && b.has_draft && same_seq_state(a.dft, b.dft, n_pos, why_dft);
+            check(same_dft, string_format("restore: %s, %s: the draft context state is that of the reference (%zu, %zu bytes;%s)", lay, arm, a.dft.size(), b.dft.size(), why_dft.c_str()));
             check(a.has_draft && b.has_draft && !b.spec.empty() && a.spec == b.spec,
                     string_format("restore: %s, %s: the speculative state is that of the reference (%zu, %zu bytes)", lay, arm, a.spec.size(), b.spec.size()));
 
