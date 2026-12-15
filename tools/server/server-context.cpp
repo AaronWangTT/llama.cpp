@@ -4302,6 +4302,11 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    const auto clear_failed_restore = [&](const auto & reason) {
+                        slot->prompt_clear();
+                        send_error(task, std::string("Unable to restore slot: ") + reason, ERROR_TYPE_INVALID_REQUEST);
+                    };
+
                     size_t nread = 0;
                     try {
                         size_t n_packed = 0;
@@ -4342,8 +4347,7 @@ private:
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
-                        slot->prompt_clear();
-                        send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                        clear_failed_restore(err.what());
                         break;
                     }
 
@@ -4355,8 +4359,7 @@ private:
                     // --sched-invariant: without the draft and speculative state that this server keeps the target state is not restored
                     // either, a later request would reuse it with another draft state
                     if (params_base.sched_invariant && !why_dft.empty()) {
-                        slot->prompt_clear();
-                        send_error(task, "Unable to restore slot: " + why_dft, ERROR_TYPE_INVALID_REQUEST);
+                        clear_failed_restore(why_dft);
                         break;
                     }
 
