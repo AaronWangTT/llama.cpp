@@ -5627,6 +5627,22 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
             return data;
         };
 
+        // Write the declared sizes and payloads. A truncated file is cut after this step.
+        auto append_draft_section = [](std::vector<uint8_t> & out, uint32_t version, const std::vector<uint8_t> & dft,
+                                       const std::vector<uint8_t> & spec, size_t n_spec) {
+            GGML_ASSERT(n_spec <= spec.size());
+            auto put = [&](const auto & value) {
+                const auto * bytes = reinterpret_cast<const uint8_t *>(&value);
+                out.insert(out.end(), bytes, bytes + sizeof(value));
+            };
+            put(slot_draft_magic);
+            put(version);
+            put(uint64_t(dft.size()));
+            out.insert(out.end(), dft.begin(), dft.end());
+            put(uint64_t(n_spec));
+            out.insert(out.end(), spec.begin(), spec.begin() + n_spec);
+        };
+
         // the tokens of one slot file with the states of another: the tokens of X with the states of the empty slot, no tokens with the
         // states of X. The target rows must end where the tokens end: the restore fails with the two ends, a save right after the refusal
         // is empty, and C after the refusal starts at 0 (C runs only after a refusal: with the tokens of X and no rows it would reuse 81
@@ -5758,17 +5774,7 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
                 ok_parts = ok_parts && sx.has_draft && n_dft < data_x.size();
                 std::vector<uint8_t> out_d(data_x.begin(), data_x.end() - (ok_parts ? n_dft : 0));
                 if (ok_parts) {
-                    auto put = [&](const void * src, size_t n) {
-                        out_d.insert(out_d.end(), (const uint8_t *) src, (const uint8_t *) src + n);
-                    };
-                    const uint32_t hdr[2] = { slot_draft_magic, 1 };
-                    const uint64_t n_d = dft_81.size();
-                    const uint64_t n_s = sx.spec.size();
-                    put(hdr, sizeof(hdr));
-                    put(&n_d, 8);
-                    put(dft_81.data(), dft_81.size());
-                    put(&n_s, 8);
-                    put(sx.spec.data(), sx.spec.size());
+                    append_draft_section(out_d, 1, dft_81, sx.spec, sx.spec.size());
                 }
 
                 auto err_tgt = [](llama_pos pos) {
@@ -5827,18 +5833,7 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
                 const std::string arm = string_format("slot file %s", v.name);
                 std::vector<uint8_t> cut(data.begin(), data.end() - (ok_in ? n_dft : 0));
                 if (v.trailer && ok_in) {
-                    auto put = [&](const void * src, size_t n) {
-                        cut.insert(cut.end(), (const uint8_t *) src, (const uint8_t *) src + n);
-                    };
-                    const uint32_t magic = slot_draft_magic;
-                    const uint64_t n_d   = v.dft->size();
-                    const uint64_t n_s   = v.n_spec;
-                    put(&magic, 4);
-                    put(&v.version, 4);
-                    put(&n_d, 8);
-                    put(v.dft->data(), v.dft->size());
-                    put(&n_s, 8);
-                    put(sf.spec.data(), v.n_spec);
+                    append_draft_section(cut, v.version, *v.dft, sf.spec, v.n_spec);
                     cut.resize(cut.size() - v.n_cut);
                 }
                 std::string nm = v.name;
@@ -5929,20 +5924,8 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
 
                 // its own file with a draft section of version 2 after it
                 {
-                    std::vector<uint8_t> data;
-                    if (FILE * f = fopen(xn.slot_path.c_str(), "rb")) {
-                        uint8_t buf[65536];
-                        size_t nr;
-                        while ((nr = fread(buf, 1, sizeof(buf), f)) > 0) {
-                            data.insert(data.end(), buf, buf + nr);
-                        }
-                        fclose(f);
-                    }
-                    const uint32_t hdr[2] = { slot_draft_magic, 2 };
-                    const uint64_t n0 = 0;
-                    data.insert(data.end(), (const uint8_t *) hdr, (const uint8_t *) hdr + sizeof(hdr));
-                    data.insert(data.end(), (const uint8_t *) &n0, (const uint8_t *) &n0 + sizeof(n0));
-                    data.insert(data.end(), (const uint8_t *) &n0, (const uint8_t *) &n0 + sizeof(n0));
+                    auto data = file_bytes(xn.slot_path);
+                    append_draft_section(data, 2, {}, {}, 0);
                     const std::string path_bad = case_file(string_format("restore-%s-no-draft-x-with-a-draft-section-of-version-2.slot", lid.c_str()));
                     bool written = false;
                     if (FILE * f = fopen(path_bad.c_str(), "wb")) {
