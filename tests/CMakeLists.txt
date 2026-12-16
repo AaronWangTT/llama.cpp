@@ -738,7 +738,7 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
             # ctest -L takes a regular expression: -L hip-gfx1103 also matches the label hip-gfx1103-shared below and runs both sets;
             # use -L '^hip-gfx1103$' for these fixtures alone and -L '^hip-gfx1103-shared$' for the shared ones alone.
             option(LLAMA_CTEST_HIP_GFX1103 "Register gfx1103 GPU hip-* kernel fixtures with ctest (claims the GPU)" OFF)
-            foreach(hip_fixture hip-fasparse-dec hip-qsa-dec hip-qsa-pfattn hip-qsa-indexer hip-qsa-indexer-iso hip-qsa-ws hip-qwen4-gdn hip-qwen4-ffn hip-qwen4-hc-ple hip-mmq-dense-pipe hip-topk-rows hip-fa-rows hip-mmvq-cols hip-fa-masked-v hip-qsa-tok hip-qsa-tok-f hip-wmma-facts hip-qsa-tok-fy hip-qsa-tok-body hip-qsa-tok-d0 hip-qsa-tok-op)
+            foreach(hip_fixture hip-fasparse-dec hip-qsa-dec hip-qsa-pfattn hip-qsa-indexer hip-qsa-indexer-iso hip-qsa-ws hip-qwen4-gdn hip-qwen4-ffn hip-qwen4-hc-ple hip-mmq-dense-pipe hip-topk-rows hip-fa-rows hip-mmvq-cols hip-qwen4-mtp-eh hip-fa-masked-v hip-qsa-tok hip-qsa-tok-f hip-wmma-facts hip-qsa-tok-fy hip-qsa-tok-body hip-qsa-tok-d0 hip-qsa-tok-op)
                 add_executable(${hip_fixture} ${hip_fixture}.cpp)
                 target_compile_features(${hip_fixture} PRIVATE cxx_std_17)
                 target_include_directories(${hip_fixture} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
