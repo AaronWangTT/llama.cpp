@@ -15,6 +15,7 @@ struct llama_cparams {
     uint32_t n_ctx_seq;       // context for a single sequence
     uint32_t n_batch;
     uint32_t n_ubatch;
+    uint32_t sched_piece = 0; // logical prompt piece; 0 keeps the normal n_ubatch split
     uint32_t n_seq_max;
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots

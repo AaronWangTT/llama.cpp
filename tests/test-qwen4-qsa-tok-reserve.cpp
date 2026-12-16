@@ -17,6 +17,7 @@
 // with the top-k indexer off) with an own range input; the selector rule itself on its edges. Prints PASS / FAIL per check and the
 // totals; rc 1 on a failed check.
 #include "llama-qsa-tok-reserve.h"
+#include "llama-sched-piece.h"
 
 #include "ggml.h"
 #include "ggml-cuda/qwen4-qsa-tok-op.h"
@@ -390,7 +391,69 @@ static void check_probe_s8(const char * name, const llama_qsa_tok_reserve_shape 
     check_probe_list(name, s, want);
 }
 
+static void check_sched_piece() {
+    constexpr uint32_t p = 1024;
+    llama_cparams c = {};
+    c.n_ctx_seq = 32768;
+    c.n_batch = c.n_ubatch = 2*p;
+    c.n_seq_max = 1;
+    c.n_rs_seq = 3;
+    c.sched_invariant = c.ubatch_one_seq = c.kv_unified = true;
+    c.qwen4_cfg_u = 0;
+    c.causal_attn = c.flash_attn = c.offload_kqv = true;
+    c.embeddings_nextn = c.embeddings_nextn_dev = true;
+    check(llama_sched_piece_supported(c, p), "two complete target pieces");
+    check(!llama_sched_piece_supported(c, 0) && !llama_sched_piece_supported(c, 512), "absent or untested reference width");
+    c.n_seq_max = 2;
+    check(!llama_sched_piece_supported(c, p), "do not change co-batched schedules");
+    c.n_seq_max = 1;
+    c.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    check(!llama_sched_piece_supported(c, p), "do not change draft splits");
+    c.ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
+    c.n_ubatch = p;
+    check(!llama_sched_piece_supported(c, p), "do not exceed the physical limit");
+
+    auto eligible = [](uint32_t prefix) {
+        return llama_sched_piece_same_route(p, prefix, 4, 2048, GGML_PAD(prefix + p, 256), GGML_PAD(prefix + 2*p, 256),
+                ggml_qwen4_qsa_tok_gf_max_kv());
+    };
+    check(eligible(0) && eligible(3) && !eligible(4) && !eligible(1027) && eligible(1028), "complete pool at ROWS_ONLY boundary");
+    check(eligible(2048) && !eligible(2049) && !eligible(3072) && eligible(3073), "padded KV crosses the GF limit");
+    check(eligible(5887) && !eligible(5888) && !eligible(6911) && eligible(6912), "padded pools cross the fused top-k threshold");
+
+    constexpr uint32_t start = 32769;
+    std::vector<llama_batch_ext::token> tokens(2*p);
+    std::vector<llama_token> ids(2*p, 1);
+    std::vector<llama_pos> pos(2*p);
+    std::vector<int32_t> owners(2*p, 1);
+    llama_seq_id seq = 0;
+    std::vector<llama_seq_id *> seqs(2*p, &seq);
+    llama_batch b = { (int32_t) ids.size(), ids.data(), nullptr, pos.data(), owners.data(), seqs.data(), nullptr };
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i].id = ids[i];
+        pos[i] = (llama_pos) (start + i);
+    }
+    auto prompt = [&]() { return llama_sched_piece_prompt(tokens, b, p, 0, start); };
+    check(prompt() && eligible(start), "full contiguous call at an odd cached prefix");
+    check(!llama_sched_piece_prompt(tokens, b, p, 1, start), "requested output");
+    pos[p]++;
+    check(!prompt(), "position gap at the join");
+    pos[p]--;
+    owners[p] = 2;
+    check(!prompt(), "shared token at the join");
+    owners[p] = 1;
+    tokens[p].has_embd = true;
+    check(!prompt(), "mixed embedding");
+    tokens[p].has_embd = false;
+    for (int n : { 2047, 1025, 1024, 4, 1 }) {
+        tokens.resize(n);
+        b.n_tokens = n;
+        check(!prompt(), "partial call " + std::to_string(n));
+    }
+}
+
 int main() {
+    check_sched_piece();
     // the test shape: 524288 cells, kpool 4, top-k 2048 (512 pools), ubatch 1024; the largest window at or below the gf4n cap of
     // 4102 cells is 4096 (pad 256), which holds 1024 pools; the fused top-k indexer from 2048 padded pools on: 1983 pools are the most
     // that compute the score (padded 1984)
