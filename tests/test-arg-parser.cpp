@@ -292,6 +292,18 @@ static void test(void) {
         assert(ok_params.ready_settle == 30 && ok_params.ready_settle_quiet == 1500 && ok_params.checkpoint_pinned_prefill);
     }
 
+    {
+        for (const auto * bad : { "-1", "4,,0", "0x", "999999999999999999999999" }) {
+            common_params p;
+            argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-offsets", bad};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        }
+        common_params p;
+        argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-offsets", "2048,0"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        assert(p.checkpoint_offsets == std::vector<int32_t>({2048, 0}));
+    }
+
     printf("test-arg-parser: test valid usage\n\n");
 
     argv = {"binary_name", "-m", "model_file.gguf"};

@@ -75,6 +75,9 @@ bool server_user_cut(const common_chat_msg_spans & spans, int32_t pos, int32_t m
 
 // A custom offset can exceed the batch size. Only the default offsets are capped.
 inline bool server_checkpoint_cut(int32_t remaining, int32_t piece, int32_t n_batch, const std::vector<int32_t> & offsets) {
+    if (remaining <= 0) {
+        return false; // offset 0 is saved after the last call, not before it
+    }
     if (offsets.empty()) {
         return remaining == std::min<int64_t>(n_batch, int64_t(piece) + 4) || remaining == std::min(n_batch, 4);
     }

@@ -4061,6 +4061,32 @@ static seq_run run_seq(const common_params & params, const std::vector<seq_req> 
     return res;
 }
 
+static void run_o5_endpoint(const common_params & params_in) {
+    common_params p = base_params(params_in);
+    p.checkpoint_offsets = { 32, 0 };
+    p.n_ctx_checkpoints = 2;
+    const auto original = run_o5_b(p, -1, 83, {}, "o5-grid");
+    const bool saved = original.ok && original.sf.ok && original.sf.tokens.size() > 120 &&
+            original.sf.ckpt_n_tokens() == std::vector<int64_t>({ 88, 120 });
+    check(saved, "o5: offset zero stores the final prompt before generation");
+    if (!saved) {
+        return;
+    }
+
+    llama_tokens prompt(original.sf.tokens.begin(), original.sf.tokens.begin() + 120);
+    for (bool append : { false, true }) {
+        if (append) {
+            // Diverge at the first generated token, so only the original prompt is reusable.
+            prompt.push_back(original.sf.tokens[120] == 4 ? 5 : 4);
+        }
+        const int expected = append ? 120 : 88;
+        const auto r = run_seq(p, { { 0, prompt, o5_data } }, append ? "o5-append" : "o5-repeat", case_file("o5-grid.slot"), -1, 0);
+        check(r.started && r.n_restored > 120 && r.sf_start.ok && r.res.size() == 1 && r.res[0].ok && r.res[0].n_cache == expected &&
+                !r.tgt.segs.empty() && r.tgt.segs.front().first == expected && !r.dft.segs.empty() && r.dft.segs.front().first == expected,
+                append ? "o5: append resumes at the prompt endpoint" : "o5: repeat replays from the preceding checkpoint");
+    }
+}
+
 static std::string cands_str(const std::vector<reuse_cand> & cands) {
     std::string res;
     for (const auto & c : cands) {
@@ -10049,7 +10075,7 @@ int main(int argc, char ** argv) {
         { "fail-gen",    [&]() { run_fail_gen(params); } },
         { "fail-done",   [&]() { run_fail_done(params); } },
         { "fork",        [&]() { run_fork(params); } },
-        { "o5",          [&]() { run_o5(params); } },
+        { "o5",          [&]() { run_o5(params); run_o5_endpoint(params); } },
         { "reuse",       [&]() { run_reuse(params); } },
         { "restore",     [&]() { run_restore(params); } },
         { "restore-xslot", [&]() { run_restore(params, true); } },

@@ -3530,6 +3530,17 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
+    bool can_checkpoint(const server_slot & slot) const {
+        // Only save memory that cannot roll back arbitrarily far.
+        return params_base.n_ctx_checkpoints > 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+               (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0);
+    }
+
+    bool checkpoint_at_end() const {
+        const auto & offsets = params_base.checkpoint_offsets;
+        return std::find(offsets.begin(), offsets.end(), 0) != offsets.end();
+    }
+
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
@@ -5749,20 +5760,7 @@ private:
                         }
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
-
-                    // make checkpoints only for completion tasks
-                    do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
-
-                    // make a checkpoint of the parts of the memory that cannot be rolled back.
-                    // checkpoints are created only if:
-                    // - the model does not support partial sequence removal
-                    // - the model uses SWA (and we are not using `swa_full`)
-                    // - the model supports partial sequence removal but only up to a fixed bound
-                    do_checkpoint = do_checkpoint && (
-                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                            n_swa > 0);
+                    bool do_checkpoint = can_checkpoint(slot);
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -5984,6 +5982,12 @@ private:
 
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
+
+                    // An append can start at the previous prompt's endpoint. Do not evict another checkpoint to save it again.
+                    if (do_checkpoint && checkpoint_at_end() && slot.stats.n_prompt_cached == (uint64_t) n_tokens_start &&
+                            !slot.prompt.checkpoints.empty() && slot.prompt.checkpoints.back()->n_tokens == n_tokens_start) {
+                        do_checkpoint = false;
+                    }
 
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
@@ -6736,6 +6740,18 @@ private:
                 }
 
                 GGML_ASSERT(slot.task->need_sampling());
+
+                // Offset 0 needs the last target row and the completed draft mirror, before sampling mutates the slot.
+                if (checkpoint_at_end() && can_checkpoint(slot) && !slot.task->is_parent() && !slot.task->is_child() &&
+                        !slot.task->is_stateless() && !slot.prompt.tokens.has_mtmd && slot.prompt.n_tokens() > 1 &&
+                        slot.prompt.n_tokens() == slot.task->n_tokens() && server_prompt_memory_holds(slot.prompt.tokens, ctx_tgt, slot.id) &&
+                        (!ctx_dft || (dft_mirror && server_prompt_memory_holds(slot.prompt.tokens, ctx_dft, slot.id)))) {
+                    const auto mem = llama_get_memory(ctx_tgt);
+                    const auto pos_min = llama_memory_seq_pos_min(mem, slot.id);
+                    if (pos_min >= 0) {
+                        create_checkpoint(slot, 0, pos_min, llama_memory_seq_pos_max(mem, slot.id));
+                    }
+                }
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;

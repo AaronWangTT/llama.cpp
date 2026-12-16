@@ -1700,20 +1700,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--checkpoint-offsets"}, "N0,N1,...",
-        "create the context checkpoints near the end of the prompt that many tokens before its end (default: ubatch size + 4, 4)",
+        "checkpoint this many tokens before the prompt ends; 0 also saves the completed text prompt (default: ubatch size + 4, 4)",
         [](common_params & params, const std::string & value) {
             // an empty value gives one empty field, it is rejected too
             std::vector<int32_t> offsets;
             for (const auto & field : string_split<std::string>(value, ',')) {
                 size_t n_read = 0;
-                int offset = 0;
+                int offset = -1;
                 try {
                     offset = std::stoi(field, &n_read);
                 } catch (const std::exception &) {
-                    // not a number or too large: the offset stays 0 and is rejected below
+                    // not a number or too large: the offset stays negative
                 }
-                if (offset <= 0 || n_read != field.size()) {
-                    throw std::invalid_argument("checkpoint-offsets must be a list of positive integers, invalid value: \"" + field + "\"");
+                if (offset < 0 || n_read != field.size()) {
+                    throw std::invalid_argument("checkpoint-offsets must be a list of non-negative integers, invalid value: \"" + field + "\"");
                 }
                 offsets.push_back(offset);
             }
