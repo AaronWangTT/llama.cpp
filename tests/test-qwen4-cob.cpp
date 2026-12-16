@@ -468,7 +468,15 @@ static bool positions_ok(const bytes & b, llama_seq_id seq, int n_pos, std::stri
 }
 
 // the logical records of a state under prefix pre; positions must be exactly 0 .. n_pos - 1 (res: why not)
-static bool state_records(const bytes & b, llama_seq_id seq, int n_pos, const std::string & pre, rowset & out, std::string & err, pos_res * res = nullptr) {
+static bool state_records(const bytes & b, llama_seq_id seq, int n_pos, const std::string & pre, rowset & out, std::string & err,
+        pos_res * res = nullptr, bool raw_rows = false) {
+    auto write_row = [raw_rows](bytes & dst, const uint8_t * row, size_t n) {
+        if (raw_rows) {
+            dst.insert(dst.end(), row, row + n);
+        } else {
+            put_hash(dst, row, n);
+        }
+    };
     seq_state st;
     std::vector<size_t> order;
     const pos_res pr = !parse_state(b, seq, st, err) ? P_PARSE : check_positions(st, n_pos, order, err);
@@ -502,13 +510,13 @@ static bool state_records(const bytes & b, llama_seq_id seq, int n_pos, const st
         bytes & k = out[pre + "attn.K.l" + std::to_string(l)];
         bytes & v = out[pre + "attn.V.l" + std::to_string(l)];
         for (size_t i : order) {
-            put_hash(k, st.attn.k_data[l] + i*st.attn.k_row[l], st.attn.k_row[l]);
-            put_hash(v, st.attn.v_data[l] + i*st.attn.v_row[l], st.attn.v_row[l]);
+            write_row(k, st.attn.k_data[l] + i*st.attn.k_row[l], st.attn.k_row[l]);
+            write_row(v, st.attn.v_data[l] + i*st.attn.v_row[l], st.attn.v_row[l]);
         }
     }
     bytes & recr = out[pre + "recr"];
     put(recr, (uint64_t) st.n_recr);
-    put_hash(recr, st.recr, st.n_recr);
+    write_row(recr, st.recr, st.n_recr);
     out[pre + "kpool"].assign(st.kpool, st.kpool + st.n_kpool);
     // an indexer row is raw key | pooled key; the pooled half is valid only in the last member (by rank) of a pool that ends before
     // the valid position of the k-pool record
@@ -519,11 +527,11 @@ static bool state_records(const bytes & b, llama_seq_id seq, int n_pos, const st
         bytes & pool = out[pre + "idx.pooled.l" + std::to_string(l)];
         for (size_t r = 0; r < n; r++) {
             const uint8_t * d = st.idx.k_data[l] + order[r]*row;
-            put_hash(raw, d, row/2);
+            write_row(raw, d, row/2);
             const llama_pos p = st.attn.pos[order[r]];
             if (r % k == k - 1 && p < st.valid_pos) {
                 put(pool, p);
-                put_hash(pool, d + row/2, row/2);
+                write_row(pool, d + row/2, row/2);
             }
         }
     }
@@ -2898,6 +2906,17 @@ static int self_test() {
     const bool pa = recs(make_state(1, pos_a, idx_rows(pos_a, -1, -1, -1), 8, 0, 4), 8, sa);
     const bool pb = recs(make_state(1, pos_b, idx_rows(pos_b, -1, -1, -1), 8, 0, 4), 8, sb);
     expect(pa && pb && run_check(sa, sb) == 0, "the same positions in other cells: EQ");
+    {
+        rowset a_raw, b_raw, c_raw;
+        std::string err;
+        auto raw = [&](const std::vector<llama_pos> & pos, int bump, rowset & rows) {
+            const auto state = make_state(1, pos, idx_rows(pos, -1, bump, -1), 8, 0, 4);
+            return state_records(state, 1, 8, "", rows, err, nullptr, true);
+        };
+        expect(raw(pos_a, -1, a_raw) && raw(pos_b, -1, b_raw) && raw(pos_b, 3, c_raw) &&
+                a_raw == b_raw && a_raw != c_raw && a_raw["idx.raw.l0"].size() == 8*4,
+                "raw comparison ignores cell order and detects a changed pooled key");
+    }
     const bool pc = recs(make_state(1, pos_b, idx_rows(pos_b, -1, -1, 2), 8, 0, 4), 8, sc);
     expect(pc && run_check(sa, sc) == 0, "a pooled half of a row that holds no pool: not compared, EQ");
     const bool pd = recs(make_state(1, pos_b, idx_rows(pos_b, -1, 3, -1), 8, 0, 4), 8, sd);
@@ -3246,7 +3265,12 @@ static int run_child(const std::vector<std::string> & args, const std::string & 
 }
 #endif
 
+#include "qwen4-sched-pieces.h"
+
 int main(int argc, char ** argv) {
+    if (argc > 1 && !strcmp(argv[1], "--check-pieces")) {
+        return sched_pieces::run(argc, argv);
+    }
     std::string model, corpus, states, states_out, shortlist, dump, dump_dir, scope = "contract";
     std::string temps_s = "0.6,1.0", variants_s, arms_s = "cob,sep", refs_s, expect_refusal, pmin_s;
     int depth = 8192, depth_other = 8192, n_ctx = 0, shortlist_n = 0;
