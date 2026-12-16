@@ -12,20 +12,25 @@ constexpr int capacity = 2*piece;
 
 struct sample {
     std::vector<std::vector<float>> hidden;
-    std::vector<float> logits;
-    rowset states;
+    std::map<int, std::vector<float>> logits;
+    std::map<int, rowset> states;
     std::vector<bytes> checkpoints;
 };
 
 struct scenario {
     std::string name;
     std::vector<int> calls;
-    bool restore = false;
+    size_t resume = 0;   // number of calls before the checkpoint to restore, or 0 for no replay
+    size_t endpoint = 0; // aligned prompt ends after this call, before any append
 };
 
 static std::vector<scenario> cases(const std::string & suite) {
+    if (suite == "grid") {
+        return {{ "grid", { 2048, 2048 }, 1, 2 }, { "grid-append", { 2048, 2048, 4 }, 2, 2 },
+                { "grid-12k", std::vector<int>(6, capacity), 0, 6 }};
+    }
     if (suite == "turn") {
-        return {{ "turn", { 2048, 1020, 1024, 4 }, true }, { "short", { 1, 4, 1024, 1025, 4 } },
+        return {{ "turn", { 2048, 1020, 1024, 4 }, 2 }, { "short", { 1, 4, 1024, 1025, 4 } },
                 { "partial", { 2047, 4 } }, { "with-output", { 2048 } }, { "one-token", { 1 } }};
     }
     if (suite == "depth") {
@@ -38,6 +43,8 @@ static std::vector<scenario> cases(const std::string & suite) {
         starts = { 5887, 5888, 6911, 6912 };
     } else if (suite == "append") {
         starts = { 32769 };
+    } else if (suite == "deep") {
+        starts = { 105001 };
     }
     std::vector<scenario> res;
     for (int start : starts) {
@@ -81,6 +88,45 @@ static bool restore(llama_context * tgt, llama_context * dft, common_speculative
             return false;
         }
     }
+    bytes pending;
+    return common_speculative_get_state(spec, 0, pending) && pending == *checkpoint;
+}
+
+static bool check_state(llama_context * tgt, llama_context * dft, common_speculative * spec, const scenario & s,
+        int pos, int width, const std::vector<float> & hidden, bool record, sample & ref) {
+    llama_synchronize(dft);
+    rowset states;
+    std::string err;
+    for (auto * ctx : { tgt, dft }) {
+        bytes data;
+        if (!state_get(ctx, 0, data) || !state_records(data, 0, pos, ctx == tgt ? "target/" : "draft/", states, err, nullptr, true)) {
+            return false;
+        }
+    }
+    bytes & pending = states["pending"];
+    if (!common_speculative_get_state(spec, 0, pending) || pending.size() != (size_t) width*sizeof(float) ||
+            hidden.size() < (size_t) width || memcmp(pending.data(), hidden.data() + hidden.size() - width, pending.size())) {
+        fprintf(stderr, "PIECE mismatch pending case=%s pos=%d\n", s.name.c_str(), pos);
+        return false;
+    }
+    if (record) {
+        return ref.states.emplace(pos, std::move(states)).second;
+    }
+    const auto expected = ref.states.find(pos);
+    if (expected == ref.states.end()) {
+        return false;
+    }
+    if (states != expected->second) {
+        fprintf(stderr, "PIECE mismatch state case=%s pos=%d\n", s.name.c_str(), pos);
+        for (const auto & entry : states) {
+            const auto it = expected->second.find(entry.first);
+            if (it == expected->second.end() || it->second != entry.second) {
+                fprintf(stderr, "PIECE mismatch component=%s\n", entry.first.c_str());
+                break;
+            }
+        }
+        return false;
+    }
     return true;
 }
 
@@ -107,19 +153,25 @@ static bool run_case(llama_context * tgt, llama_context * dft, common_speculativ
     llama_memory_clear(llama_get_memory(dft), true);
     common_speculative_reset(spec, 0);
     std::vector<bytes> checkpoints;
-    int pos = 0;
+    int pos = 0, resume_pos = 0;
+    size_t saved = 0;
     bool equal = true;
-    for (int pass = 0; pass <= int(s.restore); ++pass) {
+    for (int pass = 0; pass <= int(s.resume != 0); ++pass) {
+        const bool record = !paired && !pass;
         if (pass) {
-            // Resume from the middle checkpoint of the 4096-token turn and replay the suffix.
-            pos = 3068;
-            if (checkpoints.size() != 9 || !restore(tgt, dft, spec, checkpoints.data() + 3, pos)) {
+            pos = resume_pos;
+            if (saved < 3 || saved > checkpoints.size() || s.resume >= s.calls.size() ||
+                    !restore(tgt, dft, spec, checkpoints.data() + saved - 3, pos)) {
                 return false;
             }
+            // Replace the endpoint snapshot with the one produced after replay from the penultimate checkpoint.
+            if (s.endpoint) {
+                checkpoints.resize(saved);
+            }
         }
-        for (size_t i = pass ? 2 : 0; i < s.calls.size(); ++i) {
+        for (size_t i = pass ? s.resume : 0; i < s.calls.size(); ++i) {
             const int n = s.calls[i];
-            const bool last = i + 1 == s.calls.size();
+            const bool last = i + 1 == s.calls.size() || i + 1 == s.endpoint;
             common_batch b(tgt);
             for (int j = 0; j < n; ++j) {
                 b.add(tokens[start + pos + j], pos + j, 0, last && j + 1 == n);
@@ -133,7 +185,7 @@ static bool run_case(llama_context * tgt, llama_context * dft, common_speculativ
             if (!llama_get_embeddings_nextn_rows(tgt, 0, n, hidden.data())) {
                 return false;
             }
-            if (!paired && !pass) {
+            if (record) {
                 ref.hidden.push_back(std::move(hidden));
             } else if (i >= ref.hidden.size() || !bytes_equal(ref.hidden[i], hidden)) {
                 fprintf(stderr, "PIECE mismatch hidden case=%s pos=%d\n", s.name.c_str(), pos);
@@ -144,10 +196,11 @@ static bool run_case(llama_context * tgt, llama_context * dft, common_speculativ
                 if (!l) {
                     return false;
                 }
-                if (!paired && !pass) {
-                    ref.logits.assign(l, l + nv);
-                } else if ((int) ref.logits.size() != nv || memcmp(ref.logits.data(), l, nv*sizeof(float))) {
-                    fprintf(stderr, "PIECE mismatch logits case=%s\n", s.name.c_str());
+                auto & logits = ref.logits[pos + n];
+                if (record) {
+                    logits.assign(l, l + nv);
+                } else if ((int) logits.size() != nv || memcmp(logits.data(), l, nv*sizeof(float))) {
+                    fprintf(stderr, "PIECE mismatch logits case=%s pos=%d\n", s.name.c_str(), pos + n);
                     equal = false;
                 }
             }
@@ -155,44 +208,39 @@ static bool run_case(llama_context * tgt, llama_context * dft, common_speculativ
                 return false;
             }
             pos += n;
-            if (s.restore && !last && !pass && !checkpoint(tgt, dft, spec, checkpoints)) {
+            const bool snapshot = s.endpoint ? i + 2 == s.endpoint || i + 1 == s.endpoint : s.resume && !last && !pass;
+            if (snapshot) {
+                if (!checkpoint(tgt, dft, spec, checkpoints)) {
+                    return false;
+                }
+                if (s.endpoint) {
+                    const bytes & pending = checkpoints.back();
+                    if (!llama_memory_seq_ends_at(llama_get_memory(tgt), 0, pos - 1) ||
+                            !llama_memory_seq_ends_at(llama_get_memory(dft), 0, pos - 1) ||
+                            pending.size() != (size_t) width*sizeof(float) || i >= ref.hidden.size() ||
+                            ref.hidden[i].size() != (size_t) n*width ||
+                            memcmp(pending.data(), ref.hidden[i].data() + (size_t) (n - 1)*width, pending.size())) {
+                        return false;
+                    }
+                    fprintf(stderr, "GRID_CHECKPOINT case=%s paired=%d restore=%d pos=%d\n", s.name.c_str(), int(paired), pass, pos);
+                }
+                if (i + 1 == s.resume) {
+                    resume_pos = pos;
+                    saved = checkpoints.size();
+                }
+            }
+            if (last && (i >= ref.hidden.size() || !check_state(tgt, dft, spec, s, pos, width, ref.hidden[i], record, ref))) {
                 return false;
             }
         }
-        llama_synchronize(dft);
-        rowset states;
-        std::string err;
-        for (auto * ctx : { tgt, dft }) {
-            bytes data;
-            if (!state_get(ctx, 0, data) || !state_records(data, 0, pos, ctx == tgt ? "target/" : "draft/", states, err, nullptr, true)) {
-                return false;
-            }
-        }
-        bytes & pending = states["pending"];
-        if (!common_speculative_get_state(spec, 0, pending) || pending.size() != (size_t) width*sizeof(float) ||
-                ref.hidden.size() != s.calls.size() || ref.hidden.back().size() < (size_t) width ||
-                memcmp(pending.data(), ref.hidden.back().data() + ref.hidden.back().size() - width, pending.size())) {
-            fprintf(stderr, "PIECE mismatch pending case=%s\n", s.name.c_str());
+        if (ref.hidden.size() != s.calls.size() || (s.endpoint && checkpoints.size() != 6)) {
             return false;
         }
-        if (!paired && !pass) {
-            ref.states = std::move(states);
+        if (record) {
             ref.checkpoints = checkpoints;
-        } else {
-            if (states != ref.states) {
-                for (const auto & entry : states) {
-                    const auto it = ref.states.find(entry.first);
-                    if (it == ref.states.end() || it->second != entry.second) {
-                        fprintf(stderr, "PIECE mismatch state case=%s component=%s\n", s.name.c_str(), entry.first.c_str());
-                        break;
-                    }
-                }
-                equal = false;
-            }
-            if (checkpoints != ref.checkpoints) {
-                fprintf(stderr, "PIECE mismatch checkpoints case=%s\n", s.name.c_str());
-                equal = false;
-            }
+        } else if (checkpoints != ref.checkpoints) {
+            fprintf(stderr, "PIECE mismatch checkpoints case=%s\n", s.name.c_str());
+            equal = false;
         }
         printf("PIECE result case=%s paired=%d restore=%d rows=%d logits=%d checkpoints=%zu ok=%d\n",
                 s.name.c_str(), int(paired), pass, pos, nv, checkpoints.size(), int(equal));
@@ -202,7 +250,8 @@ static bool run_case(llama_context * tgt, llama_context * dft, common_speculativ
 
 static void log_piece(ggml_log_level level, const char * text, void * data) {
     log_cb(level, text, data);
-    if (level == GGML_LOG_LEVEL_INFO && (strstr(text, "QWEN4_PLE_ORDER_HIT ") || strstr(text, "QWEN4_PREFILL_EVENT_HIT ") ||
+    if (level == GGML_LOG_LEVEL_INFO && (strstr(text, "QWEN4_PLE_ORDER_HIT ") || strstr(text, "QWEN4_QUERY_ORDER_HIT ") ||
+            strstr(text, "QWEN4_PREFILL_EVENT_HIT ") ||
             strstr(text, "LLAMA_CTX_WITNESS ") || strstr(text, "QWEN4_QSA_TOK_") || strstr(text, "QWEN4_MTP_EH_Q8_HIT ") ||
             strstr(text, "DISPATCH_WITNESS llama id="))) {
         fputs(text, stderr);
@@ -284,7 +333,7 @@ static bool run_arm(const char * model, const char * shortlist, const llama_toke
 static int run(int argc, char ** argv) {
     int end = 0;
     if (argc != 7 || !parse_num(argv[5], end) || end < 1 || end > 1000000 || getenv("LLAMA_BATCH_DEBUG")) {
-        fprintf(stderr, "usage: --check-pieces MODEL SHORTLIST TOKEN_ARRAY_JSON END turn|shallow|indexer|depth|append\n");
+        fprintf(stderr, "usage: --check-pieces MODEL SHORTLIST TOKEN_ARRAY_JSON END turn|shallow|indexer|depth|append|grid|deep\n");
         return 2;
     }
     const auto group = cases(argv[6]);
