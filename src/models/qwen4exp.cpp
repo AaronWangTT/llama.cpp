@@ -904,7 +904,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         const int64_t n_grp  = n_tokens / eh_group;
         const int64_t n_rest = n_tokens % eh_group;
         ggml_tensor * grp = ggml_view_3d(ctx0, eh_in, 2*n_embd, eh_group*hc, n_grp, eh_in->nb[1], eh_group*eh_in->nb[2], 0);
-        res_hc = ggml_reshape_3d(ctx0, build_lora_mm(layer.nextn.eh_proj, grp), n_embd, hc, n_grp*eh_group);
+        ggml_tensor * proj = build_lora_mm(layer.nextn.eh_proj, grp);
+#ifdef GGML_HIP_GFX1103_FAST
+        if (store_only && cparams.mtp_hnorm_type == LLAMA_MTP_HNORM_TYPE_STREAM && hc == 4 && eh_group == 2 &&
+                layer.nextn.eh_proj->type == GGML_TYPE_Q8_0 && proj->op == GGML_OP_MUL_MAT &&
+                ggml_kperf_mtp_eh_q8_on()) {
+            ggml_q35moe_fuse_mark_entry(proj, GGML_KPERF_QWEN4_MTP_EH_Q8);
+        }
+#endif
+        res_hc = ggml_reshape_3d(ctx0, proj, n_embd, hc, n_grp*eh_group);
         if (n_rest > 0) {
             ggml_tensor * rest = ggml_view_3d(ctx0, eh_in, 2*n_embd, hc, n_rest, eh_in->nb[1], eh_in->nb[2], n_grp*eh_group*eh_in->nb[2]);
             res_hc = ggml_concat(ctx0, res_hc, build_lora_mm(layer.nextn.eh_proj, rest), 2);

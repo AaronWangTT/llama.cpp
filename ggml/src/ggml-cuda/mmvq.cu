@@ -1672,6 +1672,10 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+#include "mmvq-q8-reuse.cuh"
+#endif
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1776,12 +1780,29 @@ void ggml_cuda_mul_mat_vec_q(
     src1_q8_1_d = q35moe_decq8_take(ctx, src1, ne10_padded);
 #endif
     if (src1_q8_1_d == nullptr) {
-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+        const size_t packed = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+        size_t extra = 0;
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        const auto & dev = ggml_cuda_info().devices[ctx.device];
+        if (!ids && !fusion && dev.cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && dev.warp_size == mmvq_q8_reuse::wave &&
+                mmvq_q8_reuse::layout(src0, src1, dst, ne10_padded) && ggml_kperf_mtp_eh_q8_on()) {
+            extra = ne12*sizeof(uint32_t);
+        }
+#endif
+        src1_q8_1.alloc(packed + extra);
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_row_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
         src1_q8_1_d = src1_q8_1.get();
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        if (extra) {
+            auto * flags = (uint32_t *) (src1_q8_1.get() + packed);
+            mmvq_q8_reuse::launch((const block_q8_0 *) src0->data, (const block_q8_1 *) src1_q8_1_d, flags, dst_d,
+                                  ne00/QK8_0, ne10_padded/QK8_1, ne01, ne12, dev.l2_cache_size, stream);
+            return;
+        }
+#endif
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;

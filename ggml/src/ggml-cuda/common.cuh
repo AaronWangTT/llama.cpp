@@ -1360,6 +1360,7 @@ struct ggml_cuda_device_info {
         int     physical_device;                // backing physical CUDA device for this (virtual) device
         int     physical_share_count;           // number of (virtual) devices sharing this device's physical GPU
         int     virtual_index;                  // index of this (virtual) device among those sharing its physical GPU
+        int     l2_cache_size;                  // bytes, 0 if unknown
     };
 
     cuda_device_info devices[GGML_CUDA_MAX_DEVICES] = {};

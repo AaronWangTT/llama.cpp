@@ -453,6 +453,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
 
 #if defined(GGML_USE_HIP)
         info.devices[id].smpbo = prop.sharedMemPerBlock;
+        info.devices[id].l2_cache_size = prop.l2CacheSize;
 
         info.devices[id].cc = ggml_cuda_parse_id(prop.gcnArchName);
         if ((info.devices[id].cc & 0xff00) == 0x0) {

@@ -315,6 +315,10 @@ bool ggml_kperf_on(enum ggml_kperf k) {
     return true;
 }
 
+bool ggml_kperf_mtp_eh_q8_on(void) {
+    return ggml_kperf_on(GGML_KPERF_QWEN4_MTP_EH_Q8) && ggml_kperf_on(GGML_KPERF_HIP_MMVQ_RDNA3);
+}
+
 bool ggml_kperf_on_for(enum ggml_kperf k, const char * arch) {
     const state & s = get();
     if (!s.on[k] || !on_device(s, k)) {
