@@ -6232,6 +6232,52 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
 
 // units: the rules of the scheduler as functions, without a server
 static void run_units() {
+    {
+        common_params p;
+        p.sampling.backend_sampling = false;
+        check(p.sched_piece == 0 && server_sched_invariant_start_error(p).empty(), "units: no explicit piece by default");
+        p.sched_invariant = true;
+        p.sched_piece = 1024;
+        p.n_batch = p.n_ubatch = 2048;
+        p.n_parallel = 1;
+        p.kv_unified = true;
+        p.cache_type_k = p.cache_type_v = GGML_TYPE_Q8_0;
+        p.speculative.draft.n_ubatch = p.sched_piece;
+        p.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        check(server_sched_invariant_start_error(p).empty(), "units: one MTP draft with the CLI's initial none");
+        auto refused = [&](auto change) {
+            common_params bad = p;
+            change(bad);
+            return server_sched_invariant_start_error(bad).find("--sched-piece") != std::string::npos;
+        };
+        check(refused([](auto & x) { x.sched_invariant = false; }), "units: a piece needs invariant scheduling");
+        check(refused([](auto & x) { x.n_parallel = 2; }), "units: no pairing with multiple slots");
+        check(refused([](auto & x) { x.kv_unified = false; }), "units: no pairing with separate KV streams");
+        check(refused([](auto & x) { x.n_ubatch = 1024; }), "units: pairing cannot exceed the physical limit");
+        check(refused([](auto & x) { x.n_batch = 4096; }), "units: a logical call must hold at most one pair");
+        check(refused([](auto & x) { x.sched_piece = INT_MAX; }), "units: no overflow comparing two pieces with the batch");
+        check(refused([](auto & x) { x.speculative.draft.n_ubatch = 0; }), "units: do not let the draft inherit the wide target limit");
+        check(refused([](auto & x) { x.speculative.types.clear(); }), "units: a piece needs a draft");
+        check(refused([](auto & x) { x.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE); }), "units: no mixed drafters");
+        check(refused([](auto & x) { x.speculative.draft.mparams.path = "other.gguf"; }), "units: no external draft");
+        check(refused([](auto & x) { x.embedding = true; }), "units: no pairing for embeddings");
+        check(refused([](auto & x) { x.mmproj.path = "projector.gguf"; }), "units: no pairing for multimodal inputs");
+        check(refused([](auto & x) { x.lora_adapters.emplace_back(); }), "units: no pairing with adapters");
+        check(refused([](auto & x) { x.cache_type_v = GGML_TYPE_F16; }), "units: no pairing for a different KV type");
+
+        // A previous context using 2048 must not pin the default offsets of a later 1024-piece context.
+        check(server_checkpoint_cut(2048, 2048, 2048, {}) && !server_checkpoint_cut(2048, p.sched_piece, 2048, {}) &&
+              server_checkpoint_cut(1028, p.sched_piece, 2048, {}) && server_checkpoint_cut(4, p.sched_piece, 2048, {}),
+              "units: default checkpoints follow each context's logical piece");
+        check(server_checkpoint_cut(3000, p.sched_piece, 2048, { 3000, 4 }) && !server_checkpoint_cut(1028, p.sched_piece, 2048, { 3000, 4 }),
+              "units: explicit checkpoint offsets replace the defaults and can exceed the batch");
+        struct row { int id_slot; bool is_prompt; };
+        std::vector<row> prompt(1025, { 0, true });
+        check(server_sched_call_size(prompt, 0, p.sched_piece, 4) == 1024 && server_sched_call_size(prompt, 1024, p.sched_piece, 4) == 1,
+              "units: the rollback tail after a full piece keeps its own call");
+        prompt.resize(2048, { 0, true });
+        check(server_sched_call_size(prompt, 0, p.sched_piece, 4) == 2048, "units: two complete pieces remain a single call");
+    }
 #if !defined(_WIN32)
     // a draft file without "<arch>.block_count", or with it as a string: its speculative type is not detected and the process goes on. The
     // call runs in a child process (the log worker is paused first, so the child holds no lock of it; its log lines are dropped): the code

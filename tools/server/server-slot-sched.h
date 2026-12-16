@@ -5,6 +5,7 @@
 
 #include "speculative.h"
 
+#include <algorithm>
 #include <list>
 #include <memory>
 #include <vector>
@@ -71,6 +72,14 @@ std::vector<bool> server_ckpt_kept(const std::vector<int64_t> & n_tokens, const 
 // more than min_step tokens after the previous user message where the prompt breaks. A function of the message spans only: the
 // checkpoints that a slot keeps (another conversation, a restored state) do not move the breaks.
 bool server_user_cut(const common_chat_msg_spans & spans, int32_t pos, int32_t min_step);
+
+// A custom offset can exceed the batch size. Only the default offsets are capped.
+inline bool server_checkpoint_cut(int32_t remaining, int32_t piece, int32_t n_batch, const std::vector<int32_t> & offsets) {
+    if (offsets.empty()) {
+        return remaining == std::min<int64_t>(n_batch, int64_t(piece) + 4) || remaining == std::min(n_batch, 4);
+    }
+    return std::find(offsets.begin(), offsets.end(), remaining) != offsets.end();
+}
 
 // --sched-invariant: the number of tokens of the decode call at off. The batch holds the generated tokens of all slots first, then
 // the prompt runs of the slots (T has id_slot and is_prompt). A call takes all generated tokens, as the verify rows of a step are read

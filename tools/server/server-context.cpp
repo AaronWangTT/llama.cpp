@@ -1879,6 +1879,21 @@ private:
             return false;
         }
 
+        if (params_base.sched_piece != 0) {
+            const uint32_t piece = params_base.sched_piece;
+            if (!spec || !ctx_dft || !dft_mirror || llama_n_ubatch(ctx_dft) != piece ||
+                    llama_n_batch(ctx_tgt) != 2*piece || llama_n_ubatch(ctx_tgt) != 2*piece) {
+                SRV_ERR("%s", "--sched-piece: the target and MTP draft contexts do not have the required batch sizes\n");
+                return false;
+            }
+            if (!llama_set_sched_piece(ctx_tgt, piece)) {
+                SRV_ERR("--sched-piece %u is not supported by this target context\n", piece);
+                return false;
+            }
+            SRV_INF("--sched-piece: prompt piece = %u, target n_ubatch = %u, draft n_ubatch = %u\n",
+                    piece, llama_n_ubatch(ctx_tgt), llama_n_ubatch(ctx_dft));
+        }
+
         // --sched-invariant: after a partial acceptance the server must not restore the speculative checkpoint and decode the kept tokens
         // again (the replay returns before common_speculative_accept(), the speculative state is not restored with the checkpoint)
         if (spec && params_base.sched_invariant) {
@@ -1995,9 +2010,9 @@ private:
         }
 
         // --sched-invariant: the MTP draft splits the prompt pieces of a call with its own n_ubatch
-        if (params_base.sched_invariant && ctx_dft && llama_n_ubatch(ctx_dft) != llama_n_ubatch(ctx_tgt)) {
+        if (params_base.sched_invariant && ctx_dft && llama_n_ubatch(ctx_dft) != (uint32_t) sched_piece_size()) {
             SRV_WRN("--sched-invariant: the draft context splits the prompt pieces with n_ubatch = %d, not %d\n",
-                    llama_n_ubatch(ctx_dft), llama_n_ubatch(ctx_tgt));
+                    llama_n_ubatch(ctx_dft), sched_piece_size());
         }
 
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
@@ -3477,6 +3492,11 @@ private:
         }
     }
 
+    // Admission, checkpoint cuts and retries use the same pieces, even if the target can process two at once.
+    int32_t sched_piece_size() const {
+        return params_base.sched_piece ? params_base.sched_piece : (int32_t) llama_n_ubatch(ctx_tgt);
+    }
+
     // --checkpoint-system-end: the positions of the prompt of the slot with a context checkpoint, the end of the system message and the
     // first user message (one position if no other message is between them)
     std::vector<int64_t> ckpt_heads(const server_slot & slot) const {
@@ -3486,7 +3506,7 @@ private:
         }
 
         const auto & spans = slot.task->params.message_spans;
-        for (const int32_t pos : { spans.system_end_pos(llama_n_ubatch(ctx_tgt)), spans.first_user_message_pos() }) {
+        for (const int32_t pos : { spans.system_end_pos(sched_piece_size()), spans.first_user_message_pos() }) {
             if (pos > 0 && std::find(res.begin(), res.end(), pos) == res.end()) {
                 res.push_back(pos);
             }
@@ -5244,10 +5264,10 @@ private:
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
-        int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        const int32_t n_ubatch = sched_piece_size();
 
         // --sched-invariant: the prompt tokens have n_batch on top of the generated tokens, which are decoded in a call of their own,
-        // and a slot adds whole pieces of its prompt: n_ubatch tokens, or fewer up to its next break
+        // and a slot adds whole logical pieces of its prompt, or fewer tokens up to its next break
         const bool sched_inv = params_base.sched_invariant;
         const int32_t n_gen  = sched_inv ? batch.size() : 0;
 
@@ -5898,29 +5918,9 @@ private:
                             break;
                         }
 
-                        // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // create checkpoints that many tokens before the end of the prompt:
-                        //  - 4 + n_ubatch
-                        //  - 4
-                        // --checkpoint-offsets replaces this list
-                        // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
-                            static const std::vector<int32_t> offsets_default = {4 + n_ubatch, 4};
-                            const bool is_default = params_base.checkpoint_offsets.empty();
-                            const auto & checkpoint_offsets = is_default ? offsets_default : params_base.checkpoint_offsets;
-
-                            bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
-                                // the offsets of --checkpoint-offsets can be larger than the batch
-                                const int n_last = is_default ? std::min(n_batch, offset) : offset;
-                                if (slot.task->n_tokens() - slot.prompt.n_tokens() == n_last) {
-                                    should_break = true;
-                                    break;
-                                }
-                            }
-                            if (should_break) {
-                                break;
-                            }
+                        // Leave the last few tokens for a separate call so the server can take a checkpoint first.
+                        if (do_checkpoint && server_checkpoint_cut(slot.task->n_tokens() - slot.prompt.n_tokens(), n_ubatch, n_batch, params_base.checkpoint_offsets)) {
+                            break;
                         }
                     }
 
@@ -6084,7 +6084,7 @@ private:
         const server_slot & slot = slots[batch.tokens[off].id_slot];
         const bool is_decision = slot.task && slot.task->type == SERVER_TASK_TYPE_DECISION;
 
-        return server_sched_call_size(batch.tokens, off, llama_n_ubatch(ctx_tgt), n_rs_seq > 0 && !is_decision ? n_rs_seq + 1 : 0);
+        return server_sched_call_size(batch.tokens, off, sched_piece_size(), n_rs_seq > 0 && !is_decision ? n_rs_seq + 1 : 0);
     }
 
     // the runs of the tokens [off, off + n) of the batch as " slot:n_tokens(p|g)", for the logs
@@ -6393,7 +6393,7 @@ private:
             // the call cannot be cut further; --sched-invariant: a call of one prompt piece, of the generated tokens or of a decision
             const server_slot & slot_off = slots[batch.tokens[off].id_slot];
             const bool is_unit = sched_inv ?
-                !batch.tokens[off].is_prompt || batch.view.size() <= llama_n_ubatch(ctx_tgt) || (slot_off.task && slot_off.task->type == SERVER_TASK_TYPE_DECISION) :
+                !batch.tokens[off].is_prompt || batch.view.size() <= sched_piece_size() || (slot_off.task && slot_off.task->type == SERVER_TASK_TYPE_DECISION) :
                 n_batch == 1;
 
             if (sched_inv && ret == 1) {
@@ -6404,7 +6404,7 @@ private:
 
                 // the pieces of a prompt run that do not fit go to calls of their own, a piece is never cut
                 if (!is_unit) {
-                    n_batch = llama_n_ubatch(ctx_tgt);
+                    n_batch = sched_piece_size();
                     SRV_WRN("failed to find free space in the KV cache, retrying with one piece, off = %d, n_tokens = %d\n", off, batch.view.size());
                     return false;
                 }
@@ -7174,6 +7174,29 @@ std::string server_sched_invariant_start_error(const common_params & params) {
     // the backend sampler of a slot is in the graph of every ubatch of the target context, also of the other requests
     if (params.sched_invariant && params.sampling.backend_sampling) {
         return "--sched-invariant: backend sampling of the target (--backend-sampling) is not supported with --sched-invariant";
+    }
+    if (params.sched_piece != 0) {
+        const int32_t piece = params.sched_piece;
+        if (!params.sched_invariant || params.n_parallel != 1 || !params.kv_unified) {
+            return "--sched-piece requires --sched-invariant, --parallel 1 and --kv-unified";
+        }
+        if (piece < 1 || params.n_batch != 2LL*piece || params.n_ubatch != params.n_batch || params.speculative.draft.n_ubatch != piece) {
+            return "--sched-piece P requires --batch-size and --ubatch-size of 2*P and --spec-draft-n-ubatch P";
+        }
+        const auto & sp = params.speculative;
+        if (sp.has_dft() || sp.has_synth() || sp.draft.n_max <= 0 ||
+                std::count(sp.types.begin(), sp.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != 1 ||
+                std::any_of(sp.types.begin(), sp.types.end(), [](auto t) {
+                    return t != COMMON_SPECULATIVE_TYPE_NONE && t != COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                })) {
+            return "--sched-piece requires only the model's own draft-mtp head";
+        }
+        if (params.embedding || !params.mmproj.empty() || !params.lora_adapters.empty() || !params.control_vectors.empty()) {
+            return "--sched-piece requires text generation without a projector, LoRA adapters or control vectors";
+        }
+        if (params.cache_type_k != GGML_TYPE_Q8_0 || params.cache_type_v != GGML_TYPE_Q8_0) {
+            return "--sched-piece requires q8_0 target K and V caches";
+        }
     }
     return "";
 }
