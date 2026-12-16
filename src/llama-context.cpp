@@ -2059,7 +2059,7 @@ bool llama_context::set_sched_piece(uint32_t piece) {
             !h_nextn_dev || !loras->empty() || model.devices.size() != 1 || model.devices.front().is_meta ||
             model.has_tensor_overrides() || (model.split_mode() != LLAMA_SPLIT_MODE_NONE && model.split_mode() != LLAMA_SPLIT_MODE_LAYER) ||
             !ggml_kperf_device_ok() || !ggml_kperf_on_for(GGML_KPERF_QWEN4_QSA_TOK, "qwen4exp") ||
-            !ggml_kperf_on_for(GGML_KPERF_QWEN4_QSA_TOK_BODY, "qwen4exp") ||
+            !ggml_kperf_on_for(GGML_KPERF_QWEN4_QSA_TOK_BODY, "qwen4exp") || llama_qwen4_u25_get().force_scored ||
             ggml_kperf_on_for(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA, "qwen4exp")) {
         return false;
     }

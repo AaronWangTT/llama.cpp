@@ -417,11 +417,12 @@ static void check_sched_piece() {
         return llama_sched_piece_same_route(p, prefix, 4, 2048, GGML_PAD(prefix + p, 256), GGML_PAD(prefix + 2*p, 256),
                 ggml_qwen4_qsa_tok_gf_max_kv());
     };
-    check(eligible(0) && eligible(3) && !eligible(4) && !eligible(1027) && eligible(1028), "complete pool at ROWS_ONLY boundary");
-    check(eligible(2048) && !eligible(2049) && !eligible(3072) && eligible(3073), "padded KV crosses the GF limit");
-    check(eligible(5887) && !eligible(5888) && !eligible(6911) && eligible(6912), "padded pools cross the fused top-k threshold");
+    check(eligible(0) && eligible(1) && eligible(2) && eligible(3) && !eligible(4), "complete pool at ROWS_ONLY boundary");
+    check(!eligible(1027) && !eligible(1028) && !eligible(2048) && !eligible(3073), "do not pair SCORED graphs");
+    check(!eligible(5887) && !eligible(5888) && !eligible(6911) && !eligible(6912) && !eligible(32769), "keep deep splits");
+    check(!llama_sched_piece_same_route(p, 0, 4, 2048, 1024, 2048, 1024), "do not cross the GF limit");
 
-    constexpr uint32_t start = 32769;
+    constexpr uint32_t start = 3;
     std::vector<llama_batch_ext::token> tokens(2*p);
     std::vector<llama_token> ids(2*p, 1);
     std::vector<llama_pos> pos(2*p);
