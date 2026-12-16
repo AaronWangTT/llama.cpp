@@ -6,6 +6,7 @@
 #include "llama-memory-recurrent.h"
 #include "ggml-kperf.h"
 #include "ggml-q35moe-ffn.h"
+#include "ggml-qwen4-prefill.h"
 
 #ifdef GGML_HIP_GFX1103_FAST
 #include "ggml-qwen35-convpf.h"
@@ -636,6 +637,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+#ifdef GGML_HIP_GFX1103_FAST
+    ggml_tensor * first_mix = nullptr;
+#endif
     for (int il = 0; il < n_layer; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
@@ -655,6 +659,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_down_inject,
                 il);
         ggml_tensor * cur = attn_mix.cur;
+#ifdef GGML_HIP_GFX1103_FAST
+        if (il == 0) {
+            first_mix = cur;
+        }
+#endif
 
         ggml_build_forward_expand(gf, cur);
 
@@ -693,6 +702,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
     }
+
+#ifdef GGML_HIP_GFX1103_FAST
+    if (first_mix && n_tokens >= ggml_qwen4_prefill_event_min_tokens && !cparams.training &&
+            ggml_kperf_on(GGML_KPERF_QWEN4_PREFILL_EVENT) &&
+            qwen4exp_rocm_dev(cparams, model, loras, 0) != nullptr) {
+        ggml_qwen4_mark_prefill_event(first_mix, res_hc, cparams.embeddings_nextn, cparams.embeddings_nextn_masked);
+    }
+#endif
 
     // the MTP head reads the hc-wide residual, before the final mixer
     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);

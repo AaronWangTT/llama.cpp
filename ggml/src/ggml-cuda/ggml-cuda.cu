@@ -107,6 +107,9 @@
 #endif
 #include "ggml.h"
 #include "ggml-kperf.h"
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+#include "ggml-qwen4-prefill.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -6531,6 +6534,25 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if (ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 &&
+            ggml_kperf_on(GGML_KPERF_QWEN4_PREFILL_EVENT)) {
+        const int64_t tokens = ggml_qwen4_prefill_event_tokens(cgraph->nodes, cgraph->n_nodes, use_cuda_graph,
+                !cuda_ctx->stream_context().concurrent_events.empty(), cuda_ctx->curr_stream_no);
+        if (tokens) {
+            // An event wait was faster than a stream wait here. Keep the scheduler's ordinary waits.
+            hipEvent_t end;
+            CUDA_CHECK(hipEventCreate(&end));
+            CUDA_CHECK(hipEventRecord(end, cuda_ctx->stream()));
+            CUDA_CHECK(hipEventSynchronize(end));
+            CUDA_CHECK(hipEventDestroy(end));
+            if (ggml_kperf_trace(GGML_KPERF_QWEN4_PREFILL_EVENT)) {
+                GGML_LOG_INFO("QWEN4_PREFILL_EVENT_HIT T=%lld\n", (long long) tokens);
+            }
+        }
+    }
+#endif
 
     return GGML_STATUS_SUCCESS;
 }
