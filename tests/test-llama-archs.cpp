@@ -7111,21 +7111,7 @@ static bool write_eh_pairs_lora(const std::string & path, const std::string & na
     return gguf_write_to_file(g.get(), path.c_str(), false);
 }
 
-static int test_eh_pairs_child(const size_t seed, const float stdev, const int fd, const std::string & name, const bool gpu) {
-    const eh_pairs_case * c = nullptr;
-    for (const eh_pairs_case & ec : eh_pairs_cases) {
-        if (name == ec.name) {
-            c = &ec;
-        }
-    }
-    FILE * out = fdopen(fd, "w");
-    if (c == nullptr || out == nullptr) {
-        return 1;
-    }
-    // static: the log callback may still run at the exit of a child that failed
-    static eh_pairs_state st;
-    llama_log_set(eh_pairs_log_cb, &st);
-
+static int run_eh_pairs_case(size_t seed, float stdev, FILE * out, const eh_pairs_case * c, bool gpu, eh_pairs_state & st) {
     std::vector<ggml_backend_dev_t> devs;
     if (gpu) {
         for (size_t i = 0; i < ggml_backend_dev_count() && devs.empty(); i++) {
@@ -7212,6 +7198,7 @@ static int test_eh_pairs_child(const size_t seed, const float stdev, const int f
     }
     // only the graph of the batch counts, not the ones of the reserve at the context creation
     st.n_hit = st.n_mark = st.n_launch = 0;
+    st.products.clear();
     if (llama_process(ctx_dft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
         return 1;
     }
@@ -7237,8 +7224,6 @@ static int test_eh_pairs_child(const size_t seed, const float stdev, const int f
             hash = (hash ^ bits) * 1099511628211ULL;
         }
     }
-    llama_log_set(nullptr, nullptr);
-
     fprintf(out, "entry %d\n", (int) ggml_kperf_on_for(GGML_KPERF_QWEN4_MTP_EH_PAIRS, "qwen4exp"));
     fprintf(out, "device %s\n", gpu ? ggml_backend_dev_name(devs[0]) : "CPU");
     fprintf(out, "device_ok %d\n", (int) ggml_kperf_device_ok());
@@ -7247,23 +7232,75 @@ static int test_eh_pairs_child(const size_t seed, const float stdev, const int f
     fprintf(out, "launches %d\n", st.n_launch);
     fprintf(out, "products %s\n", c->cb ? st.products.c_str() : "-");
     fprintf(out, "logits %016" PRIx64 "\n", hash);
-    fclose(out);
     return 0;
+}
+
+// Kperf reads its settings once. Keep one process per setting but new model and context objects per case.
+static int test_eh_pairs_child(size_t seed, float stdev, int fd, const std::string & group, bool gpu) {
+    FILE * out = fdopen(fd, "w");
+    if (!out) {
+        return 1;
+    }
+    struct restore_log {
+        ggml_log_callback old_llama, old_ggml;
+        void * llama_data;
+        void * ggml_data;
+        restore_log() {
+            llama_log_get(&old_llama, &llama_data);
+            ggml_log_get(&old_ggml, &ggml_data);
+        }
+        ~restore_log() {
+            llama_log_set(old_llama, llama_data);
+            ggml_log_set(old_ggml, ggml_data);
+        }
+    };
+    int rc = group == "on" || group == "pairs-off" || group == "q8-off" ? 0 : 1;
+    const size_t count = sizeof(eh_pairs_cases)/sizeof(eh_pairs_cases[0]);
+    for (size_t i = 0; i < count && rc == 0; ++i) {
+        const auto & c = eh_pairs_cases[group == "on" ? i : count-1-i];
+        if (group != "on" && group != (c.store || c.stream ? "q8-off" : "pairs-off")) {
+            continue;
+        }
+        eh_pairs_state st;
+        fprintf(out, "case %s\ninitial %d %d %d\n", c.name, st.n_hit, st.n_mark, st.n_launch);
+        restore_log restore;
+        llama_log_set(eh_pairs_log_cb, &st);
+        rc = run_eh_pairs_case(seed, stdev, out, &c, gpu, st);
+        fprintf(out, "end\n");
+    }
+    return fclose(out) == 0 ? rc : 1;
+}
+
+static std::string eh_pairs_result(const std::string & group, const char * name) {
+    const std::string key = std::string("case ") + name + "\n";
+    const size_t start = group.find(key);
+    if (start == std::string::npos || group.find(key, start+1) != std::string::npos) {
+        return {};
+    }
+    const size_t first = start + key.size();
+    const size_t end = group.find("\nend\n", first);
+    return end == std::string::npos ? std::string() : group.substr(first, end+1-first);
 }
 
 // The mark cases keep pairs enabled on ROCm, changing only qwen4.mtp_eh_q8. Compare the logits after any zero-output batch.
 // The original cases compare with pairs off. CPU runs must use neither pairs nor marks.
 static int test_eh_pairs(const char * self, const size_t seed, const float stdev, const bool gpu) {
-    std::vector<std::pair<std::string, std::string>> trace = { { "GGML_KPERF_TRACE", "qwen4.mtp_eh_pairs,qwen4.mtp_eh_q8" } };
+    auto run = [&](const char * group, const char * disabled) {
+        std::vector<std::pair<std::string, std::string>> env = { { "GGML_KPERF_TRACE", "qwen4.mtp_eh_pairs,qwen4.mtp_eh_q8" } };
+        if (disabled) {
+            env.emplace_back("GGML_KPERF_OFF", disabled);
+        }
+        return run_check_child(self, "--eh-pairs-child", seed, stdev, env, { group, gpu ? "1" : "0" }, gpu);
+    };
+    const auto enabled = run("on", nullptr);
+    const auto no_pairs = run("pairs-off", "qwen4.mtp_eh_pairs");
+    const auto no_reuse = run("q8-off", "qwen4.mtp_eh_q8");
     bool ok = true;
     for (const eh_pairs_case & c : eh_pairs_cases) {
-        const std::vector<std::string> args = { c.name, gpu ? "1" : "0" };
-        const std::string on = run_check_child(self, "--eh-pairs-child", seed, stdev, trace, args, gpu);
         const bool check_mark = c.store || c.stream;
         const char * disabled = check_mark ? "qwen4.mtp_eh_q8" : "qwen4.mtp_eh_pairs";
-        auto control = trace;
-        control.emplace_back("GGML_KPERF_OFF", disabled);
-        const std::string off = run_check_child(self, "--eh-pairs-child", seed, stdev, control, args, gpu);
+        const auto on = eh_pairs_result(enabled, c.name);
+        const auto off = eh_pairs_result(check_mark ? no_reuse : no_pairs, c.name);
         LOG("qwen4.mtp_eh_pairs, case %s (hc %u, eh_proj %s%s%s), on:\n%s", c.name, c.hc, ggml_type_name(c.type), c.cb ? ", eval callback" : "",
             c.lora ? ", LoRA adapter" : "", on.c_str());
         LOG("GGML_KPERF_OFF=%s:\n%s", disabled, off.c_str());
@@ -7274,6 +7311,7 @@ static int test_eh_pairs(const char * self, const size_t seed, const float stdev
         // with the eval callback the graph has the product of hc columns per token (the 37 tokens of the batch)
         const std::string products = std::string(ggml_type_name(c.type)) + " " + std::to_string(c.hc) + "x37";
         const bool this_ok =
+            leaves_field(on, "initial") == "0 0 0" && leaves_field(off, "initial") == "0 0 0" &&
             leaves_field(on, "entry") == "1" && leaves_field(off, "entry") == (check_mark ? "1" : "0") &&
             (!gpu || (leaves_field(on, "device_ok") == "1" && leaves_field(off, "device_ok") == "1")) &&
             (pairs ? !hits_on.empty() && hits_on != "0" : hits_on == "0") && leaves_field(off, "hits") == (check_mark ? hits_on : "0") &&
@@ -10970,7 +11008,7 @@ int main(int argc, char ** argv) {
     int  prewarm_child_fd = -1;
     int  eh_pairs = 0; // 1: CPU, 2: ROCm device
     int  eh_pairs_child_fd = -1;
-    std::string eh_pairs_child_case;
+    std::string eh_pairs_child_group;
     bool eh_pairs_child_gpu = false;
     int  ple_mlock_child_fd = -1;
     std::string ple_mlock_child_name;
@@ -11179,7 +11217,7 @@ int main(int argc, char ** argv) {
         } else if (strcmp(argv[i], "--eh-pairs-child") == 0) {
             if (i + 3 < argc) {
                 eh_pairs_child_fd   = std::stoi(argv[++i]);
-                eh_pairs_child_case = argv[++i];
+                eh_pairs_child_group = argv[++i];
                 eh_pairs_child_gpu  = strcmp(argv[++i], "1") == 0;
             } else {
                 usage(argv);
@@ -11323,7 +11361,7 @@ int main(int argc, char ** argv) {
             return test_prewarm(argv[0], seed, stdev);
         }
         if (eh_pairs_child_fd >= 0) {
-            return test_eh_pairs_child(seed, stdev, eh_pairs_child_fd, eh_pairs_child_case, eh_pairs_child_gpu);
+            return test_eh_pairs_child(seed, stdev, eh_pairs_child_fd, eh_pairs_child_group, eh_pairs_child_gpu);
         }
         if (eh_pairs > 0) {
             return test_eh_pairs(argv[0], seed, stdev, eh_pairs == 2);
