@@ -928,6 +928,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 ggml_kperf_mtp_eh_q8_on()) {
             ggml_q35moe_fuse_mark_entry(proj, GGML_KPERF_QWEN4_MTP_EH_Q8);
         }
+        if (ggml_kperf_trace(GGML_KPERF_QWEN4_MTP_EH_Q8) && ggml_q35moe_fuse_entry(proj) == GGML_KPERF_QWEN4_MTP_EH_Q8) {
+            LLAMA_LOG_INFO("QWEN4_MTP_EH_Q8_MARK T=%ld\n", long(n_tokens));
+        }
 #endif
         res_hc = ggml_reshape_3d(ctx0, proj, n_embd, hc, n_grp*eh_group);
         if (n_rest > 0) {

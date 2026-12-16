@@ -7038,6 +7038,8 @@ struct eh_pairs_case {
     ggml_type    type; // of eh_proj
     bool         cb;   // an eval callback on the draft context
     bool         lora; // a LoRA adapter of eh_proj on the draft context
+    bool         store = false; // no output until the next token
+    bool         stream = false;
 };
 
 static const eh_pairs_case eh_pairs_cases[] = {
@@ -7046,10 +7048,17 @@ static const eh_pairs_case eh_pairs_cases[] = {
     { "f16",   4,  GGML_TYPE_F16,  false, false },
     { "cb",    4,  GGML_TYPE_Q8_0, true,  false },
     { "lora",  4,  GGML_TYPE_Q8_0, false, true  },
+    { "store",         4, GGML_TYPE_Q8_0, false, false, true,  true  },
+    { "store-hc2",     2, GGML_TYPE_Q8_0, false, false, true,  true  },
+    { "store-q4",      4, GGML_TYPE_Q4_0, false, false, true,  true  },
+    { "store-global",  4, GGML_TYPE_Q8_0, false, false, true,  false },
+    { "stream-logits", 4, GGML_TYPE_Q8_0, false, false, false, true  },
 };
 
 struct eh_pairs_state {
     int         n_hit = 0; // QWEN4_MTP_EH_PAIRS_HIT lines
+    int         n_mark = 0;
+    int         n_launch = 0;
     std::string weight;    // the name of eh_proj
     std::string products;  // with the eval callback: the weight type and [columns x products] of src1 of each eh_proj product
 };
@@ -7057,6 +7066,12 @@ struct eh_pairs_state {
 static void eh_pairs_log_cb(ggml_log_level level, const char * text, void * user_data) {
     if (strstr(text, "QWEN4_MTP_EH_PAIRS_HIT ") != nullptr) {
         ((eh_pairs_state *) user_data)->n_hit++;
+    }
+    if (strstr(text, "QWEN4_MTP_EH_Q8_MARK ") != nullptr) {
+        ((eh_pairs_state *) user_data)->n_mark++;
+    }
+    if (strstr(text, "QWEN4_MTP_EH_Q8_HIT ") != nullptr) {
+        ((eh_pairs_state *) user_data)->n_launch++;
     }
     if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -7148,6 +7163,9 @@ static int test_eh_pairs_child(const size_t seed, const float stdev, const int f
     llama_context_ptr ctx_tgt(llama_init_from_model(model.get(), cp));
     cp.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
     cp.ctx_other = ctx_tgt.get();
+    if (c->store || c->stream) {
+        cp.mtp_hnorm_type = c->stream ? LLAMA_MTP_HNORM_TYPE_STREAM : LLAMA_MTP_HNORM_TYPE_GLOBAL;
+    }
     if (c->cb) {
         cp.cb_eval           = eh_pairs_eval_cb;
         cp.cb_eval_user_data = &st;
@@ -7180,23 +7198,40 @@ static int test_eh_pairs_child(const size_t seed, const float stdev, const int f
 
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     const uint32_t n_tokens = 37;
-    const std::vector<llama_token> tokens = get_tokens(n_tokens, n_vocab, seed);
-    std::vector<float> h(n_tokens*llama_model_n_embd_out(model.get()));
+    const uint32_t total = n_tokens + (c->store ? 1 : 0);
+    const std::vector<llama_token> tokens = get_tokens(total, n_vocab, seed);
+    std::vector<float> h(total*llama_model_n_embd_out(model.get()));
     fill_normal(h, "eh_pairs.h", {});
     common_batch batch(ctx_dft.get());
-    for (uint32_t i = 0; i < n_tokens; i++) {
-        const int32_t idx = batch.add(tokens[i], (llama_pos) i, 0, true);
+    auto add = [&](uint32_t i, bool output) {
+        const int32_t idx = batch.add(tokens[i], (llama_pos) i, 0, output);
         batch.set_embd_state(idx, { h.data() + i*llama_model_n_embd_out(model.get()), 1, (size_t) llama_model_n_embd_out(model.get()) });
+    };
+    for (uint32_t i = 0; i < n_tokens; i++) {
+        add(i, !c->store);
     }
     // only the graph of the batch counts, not the ones of the reserve at the context creation
-    st.n_hit = 0;
+    st.n_hit = st.n_mark = st.n_launch = 0;
     if (llama_process(ctx_dft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
         return 1;
     }
+    if (c->store) {
+        batch.clear();
+        add(n_tokens, true);
+        if (llama_process(ctx_dft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            return 1;
+        }
+    }
     uint64_t hash = 1469598103934665603ULL;
-    for (uint32_t i = 0; i < n_tokens; i++) {
+    for (uint32_t i = 0; i < (c->store ? 1u : n_tokens); i++) {
         const float * logits = llama_get_logits_ith(ctx_dft.get(), (int32_t) i);
+        if (!logits) {
+            return 1;
+        }
         for (uint32_t j = 0; j < n_vocab; j++) {
+            if (!std::isfinite(logits[j])) {
+                return 1;
+            }
             uint32_t bits;
             memcpy(&bits, &logits[j], sizeof(bits));
             hash = (hash ^ bits) * 1099511628211ULL;
@@ -7208,33 +7243,42 @@ static int test_eh_pairs_child(const size_t seed, const float stdev, const int f
     fprintf(out, "device %s\n", gpu ? ggml_backend_dev_name(devs[0]) : "CPU");
     fprintf(out, "device_ok %d\n", (int) ggml_kperf_device_ok());
     fprintf(out, "hits %d\n", st.n_hit);
+    fprintf(out, "marks %d\n", st.n_mark);
+    fprintf(out, "launches %d\n", st.n_launch);
     fprintf(out, "products %s\n", c->cb ? st.products.c_str() : "-");
     fprintf(out, "logits %016" PRIx64 "\n", hash);
     fclose(out);
     return 0;
 }
 
-// gpu: the models on the ROCm device (the hip-gfx1103 ctest); the reference case must take the pairs there, and every case must give the
-// logits of GGML_KPERF_OFF=qwen4.mtp_eh_pairs. Without gpu every case runs on the CPU, where the products of 2 tokens never run.
+// The mark cases keep pairs enabled on ROCm, changing only qwen4.mtp_eh_q8. Compare the logits after any zero-output batch.
+// The original cases compare with pairs off. CPU runs must use neither pairs nor marks.
 static int test_eh_pairs(const char * self, const size_t seed, const float stdev, const bool gpu) {
-    const std::pair<std::string, std::string> trace = { "GGML_KPERF_TRACE", "qwen4.mtp_eh_pairs" };
+    std::vector<std::pair<std::string, std::string>> trace = { { "GGML_KPERF_TRACE", "qwen4.mtp_eh_pairs,qwen4.mtp_eh_q8" } };
     bool ok = true;
     for (const eh_pairs_case & c : eh_pairs_cases) {
         const std::vector<std::string> args = { c.name, gpu ? "1" : "0" };
-        const std::string on  = run_check_child(self, "--eh-pairs-child", seed, stdev, { trace }, args, gpu);
-        const std::string off = run_check_child(self, "--eh-pairs-child", seed, stdev, { trace, { "GGML_KPERF_OFF", "qwen4.mtp_eh_pairs" } }, args, gpu);
+        const std::string on = run_check_child(self, "--eh-pairs-child", seed, stdev, trace, args, gpu);
+        const bool check_mark = c.store || c.stream;
+        const char * disabled = check_mark ? "qwen4.mtp_eh_q8" : "qwen4.mtp_eh_pairs";
+        auto control = trace;
+        control.emplace_back("GGML_KPERF_OFF", disabled);
+        const std::string off = run_check_child(self, "--eh-pairs-child", seed, stdev, control, args, gpu);
         LOG("qwen4.mtp_eh_pairs, case %s (hc %u, eh_proj %s%s%s), on:\n%s", c.name, c.hc, ggml_type_name(c.type), c.cb ? ", eval callback" : "",
             c.lora ? ", LoRA adapter" : "", on.c_str());
-        LOG("GGML_KPERF_OFF=qwen4.mtp_eh_pairs:\n%s", off.c_str());
+        LOG("GGML_KPERF_OFF=%s:\n%s", disabled, off.c_str());
 
-        const bool pairs = gpu && strcmp(c.name, "pairs") == 0;
+        const bool pairs = gpu && (check_mark || strcmp(c.name, "pairs") == 0);
+        const bool marked = gpu && strcmp(c.name, "store") == 0;
         const std::string hits_on = leaves_field(on, "hits");
         // with the eval callback the graph has the product of hc columns per token (the 37 tokens of the batch)
         const std::string products = std::string(ggml_type_name(c.type)) + " " + std::to_string(c.hc) + "x37";
         const bool this_ok =
-            leaves_field(on, "entry") == "1" && leaves_field(off, "entry") == "0" &&
+            leaves_field(on, "entry") == "1" && leaves_field(off, "entry") == (check_mark ? "1" : "0") &&
             (!gpu || (leaves_field(on, "device_ok") == "1" && leaves_field(off, "device_ok") == "1")) &&
-            (pairs ? !hits_on.empty() && hits_on != "0" : hits_on == "0") && leaves_field(off, "hits") == "0" &&
+            (pairs ? !hits_on.empty() && hits_on != "0" : hits_on == "0") && leaves_field(off, "hits") == (check_mark ? hits_on : "0") &&
+            leaves_field(on, "marks") == (marked ? hits_on : "0") && leaves_field(off, "marks") == "0" &&
+            leaves_field(on, "launches") == (marked ? "1" : "0") && leaves_field(off, "launches") == "0" &&
             (!c.cb || (leaves_field(on, "products") == products && leaves_field(off, "products") == products)) &&
             !leaves_field(on, "logits").empty() && leaves_field(on, "logits") == leaves_field(off, "logits");
         LOG("qwen4.mtp_eh_pairs, case %s: %s\n", c.name, this_ok ? "OK" : "FAIL");
