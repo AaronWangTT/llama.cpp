@@ -3557,6 +3557,14 @@ static void run_o5(const common_params & params_in) {
             user = user && has_cut(rx.tgt.segs, pos) && has_cut(ry.tgt.segs, pos) && has_cut(rx.dft.segs, pos) && has_cut(ry.dft.segs, pos);
         }
         check(user, "o5: extra break: the user messages at 10, 40 and 70 start target and draft ubatches in both arms");
+
+        // An earlier server used ubatch 16. The first default break of this server must follow its own ubatch.
+        p.checkpoint_offsets.clear();
+        p.n_ubatch = 24;
+        const auto rz = run_o5_b(p, -1, 83, o5_spans_b, "o5: changed ubatch");
+        const int cut = 120 - 4 - p.n_ubatch;
+        check(rz.ok && has_cut(rz.tgt.segs, cut) && has_cut(rz.dft.segs, cut),
+                string_format("o5: changed ubatch: target%s and draft%s break at %d", segs_str(rz.tgt.segs).c_str(), segs_str(rz.dft.segs).c_str(), cut));
     }
 }
 
