@@ -133,6 +133,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    bool set_sched_piece(uint32_t piece);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 
@@ -403,8 +404,9 @@ private:
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
-    // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
-    // that differs from the layer it belongs to (usually due to missing backend support)
+    // Only two whole logical pieces of the current call can share a target graph.
+    bool can_pair_prompt(const llama_batch_ext & batch) const;
+
     // qwen4exp under sched_invariant: throws when the configuration is not the one the switch is for
     void check_sched_invariant(const llama_context_params & params, uint32_t cfg_u, uint32_t n_stream);
 

@@ -35,6 +35,10 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
+// Opt in to paired prompt pieces on a supported target after draft setup, before processing requests.
+// The physical batch limit and reserved buffers stay unchanged. Returns false without changing an unsupported context.
+LLAMA_API bool llama_set_sched_piece(struct llama_context * ctx, uint32_t piece);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

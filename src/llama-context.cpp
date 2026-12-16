@@ -10,6 +10,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-qsa-tok-reserve.h"
+#include "llama-sched-piece.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
@@ -2046,6 +2047,80 @@ void llama_context::set_embeddings(bool value) {
     cparams.embeddings = value;
 }
 
+bool llama_context::set_sched_piece(uint32_t piece) {
+#ifdef GGML_HIP_GFX1103_FAST
+    // The physical reserve already covers both pieces. Only enable the two-piece graph after MTP has set up the device rows.
+    const auto & hparams = model.hparams;
+    const auto * mem = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get());
+    if (cparams.sched_piece || !llama_sched_piece_supported(cparams, piece) || !mem || !mem->get_mem_idx() ||
+            mem->get_mem_attn()->type_k() != GGML_TYPE_Q8_0 || mem->get_mem_attn()->type_v() != GGML_TYPE_Q8_0 ||
+            model.arch != LLM_ARCH_QWEN4EXP || hparams.n_embd != 2048 || hparams.dsv4_hc_mult != 4 ||
+            hparams.indexer_kpool != 4 || hparams.indexer_top_k != 2048 || !mem->get_kpool_by_order() ||
+            !h_nextn_dev || !loras->empty() || model.devices.size() != 1 || model.devices.front().is_meta ||
+            model.has_tensor_overrides() || (model.split_mode() != LLAMA_SPLIT_MODE_NONE && model.split_mode() != LLAMA_SPLIT_MODE_LAYER) ||
+            !ggml_kperf_device_ok() || !ggml_kperf_on_for(GGML_KPERF_QWEN4_QSA_TOK, "qwen4exp") ||
+            !ggml_kperf_on_for(GGML_KPERF_QWEN4_QSA_TOK_BODY, "qwen4exp") ||
+            ggml_kperf_on_for(GGML_KPERF_QWEN4_QSA_INDEXER_WMMA, "qwen4exp")) {
+        return false;
+    }
+    const auto dev = model.devices.front().dev;
+    auto weight_ok = [&](const ggml_tensor * w, int64_t rows) {
+        return w && w->type == GGML_TYPE_BF16 && w->ne[0] == hparams.n_embd && w->ne[1] == rows &&
+               ggml_is_matrix(w) && ggml_is_contiguous(w) && w->data && (uintptr_t) w->data % 16 == 0 &&
+               w->buffer && ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) == dev &&
+               !model.w_scales.count(w) && !model.hdmd.rot.count(w) && !model.prec_policy.prec_acc.count(w) &&
+               !model.prec_policy.prec_src1.count(w);
+    };
+    bool has_ple = false;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (model.dev_layer(il) != dev || cvec->tensor_for(il)) {
+            return false;
+        }
+        if (hparams.is_ple(il)) {
+            const auto & layer = model.layers[il];
+            if (!weight_ok(layer.ple_key, hparams.n_embd*hparams.dsv4_hc_mult) || !weight_ok(layer.ple_value, hparams.n_embd)) {
+                return false;
+            }
+            has_ple = true;
+        }
+    }
+    if (!has_ple) {
+        return false;
+    }
+    cparams.sched_piece = piece;
+    sched_need_reserve = true; // forget any graphs from warmup before the first paired call
+    return true;
+#else
+    GGML_UNUSED(piece);
+    return false;
+#endif
+}
+
+bool llama_context::can_pair_prompt(const llama_batch_ext & batch) const {
+    const auto & hparams = model.hparams;
+    const uint32_t p = cparams.sched_piece;
+    if (batch.tokens.size() != 2ull*p || !llama_sched_piece_supported(cparams, p) || !loras->empty() ||
+            std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool v) { return v; })) {
+        return false;
+    }
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (cvec->tensor_for(il)) {
+            return false;
+        }
+    }
+    const auto * mem = static_cast<const llama_memory_hybrid_idx *>(memory.get());
+    const auto * kv = mem->get_mem_attn();
+    const auto & cells = kv->get_cells(0);
+    const uint32_t prefix = cells.seq_n_cells(0);
+    if (cells.get_used() != prefix || cells.used_max_p1() != prefix || prefix > kv->get_size() ||
+            2*p > kv->get_size() - prefix || (prefix && (kv->seq_pos_min(0) != 0 || kv->seq_pos_max(0) != (int64_t) prefix - 1))) {
+        return false;
+    }
+    return llama_sched_piece_prompt(batch.tokens, balloc->get_batch(), p, balloc->get_n_outputs(), prefix) &&
+           llama_sched_piece_same_route(p, prefix, hparams.indexer_kpool, hparams.indexer_top_k,
+                   kv->get_n_kv_pad(prefix + p), kv->get_n_kv_pad(prefix + 2*p), ggml_qwen4_qsa_tok_gf_max_kv());
+}
+
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
@@ -3491,8 +3566,10 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    // Keep the caller's logical split for every partial call and for generation. Never join separate decode calls.
+    const uint32_t limit = cparams.sched_piece && !can_pair_prompt(batch_inp) ? cparams.sched_piece : cparams.n_ubatch;
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, limit, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -3601,6 +3678,9 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
+        if (cparams.sched_piece && ubatch.n_tokens > cparams.sched_piece) {
+            GGML_ASSERT(ubatch.n_tokens == limit && limit == 2*cparams.sched_piece && n_outputs == 0 && ubatch.n_seqs_unq == 1);
+        }
         ggml_status status;
 
         // the owners of the ubatch, before process_ubatch places it in the memory
@@ -6470,6 +6550,10 @@ uint32_t llama_n_batch(const llama_context * ctx) {
 
 uint32_t llama_n_ubatch(const llama_context * ctx) {
     return ctx->n_ubatch();
+}
+
+bool llama_set_sched_piece(llama_context * ctx, uint32_t piece) {
+    return ctx && ctx->set_sched_piece(piece);
 }
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {
