@@ -16,6 +16,7 @@
 #include "../src/llama-memory-hybrid-iswa.h"
 #include "../src/llama-batch.h"
 #include "../src/llama-context.h"
+#include "../src/llama-model.h"
 #include "ggml-kperf.h"
 #include "ggml-q35moe-ffn.h"
 
@@ -7040,6 +7041,7 @@ struct eh_pairs_case {
     bool         lora; // a LoRA adapter of eh_proj on the draft context
     bool         store = false; // no output until the next token
     bool         stream = false;
+    bool         scaled = false; // keep the virtual model's extra scale on the projection
 };
 
 static const eh_pairs_case eh_pairs_cases[] = {
@@ -7053,6 +7055,7 @@ static const eh_pairs_case eh_pairs_cases[] = {
     { "store-q4",      4, GGML_TYPE_Q4_0, false, false, true,  true  },
     { "store-global",  4, GGML_TYPE_Q8_0, false, false, true,  false },
     { "stream-logits", 4, GGML_TYPE_Q8_0, false, false, false, true  },
+    { "store-scale",   4, GGML_TYPE_Q8_0, false, false, true,  true, true },
 };
 
 struct eh_pairs_state {
@@ -7140,6 +7143,19 @@ static int run_eh_pairs_case(size_t seed, float stdev, FILE * out, const eh_pair
     }
     llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, true);
     const int64_t n_embd = llama_model_n_embd(model.get());
+
+    // Virtual models also create optional scales. With one, build_lora_mm returns MUL instead of MUL_MAT.
+    auto & nextn = model->layers.back().nextn;
+    if ((c->store || c->stream) && !c->scaled) {
+        model->w_scales.erase(nextn.eh_proj);
+        nextn.eh_proj_s = nullptr;
+    }
+    const auto scale = model->w_scales.find(nextn.eh_proj);
+    const bool scaled = scale != model->w_scales.end();
+    if (!nextn.eh_proj || nextn.eh_proj->type != c->type || (scaled && (!nextn.eh_proj_s || scale->second != nextn.eh_proj_s))) {
+        return 1;
+    }
+    fprintf(out, "scaled %d\n", int(scaled));
 
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 256;
@@ -7312,6 +7328,7 @@ static int test_eh_pairs(const char * self, const size_t seed, const float stdev
         const std::string products = std::string(ggml_type_name(c.type)) + " " + std::to_string(c.hc) + "x37";
         const bool this_ok =
             leaves_field(on, "initial") == "0 0 0" && leaves_field(off, "initial") == "0 0 0" &&
+            (!check_mark || (leaves_field(on, "scaled") == (c.scaled ? "1" : "0") && leaves_field(off, "scaled") == leaves_field(on, "scaled"))) &&
             leaves_field(on, "entry") == "1" && leaves_field(off, "entry") == (check_mark ? "1" : "0") &&
             (!gpu || (leaves_field(on, "device_ok") == "1" && leaves_field(off, "device_ok") == "1")) &&
             (pairs ? !hits_on.empty() && hits_on != "0" : hits_on == "0") && leaves_field(off, "hits") == (check_mark ? hits_on : "0") &&
