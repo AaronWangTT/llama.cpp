@@ -173,7 +173,7 @@ static bool test_ple_order() {
     ggml_tensor * k  = ggml_mul_mat(ctx, wk, x);
     ggml_tensor * v  = ggml_mul_mat(ctx, wv, x);
     auto mark = [&](int64_t piece) { return ggml_qwen4_mark_ple_pair(k, v, wk, wv, x, piece); };
-    auto clean = [&]() { return !ggml_qwen4_ple_ordered(k) && !ggml_qwen4_ple_ordered(v); };
+    auto clean = [&]() { return !ggml_qwen4_ordered(k) && !ggml_qwen4_ordered(v); };
     bool ok = !mark(0) && !mark(1023) && !mark(1025) && !mark(2048) && !mark(INT64_MAX) && clean();
 
     // A transformed input, optional scale or precision override on just one side must leave both products unmarked.
@@ -193,14 +193,25 @@ static bool test_ple_order() {
     v->nb[1] += sizeof(float);
     ok = ok && !mark(1024) && clean();
     v->nb[1] -= sizeof(float);
-    v->op_params[ggml_qwen4_ple_width_slot] = 1;
-    ok = ok && !mark(1024) && clean() && v->op_params[ggml_qwen4_ple_width_slot] == 1;
-    v->op_params[ggml_qwen4_ple_width_slot] = 0;
+    v->op_params[ggml_qwen4_width_slot] = 1;
+    ok = ok && !mark(1024) && clean() && v->op_params[ggml_qwen4_width_slot] == 1;
+    v->op_params[ggml_qwen4_width_slot] = 0;
     ok = ok && mark(1024) && !mark(1024);
     for (auto * t : { k, v }) {
-        ok = ok && ggml_qwen4_ple_ordered(t) && t->op_params[ggml_qwen4_ple_width_slot] == 1024 &&
-             !ggml_q35moe_fuse_marked(t) && !t->op_params[ggml_q35moe_fuse_entry_slot] && !t->op_params[ggml_q35moe_fuse_slot];
+        ok = ok && ggml_qwen4_ordered(t) && t->op_params[ggml_qwen4_order_slot] == ggml_qwen4_ple_order_tag &&
+             t->op_params[ggml_qwen4_width_slot] == 1024 && !ggml_q35moe_fuse_marked(t) &&
+             !t->op_params[ggml_q35moe_fuse_entry_slot] && !t->op_params[ggml_q35moe_fuse_slot];
     }
+    ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 2048, 512);
+    ggml_tensor * q = ggml_mul_mat(ctx, wq, x);
+    ok = ok && !ggml_qwen4_mark_query(k, wk, x, 1024) && !ggml_qwen4_mark_query(q, wq, &other, 1024) &&
+         !ggml_qwen4_mark_query(q, wq, x, 512) && !ggml_qwen4_ordered(q);
+    ggml_prec_set_acc(q, GGML_PREC_F32);
+    ok = ok && !ggml_qwen4_mark_query(q, wq, x, 1024);
+    ggml_prec_set_acc(q, GGML_PREC_UNDEFINED);
+    ok = ok && ggml_qwen4_mark_query(q, wq, x, 1024) && !ggml_qwen4_mark_query(q, wq, x, 1024) &&
+         ggml_qwen4_ordered(q) && q->op_params[ggml_qwen4_order_slot] == ggml_qwen4_query_order_tag &&
+         q->op_params[ggml_qwen4_width_slot] == 1024 && !ggml_q35moe_fuse_marked(q);
     ggml_free(ctx);
     return ok;
 }

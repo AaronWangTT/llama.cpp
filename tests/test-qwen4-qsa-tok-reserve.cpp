@@ -418,8 +418,9 @@ static void check_sched_piece() {
                 ggml_qwen4_qsa_tok_gf_max_kv());
     };
     check(eligible(0) && eligible(1) && eligible(2) && eligible(3) && !eligible(4), "complete pool at ROWS_ONLY boundary");
-    check(!eligible(1027) && !eligible(1028) && !eligible(2048) && !eligible(3073), "do not pair SCORED graphs");
-    check(!eligible(5887) && !eligible(5888) && !eligible(6911) && !eligible(6912) && !eligible(32769), "keep deep splits");
+    check(!eligible(1027) && eligible(1028) && eligible(2048), "both reference pieces must score");
+    check(!eligible(2049) && !eligible(3072) && eligible(3073), "padded KV crosses the GF limit");
+    check(eligible(5887) && !eligible(5888) && !eligible(6911) && eligible(6912) && eligible(32769), "keep the top-k selector on both pieces");
     check(!llama_sched_piece_same_route(p, 0, 4, 2048, 1024, 2048, 1024), "do not cross the GF limit");
 
     constexpr uint32_t start = 3;
@@ -429,14 +430,27 @@ static void check_sched_piece() {
     std::vector<int32_t> owners(2*p, 1);
     llama_seq_id seq = 0;
     std::vector<llama_seq_id *> seqs(2*p, &seq);
-    llama_batch b = { (int32_t) ids.size(), ids.data(), nullptr, pos.data(), owners.data(), seqs.data(), nullptr };
+    std::vector<int8_t> outputs(2*p, 0);
+    llama_batch b = { (int32_t) ids.size(), ids.data(), nullptr, pos.data(), owners.data(), seqs.data(), outputs.data() };
     for (size_t i = 0; i < tokens.size(); ++i) {
         tokens[i].id = ids[i];
         pos[i] = (llama_pos) (start + i);
     }
     auto prompt = [&]() { return llama_sched_piece_prompt(tokens, b, p, 0, start); };
     check(prompt() && eligible(start), "full contiguous call at an odd cached prefix");
-    check(!llama_sched_piece_prompt(tokens, b, p, 1, start), "requested output");
+    check(!llama_sched_piece_prompt(tokens, b, p, 1, start), "missing requested output");
+    tokens.back().output = true;
+    check(!llama_sched_piece_prompt(tokens, b, p, 1, start), "allocator mask mismatch");
+    outputs.back() = 1;
+    check(llama_sched_piece_prompt(tokens, b, p, 1, start), "only the last token requests logits");
+    tokens[p - 1].output = true;
+    outputs[p - 1] = 1;
+    check(!llama_sched_piece_prompt(tokens, b, p, 2, start), "multiple outputs");
+    tokens.back().output = false;
+    outputs.back() = 0;
+    check(!llama_sched_piece_prompt(tokens, b, p, 1, start), "output before the join");
+    tokens[p - 1].output = false;
+    outputs[p - 1] = 0;
     pos[p]++;
     check(!prompt(), "position gap at the join");
     pos[p]--;

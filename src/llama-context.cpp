@@ -2056,6 +2056,7 @@ bool llama_context::set_sched_piece(uint32_t piece) {
             mem->get_mem_attn()->type_k() != GGML_TYPE_Q8_0 || mem->get_mem_attn()->type_v() != GGML_TYPE_Q8_0 ||
             model.arch != LLM_ARCH_QWEN4EXP || hparams.n_embd != 2048 || hparams.dsv4_hc_mult != 4 ||
             hparams.indexer_kpool != 4 || hparams.indexer_top_k != 2048 || !mem->get_kpool_by_order() ||
+            hparams.indexer_head_size != 128 || hparams.indexer_n_head != 4 ||
             !h_nextn_dev || !loras->empty() || model.devices.size() != 1 || model.devices.front().is_meta ||
             model.has_tensor_overrides() || (model.split_mode() != LLAMA_SPLIT_MODE_NONE && model.split_mode() != LLAMA_SPLIT_MODE_LAYER) ||
             !ggml_kperf_device_ok() || !ggml_kperf_on_for(GGML_KPERF_QWEN4_QSA_TOK, "qwen4exp") ||
@@ -2076,8 +2077,12 @@ bool llama_context::set_sched_piece(uint32_t piece) {
         if (model.dev_layer(il) != dev || cvec->tensor_for(il)) {
             return false;
         }
+        const auto & layer = model.layers[il];
+        if (!hparams.is_recr(il) && (!weight_ok(layer.index_q_proj, hparams.indexer_head_size*hparams.indexer_n_head) ||
+                                    !weight_ok(layer.index_k_proj, hparams.indexer_head_size))) {
+            return false;
+        }
         if (hparams.is_ple(il)) {
-            const auto & layer = model.layers[il];
             if (!weight_ok(layer.ple_key, hparams.n_embd*hparams.dsv4_hc_mult) || !weight_ok(layer.ple_value, hparams.n_embd)) {
                 return false;
             }
@@ -3679,7 +3684,8 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp) {
         }
 
         if (cparams.sched_piece && ubatch.n_tokens > cparams.sched_piece) {
-            GGML_ASSERT(ubatch.n_tokens == limit && limit == 2*cparams.sched_piece && n_outputs == 0 && ubatch.n_seqs_unq == 1);
+            GGML_ASSERT(ubatch.n_tokens == limit && limit == 2*cparams.sched_piece && ubatch.n_seqs_unq == 1 &&
+                        (n_outputs == 0 || (n_outputs == 1 && ubatch.output[limit - 1])));
         }
         ggml_status status;
 
