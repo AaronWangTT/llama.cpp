@@ -3090,6 +3090,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
     ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
 
+#ifdef GGML_HIP_GFX1103_FAST
+    // The two products must use the same BLAS column counts as the separately evaluated pieces.
+    const int64_t piece = cparams.sched_piece;
+    if (piece && n_tokens == 2*piece && n_outputs == 0) {
+        if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.training || !cparams.embeddings_nextn || cparams.embeddings_nextn_masked ||
+                !cparams.sched_invariant || !cparams.ubatch_one_seq || ubatch.n_seqs != 1 || ubatch.n_seqs_unq != 1 ||
+                !qwen4exp_rocm_dev(cparams, model, loras, il) || key->ne[0] != hc_dim || value->ne[0] != n_embd ||
+                !ggml_qwen4_mark_ple_pair(key, value, model.layers[il].ple_key, model.layers[il].ple_value, emb, piece)) {
+            throw std::runtime_error("cannot preserve the PLE projection order of a paired prompt");
+        }
+    }
+#endif
+
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
         ggml_tensor * t = ggml_reshape_3d(ctx0, x, n_embd, hc, n_tokens);

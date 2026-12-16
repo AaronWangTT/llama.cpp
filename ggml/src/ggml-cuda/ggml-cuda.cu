@@ -2765,8 +2765,48 @@ static bool ggml_cuda_mul_mat_takes_pfq8(ggml_backend_cuda_context & ctx, const 
 }
 #endif
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST) && !defined(__HIP_DEVICE_COMPILE__)
+static void ggml_cuda_qwen4_ple_ordered(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, ggml_tensor * dst) {
+    const int64_t piece = dst->op_params[ggml_qwen4_ple_width_slot];
+    GGML_ASSERT(ggml_qwen4_ple_product(dst, w, x, piece));
+    GGML_ASSERT(ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 &&
+                ctx.curr_stream_no == 0 && !ctx.qshare.captured && ctx.stream_context().concurrent_events.empty());
+    GGML_ASSERT(w->data && x->data && dst->data && (uintptr_t) w->data % 16 == 0 &&
+                (uintptr_t) x->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0 &&
+                q35moe_disjoint(dst, w, false) && q35moe_disjoint(dst, x, false));
+
+    // Slice columns only. Preserve both leading dimensions and use the same conversions as the original products.
+    for (int64_t first = 0; first < x->ne[1]; first += piece) {
+        ggml_tensor input = *x;
+        ggml_tensor out   = *dst;
+        out.src[1] = &input;
+        for (ggml_tensor * t : { &input, &out }) {
+            t->ne[1] = piece;
+            t->nb[2] = t->nb[3] = t->nb[1]*piece;
+            t->data = (char *) t->data + t->nb[1]*first;
+            if (t->view_src) {
+                t->view_offs += t->nb[1]*first;
+            }
+            GGML_ASSERT((uintptr_t) t->data % 16 == 0);
+        }
+        GGML_ASSERT(ggml_cuda_mul_mat_get_kind(ctx.device, w, &input, &out, true) == GGML_CUDA_MUL_MAT_KIND_CUBLAS);
+        ggml_cuda_mul_mat_cublas(ctx, w, &input, &out);
+    }
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_PREFILL_EVENT)) {
+        GGML_LOG_INFO("QWEN4_PLE_ORDER_HIT rows=%lld piece=%lld\n", (long long) w->ne[1], (long long) piece);
+    }
+}
+#endif
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     ggml_cuda_mul_mat_kind kind = ggml_cuda_mul_mat_get_kind(ctx.device, src0, src1, dst, /*fwht =*/ true);
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST) && !defined(__HIP_DEVICE_COMPILE__)
+    if (ggml_qwen4_ple_ordered(dst)) {
+        GGML_ASSERT(kind == GGML_CUDA_MUL_MAT_KIND_CUBLAS);
+        ggml_cuda_qwen4_ple_ordered(ctx, src0, src1, dst);
+        return;
+    }
+#endif
     if (kind == GGML_CUDA_MUL_MAT_KIND_FWHT) {
         if (ggml_cuda_op_fwht(ctx, src1, dst)) {
             return;
@@ -3718,6 +3758,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         }
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        if (ggml_qwen4_ple_ordered(node)) {
+            return false;
+        }
         if (keep_qshare_prefill && (
                 (node->op == GGML_OP_MUL_MAT    && ggml_is_quantized(node->src[0]->type) && node->src[1]->ne[1] >= q35moe_pfq8_min_tokens) ||
                 (node->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(node->src[0]->type) && node->src[1]->ne[2] >= q35moe_pfq8_min_tokens))) {
@@ -5028,6 +5071,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // qwen4.hc_down_q8 & qwen4.hc_up_pre MUST run BEFORE the takes_pfq8 short-circuit because hc_*_down_inject
     // consumes ctx.qshare.q8 directly (and produces ctx.qwen4_hc_lo.q8 for hc_up_pre).
     if (node->op == GGML_OP_MUL_MAT) {
+        if (ggml_qwen4_ple_ordered(node)) {
+            return 0;
+        }
         if (const int skip = qwen4_hc_down_q8_try(*cuda_ctx, cgraph, i)) {
             return skip;
         }

@@ -3,6 +3,39 @@
 #include "ggml-kperf.h"
 #include "ggml-q35moe-ffn.h"
 
+// BLAS may change its reduction order with the number of columns. Keep both PLE products at the reference width.
+// This is not a fusion permission. Leave the precision, hint and fusion words alone.
+constexpr int32_t ggml_qwen4_ple_order_tag = 0x5134504c;
+constexpr int ggml_qwen4_ple_order_slot = ggml_q35moe_fuse_entry_slot - 1;
+constexpr int ggml_qwen4_ple_width_slot = ggml_qwen4_ple_order_slot - 1;
+static_assert(ggml_qwen4_ple_width_slot > 3, "PLE order overlaps matrix precision");
+
+static inline bool ggml_qwen4_ple_ordered(const ggml_tensor * node) {
+    return node->op == GGML_OP_MUL_MAT && node->op_params[ggml_qwen4_ple_order_slot] == ggml_qwen4_ple_order_tag;
+}
+
+static inline bool ggml_qwen4_ple_product(const ggml_tensor * dst, const ggml_tensor * w, const ggml_tensor * x, int64_t piece) {
+    return piece > 0 && piece <= INT32_MAX/2 && dst && w && x && dst->op == GGML_OP_MUL_MAT && dst->src[0] == w && dst->src[1] == x &&
+        w->type == GGML_TYPE_BF16 && x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        w->ne[0] > 0 && w->ne[0] <= INT32_MAX && w->ne[1] > 0 && w->ne[1] <= INT32_MAX &&
+        w->ne[0] == x->ne[0] && dst->ne[0] == w->ne[1] && x->ne[1] == 2*piece && dst->ne[1] == x->ne[1] &&
+        ggml_is_matrix(w) && ggml_is_matrix(x) && ggml_is_matrix(dst) &&
+        ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(dst) &&
+        ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED && ggml_prec_get_src(dst, 1) == GGML_PREC_UNDEFINED && dst->op_params[1] == GGML_HINT_NONE;
+}
+
+static inline bool ggml_qwen4_mark_ple_pair(ggml_tensor * key, ggml_tensor * value, const ggml_tensor * wk,
+        const ggml_tensor * wv, const ggml_tensor * x, int64_t piece) {
+    if (key == value || wk == wv || !ggml_qwen4_ple_product(key, wk, x, piece) || !ggml_qwen4_ple_product(value, wv, x, piece) ||
+            key->op_params[ggml_qwen4_ple_order_slot] || key->op_params[ggml_qwen4_ple_width_slot] ||
+            value->op_params[ggml_qwen4_ple_order_slot] || value->op_params[ggml_qwen4_ple_width_slot]) {
+        return false;
+    }
+    key->op_params[ggml_qwen4_ple_order_slot] = value->op_params[ggml_qwen4_ple_order_slot] = ggml_qwen4_ple_order_tag;
+    key->op_params[ggml_qwen4_ple_width_slot] = value->op_params[ggml_qwen4_ple_width_slot] = (int32_t) piece;
+    return true;
+}
+
 constexpr int64_t ggml_qwen4_prefill_event_min_tokens = 256;
 
 // Only the target graph knows whether the draft consumes the full hidden state. Mark both ends so

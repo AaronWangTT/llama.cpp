@@ -162,7 +162,54 @@ static bool test_prefill_event() {
     return !match(false, false, 0);
 }
 
+static bool test_ple_order() {
+    ggml_context * ctx = ggml_init({ 8*ggml_tensor_overhead(), nullptr, true });
+    if (!ctx) {
+        return false;
+    }
+    ggml_tensor * wk = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 2048, 8192);
+    ggml_tensor * wv = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 2048, 2048);
+    ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 2048);
+    ggml_tensor * k  = ggml_mul_mat(ctx, wk, x);
+    ggml_tensor * v  = ggml_mul_mat(ctx, wv, x);
+    auto mark = [&](int64_t piece) { return ggml_qwen4_mark_ple_pair(k, v, wk, wv, x, piece); };
+    auto clean = [&]() { return !ggml_qwen4_ple_ordered(k) && !ggml_qwen4_ple_ordered(v); };
+    bool ok = !mark(0) && !mark(1023) && !mark(1025) && !mark(2048) && !mark(INT64_MAX) && clean();
+
+    // A transformed input, optional scale or precision override on just one side must leave both products unmarked.
+    ggml_tensor other = *x;
+    v->src[1] = &other;
+    ok = ok && !mark(1024) && clean();
+    v->src[1] = x;
+    v->op = GGML_OP_MUL;
+    ok = ok && !mark(1024) && clean();
+    v->op = GGML_OP_MUL_MAT;
+    ggml_prec_set_acc(k, GGML_PREC_F32);
+    ok = ok && !mark(1024) && clean();
+    ggml_prec_set_acc(k, GGML_PREC_UNDEFINED);
+    wv->type = GGML_TYPE_F16;
+    ok = ok && !mark(1024) && clean();
+    wv->type = GGML_TYPE_BF16;
+    v->nb[1] += sizeof(float);
+    ok = ok && !mark(1024) && clean();
+    v->nb[1] -= sizeof(float);
+    v->op_params[ggml_qwen4_ple_width_slot] = 1;
+    ok = ok && !mark(1024) && clean() && v->op_params[ggml_qwen4_ple_width_slot] == 1;
+    v->op_params[ggml_qwen4_ple_width_slot] = 0;
+    ok = ok && mark(1024) && !mark(1024);
+    for (auto * t : { k, v }) {
+        ok = ok && ggml_qwen4_ple_ordered(t) && t->op_params[ggml_qwen4_ple_width_slot] == 1024 &&
+             !ggml_q35moe_fuse_marked(t) && !t->op_params[ggml_q35moe_fuse_entry_slot] && !t->op_params[ggml_q35moe_fuse_slot];
+    }
+    ggml_free(ctx);
+    return ok;
+}
+
 int main() {
+    if (!test_ple_order()) {
+        fprintf(stderr, "PLE order guard mismatch\n");
+        return 1;
+    }
     if (!test_prefill_event()) {
         fprintf(stderr, "prefill event guard mismatch\n");
         return 1;
