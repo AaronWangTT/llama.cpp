@@ -1757,6 +1757,10 @@ bool ggml_cuda_q35moe_gluq8(ggml_backend_cuda_context & ctx, const ggml_cgraph *
 // qwen35moe.upq8: computes the up product node i, the SwiGLU node i + 1 and the down product node i + 2 of the routed experts in one step, false if it does not apply
 bool ggml_cuda_q35moe_upq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 
+#if defined(GGML_HIP_GFX1103_FAST)
+bool ggml_cuda_qwen4_down_q6_reference(bool reference);
+#endif
+
 // qwen35moe.pfq8: true if ggml_cuda_mul_mat_q() takes the Q8_1 copy that a producer node wrote for the dense product dst, a node that the graph loop computes
 bool ggml_cuda_mmq_takes_pfq8(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 #endif

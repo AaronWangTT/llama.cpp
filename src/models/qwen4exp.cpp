@@ -1883,7 +1883,12 @@ static void qwen4exp_gluq8_mark(ggml_cgraph * gf, const int n_before, const ggml
     for (int k = n_before; k < ggml_graph_n_nodes(gf); ++k) {
         ggml_tensor * node = ggml_graph_node(gf, k);
         if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == down_exps && node->src[1]->op == GGML_OP_GLU) {
-            ggml_q35moe_fuse_mark(node->src[1]);
+            if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && ggml_qwen4_down_q6_shape(node) &&
+                    ggml_kperf_on(GGML_KPERF_QWEN4_DOWN_Q6) && !node->src[1]->op_params[ggml_q35moe_fuse_entry_slot]) {
+                ggml_q35moe_fuse_mark_entry(node->src[1], GGML_KPERF_QWEN4_DOWN_Q6);
+            } else {
+                ggml_q35moe_fuse_mark(node->src[1]);
+            }
         }
     }
 }

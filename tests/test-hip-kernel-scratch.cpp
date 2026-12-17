@@ -51,6 +51,7 @@ static const char * const DEFAULT_PATTERNS[] = {
     "q35moe_exptailIL9ggml_type12E",
     "q35moe_exptailIL9ggml_type13E",
     "q35moe_exptailIL9ggml_type14E",
+    "qwen4_down_q6",
     // hip.fasparse_dec: sparse mask compaction kernels (1-block + 2-pass multi-CU)
     "q35moe_fasparse_pack_1block",
     "q35moe_fasparse_count_chunks",

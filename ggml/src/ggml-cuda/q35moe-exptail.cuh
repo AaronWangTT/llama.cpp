@@ -88,6 +88,76 @@ template <> struct q35moe_xraw<GGML_TYPE_Q6_K> {
     }
 };
 
+// Four consecutive weight words per lane, with the same unpacked LDS layout as the scalar path.
+struct qwen4_down_q6_panel {
+    static_assert(QI6_K == 32 && QK_K == 256 && sizeof(block_q6_K) == 210, "unexpected Q6_K layout");
+    static constexpr int words = 4;
+    static constexpr int steps = 16/words;
+    int4 ql[steps];
+    int4 qh[steps];
+    int  sc[2];
+    half d;
+    static __device__ __forceinline__ int word() {
+        return words*(threadIdx.x%8);
+    }
+    static __device__ __forceinline__ int row_index(int it) {
+        return it*16 + threadIdx.y*4 + threadIdx.x/8;
+    }
+    __device__ __forceinline__ void fetch(const char * __restrict__ x, const int kbx0, const int stride) {
+        const int k = word();
+        const int h = (k/16)*8 + k%8;
+#pragma unroll
+        for (int it = 0; it < steps; ++it) {
+            const int row = row_index(it);
+            const block_q6_K * bxi = (const block_q6_K *) x + kbx0 + row*stride;
+            // Q6_K has 210 bytes per block. Even the second block of a row can start at a two-byte offset.
+            __builtin_memcpy(&ql[it], bxi->ql + 4*k, sizeof(ql[it]));
+            __builtin_memcpy(&qh[it], bxi->qh + 4*h, sizeof(qh[it]));
+        }
+        d = ((const block_q6_K *) x + kbx0 + ((threadIdx.y*32 + threadIdx.x) % 64)*stride)->d;
+#pragma unroll
+        for (int i0 = 0; i0 < 64; i0 += 32) {
+            const int i = (i0 + threadIdx.y*8 + threadIdx.x/(MMQ_TILE_NE_K/8)) % 64;
+            const block_q6_K * bxi = (const block_q6_K *) x + kbx0 + i*stride + (threadIdx.x % (MMQ_TILE_NE_K/8)) / 4;
+            sc[i0/32] = get_int_b2(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
+        }
+    }
+    static __device__ __forceinline__ void unpack(unsigned int low, unsigned int high, int shift, int & lo, int & hi) {
+        const unsigned int h = high >> shift;
+        lo = __vsub4(((low >> 0) & 0x0f0f0f0f) | ((h << 4) & 0x30303030), 0x20202020);
+        hi = __vsub4(((low >> 4) & 0x0f0f0f0f) | ((h >> 0) & 0x30303030), 0x20202020);
+    }
+    __device__ __forceinline__ void store(int * __restrict__ x_tile) const {
+        constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K);
+        int   * x_qs = (int   *)  x_tile;
+        float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+        int   * x_sc = (int   *) (x_df + MMQ_TILE_NE_K/QI6_K);
+        const int k = word();
+        const int shift = (k & 8) >> 2;
+        static_assert(sram_stride % words == 0, "Q6_K LDS stride");
+        const int slot = 32*(k/16) + k%16;
+#pragma unroll
+        for (int it = 0; it < steps; ++it) {
+            const int row = row_index(it);
+            int4 lo, hi;
+            unpack(ql[it].x, qh[it].x, shift, lo.x, hi.x);
+            unpack(ql[it].y, qh[it].y, shift, lo.y, hi.y);
+            unpack(ql[it].z, qh[it].z, shift, lo.z, hi.z);
+            unpack(ql[it].w, qh[it].w, shift, lo.w, hi.w);
+            // Dynamic LDS starts at zero. W, the padded Y tile and slot are multiples of four words.
+            int * out = (int *) __builtin_assume_aligned(x_qs + row*sram_stride + slot, 16);
+            __builtin_memcpy(out, &lo, sizeof(lo));
+            __builtin_memcpy(out + 16, &hi, sizeof(hi));
+        }
+        x_df[((threadIdx.y*32 + threadIdx.x) % 64)*sram_stride] = d;
+#pragma unroll
+        for (int i0 = 0; i0 < 64; i0 += 32) {
+            const int i = (i0 + threadIdx.y*8 + threadIdx.x/(MMQ_TILE_NE_K/8)) % 64;
+            x_sc[i*sram_stride + threadIdx.x%4] = sc[i0/32];
+        }
+    }
+};
+
 // Q4_K and Q5_K: the weight words are loaded and stored in 16-byte pieces (the weights start on 16 bytes, see q35moe_exptail_wanted). A lane takes
 // 4 consecutive words k = 4*(threadIdx.x % 8) + j of one row; in shared memory the word k is at 16*(k/8) + k%8 (+ 8 for the high half), as in
 // ggml_cuda_mmq_load_tiles_q4_K / q5_K. The rows of a warp: it*16 + threadIdx.y*4 + threadIdx.x/8.
@@ -339,7 +409,7 @@ template <int W> struct q35moe_actq8_half<W, false> {};
 // Row tiles [row, row + 64*R) of one tile spec, W columns.
 // upq8 (qwen35moe.upq8): a row tile goes to the Q8_1 blocks yq with the gate values (q35moe_upq8_write_back), not to dst.
 // act (qwen35moe.actq8): y holds the Q8_1 blocks of the tokens, block kb*sy + token*st, not compact rows.
-template <ggml_type type, int W, int R, bool upq8, bool act>
+template <ggml_type type, int W, int R, bool upq8, bool act, class Raw = q35moe_xraw<type>>
 static __device__ __forceinline__ void q35moe_exptail_body(const char * __restrict__ x, const int * __restrict__ y, const int * __restrict__ ids,
         float * __restrict__ dst, const int xoff, const int sx, const int sy, const int sd, const int imax, const int useful, const int nbk,
         const float * __restrict__ gate, block_q8_1_mmq * __restrict__ yq, const bool d4, const int st) {
@@ -366,7 +436,7 @@ static __device__ __forceinline__ void q35moe_exptail_body(const char * __restri
 
     const int tid = threadIdx.y*32 + threadIdx.x;
 
-    q35moe_xraw<type> xr;
+    Raw xr;
     int y0r[act ? 1 : NY];
     int y1r[act ? 1 : NY];
     q35moe_actq8_half<W, act> a0;
@@ -459,9 +529,8 @@ static __device__ __forceinline__ void q35moe_exptail_body(const char * __restri
 }
 
 // Grid: blocks of q35moe_exptail_rows row tiles times the tile specs of mm_ids_helper for a tile width of 64, like mul_mat_q for MoE on HIP.
-template <ggml_type type>
-__launch_bounds__(128, 1)
-static __global__ void q35moe_exptail(const char * __restrict__ x, const int * __restrict__ y,
+template <ggml_type type, class Raw>
+static __device__ __forceinline__ void q35moe_exptail_product(const char * __restrict__ x, const int * __restrict__ y,
         const int * __restrict__ ids, const ggml_cuda_mm_id_tile_spec * __restrict__ specs, float * __restrict__ dst,
         int sx, int sex, int sy, int sd, int nrow, int nbk) {
     constexpr int R = q35moe_exptail_rows;
@@ -484,14 +553,29 @@ static __global__ void q35moe_exptail(const char * __restrict__ x, const int * _
     q35moe_lds_barrier();
 
     if (useful <= 16) {
-        q35moe_exptail_body<type, 16, R, false, false>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk, nullptr, nullptr, false, 0);
+        q35moe_exptail_body<type, 16, R, false, false, Raw>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk, nullptr, nullptr, false, 0);
     } else if (useful <= 32) {
-        q35moe_exptail_body<type, 32, R, false, false>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk, nullptr, nullptr, false, 0);
+        q35moe_exptail_body<type, 32, R, false, false, Raw>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk, nullptr, nullptr, false, 0);
     } else if (useful <= 48) {
-        q35moe_exptail_body<type, 48, R, false, false>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk, nullptr, nullptr, false, 0);
+        q35moe_exptail_body<type, 48, R, false, false, Raw>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk, nullptr, nullptr, false, 0);
     } else {
-        q35moe_exptail_body<type, 64, R, false, false>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk, nullptr, nullptr, false, 0);
+        q35moe_exptail_body<type, 64, R, false, false, Raw>(x, y, data_mul_mat_q, dst, xoff, sx, sy, sd, imax, useful, nbk, nullptr, nullptr, false, 0);
     }
+}
+
+template <ggml_type type>
+__launch_bounds__(128, 1)
+static __global__ void q35moe_exptail(const char * __restrict__ x, const int * __restrict__ y,
+        const int * __restrict__ ids, const ggml_cuda_mm_id_tile_spec * __restrict__ specs, float * __restrict__ dst,
+        int sx, int sex, int sy, int sd, int nrow, int nbk) {
+    q35moe_exptail_product<type, q35moe_xraw<type>>(x, y, ids, specs, dst, sx, sex, sy, sd, nrow, nbk);
+}
+
+__launch_bounds__(128, 1)
+static __global__ void qwen4_down_q6(const char * __restrict__ x, const int * __restrict__ y,
+        const int * __restrict__ ids, const ggml_cuda_mm_id_tile_spec * __restrict__ specs, float * __restrict__ dst,
+        int sx, int sex, int sy, int sd, int nrow, int nbk) {
+    q35moe_exptail_product<GGML_TYPE_Q6_K, qwen4_down_q6_panel>(x, y, ids, specs, dst, sx, sex, sy, sd, nrow, nbk);
 }
 
 // qwen35moe.upq8: the weight types of the up product that have a kernel.
@@ -654,7 +738,7 @@ static bool q35moe_actq8_take(ggml_backend_cuda_context & ctx, const ggml_tensor
 // vy (qwen35moe.upq8): the product is the up product and writes the Q8_1 copy vy, not dst; gate, vy and d4 as in q35moe_exptail_upq8
 // ya (qwen35moe.actq8): the activations are the Q8_1 blocks of the tokens, the ncols_x/128 blocks of a token in a row, not the compact rows args.y
 static void q35moe_exptail_launch(const mmq_args & args, const int cc, const ggml_prec prec_src1, cudaStream_t stream,
-        const float * gate = nullptr, void * vy = nullptr, const bool d4 = false, const int * ya = nullptr) {
+        const float * gate = nullptr, void * vy = nullptr, const bool d4 = false, const int * ya = nullptr, bool down_q6 = false) {
     GGML_ASSERT(args.J_best == q35moe_exptail_width && args.nchannels_y == 1 && args.nsamples_y == 1 && args.nrows_x % (64*q35moe_exptail_rows) == 0);
     // q35moe_exptail_wanted checked it: the Q4_K and Q5_K kernels read the weights in 16-byte words
     GGML_ASSERT((args.type_x != GGML_TYPE_Q4_K && args.type_x != GGML_TYPE_Q5_K) || (uintptr_t) args.x % 16 == 0);
@@ -695,7 +779,7 @@ static void q35moe_exptail_launch(const mmq_args & args, const int cc, const ggm
         switch (args.type_x) {
             case GGML_TYPE_Q4_K: kernel = q35moe_exptail<GGML_TYPE_Q4_K>; break;
             case GGML_TYPE_Q5_K: kernel = q35moe_exptail<GGML_TYPE_Q5_K>; break;
-            case GGML_TYPE_Q6_K: kernel = q35moe_exptail<GGML_TYPE_Q6_K>; break;
+            case GGML_TYPE_Q6_K: kernel = down_q6 ? qwen4_down_q6 : q35moe_exptail<GGML_TYPE_Q6_K>; break;
             default: GGML_ABORT("fatal error");
         }
         kernel<<<grid, block, bytes, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, args.dst,

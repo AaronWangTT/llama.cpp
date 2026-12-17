@@ -8784,6 +8784,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_set_inputs_n_async;
     }
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if (strcmp(name, "ggml_backend_qwen4_down_q6_reference") == 0) {
+        return (void *)ggml_cuda_qwen4_down_q6_reference;
+    }
     if (strcmp(name, "ggml_backend_qwen4_gdn_ring_reference") == 0) {
         return (void *)ggml_backend_cuda_qwen4_gdn_ring_reference;
     }

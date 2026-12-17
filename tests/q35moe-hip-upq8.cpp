@@ -16,6 +16,7 @@
 #include "ggml-backend.h"
 #include "ggml-kperf.h"
 #include "ggml-q35moe-ffn.h"
+#include "ggml-qwen4-prefill.h"
 
 #include <cmath>
 #include <cstdint>
@@ -273,7 +274,53 @@ static const test_case cases[] = {
     } },
 };
 
+// The ordinary GLUQ8 mark alone must not opt other architectures into the Qwen4 kernel.
+static void check_down_q6() {
+    ggml_tensor w = {}, glu = {}, down = {};
+    w.type = GGML_TYPE_Q6_K;
+    w.ne[0] = 512;
+    w.ne[1] = 2048;
+    w.ne[2] = 256;
+    w.ne[3] = 1;
+    glu.op = GGML_OP_GLU;
+    down.op = GGML_OP_MUL_MAT_ID;
+    down.src[0] = &w;
+    down.src[1] = &glu;
+    down.ne[2] = 2048;
+    auto allowed = [&]() { return ggml_qwen4_down_q6_site(&down, true, true); };
+    check(!allowed(), "unmarked Down");
+    ggml_q35moe_fuse_mark(&glu);
+    check(!allowed(), "generic GLUQ8");
+    ggml_q35moe_fuse_mark_entry(&glu, GGML_KPERF_QWEN4_DOWN_Q6);
+    check(allowed(), "Qwen4 Q6 Down");
+    check(!ggml_qwen4_down_q6_site(&down, false, true), "no UPQ8");
+    check(!ggml_qwen4_down_q6_site(&down, true, false), "no shared lists");
+    for (int n : { 1, 8, 512, 1023, 1024, 1025, 2047, 2048, 2049 }) {
+        down.ne[2] = n;
+        check(allowed() == (n >= 1024 && n <= 2048), "Down token range");
+    }
+    down.ne[2] = 1024;
+    w.type = GGML_TYPE_Q5_K;
+    check(!allowed(), "Q5 Down");
+    w.type = GGML_TYPE_Q6_K;
+    for (int i = 0; i < 4; ++i) {
+        ++w.ne[i];
+        check(!allowed(), "weight shape");
+        --w.ne[i];
+    }
+    down.op = GGML_OP_MUL_MAT;
+    check(!allowed(), "dense Down");
+    down.op = GGML_OP_MUL_MAT_ID;
+    glu.op = GGML_OP_MUL;
+    check(!allowed(), "non-GLU");
+    puts("Qwen4 Q6 Down guard PASS");
+}
+
 int main(int argc, char ** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--down-q6-guard")) {
+        check_down_q6();
+        return 0;
+    }
     check(argc >= 2, "usage: q35moe-hip-upq8 ABS_LIBDIR [BACKEND [N_TOKENS...]]");
     setenv("GGML_KPERF_TRACE", "qwen35moe.upq8,qwen35moe.gluq8", 1);
     const bool on_cpu = argc >= 3 && std::strcmp(argv[2], "CPU") == 0;

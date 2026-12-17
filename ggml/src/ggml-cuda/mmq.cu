@@ -222,6 +222,17 @@ static size_t ggml_cuda_mmq_get_nbytes_src1_dense(const ggml_cuda_mmq_plan & pla
 #include "unary.cuh"
 #include "q35moe-exptail.cuh"
 #include "q35moe-qshare.cuh"
+#include "ggml-qwen4-prefill.h"
+
+static thread_local bool qwen4_down_q6_reference = false;
+
+bool ggml_cuda_qwen4_down_q6_reference(bool reference) {
+    if (!ggml_kperf_trace(GGML_KPERF_QWEN4_DOWN_Q6) || qwen4_down_q6_reference == reference) {
+        return false;
+    }
+    qwen4_down_q6_reference = reference;
+    return true;
+}
 #endif
 
 #include "mmq-dense-pipe.cuh"
@@ -719,7 +730,14 @@ void ggml_cuda_mul_mat_q(
             ctx.q35moe_upq8.made = true;
             return;
         }
-        q35moe_exptail_launch(args, cc, prec_src1, stream, nullptr, nullptr, false, actq8 ? (const int *) ctx.q35moe_actq8.ptr : nullptr);
+        // Only IDSHARE can supply the lists for a non-broadcast activation.
+        const bool down_q6 = ggml_qwen4_down_q6_site(dst, upq8_made, !dedup_bcast && !make_lists) &&
+            !ctx.qshare.captured && ctx.curr_stream_no == 0 && ggml_kperf_on(GGML_KPERF_QWEN4_DOWN_Q6) && !qwen4_down_q6_reference;
+        q35moe_exptail_launch(args, cc, prec_src1, stream, nullptr, nullptr, false,
+                actq8 ? (const int *) ctx.q35moe_actq8.ptr : nullptr, down_q6);
+        if (down_q6 && ggml_kperf_trace(GGML_KPERF_QWEN4_DOWN_Q6)) {
+            GGML_LOG_INFO("QWEN4_DOWN_Q6_HIT tokens=%lld\n", (long long) dst->ne[2]);
+        }
         return;
     }
 #endif

@@ -49,6 +49,21 @@ static inline bool ggml_qwen4_mark_ple_pair(ggml_tensor * key, ggml_tensor * val
     return true;
 }
 
+// The Qwen4 builder marks this SwiGLU. The backend must also have taken UPQ8 and the shared expert lists.
+static inline bool ggml_qwen4_down_q6_shape(const ggml_tensor * down) {
+    if (!down || down->op != GGML_OP_MUL_MAT_ID || !down->src[0] || !down->src[1] || down->src[1]->op != GGML_OP_GLU) {
+        return false;
+    }
+    const auto * w = down->src[0];
+    return w->type == GGML_TYPE_Q6_K && w->ne[0] == 512 && w->ne[1] == 2048 && w->ne[2] == 256 && w->ne[3] == 1 &&
+        down->ne[2] >= 1024 && down->ne[2] <= 2048;
+}
+
+static inline bool ggml_qwen4_down_q6_site(const ggml_tensor * down, bool upq8, bool shared_lists) {
+    return upq8 && shared_lists && ggml_qwen4_down_q6_shape(down) &&
+        ggml_q35moe_fuse_entry(down->src[1]) == GGML_KPERF_QWEN4_DOWN_Q6;
+}
+
 constexpr int64_t ggml_qwen4_prefill_event_min_tokens = 256;
 
 // Only the target graph knows whether the draft consumes the full hidden state. Mark both ends so
