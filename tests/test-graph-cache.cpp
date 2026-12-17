@@ -107,7 +107,7 @@ static std::vector<fail_event> fail_events;
 static void log_cb(ggml_log_level level, const char * text, void * user_data) {
     GGML_UNUSED(level);
     GGML_UNUSED(user_data);
-    if (strstr(text, "LLAMA_GRAPH_CACHE_PERMUTE") != nullptr) {
+    if (strstr(text, "LLAMA_GRAPH_CACHE_PERMUTE: ") != nullptr) {
         n_permuted++;
         return;
     }
@@ -144,15 +144,14 @@ static fail_stats get_fail_stats(const std::vector<fail_event> & ev) {
 }
 
 static void set_env(const char * name, const char * val) {
-    if (val) {
-        setenv(name, val, 1);
-    } else {
-        unsetenv(name);
+    if ((val ? setenv(name, val, 1) : unsetenv(name)) != 0) {
+        perror(name);
+        std::exit(2);
     }
 }
 
 // fail_env: LLAMA_GRAPH_CACHE_FAIL; attempt (allocfail): the prompt of seq 3 is tried once before the step after the cycles
-static run_result run(llama_model * model, scenario sc, const char * cache_env, bool permute = false, const char * fail_env = nullptr, bool attempt = false) {
+static run_result run(llama_model * model, scenario sc, const char * cache_env, bool permute = false, const char * fail_env = nullptr, bool attempt = false, const char * test_flag = "1") {
     run_result r;
     set_env("LLAMA_GRAPH_CACHE", cache_env);
     set_env("LLAMA_GRAPH_CACHE_PERMUTE", permute ? "1" : nullptr);
@@ -193,7 +192,9 @@ static run_result run(llama_model * model, scenario sc, const char * cache_env, 
     cp.samplers              = configs.empty() ? nullptr : configs.data();
     cp.n_samplers            = configs.size();
 
+    set_env("LLAMA_TEST_FLAG", permute || fail_env ? test_flag : nullptr);
     llama_context * ctx = llama_init_from_model(model, cp);
+    set_env("LLAMA_TEST_FLAG", nullptr);
     if (ctx == nullptr) {
         fprintf(stderr, "failed to create the context\n");
         for (auto * c : chains) { llama_sampler_free(c); }
@@ -379,6 +380,14 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
+    // These overrides would act only in the runs that enable the graph cache hooks.
+    for (const char * name : { "LLAMA_TEST_FLAG", "LLAMA_TEST_SCHED_ARM", "LLAMA_TEST_ONE_SEQ_OFF", "LLAMA_TEST_KPOOL_FORCE" }) {
+        if (getenv(name)) {
+            fprintf(stderr, "unset %s before running this test\n", name);
+            return 2;
+        }
+    }
+
     llama_backend_init();
     llama_log_set(log_cb, nullptr);
     llama_model_params mp = llama_model_default_params();
@@ -424,6 +433,17 @@ int main(int argc, char ** argv) {
         print_hash(n, off);
         if (sc != SC_SAMPLERS && entry_on) {
             check(on.n_reused > off.n_reused, n + ": the cache reuses more graphs than one graph per arena (else it was not used: n_rs_seq 0?)");
+        }
+
+        if (sc == SC_PLAIN && entry_on) {
+            const char * flags[] = { nullptr, "01" };
+            for (const char * flag : flags) {
+                const int before = n_permuted;
+                const run_result ignored = run(model, sc, nullptr, true, "2", false, flag);
+                check(ignored.ok && ignored.outputs == on.outputs && ignored.n_reused == on.n_reused &&
+                      ignored.events.empty() && n_permuted == before,
+                      n + ": no graph cache hooks with LLAMA_TEST_FLAG=" + (flag ? flag : "<unset>"));
+            }
         }
 
         // every 2nd allocation of a cached graph fails (with the entry off the hook is not armed: nothing fails)

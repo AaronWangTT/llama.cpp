@@ -555,12 +555,15 @@ llama_context::llama_context(
         if (n_gf_cache > 0) {
             LLAMA_LOG_INFO("%s: host.graph_cache: up to %u more graphs (n_rs_seq %u)\n", __func__, n_gf_cache, n_rs);
         }
-        // tests only (test-graph-cache): reorder the nodes of a cached graph before each allocation, as a backend graph_optimize may
         const char * LLAMA_GRAPH_CACHE_PERMUTE = getenv("LLAMA_GRAPH_CACHE_PERMUTE");
-        gf_cache_permute = n_gf_cache > 0 && LLAMA_GRAPH_CACHE_PERMUTE && atoi(LLAMA_GRAPH_CACHE_PERMUTE) != 0;
-        // tests only (test-graph-cache, test-speculative-mtp): make allocations of graphs fail on purpose, see gf_cache_test_fail()
-        const char * LLAMA_GRAPH_CACHE_FAIL = getenv("LLAMA_GRAPH_CACHE_FAIL");
-        if (n_gf_cache > 0 && LLAMA_GRAPH_CACHE_FAIL) {
+        const char * LLAMA_GRAPH_CACHE_FAIL    = getenv("LLAMA_GRAPH_CACHE_FAIL");
+        const bool test_cache = n_gf_cache > 0 && llama_test_flag();
+        if (n_gf_cache > 0 && !test_cache && (LLAMA_GRAPH_CACHE_PERMUTE || LLAMA_GRAPH_CACHE_FAIL)) {
+            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE_PERMUTE and LLAMA_GRAPH_CACHE_FAIL are ignored without LLAMA_TEST_FLAG=1\n", __func__);
+        }
+        // Reorder nodes as a backend graph_optimize may, or fail allocations in gf_cache_test_fail().
+        gf_cache_permute = test_cache && LLAMA_GRAPH_CACHE_PERMUTE && atoi(LLAMA_GRAPH_CACHE_PERMUTE) != 0;
+        if (test_cache && LLAMA_GRAPH_CACHE_FAIL) {
             char * end = nullptr;
             gf_cache_fail.on = true;
             gf_cache_fail.n  = (uint32_t) strtoul(LLAMA_GRAPH_CACHE_FAIL, &end, 10);

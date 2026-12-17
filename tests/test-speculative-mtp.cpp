@@ -1348,7 +1348,16 @@ static void fail_log_cb(ggml_log_level level, const char * text, void * user_dat
 // steps and smpl in a new pair made while env is val
 static void run_steps_smpl(common_params & params, llama_model * model, int n_vocab, const char * env, const char * val,
         std::vector<uint8_t> & rec_steps, std::vector<uint8_t> & rec_smpl, bool & smpl_ok) {
+    const bool inject = strcmp(env, "LLAMA_GRAPH_CACHE_FAIL") == 0;
+    if (inject && setenv("LLAMA_TEST_FLAG", "1", 1) != 0) {
+        check(false, "fail: cannot enable the graph cache test hook");
+        return;
+    }
     ctx_pair pair = make_pair(params, model, env, val);
+    if (inject && unsetenv("LLAMA_TEST_FLAG") != 0) {
+        check(false, "fail: cannot clear the graph cache test flag");
+        return;
+    }
     rec_steps.clear();
     rec_smpl.clear();
     smpl_ok = false;
@@ -2188,6 +2197,16 @@ int main(int argc, char ** argv) {
     if (cases != nullptr && cases[0] != '\0' && !only_rollback && !only_stale && !only_srvfail && !only_iswa) {
         LOG_ERR("LLAMA_TEST_MTP_CASES=%s: unknown value, the only ones are rollback, stale, srvfail and iswa\n", cases);
         return 2;
+    }
+
+    if (!only_rollback && !only_stale && !only_srvfail && !only_iswa) {
+        for (const char * name : { "LLAMA_TEST_FLAG", "LLAMA_TEST_SCHED_ARM", "LLAMA_TEST_ONE_SEQ_OFF", "LLAMA_TEST_KPOOL_FORCE",
+                                   "LLAMA_GRAPH_CACHE_PERMUTE", "LLAMA_GRAPH_CACHE_FAIL" }) {
+            if (getenv(name)) {
+                fprintf(stderr, "unset %s before running this test\n", name);
+                return 2;
+            }
+        }
     }
 
     llama_backend_init();
