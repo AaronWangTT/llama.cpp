@@ -2452,6 +2452,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
+    // Host rows are sequence-local. On device accept() must read the shared batch before the next target decode.
+    void set_pending_from_verify(llama_seq_id seq_id, int32_t row) {
+        float * dst = pending_h[seq_id].data();
+        if (dev_rows) {
+            llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + row, 1, dst);
+        } else {
+            std::memcpy(dst, verify_h[seq_id].data() + (size_t) row * n_embd, (size_t) n_embd * sizeof(float));
+        }
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -2591,23 +2601,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const int32_t h_offset = is_mem_shared && !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id];
 
             verify_h_rows[seq_id] = h_rows;
-
             if (dev_rows) {
-                // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
-                llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
-                continue;
+            } else {
+                verify_h[seq_id].resize((size_t) h_rows * n_embd);
+                for (int32_t i = 0; i < h_rows; ++i) {
+                    const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
+                    std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+                }
             }
-
-            verify_h[seq_id].resize((size_t) h_rows * n_embd);
-
-            for (int32_t i = 0; i < h_rows; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
-                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
-            }
-
-            std::memcpy(pending_h[seq_id].data(),
-                    verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
+            set_pending_from_verify(seq_id, h_rows - 1);
         }
 
         return true;
@@ -2855,15 +2858,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
-        if (dev_rows) {
-            // process() already fetched the last row
-            if (i_h != n_rows - 1) {
-                llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
-            }
-            return;
+        if (dev_rows && i_h == n_rows - 1) {
+            return; // process() already fetched the last row
         }
-        const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+        set_pending_from_verify(seq_id, i_h);
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
