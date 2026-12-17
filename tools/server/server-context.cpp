@@ -51,6 +51,11 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// Apply the same rule to the requested sizes and the effective sizes after context creation.
+static bool server_sched_piece_sizes_valid(int32_t piece, int64_t n_batch, int64_t n_ubatch, int64_t n_ubatch_dft) {
+    return piece > 0 && n_batch == 2LL*piece && n_ubatch == n_batch && n_ubatch_dft == piece;
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -1880,12 +1885,12 @@ private:
         }
 
         if (params_base.sched_piece != 0) {
-            const uint32_t piece = params_base.sched_piece;
-            if (!spec || !ctx_dft || !dft_mirror || llama_n_ubatch(ctx_dft) != piece ||
-                    llama_n_batch(ctx_tgt) != 2*piece || llama_n_ubatch(ctx_tgt) != 2*piece) {
+            if (!spec || !ctx_dft || !dft_mirror ||
+                    !server_sched_piece_sizes_valid(params_base.sched_piece, llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt), llama_n_ubatch(ctx_dft))) {
                 SRV_ERR("%s", "--sched-piece: the target and MTP draft contexts do not have the required batch sizes\n");
                 return false;
             }
+            const uint32_t piece = params_base.sched_piece;
             if (!llama_set_sched_piece(ctx_tgt, piece)) {
                 SRV_ERR("--sched-piece %u is not supported by this target context\n", piece);
                 return false;
@@ -3847,6 +3852,12 @@ private:
         return true;
     }
 
+    // The maximum alone can hide a shorter memory component. An empty state must end at -1 in every part.
+    static bool restored_state_ends_at(llama_memory_t mem, llama_seq_id seq_id, llama_pos expected, llama_pos & actual) {
+        actual = llama_memory_seq_pos_max(mem, seq_id);
+        return actual == expected && llama_memory_seq_ends_at(mem, seq_id, expected);
+    }
+
     // returns the number of bytes consumed, 0 if there is no usable draft state
     // the draft starts empty unless the file holds a draft state that fits the draft context
     // strict (--sched-invariant): the whole draft section is read and checked against this server before any state is set; why is empty
@@ -3913,17 +3924,14 @@ private:
             }
         }
         if (strict && ctx_dft != nullptr) {
-            // the MTP draft mirrors every target row: its rows end where the target rows end (-1 for an empty slot)
             const llama_pos pos_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-            const llama_pos pos_dft = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id);
-            if (pos_dft != pos_tgt) {
-                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
-                why = string_format("the draft state of the slot save file ends at position %d, the target state at %d", pos_dft, pos_tgt);
-                return n_read;
-            }
-            if (!llama_memory_seq_ends_at(llama_get_memory(ctx_dft), slot.id, pos_tgt)) {
-                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
-                why = string_format("the parts of the draft state of the slot save file do not all end at position %d, where the target state ends", pos_tgt);
+            llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+            llama_pos pos_dft;
+            if (!restored_state_ends_at(mem_dft, slot.id, pos_tgt, pos_dft)) {
+                llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+                why = pos_dft != pos_tgt
+                    ? string_format("the draft state of the slot save file ends at position %d, the target state at %d", pos_dft, pos_tgt)
+                    : string_format("the parts of the draft state of the slot save file do not all end at position %d, where the target state ends", pos_tgt);
                 return n_read;
             }
         }
@@ -4362,16 +4370,14 @@ private:
                             throw std::runtime_error("Invalid tokens in slot save file");
                         }
 
-                        // --sched-invariant: the target rows end where the tokens end (an empty slot has neither), in each part of the
-                        // memory, else a request would reuse tokens without their rows
+                        // Do not reuse tokens without their target rows.
                         if (params_base.sched_invariant) {
-                            const llama_pos pos_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot->id);
                             const llama_pos pos_tok = restored.pos_next() - 1;
-                            if (pos_tgt != pos_tok) {
-                                throw std::runtime_error(string_format("the target state of the slot save file ends at position %d, its tokens at %d", pos_tgt, pos_tok));
-                            }
-                            if (!llama_memory_seq_ends_at(llama_get_memory(ctx_tgt), slot->id, pos_tok)) {
-                                throw std::runtime_error(string_format("the parts of the target state of the slot save file do not all end at position %d, where its tokens end", pos_tok));
+                            llama_pos pos_tgt;
+                            if (!restored_state_ends_at(llama_get_memory(ctx_tgt), slot->id, pos_tok, pos_tgt)) {
+                                throw std::runtime_error(pos_tgt != pos_tok
+                                    ? string_format("the target state of the slot save file ends at position %d, its tokens at %d", pos_tgt, pos_tok)
+                                    : string_format("the parts of the target state of the slot save file do not all end at position %d, where its tokens end", pos_tok));
                             }
                         }
 
@@ -7192,11 +7198,10 @@ std::string server_sched_invariant_start_error(const common_params & params) {
         return "--sched-invariant: backend sampling of the target (--backend-sampling) is not supported with --sched-invariant";
     }
     if (params.sched_piece != 0) {
-        const int32_t piece = params.sched_piece;
         if (!params.sched_invariant || !params.kv_unified) {
             return "--sched-piece requires --sched-invariant and --kv-unified";
         }
-        if (piece < 1 || params.n_batch != 2LL*piece || params.n_ubatch != params.n_batch || params.speculative.draft.n_ubatch != piece) {
+        if (!server_sched_piece_sizes_valid(params.sched_piece, params.n_batch, params.n_ubatch, params.speculative.draft.n_ubatch)) {
             return "--sched-piece P requires --batch-size and --ubatch-size of 2*P and --spec-draft-n-ubatch P";
         }
         const auto & sp = params.speculative;
