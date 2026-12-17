@@ -27,7 +27,25 @@
 
 static int n_fail = 0;
 
-static void log_cb(ggml_log_level level, const char * text, void * /*user_data*/) {
+struct launch_check {
+    unsigned warps;
+    unsigned rows;
+    bool seen4 = false;
+    bool seen8 = false;
+    bool wrong = false;
+};
+
+static void log_cb(ggml_log_level level, const char * text, void * user_data) {
+    if (level == GGML_LOG_LEVEL_INFO && user_data) {
+        auto & check = *static_cast<launch_check *>(user_data);
+        int cols;
+        unsigned warps, blocks;
+        if (std::sscanf(text, "MMVQ_LAUNCH cols=%d warps=%u blocks_x=%u", &cols, &warps, &blocks) == 3) {
+            check.seen4 |= cols == 4;
+            check.seen8 |= cols == 8;
+            check.wrong |= warps != check.warps || blocks != check.rows/check.warps;
+        }
+    }
     if (level != GGML_LOG_LEVEL_DEBUG && level != GGML_LOG_LEVEL_INFO) {
         std::fputs(text, stderr);
     }
@@ -94,7 +112,22 @@ static void run_case(ggml_backend_t backend, const mm_case & c, std::mt19937 & r
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
     ggml_backend_tensor_set(W, wq.data(), 0, wq.size());
     ggml_backend_tensor_set(X, x.data(), 0, x.size() * sizeof(float));
+    // This graph has both the four-column reference and the eight-column paired product.
+    const bool observe = (c.type == GGML_TYPE_Q8_0 || c.type == GGML_TYPE_Q5_K) && c.hc == 4 && c.T == 2;
+    // Compare against the two CTest environments, independently of the backend's switch decision.
+    const char * off = std::getenv("GGML_KPERF_OFF");
+    launch_check check { off && std::strcmp(off, "hip.mmvq_rdna3") == 0 ? 1u : 4u, (unsigned) c.N };
+    if (observe) {
+        ggml_log_set(log_cb, &check);
+    }
     const ggml_status st = ggml_backend_graph_compute(backend, gf);
+    if (observe) {
+        ggml_log_set(log_cb, nullptr);
+        const bool shapes = check.seen4 && check.seen8 && !check.wrong;
+        std::printf("%s: MMVQ expected %u warps, %u blocks, saw cols 4/8: %d/%d, wrong shape: %d\n",
+                shapes ? "OK  " : "FAIL", check.warps, check.rows/check.warps, check.seen4, check.seen8, check.wrong);
+        n_fail += !shapes;
+    }
 
     const size_t n_out = (size_t) c.N * c.hc * c.T;
     std::vector<float> a(n_out), b(n_out), d2(n_out);
@@ -135,6 +168,10 @@ int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: hip-mmvq-cols /abs/path/to/lib/dir\n");
+        return 2;
+    }
+    if (setenv("GGML_KPERF_TRACE", "hip.mmvq_rdna3", 1) != 0) {
+        std::perror("GGML_KPERF_TRACE");
         return 2;
     }
     ggml_log_set(log_cb, nullptr);

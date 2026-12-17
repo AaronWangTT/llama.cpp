@@ -1290,6 +1290,13 @@ static void mul_mat_vec_q_switch_fusion(
         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if constexpr (c_ncols_dst > 1) {
+        if (ggml_kperf_trace(GGML_KPERF_HIP_MMVQ_RDNA3)) {
+            GGML_LOG_INFO("MMVQ_LAUNCH cols=%d warps=%u blocks_x=%u\n", c_ncols_dst, block_dims.y, block_nums.x);
+        }
+    }
+#endif
 }
 
 template <ggml_type type>
