@@ -18,6 +18,10 @@
 static ggml_backend_dev_t qwen4exp_rocm_dev(
         const llama_cparams & cparams, const llama_model & model, const llama_adapter_loras * loras,
         const int il, const bool rs = false, const char ** why = nullptr);
+
+static bool qwen4exp_paired_prompt(int64_t piece, int64_t n_tokens, int64_t n_outputs) {
+    return piece && n_tokens == 2*piece && n_outputs <= 1;
+}
 #endif
 
 #include <algorithm>
@@ -1946,7 +1950,7 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
 #ifdef GGML_HIP_GFX1103_FAST
     // A change in a query can flip the last selected pool. Keep the original product before norm and RoPE.
     const int64_t piece = cparams.sched_piece;
-    if (piece && n_tokens == 2*piece && n_outputs <= 1 &&
+    if (qwen4exp_paired_prompt(piece, n_tokens, n_outputs) &&
             (!qwen4exp_rocm_dev(cparams, model, loras, il) || q->ne[0] != idx_dim*n_idx_h ||
              !ggml_qwen4_mark_query(q, model.layers[il].index_q_proj, cur, piece))) {
         throw std::runtime_error("cannot preserve the indexer query order of a paired prompt");
@@ -3107,7 +3111,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 #ifdef GGML_HIP_GFX1103_FAST
     // The two products must use the same BLAS column counts as the separately evaluated pieces.
     const int64_t piece = cparams.sched_piece;
-    if (piece && n_tokens == 2*piece && n_outputs <= 1) {
+    if (qwen4exp_paired_prompt(piece, n_tokens, n_outputs)) {
         if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.training || !cparams.embeddings_nextn || cparams.embeddings_nextn_masked ||
                 !cparams.sched_invariant || !cparams.ubatch_one_seq || ubatch.n_seqs != 1 || ubatch.n_seqs_unq != 1 ||
                 !qwen4exp_rocm_dev(cparams, model, loras, il) || key->ne[0] != hc_dim || value->ne[0] != n_embd ||
