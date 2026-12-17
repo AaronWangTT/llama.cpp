@@ -5118,6 +5118,18 @@ static bool recr_count_at(const std::vector<uint8_t> & st, size_t a, size_t r, s
     return r - o >= 8;
 }
 
+// Inspect the saved format, not the backend name: a HIP build can use either rollback layout.
+static int target_replay_flag(const std::vector<uint8_t> & data) {
+    const auto state = parse_seq_state(data, 0, true);
+    size_t count_offset;
+    if (!state.ok || !state.has_kpool || !recr_count_at(state.recr, 0, state.recr.size(), count_offset) || count_offset != sizeof(uint32_t)) {
+        return -1;
+    }
+    uint32_t format;
+    memcpy(&format, state.recr.data(), sizeof(format));
+    return format & 1;
+}
+
 // the rows of a k-pool indexer: the per-token key, then the pooled key (llama-memory-hybrid-idx.cpp kpool_access). A pooled key is read
 // only through the pools of the current grouping (by the order of the positions, kpool members, the key in the row of the last member;
 // "Orphaned pooled slots are never cleared" there): the pooled key of each full valid pool is compared, the pooled slot of any other row
@@ -5404,18 +5416,17 @@ static void print_fail_states(const char * tag, const char * arm, const fail_run
 // 0 and the state of X goes to the prompt cache, C in slot 0 loads it); a slot file (a process of its own runs X and saves slot 0, this
 // process restores the file into slot 0 and runs C). In both C reuses the 81 tokens, sends the token and probabilities of the reference,
 // and the slot file after C is that of the reference: tokens, target state, context checkpoints, draft context state and speculative
-// state; the word of each checkpoint blob that names the slot it was taken from must be that slot. The same with the state of X loaded
-// into another slot (X and Z in slot 1, C in slot 0) does not hold today with the unified KV cache: its checks fail
-// and the fields that differ are printed. The slot file without its draft section, with an empty speculative state, with one of another
+// state; the word of each checkpoint blob that names the slot it was taken from must be that slot. Across slots in the unified KV cache,
+// compare rows by layer and position and report physical cell order separately. Only the CPU fixture needs a matching reduction order.
+// The slot file without its draft section, with an empty speculative state, with one of another
 // length, with a draft section that does not parse, with a draft state that does not end where the target state ends, or with tokens
 // that do not end where the target state ends (the tokens of one file with the states of another), or with one part of the target or the
 // draft state (attention, recurrent, indexer) that ends elsewhere, is not restored:
 // SLOT_RESTORE fails with its reason and C starts at 0. A server without speculative decoding restores its own slot file (no draft
 // section), and refuses the slot file of X (a draft state that it does not keep) and its own file with a draft section that does not parse.
-// xslot_only (case restore-xslot, run only when named): the unified layout, X and the reference in processes of their own, and the
-// prompt cache into another slot with its checks - nothing else (no other arm, no other architecture, no file of the model written)
+// xslot_only (case restore-xslot, run only when named): the unified layout, cross-slot prompt cache reuse and a drafted continuation.
 static void run_restore(const common_params & params_in, bool xslot_only = false) {
-    // LLAMA_TEST_SCHED_GPU: every request of restore has n_predict <= 2: the MTP context of each server only mirrors
+    // The short requests only mirror. The continuation below requires an active draft context.
     g_gate_mtp_mode = ":store-only";
     struct mode_reset {
         ~mode_reset() { g_gate_mtp_mode.clear(); }
@@ -5522,7 +5533,7 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
             check(a.ok && b.ok && a.tokens == pc && b.tokens == pc, string_format("restore: %s, %s: both slot files hold the %zu tokens of C", lay, arm, pc.size()));
             std::string why_tgt;
             // A cross-slot restore can place the last row before the prefix in the unified cache.
-            const bool by_position = unified && x_slot != 0 && !sched_gpu();
+            const bool by_position = unified && x_slot != 0;
             const bool same_tgt = a.ok && end.ok && (by_position
                     ? same_state_rows(a.tgt, end.tgt, 0, true, 0, 0, n_pos, why_tgt)
                     : same_seq_state(a.tgt, end.tgt, n_pos, why_tgt));
@@ -5588,7 +5599,7 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
                 d += blob_diff(string_format("checkpoint %lld target", (long long) a.ckpts[i].n_tokens).c_str(), a.ckpts[i].tgt, b.ckpts[i].tgt);
                 d += blob_diff(string_format("checkpoint %lld draft", (long long) a.ckpts[i].n_tokens).c_str(), a.ckpts[i].dft, b.ckpts[i].dft);
             }
-            printf("restore: %s, prompt cache into another slot: differences from the reference:%s\n", lay, d.empty() ? " none" : d.c_str());
+            printf("restore: %s, prompt cache into another slot: differences from the reference in physical order (diagnostic only):%s\n", lay, d.empty() ? " none" : d.c_str());
 
             // In the reference, erasing Z leaves a hole before X. C fills it without a prompt-cache load.
             if (match_order) {
@@ -5623,6 +5634,41 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
             }
         }
 
+        if (unified) {
+            // Exercise drafting after the first restored row. The device reference has no neighbor or restore.
+            g_gate_mtp_mode.clear();
+            constexpr int n_predict = 16;
+            json data = fx.data_c;
+            data["n_predict"] = n_predict;
+            const seq_req c = { 0, pc, data };
+            const seq_req z = { 1, fx.pz, fx.data_z };
+            const seq_req x = { 0, fx.px, fx.data_x };
+            common_params live = p;
+            std::vector<seq_req> requests = { x, c };
+            if (!sched_gpu()) {
+                // Match CPU reduction order by freeing the first cells before C, as in the one-row comparison.
+                live.cache_ram_mib = 0;
+                live.cache_idle_slots = false;
+                requests = { z, x, c };
+                requests.back().erase = 1;
+            }
+            const auto control = run_seq(live, requests, "restore-xslot-live", "", 0);
+            const auto restored = run_seq(p, { { 1, fx.px, fx.data_x }, z, c }, "restore-xslot-cache", "", 0);
+            const bool completed = all_completed(control, requests.size()) && all_completed(restored, 3);
+            check(completed && control.loaded.empty() && restored.loaded.find(string_format("loaded cached prompt into slot 0: %d tokens", n_state)) != std::string::npos,
+                    "restore-xslot: only the cross-slot continuation loads the cached prefix");
+            if (completed) {
+                const auto & a = control.res.back();
+                const auto & b = restored.res.back();
+                check(a.n_cache == n_state && b.n_cache == n_state && a.n_draft > 0 && a.n_draft == b.n_draft &&
+                        a.toks.size() == n_predict && first_diff(a, b) == -1 && a.stop == b.stop,
+                        "restore-xslot: full drafted continuation matches the live prefix, including probability bits");
+                std::string reason;
+                const bool same = same_slot_rows(restored.sf, control.sf, 0, 0, (llama_pos) pc.size() + n_predict - 1, reason);
+                check(same, "restore-xslot: target, draft and pending after the continuation match by position:" + reason);
+            }
+            g_gate_mtp_mode = ":store-only";
+        }
         if (xslot_only) {
             continue;
         }
@@ -6024,24 +6070,27 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
                 }
             }
 
-            // the slot file of X with the draft and speculative state of the MTP draft: the target state of X was written with rs_replay
-            // on (the MTP draft), this server has it off, so the library refuses the target state by name before the draft section is
-            // read, and the server answers its generic restore error
+            // A replay layout mismatch fails in the library. With matching layouts the server must reject the extra draft state.
             {
                 take_state_load_errs();
                 const auto r = run_seq(pn, { { 0, pc, fx.data_c } }, string_format("restore: %s, no draft, slot file of X with a draft state", lay).c_str(), rx.slot_path);
                 const auto errs = take_state_load_errs();
                 const auto & rc = r.res.empty() ? test_server::stream_result() : r.res.back();
+                const int src_replay = target_replay_flag(rx.sf.tgt);
+                const int dst_replay = target_replay_flag(xn.sf.tgt);
                 const std::string why = "the recurrent state was written with rs_replay on, this context has rs_replay off";
-                const std::string err = "Unable to restore slot: No available space in KV cache or invalid slot save file";
+                const bool expected_lines = src_replay == 1 ? errs.size() == 1 && errs[0] == why : errs.empty();
+                const std::string err = src_replay == 1
+                    ? "Unable to restore slot: No available space in KV cache or invalid slot save file"
+                    : "Unable to restore slot: the draft state of the slot save file does not fit this server";
                 std::string seen;
                 for (const auto & e : errs) {
                     seen += (seen.empty() ? "" : " | ") + e;
                 }
-                check(rx.sf.has_draft && !rx.sf.dft.empty() && !rx.sf.spec.empty() && errs.size() == 1 && errs[0] == why && r.n_restored == -1 &&
-                        r.err_restore == err && rc.ok && rc.n_cache == 0,
-                        string_format("restore: %s, no draft, slot file of X with a draft state: the library refuses the target state (\"%s\"), the restore fails with "
-                            "\"%s\" and C starts at 0 (library lines: %s; restore %d%s%s, n_cache %d)", lay, why.c_str(), err.c_str(), seen.empty() ? "none" : seen.c_str(),
+                check(xn_ok && src_replay >= 0 && dst_replay == 0 && rx.sf.has_draft && !rx.sf.dft.empty() && !rx.sf.spec.empty() &&
+                        expected_lines && r.n_restored == -1 && r.err_restore == err && rc.ok && rc.n_cache == 0,
+                        string_format("restore: %s, no draft, slot file of X with a draft state: rs_replay %d to %d, the restore fails with "
+                            "\"%s\" and C starts at 0 (library lines: %s; restore %d%s%s, n_cache %d)", lay, src_replay, dst_replay, err.c_str(), seen.empty() ? "none" : seen.c_str(),
                             r.n_restored, r.err_restore.empty() ? "" : ": ", r.err_restore.c_str(), rc.n_cache));
             }
         }
