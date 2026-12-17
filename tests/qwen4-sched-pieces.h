@@ -29,6 +29,9 @@ static std::vector<scenario> cases(const std::string & suite) {
         return {{ "grid", { 2048, 2048 }, 1, 2 }, { "grid-append", { 2048, 2048, 4 }, 2, 2 },
                 { "grid-12k", std::vector<int>(6, capacity), 0, 6 }};
     }
+    if (suite == "ring-tail") {
+        return {{ "ring-tail", { 511, 512, 513, 519, 520, 521, 4 } }};
+    }
     if (suite == "turn") {
         return {{ "turn", { 2048, 1020, 1024, 4 }, 2 }, { "short", { 1, 4, 1024, 1025, 4 } },
                 { "partial", { 2047, 4 } }, { "with-output", { 2048 } }, { "one-token", { 1 } }};
@@ -134,8 +137,13 @@ static bool bytes_equal(const std::vector<float> & a, const std::vector<float> &
     return !a.empty() && a.size() == b.size() && !memcmp(a.data(), b.data(), a.size()*sizeof(float));
 }
 
+// Count only target dispatches between llama_process and its synchronization. The draft follows later.
+static int ring_hits = 0;
+static int graph_count = 0;
+static int ring_graphs = 0;
+
 static bool run_case(llama_context * tgt, llama_context * dft, common_speculative * spec, const scenario & s,
-        const llama_tokens & tokens, int end, bool paired, sample & ref) {
+        const llama_tokens & tokens, int end, bool paired, sample & ref, bool ring) {
     int start = end;
     for (int n : s.calls) {
         start -= n;
@@ -177,10 +185,18 @@ static bool run_case(llama_context * tgt, llama_context * dft, common_speculativ
                 b.add(tokens[start + pos + j], pos + j, 0, last && j + 1 == n);
             }
             fprintf(stderr, "PIECE case=%s paired=%d restore=%d pos=%d n=%d out=%d\n", s.name.c_str(), int(paired), pass, pos, n, int(last));
+            const int before = graph_count, eligible = ring_graphs, hits = ring_hits;
             if (llama_process(tgt, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
                 return false;
             }
             llama_synchronize(tgt);
+            if (ring) {
+                const int want = paired ? 30*(ring_graphs - eligible) : 0;
+                if (graph_count == before || ring_hits - hits != want) {
+                    fprintf(stderr, "ring reach mismatch case=%s pos=%d got=%d want=%d\n", s.name.c_str(), pos, ring_hits - hits, want);
+                    return false;
+                }
+            }
             std::vector<float> hidden((size_t) width*n);
             if (!llama_get_embeddings_nextn_rows(tgt, 0, n, hidden.data())) {
                 return false;
@@ -250,6 +266,18 @@ static bool run_case(llama_context * tgt, llama_context * dft, common_speculativ
 
 static void log_piece(ggml_log_level level, const char * text, void * data) {
     log_cb(level, text, data);
+    if (level == GGML_LOG_LEVEL_INFO && strstr(text, "DISPATCH_WITNESS llama id=")) {
+        const char * width = strstr(text, " n=");
+        int n = 0;
+        if (width && sscanf(width, " n=%d", &n) == 1 && n > 0) {
+            ++graph_count;
+            ring_graphs += n >= 512 && n <= 2048;
+        }
+    }
+    if (level == GGML_LOG_LEVEL_INFO && strstr(text, "QWEN4_GDN_RING_HIT ")) {
+        ++ring_hits;
+        fputs(text, stderr);
+    }
     if (level == GGML_LOG_LEVEL_INFO && (strstr(text, "QWEN4_PLE_ORDER_HIT ") || strstr(text, "QWEN4_QUERY_ORDER_HIT ") ||
             strstr(text, "QWEN4_PREFILL_EVENT_HIT ") ||
             strstr(text, "LLAMA_CTX_WITNESS ") || strstr(text, "QWEN4_QSA_TOK_") || strstr(text, "QWEN4_MTP_EH_Q8_HIT ") ||
@@ -259,15 +287,17 @@ static void log_piece(ggml_log_level level, const char * text, void * data) {
 }
 
 static bool run_arm(const char * model, const char * shortlist, const llama_tokens & tokens, int end,
-        const std::vector<scenario> & group, bool paired, std::vector<sample> & ref) {
+        const std::vector<scenario> & group, bool paired, std::vector<sample> & ref, int ring_width) {
     fprintf(stderr, "PIECE arm paired=%d\n", int(paired));
+    // With --ring-* the arm number selects the reference or the trial, not the physical width.
+    const bool wide = ring_width ? ring_width == capacity : paired;
     g_log_witness.clear();
     g_log_offload.clear();
     common_params p;
     p.model.path = model;
     p.n_ctx = 524288;
     p.n_batch = capacity;
-    p.n_ubatch = paired ? capacity : piece;
+    p.n_ubatch = wide ? capacity : piece;
     p.n_parallel = 1;
     p.kv_unified = p.sched_invariant = p.no_host = true;
     p.cache_type_k = p.cache_type_v = GGML_TYPE_Q8_0;
@@ -311,12 +341,16 @@ static bool run_arm(const char * model, const char * shortlist, const llama_toke
             g_log_witness.size() != 2 || llama_n_ctx(d.ctx_tgt) != (uint32_t) p.n_ctx || llama_n_batch(d.ctx_tgt) != capacity ||
             llama_n_ubatch(d.ctx_tgt) != (uint32_t) p.n_ubatch || llama_n_ubatch(d.ctx_dft) != piece ||
             llama_set_sched_piece(d.ctx_tgt, piece/2) || llama_set_sched_piece(d.ctx_tgt, capacity) ||
-            llama_set_sched_piece(d.ctx_dft, piece) || llama_set_sched_piece(d.ctx_tgt, piece) != paired) {
+            llama_set_sched_piece(d.ctx_dft, piece) || llama_set_sched_piece(d.ctx_tgt, piece) != wide) {
         return false;
     }
+    if (ring_width && !paired && ring_hits) {
+        return false;
+    }
+    ring_hits = 0;
     bool ok = true;
     for (size_t i = 0; i < group.size(); ++i) {
-        if (!run_case(d.ctx_tgt, d.ctx_dft, spec.get(), group[i], tokens, end, paired, ref[i])) {
+        if (!run_case(d.ctx_tgt, d.ctx_dft, spec.get(), group[i], tokens, end, paired, ref[i], ring_width != 0)) {
             fprintf(stderr, "PIECE case failed: %s paired=%d\n", group[i].name.c_str(), int(paired));
             ok = false;
             if (!paired) {
@@ -327,13 +361,19 @@ static bool run_arm(const char * model, const char * shortlist, const llama_toke
             ref[i] = {};
         }
     }
+    if (ring_width) {
+        fprintf(stderr, "RING arm=%d width=%d hits=%d\n", int(paired), ring_width, ring_hits);
+        ok = ok && (ring_hits > 0) == paired;
+    }
     return ok;
 }
 
 static int run(int argc, char ** argv) {
     int end = 0;
-    if (argc != 7 || !parse_num(argv[5], end) || end < 1 || end > 1000000 || getenv("LLAMA_BATCH_DEBUG")) {
-        fprintf(stderr, "usage: --check-pieces MODEL SHORTLIST TOKEN_ARRAY_JSON END turn|shallow|indexer|depth|append|grid|deep\n");
+    const int ring_width = argc == 8 && !strcmp(argv[7], "--ring-2048") ? capacity :
+                           argc == 8 && !strcmp(argv[7], "--ring-1024") ? piece : 0;
+    if ((argc != 7 && !ring_width) || !parse_num(argv[5], end) || end < 1 || end > 1000000 || getenv("LLAMA_BATCH_DEBUG")) {
+        fprintf(stderr, "usage: --check-pieces MODEL SHORTLIST TOKEN_ARRAY_JSON END turn|shallow|indexer|depth|append|grid|deep|ring-tail [--ring-1024|--ring-2048]\n");
         return 2;
     }
     const auto group = cases(argv[6]);
@@ -363,9 +403,24 @@ static int run(int argc, char ** argv) {
     }
     llama_log_set(log_piece, nullptr);
     llama_backend_init();
+    // Test-only proc: requires ring tracing, and can suppress but never force a fusion.
+    using reference_fn = bool (*)(bool);
+    reference_fn reference = nullptr;
+    if (ring_width) {
+        auto * dev = ggml_backend_dev_by_name("ROCm0");
+        if (dev) {
+            reference = (reference_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_qwen4_gdn_ring_reference");
+        }
+        if (!reference || !reference(true)) {
+            fprintf(stderr, "ring comparison requires gfx1103, GGML_DISPATCH_WITNESS=1 and GGML_KPERF_TRACE=qwen4.gdn_ring\n");
+            llama_backend_free();
+            return 2;
+        }
+    }
     std::vector<sample> ref(group.size());
-    const bool ok = run_arm(argv[2], argv[3], tokens, end, group, false, ref) &&
-                    run_arm(argv[2], argv[3], tokens, end, group, true, ref) && g_log_errors.empty() && n_harness_err == 0;
+    const bool recorded = run_arm(argv[2], argv[3], tokens, end, group, false, ref, ring_width);
+    const bool ok = (!reference || reference(false)) && recorded &&
+                    run_arm(argv[2], argv[3], tokens, end, group, true, ref, ring_width) && g_log_errors.empty() && n_harness_err == 0;
     llama_backend_free();
     printf("PIECE %s %s\n", argv[6], ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

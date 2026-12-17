@@ -4,6 +4,7 @@
 
 #include "ggml-q35moe-ffn.h"
 #include "q35moe-common.cuh"
+#include "qwen4-gdn-ring.h"
 
 // qwen35moe.pfq8: in a prompt ubatch the node that makes the input of a dense Q8_0 product also writes the Q8_1 copy of that input,
 // with the values, scales and layout of quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4> (blocks of 128 values per column, 32 values per scale).
@@ -609,7 +610,8 @@ static bool q35moe_pfq8_norm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
 
 // gated norm: nodes i, i + 1 = RMS_NORM(x), MUL(norm, ssm_norm), views, UNARY silu/sigmoid(z), MUL(norm, act); returns the nodes to skip, 0 if not taken.
 // With qwen35moe.pfq8_nof32 the skipped nodes include the product.
-static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i,
+        const qwen4_gdn_ring * ring = nullptr) {
     static const char * const suffixes[] = { ".ssm_out.weight" };
     if (!q35moe_pfq8_device(ctx) || i + 3 >= cgraph->n_nodes) {
         return 0;
@@ -660,17 +662,24 @@ static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     if (src1 == nullptr || src1->ne[0] != x->ne[0]*x->ne[1] || src1->ne[1] != n_tokens) {
         return 0;
     }
+    if (ring && (!use_sigmoid || !qwen4_gdn_ring_inputs(cgraph, *ring, norm, z, w))) {
+        return 0;
+    }
     block_q8_1_mmq * y = q35moe_pfq8_keep(ctx, src1, mul2);
     if (y == nullptr) {
         return 0;
     }
-    q35moe_pfq8_trace("gnorm", src1);
     float eps = 0.0f;
     memcpy(&eps, norm->op_params, sizeof(float));
     const int n_heads = x->ne[1];
     constexpr int warps = 4;
     const dim3 grid((n_heads + warps - 1)/warps, n_tokens, 1);
     const bool nof32 = q35moe_pfq8_nof32(ctx, cgraph, k + 2, mul2, src1, k_prod);
+    if (ring && !nof32) {
+        q35moe_pfq8_unkeep(ctx);
+        return 0;
+    }
+    q35moe_pfq8_trace("gnorm", src1);
     auto launch = [&](auto f32_tag, auto sig_tag) {
         constexpr bool F = decltype(f32_tag)::value;
         constexpr bool S = decltype(sig_tag)::value;
@@ -680,7 +689,13 @@ static int q35moe_pfq8_gnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgr
             z->nb[1]/sizeof(float), z->nb[2]/sizeof(float), z->nb[3]/sizeof(float),
             eps, (const float *) w->data, y, n_tokens);
     };
-    if (nof32) {
+    if (ring) {
+        ggml_cuda_q35moe_gdnpf_ring(ctx, ring->op, (float *) ring->state_cpy->src[1]->data, z, w, y, eps);
+        ggml_cuda_cpy(ctx, ring->conv_cpy->src[0], ring->conv_cpy->src[1]);
+        if (ggml_kperf_trace(GGML_KPERF_QWEN4_GDN_RING)) {
+            GGML_LOG_INFO("QWEN4_GDN_RING_HIT heads=%d tokens=%lld\n", n_heads, (long long) n_tokens);
+        }
+    } else if (nof32) {
         if (use_sigmoid) { launch(std::false_type{}, std::true_type{}); }
         else             { launch(std::false_type{}, std::false_type{}); }
     } else {

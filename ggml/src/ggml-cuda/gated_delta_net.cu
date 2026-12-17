@@ -558,4 +558,31 @@ bool ggml_cuda_q35moe_gdnpf_conv_supported(const int device, const ggml_tensor *
 void ggml_cuda_q35moe_gdnpf_conv(ggml_backend_cuda_context & ctx, ggml_tensor * op, float * state_dst) {
     q35moe_gdnpf_conv_launch(ctx, op, state_dst);
 }
+
+// One block owns one complete value head. qwen4_gdn_ring_inputs checked the packed QKVZ row and both cache writes.
+__launch_bounds__(ggml_cuda_get_physical_warp_size() * q35moe_gdnpf_sync_warps, 4)
+static __global__ void q35moe_gdnpf_ring(const float * x, const float * g, const float * beta, const float * initial,
+        float * attention, float * state, int n, uint3 nk, uint3 ns, float scale, q35moe_gdnpf_conv_args ca, q35moe_ring_norm norm) {
+    constexpr int heads = 32, width = 128, key = 16*width, stride = 2*key + 2*heads*width;
+    static_assert(QK8_1_MMQ == width && q35moe_gdnpf_S_v == width && sizeof(block_q8_1_mmq) == 144);
+    __shared__ float4 sm[q35moe_gdnpf_conv_smem<4>()/4];
+    q35moe_gdnpf_lds_body<4, true, true>(sm, x, x + key, x + 2*key, g, beta, initial, attention, state, heads, n,
+            width, stride, stride*n, width, stride, stride*n, 1, heads, heads*n, nk, ns, scale, ca, norm);
+}
+
+void ggml_cuda_q35moe_gdnpf_ring(ggml_backend_cuda_context & ctx, ggml_tensor * op, float * state_dst,
+        const ggml_tensor * z, const ggml_tensor * weight, block_q8_1_mmq * y, float eps) {
+    const int n = (int) op->src[0]->ne[1];
+    const q35moe_gdnpf_conv_args ca = { (const float *) op->src[1]->data, (const float *) op->src[2]->data, 2048, 128,
+        ggml_get_op_params_f32(op, ggml_q35moe_gdnpf_conv_slot_eps), ggml_get_op_params_f32(op, ggml_q35moe_gdnpf_conv_slot_scale) };
+    const q35moe_ring_norm norm = { (const float *) z->data, (const float *) weight->data, y, (int64_t) (z->nb[2]/sizeof(float)), eps };
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_CONV)) {
+        GGML_LOG_INFO("Q35MOE_GDNPF_CONV_HIT heads=32 k_heads=16 tokens=%d state=cache\n", n);
+    }
+    const dim3 grid(8, 1, 4), block(32, q35moe_gdnpf_sync_warps, 1);
+    q35moe_gdnpf_ring<<<grid, block, 0, ctx.stream()>>>((const float *) op->src[0]->data, (const float *) op->src[3]->data,
+            (const float *) op->src[4]->data, (const float *) op->src[5]->data, (float *) op->data, state_dst, n,
+            init_fastdiv_values(16), init_fastdiv_values(1), 1.0f/sqrtf(128.0f), ca, norm);
+    CUDA_CHECK(cudaGetLastError());
+}
 #endif

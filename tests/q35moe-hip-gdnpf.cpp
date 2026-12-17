@@ -25,6 +25,7 @@
 #include "ggml-kperf.h"
 #include "ggml-qwen35-convpf.h"
 #include "ggml-qwen35-decode.h"
+#include "ggml-cuda/qwen4-gdn-ring.h"
 
 #include <cmath>
 #include <cstdint>
@@ -264,8 +265,79 @@ static void fill_conv_inputs(cinputs & in, const ccase & tc, std::mt19937 & rng)
     }
 }
 
+// Host-only: match the real views and both cache copies. A second reader would observe an unwritten F32 result.
+static void ring_guard() {
+    constexpr int heads = 32, n = 512, value = S*heads, channels = 2*value;
+    constexpr size_t fs = sizeof(float);
+    ggml_context * c = ggml_init({64*1024*1024, nullptr, false});
+    ggml_cgraph * gf = ggml_new_graph(c);
+    auto * rows = ggml_new_tensor_2d(c, GGML_TYPE_F32, channels + value, n);
+    auto * cur = ggml_view_3d(c, rows, channels, n, 1, rows->nb[1], rows->nb[2], 0);
+    auto * gate = ggml_view_2d(c, rows, value, n, rows->nb[1], channels*fs);
+    auto * z = ggml_view_4d(c, gate, S, heads, n, 1, S*fs, rows->nb[1], rows->nb[2], 0);
+    auto * past = ggml_new_tensor_2d(c, GGML_TYPE_F32, 3, channels);
+    auto * kernel = ggml_new_tensor_2d(c, GGML_TYPE_F32, 4, channels);
+    auto * g = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, heads, n, 1);
+    auto * beta = ggml_dup_tensor(c, g);
+    auto * initial = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, S, heads, 1);
+    auto * op = ggml_q35moe_try_gdnpf_conv(c, cur, past, kernel, g, beta, initial, 16, 1.e-6f/S, 1.0f/sqrtf(float(S)));
+    check(op != nullptr, "ring conv graph");
+    auto * x = ggml_view_4d(c, op, S, heads, n, 1, S*fs, value*fs, value*n*fs, 0);
+    auto * state = ggml_view_2d(c, op, value*S, 1, value*S*fs, value*n*fs);
+    auto * state_cpy = ggml_cpy(c, state, ggml_dup_tensor(c, state));
+    auto * last = ggml_view_3d(c, cur, channels, 3, 1, cur->nb[1], cur->nb[2], (n - 3)*cur->nb[1]);
+    auto * conv_cpy = ggml_cpy(c, ggml_transpose(c, last), ggml_new_tensor_1d(c, GGML_TYPE_F32, channels*3));
+    auto * norm = ggml_rms_norm(c, x, 1.e-6f);
+    auto * weight = ggml_new_tensor_1d(c, GGML_TYPE_F32, S);
+    for (auto * node : { cur, gate, op, state_cpy, conv_cpy, norm }) {
+        ggml_build_forward_expand(gf, node);
+    }
+    qwen4_gdn_ring ring = { op, state_cpy, conv_cpy };
+    const auto matches = [&]() { return qwen4_gdn_ring_inputs(gf, ring, norm, z, weight); };
+    check(matches(), "ring packed QKVZ and cache writes");
+    z->nb[2] -= fs;
+    check(!matches(), "ring wrong z stride");
+    z->nb[2] += fs;
+    z->view_offs -= fs;
+    check(!matches(), "ring shifted z");
+    z->view_offs += fs;
+    ring.conv_cpy = norm;
+    check(!matches(), "ring missing conv copy");
+    ring.conv_cpy = conv_cpy;
+    void * cell = conv_cpy->src[1]->data;
+    conv_cpy->src[1]->data = z->data;
+    check(!matches(), "ring cache aliases gate");
+    conv_cpy->src[1]->data = cell;
+    cur->ne[1] = 511;
+    check(!matches(), "ring below the minimum width");
+    cur->ne[1] = 2049;
+    check(!matches(), "ring above the validated width");
+    cur->ne[1] = n;
+    initial->ne[2] = 16;
+    check(!matches(), "ring unsupported head count");
+    initial->ne[2] = heads;
+    cur->ne[0] = channels - S;
+    check(!matches(), "ring incomplete QKV row");
+    cur->ne[0] = channels;
+    ggml_set_output(op);
+    check(!matches(), "ring parent is an output");
+    op->flags &= ~GGML_TENSOR_FLAG_OUTPUT;
+    state->flags |= GGML_TENSOR_FLAG_OUTPUT;
+    check(!matches(), "ring state view is an output");
+    state->flags &= ~GGML_TENSOR_FLAG_OUTPUT;
+    check(matches(), "ring restored graph");
+    ggml_build_forward_expand(gf, ggml_sqr(c, x));
+    check(!matches(), "ring extra reader of attention view");
+    ggml_free(c);
+    std::puts("GDN ring guard PASS");
+}
+
 int main(int argc, char ** argv) {
-    check(argc == 2, "usage: q35moe-hip-gdnpf ABS_LIBDIR");
+    if (argc == 2 && !strcmp(argv[1], "--ring-guard")) {
+        ring_guard();
+        return 0;
+    }
+    check(argc == 2, "usage: q35moe-hip-gdnpf ABS_LIBDIR|--ring-guard");
     setenv("GGML_KPERF_TRACE", "qwen35moe.gdnpf_sync,qwen35.gdnpf_sync,qwen35moe.gdnpf_lds,qwen35moe.gdnpf_lds4,qwen35moe.gdnpf_conv", 1);
     const bool on_moe = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_SYNC);
     const bool on_q35 = ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_SYNC);

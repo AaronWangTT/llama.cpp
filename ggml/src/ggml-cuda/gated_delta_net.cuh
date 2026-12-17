@@ -22,3 +22,10 @@ void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, g
 bool ggml_cuda_q35moe_gdnpf_conv_supported(int device, const ggml_tensor * op);
 // state_dst: where the new state goes (the cache row of a fused cpy), nullptr: the tail of the op
 void ggml_cuda_q35moe_gdnpf_conv(ggml_backend_cuda_context & ctx, ggml_tensor * op, float * state_dst = nullptr);
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+struct block_q8_1_mmq;
+// Packed QKVZ, one sequence, 16 key heads and 32 value heads. Writes the cache row and D4 blocks, not the F32 attention output.
+void ggml_cuda_q35moe_gdnpf_ring(ggml_backend_cuda_context & ctx, ggml_tensor * op, float * state_dst,
+        const ggml_tensor * z, const ggml_tensor * weight, block_q8_1_mmq * y, float eps);
+#endif

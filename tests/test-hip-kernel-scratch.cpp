@@ -119,6 +119,7 @@ static const char * const DEFAULT_PATTERNS[] = {
     "q35moe_gdnpf_lds",
     // qwen35moe.gdnpf_conv: q35moe_gdnpf_conv<4> (236 vector registers with ROCm 10.1.0)
     "q35moe_gdnpf_conv",
+    "q35moe_gdnpf_ring",
 #endif
 };
 

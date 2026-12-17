@@ -319,7 +319,18 @@ static constexpr int q35moe_gdnpf_conv_smem() {
     return q35moe_gdnpf_lds_tokens * q35moe_gdnpf_lds_tok<NC>() + q35moe_gdnpf_conv_ring * (2 * q35moe_gdnpf_S_v + q35moe_gdnpf_lds_bcols<NC>());
 }
 
-template <int NC, bool CONV = false>
+#include "q35moe-pfq8-gnorm.cuh"
+
+// One NC=4 block owns all 128 values of a head and can normalize its output in the conv ring.
+struct q35moe_ring_norm {
+    const float * z;
+    const float * weight;
+    block_q8_1_mmq * y;
+    int64_t stride;
+    float eps;
+};
+
+template <int NC, bool CONV = false, bool RING_NORM = false>
 static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
         float4 * smem4,
         const float * q, const float * k, const float * v, const float * g, const float * beta,
@@ -329,7 +340,7 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
         int64_t sv1, int64_t sv2, int64_t sv3,
         int64_t sb1, int64_t sb2, int64_t sb3,
         const uint3 neqk1_magic, const uint3 rq3_magic,
-        float scale, const q35moe_gdnpf_conv_args ca = {}) {
+        float scale, const q35moe_gdnpf_conv_args ca = {}, const q35moe_ring_norm norm = {}) {
     constexpr int S_v           = q35moe_gdnpf_S_v;
     constexpr int cols_per_warp = q35moe_gdnpf_cols_per_warp;
     constexpr int warp_size     = ggml_cuda_get_physical_warp_size();
@@ -351,6 +362,12 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
     static_assert(TOK % 4 == 0 && ROW % 4 == 0, "16-byte reads");
 
     float * sm = (float *) smem4;
+
+    // After staging, slots 3..5 or 11..13 contain dead raw rows. The next stage retains the last three rows instead.
+    static_assert(!RING_NORM || (CONV && NC == 4 && NT == 8 && BC == 128 && S_v == BC && q35moe_gdnpf_conv_ring == 16));
+    const auto ring_row = [&](int t) {
+        return sm + NT*TOK + (3 + (t & NT))*(2*S_v + BC) + (t & (NT - 1))*S_v;
+    };
 
     // the head map of q35moe_gdnpf<true>, S_v/BC column slices per head
     const uint32_t sequence = blockIdx.y;
@@ -575,8 +592,13 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
                 attn_col[c] = q35moe_gdnpf_reduce8(attn_partial[c]);
             }
             if (lane_in_col == 0) {
-                *(float4 *) (attn_data + t * S_v * H + col[0]) =
-                    make_float4(attn_col[0] * scale, attn_col[1] * scale, attn_col[2] * scale, attn_col[3] * scale);
+                if constexpr (RING_NORM) {
+                    *(float4 *) (ring_row(t) + col[0]) =
+                        make_float4(attn_col[0] * scale, attn_col[1] * scale, attn_col[2] * scale, attn_col[3] * scale);
+                } else {
+                    *(float4 *) (attn_data + t * S_v * H + col[0]) =
+                        make_float4(attn_col[0] * scale, attn_col[1] * scale, attn_col[2] * scale, attn_col[3] * scale);
+                }
             }
         }
     };
@@ -696,6 +718,11 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
             return r;
         };
 
+        const auto finish_row = [&](int t) {
+            const float * z = norm.z + t*norm.stride + h_idx*S_v;
+            const float4 o = q35moe_pfq8_gnorm_row<true>(ring_row(t), z, norm.weight, S_v, lane, norm.eps);
+            q35moe_pfq8_store(o, norm.y, h_idx*n_tokens + t, 4*lane);
+        };
         load_raw(0);
         for (int t0 = 0; t0 < n_tokens; t0 += NT) {
             const int nt = min(NT, (int) n_tokens - t0);
@@ -710,6 +737,11 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
             }
             // the inputs are in the ring, the products of the stage before are done
             __syncthreads();
+            if constexpr (RING_NORM) {
+                if (t0 > 0) {
+                    finish_row(t0 - NT + w);
+                }
+            }
             if (w < nt) {
                 const float4 yq = l2(conv4(t0 + w, xq, 0, chq + 4 * lane));
                 const float4 yk = l2(conv4(t0 + w, xk, S_v, chk + 4 * lane));
@@ -732,6 +764,13 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
                 load_raw(t0 + NT);
             }
             tokens(t0);
+        }
+        if constexpr (RING_NORM) {
+            __syncthreads();
+            const int last = ((int) n_tokens - 1)/NT*NT + w;
+            if (last < n_tokens) {
+                finish_row(last);
+            }
         }
     }
 

@@ -4200,6 +4200,17 @@ static int ggml_cuda_try_gdn_cache_fusion(
 }
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+// test-qwen4-cob: compare the same schedule in one process. Only a traced test thread can decline the ring path.
+static thread_local bool qwen4_gdn_ring_reference = false;
+
+static bool ggml_backend_cuda_qwen4_gdn_ring_reference(bool reference) {
+    if (!ggml_kperf_trace(GGML_KPERF_QWEN4_GDN_RING) || qwen4_gdn_ring_reference == reference) {
+        return false;
+    }
+    qwen4_gdn_ring_reference = reference;
+    return true;
+}
+
 // qwen35moe.gdnpf_conv + the cpy of its new state (the tail of the op) into the cache: the cache row the kernel writes the state to,
 // and the nodes to skip; nullptr if the next real node is not that cpy
 static float * ggml_cuda_try_gdnpf_conv_cache_fusion(const ggml_cgraph * cgraph, const int node_idx, int & skip) {
@@ -5178,6 +5189,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_CUSTOM && ggml_cuda_q35moe_gdnpf_conv_supported(cuda_ctx->device, node)) {
         int skip = 0;
         if (float * state_dst = ggml_cuda_try_gdnpf_conv_cache_fusion(cgraph, i, skip)) {
+            if (ggml_kperf_on(GGML_KPERF_QWEN4_GDN_RING) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8_NOF32) && !qwen4_gdn_ring_reference) {
+                const auto next = [cgraph](int j) {
+                    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                        ++j;
+                    }
+                    return j;
+                };
+                const int copy = next(i + skip + 1);
+                const int norm = next(copy + 1);
+                if (norm < cgraph->n_nodes && cgraph->nodes[copy]->op == GGML_OP_CPY && cgraph->nodes[norm]->op == GGML_OP_RMS_NORM) {
+                    const qwen4_gdn_ring ring = { node, cgraph->nodes[i + skip], cgraph->nodes[copy] };
+                    if (const int fused = q35moe_pfq8_gnorm_try(*cuda_ctx, cgraph, norm, &ring)) {
+                        return norm - i + fused;
+                    }
+                }
+            }
             ggml_cuda_q35moe_gdnpf_conv(*cuda_ctx, node, state_dst);
             return skip;
         }
@@ -8757,6 +8784,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_set_inputs_n_async;
     }
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if (strcmp(name, "ggml_backend_qwen4_gdn_ring_reference") == 0) {
+        return (void *)ggml_backend_cuda_qwen4_gdn_ring_reference;
+    }
     if (strcmp(name, "ggml_backend_qwen4_qsa_topk_debug") == 0) {
         return (void *)ggml_backend_cuda_qwen4_qsa_topk_debug;
     }
