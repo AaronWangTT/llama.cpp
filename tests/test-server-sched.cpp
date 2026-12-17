@@ -6333,7 +6333,11 @@ static void run_units() {
             return server_sched_invariant_start_error(bad).find("--sched-piece") != std::string::npos;
         };
         check(refused([](auto & x) { x.sched_invariant = false; }), "units: a piece needs invariant scheduling");
-        check(refused([](auto & x) { x.n_parallel = 2; }), "units: no pairing with multiple slots");
+        for (int n : { 2, 4 }) {
+            common_params multi = p;
+            multi.n_parallel = n;
+            check(server_sched_invariant_start_error(multi).empty(), "units: paired prefill with " + std::to_string(n) + " slots");
+        }
         check(refused([](auto & x) { x.kv_unified = false; }), "units: no pairing with separate KV streams");
         check(refused([](auto & x) { x.n_ubatch = 1024; }), "units: pairing cannot exceed the physical limit");
         check(refused([](auto & x) { x.n_batch = 4096; }), "units: a logical call must hold at most one pair");
@@ -6359,6 +6363,13 @@ static void run_units() {
               "units: the rollback tail after a full piece keeps its own call");
         prompt.resize(2048, { 0, true });
         check(server_sched_call_size(prompt, 0, p.sched_piece, 4) == 2048, "units: two complete pieces remain a single call");
+        std::fill(prompt.begin(), prompt.end(), row{ 3, true });
+        prompt.insert(prompt.begin(), row{ 1, false });
+        check(server_sched_call_size(prompt, 0, p.sched_piece, 4) == 1 && server_sched_call_size(prompt, 1, p.sched_piece, 4) == 2048,
+              "units: generation in another slot leaves the prompt pair in its own call");
+        std::fill(prompt.begin() + 1025, prompt.end(), row{ 2, true });
+        check(server_sched_call_size(prompt, 1, p.sched_piece, 4) == 1024 && server_sched_call_size(prompt, 1025, p.sched_piece, 4) == 1024,
+              "units: pieces from different slots stay in separate calls");
     }
 #if !defined(_WIN32)
     // a draft file without "<arch>.block_count", or with it as a string: its speculative type is not detected and the process goes on. The

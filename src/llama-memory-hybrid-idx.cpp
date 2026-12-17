@@ -372,6 +372,24 @@ void llama_memory_hybrid_idx::set_qsa_tok_reserve(bool mtp, uint32_t n_tokens, u
     qsa_tok_rsv_out = n_outputs_max;
 }
 
+std::pair<uint32_t, uint32_t> llama_memory_hybrid_idx::kv_window(uint32_t lo, uint32_t hi, uint32_t full) const {
+    if (hi > lo) {
+        // Preserve the alignment of the K/V views, including a window shifted back at the end of the cache.
+        const uint32_t size = mem_idx->get_size();
+        const uint32_t align = get_kv_win_align();
+        uint32_t c0 = lo - lo % align;
+        const uint32_t n = mem_idx->get_n_kv_pad(hi - c0);
+        if (c0 > size - n) {
+            c0 = size - n;
+            c0 -= c0 % align;
+        }
+        if (n < full && c0 + n >= hi) {
+            return { c0, n };
+        }
+    }
+    return { 0, full };
+}
+
 uint32_t llama_memory_hybrid_idx::get_kpool_dense_n_kv() const {
     const uint32_t kpool = get_kpool();
     if (kpool == 0) {
@@ -1589,19 +1607,11 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
                 hi = std::max(hi, r.second);
             }
         }
-        if (hi > lo) {
-            // the views from the window keep the 16-byte alignment that the attention kernels check (the start of the cache has it)
-            const uint32_t align = mem->get_kv_win_align();
-            uint32_t c0 = lo - lo % align;
-            const uint32_t n = idx->get_n_kv_pad(hi - c0);
-            if (c0 + n > kv_size) {
-                c0  = kv_size - n;
-                c0 -= c0 % align;
-            }
-            if (n < get_idx()->get_n_kv() && c0 + n >= hi) {
-                st.win_n  = n;
-                st.win_c0 = c0;
-            }
+        const uint32_t full = get_idx()->get_n_kv();
+        const auto window = mem->kv_window(lo, hi, full);
+        if (window.second < full) {
+            st.win_c0 = window.first;
+            st.win_n  = window.second;
         }
     }
 

@@ -2116,17 +2116,41 @@ bool llama_context::can_pair_prompt(const llama_batch_ext & batch) const {
             return false;
         }
     }
-    const auto * mem = static_cast<const llama_memory_hybrid_idx *>(memory.get());
-    const auto * kv = mem->get_mem_attn();
-    const auto & cells = kv->get_cells(0);
-    const uint32_t prefix = cells.seq_n_cells(0);
-    if (cells.get_used() != prefix || cells.used_max_p1() != prefix || prefix > kv->get_size() ||
-            2*p > kv->get_size() - prefix || (prefix && (kv->seq_pos_min(0) != 0 || kv->seq_pos_max(0) != (int64_t) prefix - 1))) {
+    const auto & input = balloc->get_batch();
+    if (!llama_sched_piece_prompt(batch.tokens, input, p, balloc->get_n_outputs(), cparams.n_seq_max)) {
         return false;
     }
-    return llama_sched_piece_prompt(batch.tokens, balloc->get_batch(), p, balloc->get_n_outputs(), prefix) &&
-           llama_sched_piece_same_route(p, prefix, hparams.indexer_kpool, hparams.indexer_top_k,
-                   kv->get_n_kv_pad(prefix + p), kv->get_n_kv_pad(prefix + 2*p), ggml_qwen4_qsa_tok_gf_max_kv());
+    const auto * mem = static_cast<const llama_memory_hybrid_idx *>(memory.get());
+    const auto * kv = mem->get_mem_attn();
+    const llama_seq_id owner = input.seq_id[0][0];
+    const auto & cells = kv->get_cells(owner);
+    const uint32_t prefix = cells.seq_n_cells(owner);
+    if ((uint32_t) input.pos[0] != prefix ||
+            (prefix && (kv->seq_pos_min(owner) != 0 || kv->seq_pos_max(owner) != (int64_t) prefix - 1))) {
+        return false;
+    }
+
+    const auto slot = kv->find_paired_slot(owner, p);
+    if (slot.empty()) {
+        return false;
+    }
+    // Pool counts use the owner's logical prefix. The attention window uses the actual cells, including holes.
+    const bool window = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KV_WINDOW);
+    const auto range = cells.seq_cell_range(owner);
+    uint32_t lo = prefix ? range.first : UINT32_MAX;
+    uint32_t hi = range.second;
+    auto add_piece = [&](uint32_t first) {
+        for (uint32_t i = first; i < first + p; ++i) {
+            lo = std::min(lo, slot.idxs[0][i]);
+            hi = std::max(hi, slot.idxs[0][i] + 1);
+        }
+        const uint32_t full = kv->get_n_kv_pad(std::max(cells.used_max_p1(), hi));
+        return window ? mem->kv_window(lo, hi, full).second : full;
+    };
+    const uint32_t kv_first = add_piece(0);
+    const uint32_t kv_both  = add_piece(p);
+    return llama_sched_piece_same_route(p, prefix, hparams.indexer_kpool, hparams.indexer_top_k,
+            kv_first, kv_both, ggml_qwen4_qsa_tok_gf_max_kv());
 }
 
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
@@ -3575,8 +3599,10 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp) {
     llama_memory_context_ptr mctx;
 
     // Keep the caller's logical split for every partial call and for generation. Never join separate decode calls.
-    const uint32_t limit = cparams.sched_piece && !can_pair_prompt(batch_inp) ? cparams.sched_piece : cparams.n_ubatch;
+    uint32_t limit;
     while (true) {
+        // A retry after cache optimization can have a different placement.
+        limit = cparams.sched_piece && !can_pair_prompt(batch_inp) ? cparams.sched_piece : cparams.n_ubatch;
         mctx = memory->init_batch(*balloc, limit, embd_all);
         if (!mctx) {
             return -2;

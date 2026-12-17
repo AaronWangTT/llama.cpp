@@ -7193,8 +7193,8 @@ std::string server_sched_invariant_start_error(const common_params & params) {
     }
     if (params.sched_piece != 0) {
         const int32_t piece = params.sched_piece;
-        if (!params.sched_invariant || params.n_parallel != 1 || !params.kv_unified) {
-            return "--sched-piece requires --sched-invariant, --parallel 1 and --kv-unified";
+        if (!params.sched_invariant || !params.kv_unified) {
+            return "--sched-piece requires --sched-invariant and --kv-unified";
         }
         if (piece < 1 || params.n_batch != 2LL*piece || params.n_ubatch != params.n_batch || params.speculative.draft.n_ubatch != piece) {
             return "--sched-piece P requires --batch-size and --ubatch-size of 2*P and --spec-draft-n-ubatch P";

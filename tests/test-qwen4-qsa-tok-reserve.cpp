@@ -404,9 +404,13 @@ static void check_sched_piece() {
     c.embeddings_nextn = c.embeddings_nextn_dev = true;
     check(llama_sched_piece_supported(c, p), "two complete target pieces");
     check(!llama_sched_piece_supported(c, 0) && !llama_sched_piece_supported(c, 512), "absent or untested reference width");
-    c.n_seq_max = 2;
-    check(!llama_sched_piece_supported(c, p), "do not change co-batched schedules");
-    c.n_seq_max = 1;
+    for (uint32_t slots : { 2u, 4u }) {
+        c.n_seq_max = slots;
+        check(llama_sched_piece_supported(c, p), "allow one request in a multi-slot context");
+    }
+    c.ubatch_one_seq = false;
+    check(!llama_sched_piece_supported(c, p), "the target still splits ubatches by sequence");
+    c.ubatch_one_seq = true;
     c.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     check(!llama_sched_piece_supported(c, p), "do not change draft splits");
     c.ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
@@ -436,19 +440,32 @@ static void check_sched_piece() {
         tokens[i].id = ids[i];
         pos[i] = (llama_pos) (start + i);
     }
-    auto prompt = [&]() { return llama_sched_piece_prompt(tokens, b, p, 0, start); };
+    auto prompt = [&]() { return llama_sched_piece_prompt(tokens, b, p, 0, c.n_seq_max); };
     check(prompt() && eligible(start), "full contiguous call at an odd cached prefix");
-    check(!llama_sched_piece_prompt(tokens, b, p, 1, start), "missing requested output");
+    seq = -1;
+    check(!prompt(), "negative owner");
+    seq = c.n_seq_max;
+    check(!prompt(), "owner outside the configured slots");
+    seq = c.n_seq_max - 1;
+    check(prompt(), "both pieces belong to the last slot");
+    llama_seq_id other = 0;
+    std::fill(seqs.begin() + p, seqs.end(), &other);
+    check(!prompt(), "two individually valid pieces in different slots");
+    std::fill(seqs.begin() + p, seqs.end(), &seq);
+    seqs.front() = nullptr;
+    check(!prompt(), "missing first owner");
+    seqs.front() = &seq;
+    check(!llama_sched_piece_prompt(tokens, b, p, 1, c.n_seq_max), "missing requested output");
     tokens.back().output = true;
-    check(!llama_sched_piece_prompt(tokens, b, p, 1, start), "allocator mask mismatch");
+    check(!llama_sched_piece_prompt(tokens, b, p, 1, c.n_seq_max), "allocator mask mismatch");
     outputs.back() = 1;
-    check(llama_sched_piece_prompt(tokens, b, p, 1, start), "only the last token requests logits");
+    check(llama_sched_piece_prompt(tokens, b, p, 1, c.n_seq_max), "only the last token requests logits");
     tokens[p - 1].output = true;
     outputs[p - 1] = 1;
-    check(!llama_sched_piece_prompt(tokens, b, p, 2, start), "multiple outputs");
+    check(!llama_sched_piece_prompt(tokens, b, p, 2, c.n_seq_max), "multiple outputs");
     tokens.back().output = false;
     outputs.back() = 0;
-    check(!llama_sched_piece_prompt(tokens, b, p, 1, start), "output before the join");
+    check(!llama_sched_piece_prompt(tokens, b, p, 1, c.n_seq_max), "output before the join");
     tokens[p - 1].output = false;
     outputs[p - 1] = 0;
     pos[p]++;

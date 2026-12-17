@@ -337,6 +337,9 @@ public:
     // qwen4.qsa_kv_window: the windows start at a multiple of this many cells, see llama_kv_cache::get_cell_align
     uint32_t get_kv_win_align() const { return kv_win_align; }
 
+    // Aligned attention view (first cell, padded width) for the physical range [lo, hi).
+    std::pair<uint32_t, uint32_t> kv_window(uint32_t lo, uint32_t hi, uint32_t full) const;
+
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale

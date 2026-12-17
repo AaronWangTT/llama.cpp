@@ -1814,7 +1814,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_SCHED_INVARIANT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--sched-piece"}, "P",
-        "use logical prompt pieces of P tokens with --sched-invariant and allow two complete pieces per target ubatch; currently requires P=1024, -b and -ub of 2*P, --parallel 1, --kv-unified, q8_0 K/V, built-in draft-mtp and --spec-draft-n-ubatch P (default: disabled)",
+        "use logical prompt pieces of P tokens with --sched-invariant and allow two complete pieces of the same request per target ubatch; currently requires P=1024, -b and -ub of 2*P, --kv-unified, q8_0 K/V, built-in draft-mtp and --spec-draft-n-ubatch P (default: disabled)",
         [](common_params & params, int value) {
             if (value < 1) {
                 throw std::invalid_argument("--sched-piece must be positive");

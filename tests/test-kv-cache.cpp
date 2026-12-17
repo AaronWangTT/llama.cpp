@@ -916,6 +916,43 @@ static void put_tokens(llama_memory_recurrent * rs, llama_seq_id s, llama_pos p0
     GGML_ASSERT(rs->find_slot(u.ub));
 }
 
+static void test_paired_slot() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 1);
+    constexpr int piece = 1024;
+    constexpr int slots = 4;
+    llama_kv_cache kv(*model, true, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true, 4*piece, slots, 0,
+            LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+    auto compare = [&](llama_seq_id seq, const char * label) {
+        const test_kv_view before(kv, slots);
+        const llama_pos start = kv.seq_pos_max(seq) + 1;
+        test_ubatch first(seq_tokens(seq, start, piece), 1);
+        test_ubatch next(seq_tokens(seq, start + piece, piece), 1);
+        const auto pair = kv.find_paired_slot(seq, piece);
+        const auto ref = kv.prepare({ first.ub, next.ub });
+        test_check("paired-slot", !pair.empty() && pair.size() == 2*piece && ref.size() == 2 &&
+                std::equal(ref[0].idxs[0].begin(), ref[0].idxs[0].end(), pair.idxs[0].begin()) &&
+                std::equal(ref[1].idxs[0].begin(), ref[1].idxs[0].end(), pair.idxs[0].begin() + piece) &&
+                before.diff(test_kv_view(kv, slots)) == "same", label);
+    };
+    put_tokens(&kv, 0, 0, 300);
+    put_tokens(&kv, 3, 0, 33);
+    compare(3, "nonzero owner after a live neighbor");
+    put_tokens(&kv, 1, 0, 512);
+    GGML_ASSERT(kv.seq_rm(0, 0, -1));
+    compare(3, "fill holes across other live sequences");
+    put_tokens(&kv, 2, 0, 2*piece);
+    test_check("paired-slot", kv.find_paired_slot(3, piece).empty(), "no room for a pair");
+
+    // A high search head can restart at zero for one piece but not for two.
+    kv.clear(false);
+    test_ubatch at_end(seq_tokens(1, 0, 1), 1);
+    auto slot = kv.find_slot(at_end.ub, false);
+    slot.idxs[0][0] = 3*piece;
+    kv.apply_ubatch(slot, at_end.ub);
+    test_check("paired-slot", kv.find_paired_slot(3, piece).empty(), "keep the original placement when the searches start differently");
+}
+
 // llama_memory_seq_ends_at() of each memory of more than one cache: true only if each cache that holds positions ends at pos_end
 // sequence 1 is checked, sequence 0 holds 0..2 in each cache
 static void test_seq_ends_at() {
@@ -1144,6 +1181,7 @@ int main() {
     test_attn_mask_rows(4);
 
     test_prepare_cursor();
+    test_paired_slot();
     test_prepare_swa(true);
     test_prepare_swa(false);
     test_import_swa();

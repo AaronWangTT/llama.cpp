@@ -955,6 +955,38 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
+// Start at zero if there are many unused cells before the head.
+static uint32_t kv_search_start(uint32_t head, uint32_t used, uint32_t n_tokens) {
+    return head > used + 2ull*n_tokens ? 0 : head;
+}
+
+llama_kv_cache::slot_info llama_kv_cache::find_paired_slot(llama_seq_id seq_id, uint32_t piece) const {
+    if (n_stream != 1 || n_swa != 0 || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || !piece) {
+        return {};
+    }
+    const auto & cells = get_cells(seq_id);
+    const uint32_t used = cells.get_used();
+    const uint32_t head = v_heads[0];
+    if (2ull*piece > cells.size() - used || kv_search_start(head, used, piece) != kv_search_start(head, used, 2*piece)) {
+        return {};
+    }
+
+    // Without SWA both searches consume the same free cells in order, unless the second piece restarts at zero.
+    llama_ubatch pair = {};
+    pair.n_tokens = pair.n_seq_tokens = 2*piece;
+    pair.n_seqs = pair.n_seqs_unq = 1;
+    pair.seq_id_unq = &seq_id;
+    auto slot = find_slot(pair, false);
+    if (slot.empty()) {
+        return {};
+    }
+    const uint32_t next = slot.idxs[0][piece - 1] + 1;
+    if (kv_search_start(next, used + piece, piece) != next) {
+        return {};
+    }
+    return slot;
+}
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
     if (debug > 0) {
@@ -1058,13 +1090,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         const auto & cells = v_cells[seq_to_stream[seq_id]];
 
-        uint32_t head_cur = v_heads[seq_to_stream[seq_id]];
-
-        // if we have enough unused cells before the current head ->
-        //   better to start searching from the beginning of the cache, hoping to fill it
-        if (head_cur > cells.get_used() + 2*n_tokens) {
-            head_cur = 0;
-        }
+        uint32_t head_cur = kv_search_start(v_heads[seq_to_stream[seq_id]], cells.get_used(), n_tokens);
 
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
