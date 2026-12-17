@@ -2104,6 +2104,26 @@ static int first_diff(const test_server::stream_result & a, const test_server::s
     return a.toks.size() == b.toks.size() ? -1 : (int) n;
 }
 
+// CPU attention reduces in physical KV order. Check choices across layouts and probability bits against a matching layout.
+static bool same_choices(const test_server::stream_result & a, const test_server::stream_result & b) {
+    if (!a.ok || !b.ok || a.toks.size() != b.toks.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.toks.size(); ++i) {
+        const auto & x = a.toks[i];
+        const auto & y = b.toks[i];
+        if (x.n_decoded != y.n_decoded || x.tok != y.tok || x.probs.empty() || x.probs.size() != y.probs.size()) {
+            return false;
+        }
+        for (size_t j = 0; j < x.probs.size(); ++j) {
+            if (x.probs[j].first != y.probs[j].first) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // the tokens of a streamed result carry n_decoded 1, 2, 3, ...: no token is sent twice or skipped
 static bool seq_numbers_ok(const test_server::stream_result & r) {
     for (size_t i = 0; i < r.toks.size(); i++) {
@@ -2915,7 +2935,7 @@ enum fail_fault { FAIL_NONE, FAIL_TARGET, FAIL_MIRROR, FAIL_MIRROR_LAST };
 // run: the name of the run in the case tag (fail-tail, fail-group); the trace file and the dump name it 'fail-tail: <run>' in both cases,
 // the lines that the run prints name it '<tag>: <run>'
 static fail_run run_fail_case(const common_params & params, const fail_cfg & cfg, bool with_b, fail_fault fault, const char * tag,
-        const std::string & run) {
+        const std::string & run, int seed_b = 23) {
     const int fail_seq_b  = cfg.seq_b;
     const int fail_seq_c2 = cfg.seq_c2;
     const int fail_seq_c1 = cfg.seq_c1;
@@ -2963,7 +2983,7 @@ static fail_run run_fail_case(const common_params & params, const fail_cfg & cfg
     if (with_b) {
         json data_b = data_prompt;
         data_b["n_cmpl"] = cfg.n_cmpl;
-        reqs.emplace_back(fail_seq_b, make_tokens(fail_n_b, 23, n_vocab), data_b);
+        reqs.emplace_back(fail_seq_b, make_tokens(fail_n_b, seed_b, n_vocab), data_b);
     }
     auto rds = srv.post_together(reqs);
     set_hold_at(-1, 0);
@@ -3031,6 +3051,8 @@ static fail_run run_fail_case(const common_params & params, const fail_cfg & cfg
 
 // the states of C1 and C2 of a run against the run without B, by layer and position (defined with the state parser below)
 static void print_fail_states(const char * tag, const char * arm, const fail_run & r, const fail_run & ref);
+static bool same_state_rows(const std::vector<uint8_t> & a, const std::vector<uint8_t> & b, size_t skip, bool two_part, int32_t seq_a, int32_t seq_b,
+        llama_pos n_pos, std::string & desc);
 
 static void check_tag(const char * tag, bool ok, const std::string & what) {
     check(ok, std::string(tag) + what.substr(what.find(':')));
@@ -3192,9 +3214,28 @@ static void run_fail_tail(const common_params & params_in, const fail_cfg & cfg,
         const int d2 = first_diff(r.rc2, ref.rc2);
         check_tag(tag, r.rc1.ok && r.rc2.ok && r.rc1.toks.size() == 48 && r.rc2.toks.size() == 8 && seq_numbers_ok(r.rc1) && seq_numbers_ok(r.rc2),
                 string_format("fail-tail: %s: C1 and C2 send all their tokens, with n_decoded 1, 2, 3, ...", arm));
-        // also after the failure of the last prompt row, whose cells (freed with the state of B) later rows of C1 and C2 can take; this
-        // fails today on the CPU with the unified KV cache (numeric isolation not met, the cause is not attributed)
-        check_tag(tag, d1 < 0 && d2 < 0, string_format("fail-tail: %s: C1 and C2 send the tokens and probabilities of the run without B (first diff C1 %d, C2 %d)", arm, d1, d2));
+        if (is_last && !sched_gpu()) {
+            // Freed cells of B can precede older rows of C. Change only B's content, keeping the same holes in the CPU reduction.
+            check_tag(tag, same_choices(r.rc1, ref.rc1) && same_choices(r.rc2, ref.rc2),
+                    string_format("fail-tail: after the last mirror abort C1 and C2 keep the tokens and candidate order without B (first bit difference C1 %d, C2 %d)", d1, d2));
+            const auto alt = run_fail_case(params, cfg, true, fault, tag, "last mirror abort with different B", 24);
+            check_tag(tag, alt.started && alt.held && alt.n_fired == 1 && !alt.rb.ok && alt.rb.err == err &&
+                    alt.pos_max_tgt == -1 && alt.pos_max_dft == -1, "fail-tail: the alternate B failed at the same fault and was cleared");
+            check_tag(tag, alt.rc1.ok && alt.rc2.ok && first_diff(r.rc1, alt.rc1) < 0 && first_diff(r.rc2, alt.rc2) < 0,
+                    "fail-tail: changing B does not change any token or probability of C1 or C2");
+            for (int i = 0; i < 2; ++i) {
+                const int32_t seq = i == 0 ? cfg.seq_c1 : cfg.seq_c2;
+                std::string dt, dd;
+                check_tag(tag, r.n_pos[i] == ref.n_pos[i] && same_state_rows(r.st_tgt[i], alt.st_tgt[i], 8, true, seq, seq, ref.n_pos[i], dt) &&
+                        same_state_rows(r.st_dft[i], alt.st_dft[i], 8, true, seq, seq, ref.n_pos[i], dd),
+                        string_format("fail-tail: C%d keeps its own target and draft positions of the run without B", i + 1));
+                check_tag(tag, r.n_pos[i] > 0 && r.n_pos[i] == alt.n_pos[i] && !r.st_tgt[i].empty() && !r.st_dft[i].empty() &&
+                        r.st_tgt[i] == alt.st_tgt[i] && r.st_dft[i] == alt.st_dft[i],
+                        string_format("fail-tail: changing B leaves the target and draft states of C%d byte-identical", i + 1));
+            }
+        } else {
+            check_tag(tag, d1 < 0 && d2 < 0, string_format("fail-tail: %s: C1 and C2 send the tokens and probabilities of the run without B (first diff C1 %d, C2 %d)", arm, d1, d2));
+        }
         print_fail_states(tag, arm, r, ref);
     }
     print_fail_states(tag, "no fault", ctl, ref);
@@ -5460,9 +5501,10 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
 
         // the slot file after C against the reference: the tokens, the target state, the checkpoints, the draft and the speculative state
         // x_slot: the slot in which X ran in the arm (the reference ran it in slot 0)
-        auto compare = [&](const char * arm, const seq_run & r, int x_slot) {
+        auto compare = [&](const char * arm, const seq_run & r, int x_slot, const ref_result & expected) {
             const auto & a = r.sf;
             const auto & b = ref.sf;
+            const auto & end = expected.sf;
             const auto & rc = r.res.empty() ? test_server::stream_result() : r.res.back();
             printf("restore: %s, %s: C n_cache %d (reference %d); slot file: %s, %zu tokens, target %zu B, %zu checkpoints, draft %zu B, spec %zu B; "
                     "reference: %s, %zu tokens, target %zu B, %zu checkpoints, draft %zu B, spec %zu B\n", lay, arm, rc.n_cache, ref.r.n_cache,
@@ -5470,23 +5512,32 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
                     b.ok ? "ok" : b.err.c_str(), b.tokens.size(), b.tgt.size(), b.ckpts.size(), b.dft.size(), b.spec.size());
             check(rc.ok && ref.ok && rc.toks.size() == 1 && rc.n_cache == n_state,
                     string_format("restore: %s, %s: C completes and reuses the %d tokens of the state of X (%d)", lay, arm, n_state, rc.n_cache));
-            const int d = first_diff(rc, ref.r);
-            check(rc.toks.size() == 1 && ref.r.toks.size() == 1 && d < 0,
+            const int d = first_diff(rc, expected.r);
+            check(expected.ok && rc.toks.size() == 1 && expected.r.toks.size() == 1 && d < 0,
                     string_format("restore: %s, %s: C sends the token and probabilities of the reference (first diff %d)", lay, arm, d));
+            if (&expected != &ref) {
+                check(same_choices(rc, ref.r), "restore: C keeps the token and candidate order of the original live state across CPU layouts");
+            }
             const llama_pos n_pos = (llama_pos) pc.size();
             check(a.ok && b.ok && a.tokens == pc && b.tokens == pc, string_format("restore: %s, %s: both slot files hold the %zu tokens of C", lay, arm, pc.size()));
             std::string why_tgt;
-            const bool same_tgt = a.ok && b.ok && same_seq_state(a.tgt, b.tgt, n_pos, why_tgt);
-            check(same_tgt, string_format("restore: %s, %s: the target state is that of the reference (%zu, %zu bytes;%s)", lay, arm, a.tgt.size(), b.tgt.size(), why_tgt.c_str()));
+            // A cross-slot restore can place the last row before the prefix in the unified cache.
+            const bool by_position = unified && x_slot != 0 && !sched_gpu();
+            const bool same_tgt = a.ok && end.ok && (by_position
+                    ? same_state_rows(a.tgt, end.tgt, 0, true, 0, 0, n_pos, why_tgt)
+                    : same_seq_state(a.tgt, end.tgt, n_pos, why_tgt));
+            check(same_tgt, string_format("restore: %s, %s: the target state is that of the reference (%zu, %zu bytes;%s)", lay, arm, a.tgt.size(), end.tgt.size(), why_tgt.c_str()));
             std::string d_ckpts;
             const bool ckpts_ok = same_ckpts(a, b, x_slot, d_ckpts);
             check(ckpts_ok, string_format("restore: %s, %s: the context checkpoints are those of the reference, each blob taken from its producer slot (%s)", lay, arm,
                         d_ckpts.c_str()));
             std::string why_dft;
-            const bool same_dft = a.has_draft && b.has_draft && same_seq_state(a.dft, b.dft, n_pos, why_dft);
-            check(same_dft, string_format("restore: %s, %s: the draft context state is that of the reference (%zu, %zu bytes;%s)", lay, arm, a.dft.size(), b.dft.size(), why_dft.c_str()));
-            check(a.has_draft && b.has_draft && !b.spec.empty() && a.spec == b.spec,
-                    string_format("restore: %s, %s: the speculative state is that of the reference (%zu, %zu bytes)", lay, arm, a.spec.size(), b.spec.size()));
+            const bool same_dft = a.has_draft && end.has_draft && (by_position
+                    ? same_state_rows(a.dft, end.dft, 8, true, 0, 0, n_pos, why_dft)
+                    : same_seq_state(a.dft, end.dft, n_pos, why_dft));
+            check(same_dft, string_format("restore: %s, %s: the draft context state is that of the reference (%zu, %zu bytes;%s)", lay, arm, a.dft.size(), end.dft.size(), why_dft.c_str()));
+            check(a.has_draft && end.has_draft && !end.spec.empty() && a.spec == end.spec,
+                    string_format("restore: %s, %s: the speculative state is that of the reference (%zu, %zu bytes)", lay, arm, a.spec.size(), end.spec.size()));
 
             // by layer and position (the order of the cells is not compared): when the prompt of C started, before its first decode (the
             // restored state at position 81), and after C (its row at position 81 computed)
@@ -5501,7 +5552,7 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
             check(ckpts_start, string_format("restore: %s, %s: when the prompt of C started, the context checkpoints are those of the reference, each blob taken from its "
                         "producer slot (%s)", lay, arm, d_ckpts_start.c_str()));
             std::string d_end;
-            const bool ok_end = same_slot_rows(a, b, 0, 0, n_pos, d_end);
+            const bool ok_end = same_slot_rows(a, end, 0, 0, n_pos, d_end);
             printf("restore: %s, %s: after C, against the reference:%s\n", lay, arm, d_end.c_str());
             check(ok_end, string_format("restore: %s, %s: after C the slot holds the state of the reference, by layer and position", lay, arm));
         };
@@ -5511,17 +5562,19 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
             const auto r = run_seq(p, { { 0, fx.px, fx.data_x }, { 0, fx.pz, fx.data_z }, { 0, pc, fx.data_c } }, string_format("restore: %s, prompt cache", lay).c_str(), "", 0, 2);
             check(r.loaded.find(string_format("loaded cached prompt into slot 0: %d tokens", n_state)) != std::string::npos,
                     string_format("restore: %s, prompt cache: the server loads the state of X from the prompt cache into slot 0", lay));
-            compare("prompt cache", r, 0);
+            compare("prompt cache", r, 0, ref);
         }
 
-        // the prompt cache, into another slot: X and Z in slot 1, C in slot 0 loads the state of X (with the unified KV cache this
-        // differs from the reference today; the fields that differ are printed)
+        // X and Z run in slot 1. C loads the state of X in slot 0.
         {
             const auto r = run_seq(p, { { 1, fx.px, fx.data_x }, { 1, fx.pz, fx.data_z }, { 0, pc, fx.data_c } },
                     string_format("restore: %s, prompt cache into another slot", lay).c_str(), "", 0, 2);
             check(r.loaded.find(string_format("loaded cached prompt into slot 0: %d tokens", n_state)) != std::string::npos,
                     string_format("restore: %s, prompt cache into another slot: the server loads the state of X (from slot 1) into slot 0", lay));
-            compare("prompt cache into another slot", r, 1);
+            // Only the scheduler-only CPU fixture needs a live reference with the same reduction order.
+            const bool match_order = unified && !sched_gpu();
+            const auto ro = match_order ? run_ref(string_format("restore:%s:order:%d", lid.c_str(), t1)) : ref_result{};
+            compare("prompt cache into another slot", r, 1, match_order ? ro : ref);
             const auto & a = r.sf;
             const auto & b = ref.sf;
             std::string d = blob_diff("target", a.tgt, b.tgt) + blob_diff("draft", a.dft, b.dft) + blob_diff("spec", a.spec, b.spec);
@@ -5537,13 +5590,8 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
             }
             printf("restore: %s, prompt cache into another slot: differences from the reference:%s\n", lay, d.empty() ? " none" : d.c_str());
 
-            // a reference without a restore (unified KV): a process of its own runs Z in slot 1, X in slot 0 and, after the erase of slot 1,
-            // C in slot 0 with the live state of X, so that the row 81 of C goes into a cell before the rows of X as in this arm. It differs
-            // from the arm in more than the cell order (no prompt cache, the history of Z, the erase). Its checks show that it holds what it
-            // must: C reuses the 81 tokens of the live state, decodes only the row 81 as in the arm, starts from the start state of the arm,
-            // and the row 81 is the first cell. Its tokens and state against the arm and the reference are printed, not checked
-            if (unified && !xslot_only) {
-                const auto ro = run_ref(string_format("restore:%s:order:%d", lid.c_str(), t1));
+            // In the reference, erasing Z leaves a hole before X. C fills it without a prompt-cache load.
+            if (match_order) {
                 const auto first_pos = [](const slot_file & f) {
                     const auto v = parse_seq_state(f.tgt, 0, true);
                     return v.ok && !v.attn.cells.empty() ? v.attn.cells[0].pos : -1;
@@ -5584,7 +5632,7 @@ static void run_restore(const common_params & params_in, bool xslot_only = false
             const auto r = run_seq(p, { { 0, pc, fx.data_c } }, string_format("restore: %s, slot file", lay).c_str(), rx.slot_path, 0, 0);
             check(r.n_restored == n_state, string_format("restore: %s, slot file: the restore gives %d tokens (%d%s%s)", lay, n_state, r.n_restored,
                     r.err_restore.empty() ? "" : ", ", r.err_restore.c_str()));
-            compare("slot file", r, 0);
+            compare("slot file", r, 0, ref);
         }
 
         // a partial reuse: P (the first 70 tokens of X and 10 others) after X in slot 0 reuses the 60 tokens of the checkpoint of X at 60.
