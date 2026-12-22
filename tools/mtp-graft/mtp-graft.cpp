@@ -395,9 +395,11 @@ static int run(const graft_params & params) {
         shard_link sl;
         sl.target = std::filesystem::absolute(split_name(split_prefix(params.base), idx));
         sl.link   = params.out.empty() ? std::filesystem::path() : std::filesystem::path(split_name(split_prefix(params.out), idx));
-        if (!std::filesystem::exists(sl.target)) {
-            throw std::runtime_error("shard " + sl.target.string() + " not found");
+        if (!std::filesystem::is_regular_file(sl.target)) {
+            throw std::runtime_error("shard " + sl.target.string() + " not found or not a regular file");
         }
+        // A hard link must share the shard's inode, not a relative symlink resolved from a new directory.
+        sl.target = std::filesystem::canonical(sl.target);
         if (!sl.link.empty() && (std::filesystem::exists(sl.link) || std::filesystem::is_symlink(sl.link))) {
             std::error_code ec;
             if (!std::filesystem::equivalent(sl.link, sl.target, ec)) {
@@ -434,6 +436,9 @@ static int run(const graft_params & params) {
             throw std::runtime_error("cannot make the " + link_mode + " link " + sl.link.string() + " -> " + sl.target.string() + ": " + ec.message() +
                 (link_mode == "hard" ? " (a hard link needs --out on the filesystem of the base; --link sym makes symbolic links)"
                                      : " (on Windows a symbolic link needs Developer Mode or administrator rights; --link hard works with --out on the volume of the base)"));
+        }
+        if (!std::filesystem::equivalent(sl.link, sl.target, ec)) {
+            throw std::runtime_error(sl.link.string() + " does not resolve to shard " + sl.target.string());
         }
         printf("linked %s -> %s (%s link)\n", sl.link.string().c_str(), sl.target.string().c_str(), link_mode.c_str());
     }

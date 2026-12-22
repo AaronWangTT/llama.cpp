@@ -167,7 +167,8 @@ static inline uint32_t llama_qsa_tok_score_pools(const llama_qsa_tok_reserve_sha
 //   (T 1: Yp1 below the cells of Yb2), then at the largest window at or below the gf4n cap with the pools that window holds where the
 //   selector chooses another form there (gf4n from 5 tokens with Q8_0); where the pools of such a graph take the fused top-k indexer,
 //   also the same graph with the most pools that still compute the score (llama_qsa_tok_score_pools);
-// - ROWS_ONLY (a target only, T >= s.rows_min_t: 7, 16, 17, T_W - 1, T_W and the largest ubatch) at the cells of the cache with the pools
+// - ROWS_ONLY (a target only): with rows_one, T 1 at the widest lists and at the widest Yp1 lists if the form changes;
+//   T >= s.rows_min_t (2, 3, 4, 7, 16, 17, T_W - 1, T_W and the largest ubatch) at the cells of the cache with the pools
 //   the cells can hold and, where the form differs, at the gf4n window with the pools it holds. The k-pool mode rule takes ROWS_ONLY by
 //   the pools a row SEES (at most top_k / kpool), but the lists of the graph hold every STORED pool of the sequence, which can be more;
 // - an MTP draft context: SCORED only, draft graphs with outputs up to s.n_tokens, the ubatch of the reserve (a draft graph with outputs
@@ -255,7 +256,25 @@ static inline std::vector<llama_qsa_tok_reserve_alt> llama_qsa_tok_reserve_list(
         }
     }
     if (!s.mtp) {
-        for (uint32_t t : edges({ 7, 16, 17, t_w - 1, t_w }, std::max<uint32_t>(s.rows_min_t, 1))) {
+        if (s.rows_one) {
+            add(1, s.n_kv, s.n_pool, LLAMA_QSA_TOK_PIN_ROWS_ONLY);
+            // Yp1 can span more than one padded pool count. Find the last one before the switch to Yb2.
+            uint32_t lo = 1;
+            uint32_t hi = pools(1, s.n_kv, s.n_pool, true);
+            const int32_t first = llama_qsa_tok_reserve_form(s, 1, s.n_kv, lo, true);
+            if (hi > lo && llama_qsa_tok_reserve_form(s, 1, s.n_kv, hi, true) != first) {
+                while (hi - lo > 1) {
+                    const uint32_t mid = lo + (hi - lo)/2;
+                    if (llama_qsa_tok_reserve_form(s, 1, s.n_kv, mid, true) == first) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                add(1, s.n_kv, lo, LLAMA_QSA_TOK_PIN_ROWS_ONLY);
+            }
+        }
+        for (uint32_t t : edges({ 2, 3, 4, 7, 16, 17, t_w - 1, t_w }, std::max<uint32_t>(s.rows_min_t, 1))) {
             const int32_t f = form(t, s.n_kv, s.n_pool, true);
             add(t, s.n_kv, s.n_pool, LLAMA_QSA_TOK_PIN_ROWS_ONLY);
             if (win && form(t, s.n_kv_gf, pool_w, true) != f) {

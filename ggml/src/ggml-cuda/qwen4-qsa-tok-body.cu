@@ -2,20 +2,21 @@
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 
+#include "ggml-kperf.h"
 #include "qwen4-qsa-tok-f.cuh"
 
 #include <mutex>
 
 // The body forms of F v4 (qwen4-qsa-tok-f.cuh: rule M by fc::smirror after the KQ chain, the B operands of columns 8-15 are the copies
 // of columns 0-7, the finalizer O / rs_t). A warp stages the rows of a step in LDS as halves in four phases: K dims 0-127, K dims
-// 128-255, V dims 0-127, V dims 128-255; per phase a lane holds one Q8_0 part (68 bytes) of row l % 16. The own list is read by the
+// 128-255, V dims 0-127, V dims 128-255; a lane holds 68 bytes of row r, one part or slices of both in paired PW. The own list is read by the
 // rules of qwen4-qsa-tok-f.cuh (fc::own_len, fc::own_cell, fc::h1_cell, fc::kv_row): a row of a step past the own list is a padding
 // row (masked in the softmax): it loads the first own entry when that is a cell (H1), else nothing. An own entry that is not a cell of
 // [0, n_kv) loads nothing (not masked: a list fault, the call fails). The halves of both are ANDed to +0. So every load is inside K and
 // V, whatever the list holds.
 // WIT (test only, qwen4_qsa_tok_body with a witness): the same kernels also write the words of qwen4-qsa-tok-body-limits.h: the identity
-// of the kernel, the blocks that ran and, at each staged load, the byte offset of the address of the load (-1: nothing loaded).
-// Without WIT the code does not change.
+// of the kernel, the blocks that ran and the byte offset of each staged 68-byte part (-1: nothing loaded).
+// In paired PW each lane reports one part, even though the pair loads both parts together.
 
 static constexpr int QSA_BODY_XS   = 4096; // LDS bytes per warp: the staged halves of one phase of a step (16 rows)
 static constexpr int QSA_BODY_QS   = 4096; // LDS bytes per token: Q halves of the 8 heads of a KV head
@@ -54,7 +55,7 @@ static __device__ __forceinline__ void qsa_body_wit_start(int32_t * wit, const i
     }
 }
 
-// WIT: the record of the load of (t, h, s, r, ph, pl): off = the byte offset of the address of the load from the K or V pointer, -1 when
+// WIT: the record of the load of (t, h, s, r, ph, pl): off = the byte offset of part pl from the K or V pointer, -1 when
 // nothing is loaded (two words, low first); a load without a record is counted
 static __device__ __forceinline__ void qsa_body_wit_load(int32_t * wit, const bool live, const int t, const int h, const int s, const int r,
         const int ph, const int pl, const int n_pack, const int64_t off) {
@@ -120,11 +121,54 @@ static __device__ __forceinline__ void qsa_body_q_to_lds(uint8_t * Qb, const flo
     }
 }
 
+// Two lanes own one 136-byte phase row. Each reads two 16-byte slices of each part and one middle word.
+static __device__ __forceinline__ void qsa_body_pair_load(fc::q8part & raw, const uint8_t * base, int pl) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint8_t * p = base + 68 * j + 16 * (pl ^ j);
+        __builtin_memcpy(raw.wd + 8 * j,     p,      16);
+        __builtin_memcpy(raw.wd + 8 * j + 4, p + 36, 16);
+    }
+    __builtin_memcpy(raw.wd + 16, base + 68 * pl + 32, 4);
+}
+
+// DPP row_xmask:1 exchanges adjacent lanes without crossing a row.
+static __device__ __forceinline__ uint32_t qsa_body_peer(uint32_t x) {
+#if defined(__gfx1103__)
+    return __builtin_bit_cast(uint32_t, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x161, 0xF, 0xF, true));
+#else
+    return __shfl_xor(x, 1, 32);
+#endif
+}
+
+// Rebuild only the words kstep reads. The two block scales are in word 0 low and word 8 high.
+static __device__ __forceinline__ int qsa_body_pair_step(const fc::q8part & raw, int pl, int kk, uint32_t (&o)[8]) {
+    const int j = kk >> 1;
+    const int side = pl ^ j;
+    const uint32_t * p = raw.wd + 8 * j;
+    const uint32_t peer = qsa_body_peer(p[0]);
+    const uint32_t other = qsa_body_peer(raw.wd[16]);
+    const uint32_t mid = side ? other : raw.wd[16];
+    fc::q8part part = {};
+    part.wd[0] = (p[0] & 0xffff0000u) | ((side ? peer : p[0]) & 0xffffu);
+    part.wd[1] = p[1];
+    part.wd[2] = p[2];
+    part.wd[3] = p[3];
+    part.wd[4] = side ? mid : peer;
+    part.wd[8] = mid;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        part.wd[9 + i] = p[4 + i];
+    }
+    part.kstep(2 * (kk & 1), o);
+    return 4 * j + 2 * (kk & 1) + side;
+}
+
 // pwBm: a block holds 8 tokens of one KV head h, one warp per token (blockIdx.x = 2 * group + h), and runs in CU mode (all its warps
 // on one CU). A barrier of the block every 8 steps keeps the warps close together for the L2; it does not change the bits. LDS per
 // warp: staging (K phases: d-step k, half hh, row r at k*512 + hh*256 + 16*r; V phases: 16-byte chunk c of row r at r*256 + 16*(c ^ (r & 7)))
 // and Q (qsa_body_q_to_lds).
-template <bool WIT>
+template <bool WIT, bool PAIR>
 __launch_bounds__(32*QWEN4_QSA_TOK_BODY_PW_TOK, 1) QSA_BODY_CU_MODE
 static __global__ void qwen4_qsa_tok_pw(const float * __restrict__ q, const uint8_t * __restrict__ K, const uint8_t * __restrict__ V,
         const int32_t * __restrict__ rows, const int32_t * __restrict__ n_t, float * __restrict__ out, const int T, const int n_pack,
@@ -155,11 +199,15 @@ static __global__ void qwen4_qsa_tok_pw(const float * __restrict__ q, const uint
         qsa_body_q_to_lds(Qb, q + (size_t(t) * 16 + 8 * h) * 256, scale, 0, 256);
     }
     fc::wave_sync();
-    const int r = l % 16, pl = l / 16, hq = l % 8;
+    // Swap row bits 1 and 2. The two V chunks of a pair differ by 2, so eight lanes cover 32 LDS banks.
+    const int jrow = l >> 1;
+    const int r = PAIR ? (jrow & 9) | ((jrow & 2) << 1) | ((jrow & 4) >> 1) : l % 16;
+    const int pl = PAIR ? l & 1 : l / 16;
+    const int hq = l % 8;
     const uint32_t qa = uint32_t(32 * hq + 16 * ((hq >> 2) & 1)), qb = qa ^ 16u; // Q halves 0 / 1 of head hq
     const uint32_t kr = uint32_t(16 * m);                                          // K tile read (row m)
-    const uint32_t kw = uint32_t(2048 * pl + 16 * r);                              // K staging write (row r, d-steps 4pl..)
-    const uint32_t vw = uint32_t(r * 256 + 128 * pl + 16 * (r & 7));                // V staging write base (chunk XOR by r & 7)
+    const uint32_t kw = uint32_t((PAIR ? 0 : 2048 * pl) + 16 * r);                 // K staging base
+    const uint32_t vw = uint32_t(r * 256 + (PAIR ? 0 : 128 * pl) + 16 * (r & 7));   // V staging write base (chunk XOR by r & 7)
     uint32_t vo[4];                                                                // V word read (dim pair m), by j & 3
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
@@ -175,7 +223,21 @@ static __global__ void qwen4_qsa_tok_pw(const float * __restrict__ q, const uint
     uint32_t ptm = 0xFFFFFFFFu; // the AND mask of the row in pt
     const auto ld = [&](const int cell, const int ph, const int s) { // ph 0, 1: K dims 0-127, 128-255; 2, 3: V dims 0-127, 128-255
         const int src = cell >= 0 ? cell : (cell == QSA_BODY_H1 ? cf : -1);
-        if constexpr (WIT) {
+        if constexpr (PAIR) {
+            const uint8_t * plane = ph < 2 ? K : V;
+            const uint8_t * base = src >= 0 ? fc::kv_row(plane, src, cell_bytes, h, row_bytes) + 136 * (ph % 2) : nullptr;
+            if constexpr (WIT) {
+                qsa_body_wit_load(wit, live, t, h, s, r, ph, pl, n_pack, base ? int64_t(base + 68 * pl - plane) : -1);
+            }
+            if (base) {
+                qsa_body_pair_load(pt, base, pl);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 17; ++i) {
+                    pt.wd[i] = 0u;
+                }
+            }
+        } else if constexpr (WIT) {
             const uint8_t * p = src >= 0 ? fc::kv_row(ph < 2 ? K : V, src, cell_bytes, h, row_bytes) + 68 * (2 * (ph % 2) + pl) : nullptr;
             qsa_body_wit_load(wit, live, t, h, s, r, ph, pl, n_pack, p != nullptr ? int64_t(p - (ph < 2 ? K : V)) : -1);
             if (p != nullptr) {
@@ -202,26 +264,36 @@ static __global__ void qwen4_qsa_tok_pw(const float * __restrict__ q, const uint
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
             uint32_t o[8];
-            pt.kstep(kk, o);
+            int step = kk;
+            if constexpr (PAIR) {
+                step = qsa_body_pair_step(pt, pl, kk, o);
+            } else {
+                pt.kstep(kk, o);
+            }
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 o[e] &= ptm;
             }
-            *(uint4 *) (Xb + kw + kk * 512)       = make_uint4(o[0], o[1], o[2], o[3]);
-            *(uint4 *) (Xb + kw + kk * 512 + 256) = make_uint4(o[4], o[5], o[6], o[7]);
+            *(uint4 *) (Xb + kw + step * 512)       = make_uint4(o[0], o[1], o[2], o[3]);
+            *(uint4 *) (Xb + kw + step * 512 + 256) = make_uint4(o[4], o[5], o[6], o[7]);
         }
     };
     const auto putv = [&]() {
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
             uint32_t o[8];
-            pt.kstep(kk, o);
+            int step = kk;
+            if constexpr (PAIR) {
+                step = qsa_body_pair_step(pt, pl, kk, o);
+            } else {
+                pt.kstep(kk, o);
+            }
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 o[e] &= ptm;
             }
-            *(uint4 *) (Xb + (vw ^ uint32_t(16 * (2 * kk))))     = make_uint4(o[0], o[1], o[2], o[3]);
-            *(uint4 *) (Xb + (vw ^ uint32_t(16 * (2 * kk + 1)))) = make_uint4(o[4], o[5], o[6], o[7]);
+            *(uint4 *) (Xb + (vw ^ uint32_t(16 * (2 * step))))     = make_uint4(o[0], o[1], o[2], o[3]);
+            *(uint4 *) (Xb + (vw ^ uint32_t(16 * (2 * step + 1)))) = make_uint4(o[4], o[5], o[6], o[7]);
         }
     };
     int ci = ns > 0 ? row_of(0) : -1;
@@ -582,16 +654,30 @@ static void qsa_body_lds_limit(const void * kernel, const size_t nbytes, std::on
     });
 }
 
+template <bool WIT, bool PAIR>
+static void qsa_body_launch_pw(const size_t nbytes, const int id, const int n_blk, cudaStream_t stream, const float * q,
+        const uint8_t * k, const uint8_t * v, const int32_t * rows, const int32_t * n_t, float * out, const int n_tok, const int n_pack,
+        const int n_kv, const int row_bytes, const int cell_bytes, const float scale, int32_t * wit) {
+    static std::once_flag once[GGML_CUDA_MAX_DEVICES];
+    qsa_body_lds_limit((const void *) qwen4_qsa_tok_pw<WIT, PAIR>, nbytes, once, id);
+    qwen4_qsa_tok_pw<WIT, PAIR><<<n_blk, dim3(32, QWEN4_QSA_TOK_BODY_PW_TOK), nbytes, stream>>>(
+        q, k, v, rows, n_t, out, n_tok, n_pack, n_kv, row_bytes, cell_bytes, scale, wit);
+}
+
 // the kernel of the form (pw: pwBm, else w2qBm), its WIT instance or not
 template <bool WIT>
 static void qsa_body_launch(const bool pw, const size_t nbytes, const int id, const int n_blk, cudaStream_t stream, const float * q,
         const uint8_t * k, const uint8_t * v, const int32_t * rows, const int32_t * n_t, float * out, const int n_tok, const int n_pack,
         const int n_kv, const int row_bytes, const int cell_bytes, const float scale, int32_t * wit) {
     if (pw) {
-        static std::once_flag once[GGML_CUDA_MAX_DEVICES];
-        qsa_body_lds_limit((const void *) qwen4_qsa_tok_pw<WIT>, nbytes, once, id);
-        qwen4_qsa_tok_pw<WIT><<<n_blk, dim3(32, QWEN4_QSA_TOK_BODY_PW_TOK), nbytes, stream>>>(
-            q, k, v, rows, n_t, out, n_tok, n_pack, n_kv, row_bytes, cell_bytes, scale, wit);
+        if (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PW_PAIR)) {
+            if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_PW_PAIR)) {
+                GGML_LOG_INFO("QWEN4_QSA_PW_PAIR_HIT T=%d\n", n_tok);
+            }
+            qsa_body_launch_pw<WIT, true>(nbytes, id, n_blk, stream, q, k, v, rows, n_t, out, n_tok, n_pack, n_kv, row_bytes, cell_bytes, scale, wit);
+        } else {
+            qsa_body_launch_pw<WIT, false>(nbytes, id, n_blk, stream, q, k, v, rows, n_t, out, n_tok, n_pack, n_kv, row_bytes, cell_bytes, scale, wit);
+        }
     } else {
         static std::once_flag once[GGML_CUDA_MAX_DEVICES];
         qsa_body_lds_limit((const void *) qwen4_qsa_tok_w2q<WIT>, nbytes, once, id);

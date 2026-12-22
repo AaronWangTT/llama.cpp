@@ -246,6 +246,18 @@ int main(int argc, char ** argv) {
         check_shard1("auto, same filesystem", o3, "true", true);
         check(is_hard_link(o3.parent_path() / "g-00002-of-00002.gguf"), "auto, same filesystem: the second shard is a hard link of the base shard");
     }
+    // A hard link to the symlink itself would resolve its relative target from the output directory.
+    {
+        const fs::path src = in / "relative-00001-of-00002.gguf";
+        fs::create_symlink(base1.filename(), src);
+        fs::create_symlink(base2.filename(), in / "relative-00002-of-00002.gguf");
+        const fs::path out = work / "relative" / "g-00001-of-00002.gguf";
+        fs::create_directories(out.parent_path());
+        auto args = common(out, "true");
+        args[1] = src.string();
+        check(graft(args, log) == 0, "relative input symlink: rc 0");
+        check(is_hard_link(out.parent_path() / "g-00002-of-00002.gguf"), "relative input symlink: hard link points to the shard file");
+    }
     // auto link mode, other filesystem: a symbolic link; --link hard is refused before anything is written
     if (have_other) {
         const fs::path out = other / "o4" / "g-00001-of-00002.gguf";

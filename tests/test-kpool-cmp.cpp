@@ -251,6 +251,113 @@ void test_regions() {
     check(ok, "fit() gives back the pages past the pool count, other sequences take them");
 }
 
+void test_page_plan() {
+    for (const uint32_t n : { 4u, 12u, 256u }) {
+        llama_kpool_cmp_state fast, ref;
+        fast.init(n, 2, 4097, n, 2);
+        ref.init(n, 2, 4097, n, 2);
+        std::vector<int32_t> cells(n), codes(n);
+        std::iota(cells.begin(), cells.end(), 1024 - (int32_t) n/2);
+        bool equal = true;
+        auto begin = [&]() {
+            fast.begin_step();
+            ref.begin_step();
+        };
+        auto write = [&](int32_t c) {
+            fast.wrote(c);
+            ref.wrote(c);
+        };
+        auto page = [&](int32_t start, uint32_t count) {
+            fast.plan_page(start, cells.data(), codes.data(), count);
+            for (uint32_t i = 0; i < count; ++i) {
+                const int32_t expect = ref.plan(start + (int32_t) i, cells[i]);
+                equal &= codes[i] == expect;
+            }
+            equal &= fast.n_refresh == ref.n_refresh && fast.rec_cell == ref.rec_cell && fast.rec_stamp == ref.rec_stamp;
+        };
+        const int32_t a = fast.page_slot0(0, 0);
+        const int32_t b = fast.page_slot0(1, 0);
+        begin();
+        page(a, n);
+        page(b, n);
+        begin();
+        write(4096);
+        page(a, n);
+        page(b, n);
+        check(fast.n_page_hits == 2 && fast.n_refresh == 0, "unchanged pages hit across a sector boundary");
+
+        begin();
+        write(cells.back());
+        write(cells.back());
+        page(b, n); // another sequence shares the row but does not run until the next step
+        begin();
+        page(a, n);
+        check(fast.n_refresh == 1 && fast.n_page_hits == 0, "a shared rep rewritten twice also invalidates an absent sequence");
+        begin();
+        page(a, n);
+        write(cells.front()); // negative control: a write after the plan must be seen on the next step
+        begin();
+        page(a, n);
+        check(fast.n_refresh == 1 && fast.n_page_hits == 0, "a write after a page hit cannot leave a stale page");
+        begin();
+        page(a, n);
+        write(cells.back());
+        begin();
+        page(a, n);
+        check(fast.n_refresh == 1, "a later write in the checking step blocks reuse");
+
+        begin();
+        page(b, n); // confirm the second page with no more writes to its sectors
+        fast.fit(0, 0);
+        fast.fit(1, 0);
+        const int32_t reused = fast.page_slot0(0, 0);
+        begin();
+        std::swap(cells.front(), cells.back());
+        page(reused, n);
+        check(reused == b && fast.n_refresh >= 2, "a reassigned page checks every representative in order");
+        begin();
+        page(reused, n - 1);
+        begin();
+        page(reused, n);
+        check(!fast.n_page_hits, "a partial plan drops the full-page check");
+        begin();
+        equal &= fast.plan(reused, cells.front()) == ref.plan(reused, cells.front());
+        begin();
+        page(reused, n);
+        check(!fast.n_page_hits, "a scalar plan drops the full-page check");
+
+        fast.inflight = ref.inflight = true;
+        begin();
+        page(reused, n);
+        check(fast.n_refresh == n, "an unconfirmed page is copied in full");
+        fast.step = ref.step = UINT32_MAX;
+        begin();
+        page(reused, n);
+        check(fast.step == 1 && fast.n_refresh == n, "step wrap drops all page checks");
+        cells[n/2] = 4096;
+        begin();
+        page(reused, n);
+        begin();
+        page(reused, n);
+        check(!fast.n_page_hits && !fast.n_refresh, "a wide cell span uses per-slot stamps");
+
+        std::mt19937 rng(37 + n);
+        for (int i = 0; i < 500; ++i) {
+            begin();
+            if (rng()%17 == 0) {
+                fast.invalidate();
+                ref.invalidate();
+            }
+            if (rng()%3 == 0) cells[rng()%n] = (int32_t) (rng()%4097);
+            write(cells[rng()%n]);
+            page(a, n);
+            page(b, 1 + rng()%n);
+            fast.inflight = ref.inflight = rng()%31 == 0;
+        }
+        check(equal, "page and scalar plans agree on every code, refresh count, cell and stamp");
+    }
+}
+
 void test_random() {
     for (const uint32_t n_page : { 0u, 7u, 4u }) {
         std::mt19937 rng(42 + n_page);
@@ -300,6 +407,7 @@ int main() {
     test_stamp_wrap();
     test_invalidate();
     test_regions();
+    test_page_plan();
     test_random();
     if (g_failed) {
         printf("%d checks FAILED\n", g_failed);

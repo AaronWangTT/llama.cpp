@@ -1,8 +1,11 @@
 // Standalone GPU fixture for qwen4.qsa_indexer (direct k-pool lightning indexer bypassing gather_pooled).
 // Compares qwen4.qsa_indexer against stock ggml_get_rows(k_table, pool_cells) + ggml_lightning_indexer
 // across decode vec (0-ULP bit-exact) and prefill WMMA tiles (FP16 dot-product tolerance), plus guards and --bench.
+// --pp-check and --pp-check-off: trace qwen4.qsa_topk_stream2,qwen4.qsa_coarse_pair,qwen4.qsa_pa32 with HLOOP on and no raw files.
+// --pp-check-off also requires GGML_KPERF_OFF=qwen4.qsa_coarse_pair,qwen4.qsa_pa32. Exit 0: pass, 1: failure, 2: invalid setup.
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 #include "ggml-kperf.h"
 #include "ggml-qwen4-qsa.h"
 
@@ -48,6 +51,9 @@ struct s2_pa_stats {
     unsigned pa_ovf   = 0;          // summed over the launches
     unsigned pa_few   = 0;
     unsigned max_band = UINT32_MAX; // the least of the launches
+    bool coarse_pair = false;
+    bool pa32 = false;
+    bool value_retry = false;
 };
 static s2_pa_stats g_s2_pa;
 static bool        g_s2_pa_check = false; // the trace and qwen4.qsa_topk_stream2 are on: the cert cases with need_pa check g_s2_pa
@@ -55,6 +61,13 @@ static bool        g_s2_pa_check = false; // the trace and qwen4.qsa_topk_stream
 static void topk_trace_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
     (void) user_data;
+    g_s2_pa.coarse_pair |= std::strstr(text, "QWEN4_QSA_COARSE_PAIR_HIT ") != nullptr;
+    g_s2_pa.pa32 |= std::strstr(text, "QWEN4_QSA_PA32_HIT ") != nullptr;
+    if (std::strstr(text, "QWEN4_QSA_PA32_RETRY ")) {
+        unsigned count = 0;
+        const char * value = std::strstr(text, " value=");
+        g_s2_pa.value_retry |= value && std::sscanf(value, " value=%u", &count) == 1 && count > 0;
+    }
     if (const char * s = std::strstr(text, "QWEN4_QSA_INDEXER_TOPK_STATS"); s != nullptr) {
         g_topk_stats++;
         unsigned max_band = 0;
@@ -324,6 +337,7 @@ static bool run_guards(ggml_backend_dev_t dev) {
 
 enum cert_stress_mode {
     CERT_NORMAL = 0,
+    CERT_NEGATIVE,          // all finite scores negative: P-A cannot represent them in its short key
     CERT_EXACT_TIES,        // 64 identical keys around boundary -> verify exact lowest-index tie-breaking
     CERT_NEAR_TIES,         // clusters within 1e-5 around boundary -> force active boundary-band refinement
     CERT_NV_LT_K,           // only 300 < 512 visible pools (rest -inf) -> verify -1 encoding & 0-ULP mask
@@ -552,7 +566,7 @@ static bool cmp_coarse_v3(ggml_backend_t backend, ggml_tensor * node, const char
     return all_ok;
 }
 
-static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const cert_cfg & tc) {
+static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const cert_cfg & tc, bool pp = false) {
     constexpr int64_t D = 128;
     const int64_t k_storage_ne0 = 2 * D;
     const int64_t n_rows = tc.n_batch * tc.n_stream;
@@ -590,7 +604,8 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
                 nv = (t == 0) ? 0 : ((t == 1) ? tc.k_top : 300);
             } else if (tc.stress == CERT_CAUSAL_REAL) {
                 p0 = 0;
-                nv = int32_t(std::min<int64_t>(tc.n_pool, std::max<int64_t>(500, tc.n_pool - 320 + t / 4)));
+                nv = pp ? int32_t((tc.n_cells - tc.n_batch + t + 1) / 4) :
+                          int32_t(std::min<int64_t>(tc.n_pool, std::max<int64_t>(500, tc.n_pool - 320 + t / 4)));
             } else if (tc.stress == CERT_RANGE_LEFT) {
                 p0 = int32_t(1037 + 64 * (t % 3));
                 nv = int32_t(std::max<int64_t>(0, tc.n_pool - p0 - (t % 23)));
@@ -621,7 +636,13 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
         const int64_t p = tc.spread_ids ? int64_t((uint64_t(i) * 2654435761u + 7) % uint64_t(tc.n_pool)) : i;
         return k_f32.data() + size_t(cells_host[p]) * k_storage_ne0 + D;
     };
-    if (tc.stress == CERT_EXACT_TIES) {
+    if (tc.stress == CERT_NEGATIVE) {
+        std::fill(q_host.begin(), q_host.end(), 1.0f);
+        std::fill(w_host.begin(), w_host.end(), -0.125f);
+        for (int64_t p = 0; p < tc.n_pool; ++p) {
+            std::fill_n(pooled_row(p), D, 0.5f + float(p) / tc.n_pool);
+        }
+    } else if (tc.stress == CERT_EXACT_TIES) {
         // Make 64 pools share the exact same key vector (and set 480 pools higher so ties straddle rank 512).
         for (int64_t p = 0; p < 480 && p < tc.n_pool; ++p) {
             float * kr = pooled_row(p);
@@ -763,6 +784,8 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     // Build Reference graph: gather_pooled + lightning_indexer -> score + ggml_top_k(score, k_top)
     // Build Certified graph: ggml_qwen4_try_qsa_indexer_topk(..., k_top)
     bool coarse_ok = true;
+    s2_pa_stats graph_stats;
+    g_s2_pa = {};
     auto run_graph = [&](bool certified, std::vector<int32_t> & out_topk, std::vector<float> & out_score) -> bool {
         ggml_init_params p = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx = ggml_init(p);
@@ -798,6 +821,10 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, topk_t);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (!buf) {
+            ggml_free(ctx);
+            return false;
+        }
 
         ggml_backend_tensor_set(q,       q_host.data(),     0, ggml_nbytes(q));
         ggml_backend_tensor_set(k_store, k_raw.data(),      0, k_bytes);
@@ -809,7 +836,11 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
             ggml_backend_tensor_set(m, m_host.data(),  0, ggml_nbytes(m));
         }
 
-        ggml_backend_graph_compute(backend, gf);
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return false;
+        }
 
         out_topk.resize(size_t(tc.k_top) * n_rows);
         ggml_backend_tensor_get(topk_t, out_topk.data(), 0, out_topk.size() * sizeof(int32_t));
@@ -818,6 +849,8 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
             ggml_backend_tensor_get(score_t, out_score.data(), 0, out_score.size() * sizeof(float));
         }
         if (certified) {
+            // The debug launches below must not count as evidence for the graph's dispatch.
+            graph_stats = g_s2_pa;
             coarse_ok = cmp_coarse_v3(backend, topk_t, tc.name, tc.n_batch, n_rows, tc.n_pool, tc.k_top,
                                       tc.range_mask ? &m_range : nullptr, out_topk);
         }
@@ -869,7 +902,7 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
         }
         if (live_ref != live_got) {
             ++set_mismatches;
-            if (set_mismatches == 1) {
+            if (!pp && set_mismatches == 1) {
                 fprintf(stderr, "  MISMATCH %s row=%ld: ref_live=%zu got_live=%zu\n",
                         tc.name, long(r), live_ref.size(), live_got.size());
             }
@@ -888,13 +921,27 @@ static bool run_cert_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
                pa_ok ? "PASS" : "FAIL", tc.name, st.lines, st.lines > 0 ? st.pa_rows : 0u, st.pa_ovf, st.pa_few,
                st.max_band != UINT32_MAX ? st.max_band : 0u);
     }
+    if (pp) {
+        const auto & st = g_s2_pa;
+        const bool deep = tc.stress == CERT_CAUSAL_REAL;
+        const bool want_pa32 = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PA32) && tc.n_pool <= 131072;
+        if (graph_stats.coarse_pair != ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_PAIR) || graph_stats.pa32 != want_pa32 ||
+                (want_pa32 && tc.stress == CERT_NEGATIVE && !st.value_retry)) {
+            fprintf(stderr, "FAIL %s: graph coarse_pair=%d pa32=%d value_retry=%d\n", tc.name,
+                    graph_stats.coarse_pair, graph_stats.pa32, st.value_retry);
+            return false;
+        }
+        // One uncaptured debug launch per variant. A captured graph need not emit stats.
+        return ok && coarse_ok && g_s2_pa_check && st.lines >= 3 && st.lines <= 4 &&
+               (!deep || (st.pa_rows > 0 && st.pa_rows <= n_rows && n_live == size_t(n_rows) * tc.k_top && n_live_upper > 0));
+    }
     return raw_topk_check(tc, got_topk, n_rows) && ok && coarse_ok && pa_ok;
 }
 
 // qwen4.qsa_kcompact: the T < 8 indexer that reads pooled keys from persistent split tables (qs I8 [128, n_slot], d F16 [4, n_slot],
 // groups of 4 slots) through per-pool codes (slot, -1 = k_table, -2 - slot = k_table and copy into slot).
 // KCMP_SHIFT: pool p in slot p + 1, so no 4 pools of a chunk are one group in slot order.
-enum kcmp_map { KCMP_ID, KCMP_GAP, KCMP_RAND, KCMP_SHIFT };
+enum kcmp_map { KCMP_ID, KCMP_GAP, KCMP_RAND, KCMP_SHIFT, KCMP_MIXED };
 
 struct kcmp_cfg {
     const char * name;
@@ -966,9 +1013,15 @@ struct kcmp_fixture {
         for (int64_t p = n_real; p < tc.n_pool; ++p) {
             cells[p] = cells[0]; // the dummy cell of the padded entries
         }
-        if (tc.map == KCMP_ID) {
+        if (tc.map == KCMP_ID || tc.map == KCMP_MIXED) {
             n_slot = n_real;
             for (int64_t p = 0; p < n_real; ++p) slots[p] = int32_t(p);
+            if (tc.map == KCMP_MIXED) {
+                // The mixed step refreshes pool 4*97. Keep adjacent uncached and out-of-order warm reads visible to all four tokens.
+                GGML_ASSERT(n_real == 1024 && tc.range_mask && tc.n_batch == 4);
+                slots[389] = -1;
+                std::swap(slots[390], slots[391]);
+            }
         } else if (tc.map == KCMP_GAP) {
             const int64_t region = n_real + 37;
             n_slot = 2 * region;
@@ -1187,6 +1240,9 @@ static bool run_kcmp_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
         }
     }
     const int64_t n_mixed = set_codes([&](int64_t p) { return changed[fx.cells[p]] != 0; });
+    if (tc.map == KCMP_MIXED) {
+        GGML_ASSERT(codes[388] == -390 && codes[389] == -1 && codes[390] == 391 && codes[391] == 390);
+    }
     ok &= fx.step(codes, o_cmp, o_vec, o_stock);
     check("mixed", true);
     // 4. negative control: a rewritten row that is not flagged keeps the old copy
@@ -1210,6 +1266,179 @@ static bool run_kcmp_case(ggml_backend_t backend, ggml_backend_dev_t dev, const 
     printf("     %-30s n_pool=%ld (pad %ld) T=%ld H=%ld slots=%ld pool_slot+%ld mixed refresh=%ld\n",
            tc.name, long(tc.n_pool), long(tc.n_pad), long(tc.n_batch), long(tc.n_head), long(fx.n_slot), long(tc.slot_off), long(n_mixed));
     return ok;
+}
+
+static bool check_f16_compact(ggml_backend_t backend, ggml_backend_dev_t dev, int pools, int pad, kcmp_map map) {
+    constexpr int D = 128, H = 4;
+    const int real = pools - pad;
+    const int n_slot = (real + (map == KCMP_SHIFT) + 3) / 4 * 4;
+    const int n_cells = 4 * real;
+    const int off = map == KCMP_SHIFT ? 1 : 0;
+    ggml_context_ptr arena(ggml_init({ ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true }));
+    ggml_context * ctx = arena.get();
+    if (!ctx) {
+        return false;
+    }
+    ggml_tensor * q     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, H);
+    ggml_tensor * w     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+    ggml_tensor * mask  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+    ggml_tensor * store = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2 * D, n_cells);
+    ggml_tensor * k     = ggml_view_2d(ctx, store, D, n_cells, store->nb[1], D * sizeof(ggml_fp16_t));
+    ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, pools);
+    ggml_tensor * table = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D, n_slot);
+    ggml_tensor * codes = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, pools + off);
+    ggml_tensor * slots = ggml_view_1d(ctx, codes, pools, off * sizeof(int32_t));
+    ggml_tensor * cmp   = ggml_qwen4_try_qsa_indexer_kcmp(ctx, q, k, cells, w, mask, table, nullptr, slots);
+    ggml_tensor * vec   = ggml_qwen4_try_qsa_indexer(ctx, q, k, cells, w, mask);
+    if (!cmp || !vec || cmp->src[5] != table || cmp->src[6] != slots || cmp->src[7] || !ggml_qwen4_is_qsa_indexer_kcmp(cmp) ||
+            !ggml_backend_dev_supports_op(dev, cmp) || !ggml_backend_dev_supports_op(dev, vec)) {
+        return false;
+    }
+    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        ggml_tensor * q_pad = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D * H + 1);
+        ggml_tensor * m_pad = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+        ggml_tensor * q_off = ggml_view_2d(ctx, q_pad, D, H, D * sizeof(float), sizeof(float));
+        ggml_tensor * m_off = ggml_view_1d(ctx, m_pad, 2, sizeof(int32_t));
+        auto refused = [&](ggml_tensor * query, ggml_tensor * range) {
+            auto * op = ggml_qwen4_try_qsa_indexer_kcmp(ctx, query, k, cells, w, range, table, nullptr, slots);
+            return op && !ggml_backend_dev_supports_op(dev, op);
+        };
+        if (!refused(q_off, mask) || !refused(q, m_off)) {
+            return false;
+        }
+    }
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, cmp);
+    ggml_build_forward_expand(gf, vec);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    if (!buf) {
+        return false;
+    }
+
+    std::mt19937 rng(601 + pools);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<float> q_h(D * H), a(pools), b(pools);
+    std::generate(q_h.begin(), q_h.end(), [&]() { return dist(rng); });
+    for (int h = 0; h < H; ++h) {
+        q_h[h * D] = 1.0f;
+    }
+    const float w_h[H] = { 0.125f, 0.25f, 0.5f, 0.125f };
+    std::vector<int32_t> ids(pools), slot(real), code(pools, -1);
+    std::iota(slot.begin(), slot.end(), off);
+    for (int p = 0; p < real; ++p) {
+        ids[p] = 4 * p + 3;
+    }
+    if (map == KCMP_RAND) {
+        std::shuffle(slot.begin(), slot.end(), rng);
+        std::shuffle(ids.begin(), ids.begin() + real, rng);
+        ids[5] = ids[4]; // shared representative, distinct compact slots
+    }
+    std::vector<ggml_fp16_t> raw(2 * D * n_cells, 0x7e01), expected(D * n_slot, 0xffff), got(D * n_slot);
+    auto row = [&](int p) { return raw.data() + (2 * ids[p] + 1) * D; };
+    for (int p = 0; p < real; ++p) {
+        ggml_fp16_t * r = row(p);
+        for (int j = 0; j < D; ++j) {
+            r[j] = ggml_fp32_to_fp16(dist(rng));
+        }
+        r[1] = 0x8000; // -0 and +0 must survive the copy
+        r[2] = 0;
+        code[p] = -2 - slot[p];
+    }
+    row(0)[0] = 0x7e35; // masked NaN payload
+    row(1)[0] = 0x7c00; // masked positive infinity
+    for (int p : { 2, 3, 4 }) {
+        std::fill_n(row(p), D, 0);
+        row(p)[0] = ggml_fp32_to_fp16(1.0f);
+    }
+    ggml_backend_tensor_set(store, raw.data(), 0, ggml_nbytes(store));
+    ggml_backend_tensor_set(q, q_h.data(), 0, ggml_nbytes(q));
+    ggml_backend_tensor_set(w, w_h, 0, ggml_nbytes(w));
+    ggml_backend_tensor_set(cells, ids.data(), 0, ggml_nbytes(cells));
+    ggml_backend_tensor_memset(table, 0xff, 0, ggml_nbytes(table));
+    auto rewrite = [&](int p, float value) {
+        row(p)[0] = ggml_fp32_to_fp16(value);
+        ggml_backend_tensor_set(store, row(p), (row(p) - raw.data()) * sizeof(ggml_fp16_t), D * sizeof(ggml_fp16_t));
+    };
+    auto step = [&](const char * phase, bool stale = false, bool empty = false) {
+        const int32_t range[2] = { 2, empty ? 0 : real - 2 };
+        ggml_backend_tensor_set(mask, range, 0, sizeof(range));
+        ggml_backend_tensor_set(slots, code.data(), 0, ggml_nbytes(slots));
+        ggml_backend_tensor_memset(cmp, 0xff, 0, ggml_nbytes(cmp));
+        ggml_backend_tensor_memset(vec, 0xff, 0, ggml_nbytes(vec));
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_backend_tensor_get(cmp, a.data(), 0, ggml_nbytes(cmp));
+        ggml_backend_tensor_get(vec, b.data(), 0, ggml_nbytes(vec));
+        ggml_backend_tensor_get(table, got.data(), 0, ggml_nbytes(table));
+        for (int p = 0; p < pools; ++p) {
+            if (code[p] <= -2) {
+                std::copy_n(row(p), D, expected.data() + slot[p] * D);
+            }
+            if ((empty || p < 2 || p >= real) ? a[p] != -INFINITY : !std::isfinite(a[p])) {
+                return false;
+            }
+        }
+        const size_t diffs = kcmp_bit_diffs(a, b);
+        const bool ok = got == expected && diffs == size_t(stale) && (!stale || (a[3] == 1.0f && b[3] == 3.0f));
+        printf("%s F16_COMPACT pools=%d phase=%s diffs=%zu table_ok=%d\n", ok ? "PASS" : "FAIL", pools, phase, diffs, int(got == expected));
+        return ok;
+    };
+    if (!step("cold")) return false;
+    std::copy(slot.begin(), slot.end(), code.begin());
+    if (!step("warm")) return false;
+    rewrite(2, 2.0f);
+    rewrite(4, 4.0f);
+    code[2] = -1; // visible canonical read, leave the old slot untouched
+    code[4] = -2 - slot[4];
+    if (ids[5] == ids[4]) code[5] = -2 - slot[5];
+    if (!step("mixed") || a[2] != 2.0f || a[4] != 4.0f) return false;
+    code[4] = slot[4];
+    code[5] = slot[5];
+    rewrite(3, 3.0f);
+    if (!step("stale", true)) return false;
+    code[2] = -2 - slot[2];
+    code[3] = -2 - slot[3];
+    if (!step("reflag") || a[3] != 3.0f) return false;
+    std::copy(slot.begin(), slot.end(), code.begin());
+    return step("empty", false, true);
+}
+
+static bool run_f16_compact(ggml_backend_t backend, ggml_backend_dev_t dev) {
+    if (!ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER) || !ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
+        return false;
+    }
+    if (!check_f16_compact(backend, dev, 1027, 0, KCMP_SHIFT) ||
+        !check_f16_compact(backend, dev, 4097, 3, KCMP_RAND) ||
+        !check_f16_compact(backend, dev, 131136, 64, KCMP_ID)) {
+        return false;
+    }
+    auto refused = [&](const char * name, int h, int t, int streams, ggml_type type, int width, int n_slot, bool stride, bool scales, bool dense) {
+        ggml_context_ptr arena(ggml_init({ ggml_tensor_overhead() * 16, nullptr, true }));
+        ggml_context * ctx = arena.get();
+        if (!ctx) return false;
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, h, t, streams);
+        ggml_tensor * k     = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, 1024);
+        ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 256);
+        ggml_tensor * w     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, h, t, 1, streams);
+        ggml_tensor * mask  = ggml_new_tensor_2d(ctx, dense ? GGML_TYPE_F16 : GGML_TYPE_I32, dense ? 256 : 2, t);
+        ggml_tensor * table = ggml_new_tensor_2d(ctx, type, stride ? 2 * width : width, n_slot);
+        if (stride) table = ggml_view_2d(ctx, table, width, n_slot, table->nb[1], 0);
+        ggml_tensor * d     = scales ? ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4, n_slot) : nullptr;
+        ggml_tensor * slots = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 256);
+        const bool ok = !ggml_qwen4_try_qsa_indexer_kcmp(ctx, q, k, cells, w, mask, table, d, slots);
+        printf("%s F16_COMPACT guard=%s\n", ok ? "PASS" : "FAIL", name);
+        return ok;
+    };
+    return refused("type",    4, 1, 1, GGML_TYPE_BF16, 128, 256, false, false, false) &&
+           refused("scale",   4, 1, 1, GGML_TYPE_F16,  128, 256, false, true,  false) &&
+           refused("width",   4, 1, 1, GGML_TYPE_F16,   64, 256, false, false, false) &&
+           refused("slots",   4, 1, 1, GGML_TYPE_F16,  128, 255, false, false, false) &&
+           refused("stride",  4, 1, 1, GGML_TYPE_F16,  128, 256, true,  false, false) &&
+           refused("dense",   4, 1, 1, GGML_TYPE_F16,  128, 256, false, false, true)  &&
+           refused("tokens",  4, 2, 1, GGML_TYPE_F16,  128, 256, false, false, false) &&
+           refused("heads",   2, 1, 1, GGML_TYPE_F16,  128, 256, false, false, false) &&
+           refused("streams", 4, 1, 2, GGML_TYPE_F16,  128, 256, false, false, false);
 }
 
 static bool run_kcmp_guards(ggml_backend_t backend, ggml_backend_dev_t dev) {
@@ -1651,8 +1880,10 @@ static void run_coarse_bench(ggml_backend_t backend, ggml_backend_dev_t dev, con
 int main(int argc, char ** argv) {
     // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (argc < 2) {
-        fprintf(stderr, "usage: hip-qsa-indexer BACKEND_DIR [--bench | --bench-coarse [N_POOL T]]\n");
+    const bool pp_on  = argc == 3 && std::strcmp(argv[2], "--pp-check") == 0;
+    const bool pp_off = argc == 3 && std::strcmp(argv[2], "--pp-check-off") == 0;
+    if (argc < 2 || (argc >= 3 && std::strncmp(argv[2], "--pp", 4) == 0 && !pp_on && !pp_off)) {
+        fprintf(stderr, "usage: hip-qsa-indexer BACKEND_DIR [--check-f16-compact | --pp-check | --pp-check-off | --bench | --bench-coarse [N_POOL T]]\n");
         return 2;
     }
     const bool do_bench    = (argc >= 3 && std::strcmp(argv[2], "--bench") == 0);
@@ -1694,6 +1925,12 @@ int main(int argc, char ** argv) {
     };
 
     ggml_kperf_set_model("qwen4exp");
+    if (argc >= 3 && std::strcmp(argv[2], "--check-f16-compact") == 0) {
+        const bool pass = argc == 3 && run_f16_compact(backend, dev);
+        ggml_backend_free(backend);
+        printf("%s F16_COMPACT cases=3 guards=9\n", pass ? "PASS" : "FAIL");
+        return pass ? 0 : 1;
+    }
     if (bench_coarse) {
         // only the coarse kernel timing (no cases)
         g_topk_debug = (qsa_topk_debug_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_qwen4_qsa_topk_debug");
@@ -1709,6 +1946,49 @@ int main(int argc, char ** argv) {
         ggml_log_set(topk_trace_cb, nullptr);
     }
     g_s2_pa_check = topk_trace && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2);
+
+    if (pp_on || pp_off) {
+        if (!s2_trace || !g_s2_pa_check || !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_HLOOP) ||
+                !ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_COARSE_PAIR) || !ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_PA32) ||
+                ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_PAIR) != pp_on || ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PA32) != pp_on ||
+                std::getenv("HIP_QSA_TOPK_RAW_OUT") || std::getenv("HIP_QSA_TOPK_RAW_REF")) {
+            fprintf(stderr, "INVALID PP_INDEX: trace topk_stream2, coarse_pair and pa32; need HLOOP, matching switches and no raw files\n");
+            ggml_backend_free(backend);
+            return 2;
+        }
+        const cert_cfg pp_cases[] = {
+            { "pp_mid",    GGML_TYPE_Q8_0, 4, 1024, 1,  33856, 135168, 512, false, CERT_CAUSAL_REAL, 601, true },
+            { "pp_deep",   GGML_TYPE_Q8_0, 4, 1024, 1, 131136, 524288, 512, false, CERT_CAUSAL_REAL, 602, true },
+            { "pp_pa32",   GGML_TYPE_Q8_0, 4, 1024, 1, 131072, 524032, 512, false, CERT_CAUSAL_REAL, 612, true },
+            { "pp_paired", GGML_TYPE_Q8_0, 4, 2048, 1, 130880, 523264, 512, false, CERT_CAUSAL_REAL, 613, true },
+            { "pp_tail",   GGML_TYPE_Q8_0, 4, 1001, 1,   8256,  32768, 512, false, CERT_CAUSAL_REAL, 603, true },
+            { "pp_left",   GGML_TYPE_Q8_0, 4,   49, 1,   8192,  32768, 512, false, CERT_RANGE_LEFT,  604, true },
+            { "pp_ties",   GGML_TYPE_Q8_0, 4,   64, 1,  65540, 262160, 512, false, CERT_EXACT_TIES,  605, true, true },
+            { "pp_short",  GGML_TYPE_Q8_0, 4,   48, 1,   8192,  32768, 512, false, CERT_NV_LT_K,     606, true, true },
+            { "pp_zero",   GGML_TYPE_Q8_0, 4,   64, 1,   8192,  32768, 512, false, CERT_SIGNED_ZERO, 607, true },
+            { "pp_span",   GGML_TYPE_Q8_0, 4,   48, 1, 131136, 524544, 512, false, CERT_NORMAL,      608, true },
+            { "pp_neg",    GGML_TYPE_Q8_0, 4,   48, 1,   8192,  32768, 512, false, CERT_NEGATIVE,    609, true },
+            { "pp_inf",    GGML_TYPE_Q8_0, 4,   64, 1,   8192,  32768, 512, false, CERT_NONFINITE_Q, 610, true },
+            { "pp_huge",   GGML_TYPE_Q8_0, 4,   64, 1,   8192,  32768, 512, false, CERT_HUGE_SCORE_OVF, 611, true },
+        };
+        g_topk_debug = (qsa_topk_debug_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_qwen4_qsa_topk_debug");
+        if (!g_topk_debug) {
+            fprintf(stderr, "INVALID PP_INDEX: missing top-k debug hook\n");
+            ggml_backend_free(backend);
+            return 2;
+        }
+        bool pass = true;
+        for (const auto & cc : pp_cases) {
+            if (!run_cert_case(backend, dev, cc, true)) {
+                fprintf(stderr, "FAIL PP_INDEX %s: trace lines=%d min_pa_rows=%u\n", cc.name, g_s2_pa.lines, g_s2_pa.pa_rows);
+                pass = false;
+                break;
+            }
+        }
+        ggml_backend_free(backend);
+        printf("%s PP_INDEX cases=%zu\n", pass ? "PASS" : "FAIL", sizeof(pp_cases) / sizeof(pp_cases[0]));
+        return pass ? 0 : 1;
+    }
 
     // GGML_KPERF_OFF=qwen4.qsa_kcompact or qwen4.qsa_indexer: only the refusals are checked
     if (!ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
@@ -1844,6 +2124,9 @@ int main(int argc, char ** argv) {
         { "kcmp_T4_127040_rand_shared",    4, 127040, 64, 507904, KCMP_RAND,  true,  true,  false, 514 },
         { "kcmp_T2_65540_gap_range",       2,  65540,  3, 262148, KCMP_GAP,   false, false, true,  515 },
         { "kcmp_T7_65540_shift_slot_off1", 7,  65540,  1, 262160, KCMP_SHIFT, true,  false, true,  516, 4, 1 },
+        { "kcmp_T4_8191_id_slot_off1",     4,   8191,  0,  32768, KCMP_ID,    false, false, true,  517, 4, 1 },
+        { "kcmp_T4_127040_id_range",       4, 127040, 64, 507904, KCMP_ID,    false, false, true,  518 },
+        { "kcmp_T4_1031_mixed_range",      4,   1031,  7,   4124, KCMP_MIXED, false, false, true,  519 },
     };
     for (const auto & kc : kcmp_cases) {
         ok &= run_kcmp_case(backend, dev, kc);
@@ -1855,7 +2138,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    printf("ALL 25 + 48 CERT (+5x DET, each also v3 and v3e vs cert_v2) + 13 GUARD + 16 KCMP + 18 KCMP GUARD CASES PASSED\n");
+    printf("ALL 25 + 48 CERT (+5x DET, each also v3 and v3e vs cert_v2) + 13 GUARD + 19 KCMP + 18 KCMP GUARD CASES PASSED\n");
     if (do_bench) {
         run_coarse_bench(backend, dev);
         run_bench(backend, dev);

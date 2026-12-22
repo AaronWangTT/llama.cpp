@@ -48,6 +48,11 @@ constexpr int ggml_q35moe_n_ff     = 512;
 constexpr int ggml_q35moe_n_expert = 256;
 constexpr int ggml_q35moe_n_used   = 8;
 
+// Private HIP loader hook. Limit the router copies to 64 MiB per model and per buffer.
+constexpr size_t ggml_q35moe_router16_bytes = size_t(ggml_q35moe_n_embd)*ggml_q35moe_n_expert*sizeof(uint16_t);
+constexpr size_t ggml_q35moe_router16_max   = 64*1024*1024/ggml_q35moe_router16_bytes;
+using ggml_q35moe_router16_prepare_fn = size_t (*)(const ggml_tensor * const * weights, size_t count, bool test_logits);
+
 // most tokens of the many-token op: up to here the stock routed products of Q4_K, Q5_K and Q6_K weights are vector kernels on gfx1103
 constexpr int ggml_q35moe_ffnm_max  = 4;
 

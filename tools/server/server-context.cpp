@@ -1904,6 +1904,13 @@ private:
         if (spec && params_base.sched_invariant) {
             const int32_t  n_draft_max = common_speculative_n_max(spec.get());
             const uint32_t n_rs_seq    = llama_n_rs_seq(ctx_tgt);
+            // All slots verify in one logical batch. Use the effective limits, not the configured draft lengths.
+            const int64_t rows = (1LL + n_draft_max) * params_base.n_parallel;
+            if (rows > llama_n_batch(ctx_tgt)) {
+                SRV_ERR("--sched-invariant: --batch-size must fit all verification rows (need %" PRId64 ", have %u)\n",
+                        rows, llama_n_batch(ctx_tgt));
+                return false;
+            }
             std::string why;
             if (n_draft_max > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
                 why = "the target memory can only remove whole sequences";
@@ -6177,10 +6184,14 @@ private:
             }
         }
 
-        // without --sched-invariant the request goes on without drafts: the failure cleanup may have removed its rows from the draft
-        // memory, so that is cleared and the request drafts no more (the rows of its later steps reach the draft memory after a gap)
         if (!params_base.sched_invariant) {
             for (server_slot * s : failed) {
+                // Keep this slot in drafting for the normal rollback and mirror of the single target token.
+                if (common_speculative_get_draft_params(spec.get(), s->id).no_slot) {
+                    continue;
+                }
+
+                // Other failures may have removed draft rows. Do not reuse a state with a gap.
                 s->spec_off = true;
                 s->spec_draft.clear();
                 s->spec_draft_q.clear();
@@ -7196,6 +7207,14 @@ std::string server_sched_invariant_start_error(const common_params & params) {
     // the backend sampler of a slot is in the graph of every ubatch of the target context, also of the other requests
     if (params.sched_invariant && params.sampling.backend_sampling) {
         return "--sched-invariant: backend sampling of the target (--backend-sampling) is not supported with --sched-invariant";
+    }
+    // Initial output reservation needs one row per slot, before the drafters are known.
+    if (params.sched_invariant && params.n_parallel > params.n_batch) {
+        return "--sched-invariant: --batch-size must allow at least one row per slot";
+    }
+    const auto & types = params.speculative.types;
+    if (params.sched_invariant && std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != types.end()) {
+        return "--sched-invariant does not support ngram-mod because its draft table is shared across requests";
     }
     if (params.sched_piece != 0) {
         if (!params.sched_invariant || !params.kv_unified) {

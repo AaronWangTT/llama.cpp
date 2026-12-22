@@ -25,6 +25,9 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "ggml-kperf.h"
+#ifdef GGML_HIP_GFX1103_FAST
+#include "ggml-q35moe-ffn.h"
+#endif
 
 #include <algorithm>
 #include <cassert>
@@ -1445,6 +1448,9 @@ struct llama_model::impl {
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+#ifdef GGML_HIP_GFX1103_FAST
+    std::map<ggml_backend_buffer_type_t, size_t> router16_bytes;
+#endif
 
     // the locks of the buffers (load mode mlock) and, with qwen4.ple_mlock, of the PLE table and the token embedding table. Declared after
     // ctxs_bufs, so they are destroyed (unlocked) before the buffers are freed; do not clear ctxs_bufs in a body of ~impl(), that would free
@@ -2182,6 +2188,45 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
+#if defined(GGML_HIP_GFX1103_FAST)
+    // Reserve the physical size in the weight buffer, including during a memory-fit pass. Upload stays in GGUF order.
+    using q8_reserve_fn = bool (*)(ggml_backend_buffer_type_t, ggml_tensor *);
+    using q8_prepare_fn = size_t (*)(ggml_tensor * const *, size_t, size_t *);
+    q8_prepare_fn q8_prepare = nullptr;
+    std::vector<ggml_tensor *> q8_weights;
+    size_t q8_reserved = 0;
+    if (arch == LLM_ARCH_QWEN4EXP && devices.size() == 1 && !params.no_tok_embd_output &&
+            (params.split_mode == LLAMA_SPLIT_MODE_NONE || params.split_mode == LLAMA_SPLIT_MODE_LAYER) &&
+            hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty() && ggml_kperf_on_for(GGML_KPERF_QWEN4_GDN_Q8, llm_arch_name(arch))) {
+        const auto dev = devices.front().dev;
+        const auto reg = ggml_backend_dev_backend_reg(dev);
+        const auto buft = ggml_backend_dev_buffer_type(dev);
+        const auto reserve = (q8_reserve_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_q8_reserve");
+        q8_prepare = (q8_prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_q8_prepare_many");
+        if (reserve && q8_prepare) {
+            std::unordered_set<ggml_tensor *> wanted;
+            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                const auto & layer = layers[il];
+                if (layer.wqkv_z && layer.wqkv_z->ne[0] == 2048 && layer.wqkv_z->ne[1] == 12288) {
+                    wanted.insert(layer.wqkv_z);
+                }
+            }
+            for (const auto & [key, ctx] : ml.ctx_map) {
+                if (key.buft != buft || key.lazy) {
+                    continue;
+                }
+                for (auto * w = ggml_get_first_tensor(ctx.get()); w; w = ggml_get_next_tensor(ctx.get(), w)) {
+                    if (wanted.count(w) && !w_scales.count(w) && !prec_policy.prec_src1.count(w) && !prec_policy.prec_acc.count(w) &&
+                            !ml.lazy.has(w) && reserve(buft, w)) {
+                        q8_weights.push_back(w);
+                        q8_reserved += ggml_backend_buft_get_alloc_size(buft, w) - ggml_nbytes(w);
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -2314,7 +2359,60 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+#ifdef GGML_HIP_GFX1103_FAST
+    // The optional HIP hook only reads immutable trunk routers. All ordinary products still see the F32 weights.
+    auto prepare_routers = [&]() {
+        if (arch != LLM_ARCH_QWEN4EXP || ml.use_direct_io || ml.files.empty() || hparams.n_layer() > layers.size() ||
+                !ggml_kperf_on_for(GGML_KPERF_QWEN4_ROUTER16, llm_arch_name(arch))) {
+            return;
+        }
+        std::map<ggml_backend_buffer_t, std::vector<const ggml_tensor *>> groups;
+        size_t candidates = 0;
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            const auto * w = layers[il].ffn_gate_inp;
+            if (w && w->buffer && w->type == GGML_TYPE_F32 && w->ne[0] == ggml_q35moe_n_embd && w->ne[1] == ggml_q35moe_n_expert &&
+                    !w->view_src && ggml_is_matrix(w) && ggml_is_contiguous(w) && !ml.lazy.has(w) && !get_w_scale(w) &&
+                    !prec_policy.prec_src1.count(w) && !prec_policy.prec_acc.count(w) &&
+                    !hdmd.weight_blocks.count(w->name) && !hdmd.inverse_blocks.count(w->name)) {
+                if (++candidates > ggml_q35moe_router16_max) {
+                    return;
+                }
+                groups[w->buffer].push_back(w);
+            }
+        }
+        size_t count = 0;
+        size_t reserved = 0;
+        for (const auto & [buffer, weights] : groups) {
+            auto * buft = ggml_backend_buffer_get_type(buffer);
+            auto * dev = ggml_backend_buft_get_device(buft);
+            if (!dev || buft != ggml_backend_dev_buffer_type(dev)) {
+                continue;
+            }
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            auto prepare = reg ? (ggml_q35moe_router16_prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_router16_prepare_group") : nullptr;
+            if (!prepare) {
+                continue;
+            }
+            // The memory-fit pass budgets every candidate. A partially filled slab still costs the full allocation.
+            const size_t used = ml.no_alloc ? weights.size() : prepare(weights.data(), weights.size(), false);
+            if (used) {
+                const size_t bytes = weights.size()*ggml_q35moe_router16_bytes;
+                pimpl->router16_bytes[buft] += bytes;
+                reserved += bytes;
+                count += used;
+            }
+        }
+        if (!ml.no_alloc && ggml_kperf_trace(GGML_KPERF_QWEN4_ROUTER16)) {
+            LLAMA_LOG_INFO("ROUTER16_PRIVATE_READY matrices=%zu bytes=%zu candidates=%zu reserved=%zu\n",
+                    count, count*ggml_q35moe_router16_bytes, candidates, reserved);
+        }
+    };
+#endif
+
     if (ml.no_alloc) {
+#ifdef GGML_HIP_GFX1103_FAST
+        prepare_routers();
+#endif
         return true;
     }
 
@@ -2408,6 +2506,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+#ifdef GGML_HIP_GFX1103_FAST
+    prepare_routers();
+#endif
+
+#if defined(GGML_HIP_GFX1103_FAST)
+    if (!q8_weights.empty()) {
+        // Check the actual suballocations before replacing any bytes, not just the requested allocation sizes.
+        for (const auto * w : q8_weights) {
+            const uintptr_t address = (uintptr_t) w->data;
+            const size_t granted = ggml_backend_buffer_get_alloc_size(w->buffer, w);
+            for (const auto & entry : tensors_by_name) {
+                const auto * next = entry.second;
+                if (next != w && next->buffer == w->buffer && !next->view_src && !ggml_is_empty(next)) {
+                    const uintptr_t other = (uintptr_t) next->data;
+                    if (other >= address && other - address < granted) {
+                        throw std::runtime_error("overlapping shared Q8 weight allocation");
+                    }
+                }
+            }
+        }
+        const int64_t begin = ggml_time_us();
+        std::vector<size_t> sizes(q8_weights.size());
+        q8_prepare(q8_weights.data(), q8_weights.size(), sizes.data());
+        const size_t ready = std::count_if(sizes.begin(), sizes.end(), [](size_t size) { return size != 0; });
+        if (ggml_kperf_trace(GGML_KPERF_QWEN4_GDN_Q8)) {
+            LLAMA_LOG_INFO("QWEN4_Q8_READY gdn=%zu extra=%zu eligible=%zu us=%lld\n",
+                    ready, q8_reserved, sizes.size(), (long long) (ggml_time_us() - begin));
+        }
+        if (ready != sizes.size()) {
+            LLAMA_LOG_WARN("%s: %zu of %zu shared Q8 weights kept in original format\n", __func__, sizes.size() - ready, sizes.size());
+        }
+    }
+#endif
 
     return true;
 }
@@ -2820,6 +2951,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
             }
         }
     }
+#ifdef GGML_HIP_GFX1103_FAST
+    for (const auto & [buft, bytes] : pimpl->router16_bytes) {
+        ret[buft] += bytes;
+    }
+#endif
     return ret;
 }
 

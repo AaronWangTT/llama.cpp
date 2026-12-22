@@ -68,15 +68,14 @@ GGML_API ggml_tensor * ggml_qwen4_try_qsa_indexer(
         ggml_tensor  * pool_mask);
 GGML_API bool ggml_qwen4_is_qsa_indexer(const ggml_tensor * op);
 
-// qwen4.qsa_indexer (T < ggml_qwen4_qsa_vec_max_t, Q8_0 k_table) that reads pooled keys from a persistent split copy.
-// src[0..4] as ggml_qwen4_try_qsa_indexer, plus (the op writes src[5] and src[6] in place):
-//   src[5] cmp_qs    : I8   [128, n_slot]  quant bytes of the copied pooled keys
-//   src[6] cmp_d     : F16  [4, n_slot]    Q8_0 scales of the copied pooled keys
-// The tables hold groups of 4 slots (n_slot % 4 == 0). In group g = slot/4, byte i of a slot is cmp_qs byte
-// 512*g + 16*(i/4) + 4*(slot%4) + i%4, and the scale of block b is cmp_d element 16*g + 4*b + slot%4.
-//   src[7] pool_slot : I32  [n_pool]       per pool: v >= 0 reads slot v, -1 reads k_table at pool_cells,
-//                                          v <= -2 reads k_table at pool_cells and copies the row into slot -2 - v
-// A slot must not appear twice in one pool_slot. Output: as ggml_qwen4_try_qsa_indexer (0-ULP equal).
+// Single-stream qwen4.qsa_indexer with persistent pooled-key copies updated in place. src[0..4] as above.
+// Q8_0 k_table (T < ggml_qwen4_qsa_vec_max_t): src[5] cmp_qs I8 [128, n_slot], src[6] cmp_d F16 [4, n_slot].
+// In group g = slot/4, byte i of a slot is cmp_qs byte 512*g + 16*(i/4) + 4*(slot%4) + i%4,
+// and the scale of block b is cmp_d element 16*g + 4*b + slot%4.
+// F16 k_table (T = 1, 4 heads, I32 range mask): src[5] cmp_qs F16 [128, n_slot], one contiguous row per slot; pass cmp_d = nullptr.
+// Last source (Q8_0: src[7], F16: src[6]) pool_slot I32 [n_pool]: v >= 0 reads slot v, -1 reads k_table at pool_cells,
+// v <= -2 reads k_table at pool_cells and copies the row into slot -2 - v. Each slot must occur at most once and be in [0, n_slot).
+// n_slot must be a multiple of 4. The copy must not alias the inputs. Output: as ggml_qwen4_try_qsa_indexer (0-ULP equal).
 GGML_API bool ggml_qwen4_qsa_kcmp_enabled(void);
 GGML_API ggml_tensor * ggml_qwen4_try_qsa_indexer_kcmp(
         ggml_context * ctx,

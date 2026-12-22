@@ -899,6 +899,17 @@ llama_context::llama_context(
         // the graphs reserved above saw "not computed" (class U)
         if (model.arch == LLM_ARCH_QWEN4EXP) {
             cparams.qwen4_cfg_u = cfg_u;
+            if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cfg_u == 0 && !cparams.pipeline_parallel &&
+                    model.devices.size() == 1 && !model.devices.front().is_meta && !model.has_tensor_overrides() &&
+                    n_gf_cache && !graph_reuse_disable && !gf_cache_permute && !gf_cache_fail.on && !score_checks.empty()) {
+                const char * opt = getenv("GGML_CUDA_GRAPH_OPT");
+                // The concurrent-stream optimizer retains only the last graph's event table. The first private graph needs a replan.
+                mtp_mirror.enabled = ggml_kperf_on_for(GGML_KPERF_QWEN4_MTP_MIRROR4, llm_arch_name(model.arch)) &&
+                        (!opt || atoi(opt) != 1) && !model.no_alloc() && !getenv("GGML_SCHED_DEBUG_REALLOC");
+            }
+            if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                LLAMA_LOG_INFO("%s: qwen4.mtp_mirror4     = %s\n", __func__, mtp_mirror.enabled ? "private on demand" : "shared");
+            }
         }
         if (model.arch == LLM_ARCH_QWEN4EXP && !cparams.ubatch_one_seq) {
             cparams.ubatch_one_seq     = cfg_u == 0;
@@ -1281,6 +1292,18 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     return (int) users.size();
 }
 
+ggml_backend_sched_ptr llama_context::make_sched(const sched_params & params) {
+    ggml_backend_sched_ptr runner(ggml_backend_sched_new(
+            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+
+    ggml_backend_sched_set_copy_callback(runner.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_realloc_callback(runner.get(), sched_graph_realloc, this);
+
+    // host.input_defer: the inputs of a graph are written only by set_inputs, which waits for the copies of the previous graph
+    ggml_backend_sched_set_defer_input_wait(runner.get(), ggml_kperf_on(GGML_KPERF_HOST_INPUT_DEFER));
+    return runner;
+}
+
 void llama_context::sched_new(const sched_params & params) {
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
     if (sched && params.can_reuse(sched_params_cur)) {
@@ -1289,15 +1312,10 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
-    sched.reset(ggml_backend_sched_new(
-            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
-
-    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
-    ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
-
-    // host.input_defer: the inputs of a graph are written only by set_inputs, which waits for the copies of the previous graph
-    ggml_backend_sched_set_defer_input_wait(sched.get(), ggml_kperf_on(GGML_KPERF_HOST_INPUT_DEFER));
-
+    mtp_mirror.active = nullptr;
+    mtp_mirror.result.reset();
+    mtp_mirror.sched.reset();
+    sched = make_sched(params);
     sched_params_cur = params;
 }
 
@@ -2854,19 +2872,102 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    // Only the four-row STORE_ONLY graph uses the private scheduler. It has no outputs to fetch via the draft scheduler.
+    const bool mirror = mtp_mirror.enabled && gtype == LLM_GRAPH_TYPE_DECODER_MTP && mctx && n_outputs == 0 &&
+            ubatch.n_tokens == 4 && ubatch.n_seqs_unq == 1 && ubatch.data && !ubatch.data->embd_state_row.empty() &&
+            !cparams.optimizer_graph && !cparams.embeddings_layer_inp_dev &&
+            std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool v) { return v; }) &&
+            model.graph_store_only(cparams);
+    bool reuse = false;
+    llm_graph_result * res = nullptr;
+    if (mirror) {
+        res = prepare_ubatch(ubatch, gtype, mctx, true, reuse, ret);
+        if (!res) {
+            if (ret != GGML_STATUS_ALLOC_FAILED) {
+                return nullptr;
+            }
+            // Only allocation can fall back: memory was applied once, and no inputs or stores have been submitted yet.
+            if (mtp_mirror.sched) {
+                ggml_backend_sched_synchronize(mtp_mirror.sched.get());
+            }
+            mtp_mirror.enabled = false;
+            mtp_mirror.active = nullptr;
+            mtp_mirror.result.reset();
+            mtp_mirror.sched.reset();
+            LLAMA_LOG_WARN("%s: qwen4.mtp_mirror4 allocation failed, using the shared scheduler for this context\n", __func__);
+        }
+    }
+    if (!res) {
+        res = prepare_ubatch(ubatch, gtype, mctx, false, reuse, ret);
+        if (!res) {
+            return nullptr;
+        }
+    }
+    const bool private_graph = res == mtp_mirror.result.get();
+    ggml_backend_sched_t runner = private_graph ? mtp_mirror.sched.get() : sched.get();
+    if (private_graph && ggml_kperf_trace(GGML_KPERF_QWEN4_MTP_MIRROR4)) {
+        LLAMA_LOG_INFO("QWEN4_MTP_MIRROR_SCHED reuse=%d\n", (int) reuse);
+    }
+
+    // set the input data for the input tensors
+    {
+        //const auto t_start_us = ggml_time_us();
+
+        // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        ggml_backend_sched_wait_inputs(runner);
+        res->set_inputs(&ubatch);
+
+        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    // the backend lines of this graph compute come between the witness line and its end line, which carry the same id; the end line
+    // is written on every exit of the compute, and nothing of the witness can fail the ubatch (both are noexcept)
+    static std::atomic<uint64_t> witness_id{0};
+    const uint64_t wid = llama_dispatch_witness_on() ? ++witness_id : 0;
+    if (wid != 0) {
+        dispatch_witness(wid, ubatch, res->get_gf(), !reuse ? "build" : (private_graph || res == witness_active) ? "reuse" : "cache", n_replans - witness_replans);
+    }
+    dispatch_witness_end witness_end(wid);
+
+    eval_cb_cancelled = false;
+    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, runner);
+    witness_end.close(status);
+    // qwen4exp: the ubatch that set_inputs staged in the route counters counts only now, as computed or as failed: graph_compute
+    // returned the status of the whole graph (async: its submission; a device fault found later, at a synchronization, is not seen
+    // here), and an eval callback that cancelled the compute leaves it SUCCESS
+    qsa_tok_routes_settle(status == GGML_STATUS_SUCCESS && !eval_cb_cancelled);
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        ret = status;
+        return nullptr;
+    }
+
+    ret = GGML_STATUS_SUCCESS;
+
+    return res;
+}
+
+llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, const llama_memory_context_i * mctx,
+        bool mirror, bool & reuse, ggml_status & ret) {
+    if (mirror && !mtp_mirror.sched) {
+        mtp_mirror.result = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
+        mtp_mirror.sched = make_sched(sched_params_cur);
+    }
+    auto * res = mirror ? mtp_mirror.result.get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
+    auto *& active = mirror ? mtp_mirror.active : gf_res_prev_active;
+    const bool cache = !mirror && n_gf_cache > 0;
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    bool reuse = !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams);
+    reuse = !graph_reuse_disable && active == res && res->can_reuse(gparams);
 
     // host.graph_cache: the active graph, then the other built graphs from the most recently used one; a built graph that is
     // not the active one is allocated again as its first split placed it (gf_cache_realloc), not built again, and the backend
     // keeps its own device graph of it (keyed by the first node)
-    if (!reuse && !graph_reuse_disable && n_gf_cache > 0) {
+    if (!reuse && !graph_reuse_disable && cache) {
         std::vector<size_t> order;
         for (size_t i = 0; i < gf_res_prev.size(); ++i) {
             if (gf_cache[i].used > 0) {
@@ -2914,7 +3015,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the slot of res in gf_res_prev (host.graph_cache)
     size_t i_res = 0;
-    if (n_gf_cache > 0) {
+    if (cache) {
         while (gf_res_prev[i_res].get() != res) {
             ++i_res;
         }
@@ -2925,8 +3026,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
-        gf_res_prev_active = nullptr;
-        if (n_gf_cache > 0) {
+        active = nullptr;
+        if (cache) {
             // the graph of the slot is gone: the slot counts as built again only after the allocation of the new one; a graph
             // with outputs applies the backend samplers to itself (build_sampling), so they no longer point into another graph
             gf_cache[i_res].used = 0;
@@ -2936,8 +3037,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         res->reset();
 
-        ggml_backend_sched_reset(sched.get());
-        sched_set_eval_cb();
+        ggml_backend_sched_reset(gparams.sched);
+        if (!mirror) {
+            sched_set_eval_cb();
+        }
 
         //const auto t_start_us = ggml_time_us();
 
@@ -2953,7 +3056,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // host.graph_cache: the nodes and their sources as built, before the split reorders nodes or points sources at copies of
         // the scheduler
-        if (n_gf_cache > 0) {
+        if (cache) {
             if (res->sampling_has_inputs) {
                 gf_res_sampling = nullptr; // the samplers point into this graph, which is allocated only below
             }
@@ -2969,60 +3072,25 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
         }
 
-        if (gf_cache_test_fail(res, false) != 0 || !ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        if (gf_cache_test_fail(res, false) != 0 || !ggml_backend_sched_alloc_graph(gparams.sched, gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
 
-        if (n_gf_cache > 0) {
+        if (cache) {
             gf_cache_record(i_res);
             if (res->sampling_has_inputs) {
                 gf_res_sampling = res;
             }
         }
 
-        gf_res_prev_active = res;
+        active = res;
     }
 
-    if (n_gf_cache > 0) {
+    if (cache) {
         gf_cache[i_res].used = ++gf_res_clock;
     }
-
-    // set the input data for the input tensors
-    {
-        //const auto t_start_us = ggml_time_us();
-
-        // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        ggml_backend_sched_wait_inputs(sched.get());
-        res->set_inputs(&ubatch);
-
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
-    }
-
-    // the backend lines of this graph compute come between the witness line and its end line, which carry the same id; the end line
-    // is written on every exit of the compute, and nothing of the witness can fail the ubatch (both are noexcept)
-    static std::atomic<uint64_t> witness_id{0};
-    const uint64_t wid = llama_dispatch_witness_on() ? ++witness_id : 0;
-    if (wid != 0) {
-        dispatch_witness(wid, ubatch, res->get_gf(), !reuse ? "build" : res == witness_active ? "reuse" : "cache", n_replans - witness_replans);
-    }
-    dispatch_witness_end witness_end(wid);
-
-    eval_cb_cancelled = false;
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-    witness_end.close(status);
-    // qwen4exp: the ubatch that set_inputs staged in the route counters counts only now, as computed or as failed: graph_compute
-    // returned the status of the whole graph (async: its submission; a device fault found later, at a synchronization, is not seen
-    // here), and an eval callback that cancelled the compute leaves it SUCCESS
-    qsa_tok_routes_settle(status == GGML_STATUS_SUCCESS && !eval_cb_cancelled);
-    if (status != GGML_STATUS_SUCCESS) {
-        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
-        ret = status;
-        return nullptr;
-    }
-
-    ret = GGML_STATUS_SUCCESS;
 
     return res;
 }
@@ -4362,6 +4430,7 @@ llm_graph_result * llama_context::get_gf_res_prev() {
 }
 
 void llama_context::gf_cache_forget() {
+    mtp_mirror.active = nullptr;
     for (auto & e : gf_cache) {
         e.used = 0;
     }
@@ -4653,12 +4722,13 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
+    ggml_backend_sched_t runner = res == mtp_mirror.result.get() ? mtp_mirror.sched.get() : sched.get();
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
-        /*.sched       =*/ sched.get(),
+        /*.sched       =*/ runner,
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
@@ -4672,7 +4742,7 @@ llm_graph_params llama_context::graph_params(
         /*.logits_rows   =*/ logits_rows,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(runner),
         /*.res         =*/ res,
     };
 }
@@ -4700,9 +4770,10 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
 }
 
-ggml_status llama_context::graph_compute(
-            ggml_cgraph * gf,
-                   bool   batched) {
+ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t runner) {
+    if (!runner) {
+        runner = sched.get();
+    }
     kperf_model_scope kperf_scope(llm_arch_name(model.arch));
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
@@ -4727,13 +4798,13 @@ ggml_status llama_context::graph_compute(
 
     // a decode call counts as computed from here on, also when the scheduler fails part way
     score_checks.submitted();
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    auto status = ggml_backend_sched_graph_compute_async(runner, gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
     // stop polling while the other backends wrap up
-    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
+    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(runner) > 1) {
         pause_fn(tp);
     }
 
@@ -4832,8 +4903,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t runner) const {
+    return [this, runner](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -4850,7 +4921,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(runner, cur, backend.get());
                         }
                     }
                 }
@@ -6115,6 +6186,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            if (mtp_mirror.sched) {
+                ret[buft].compute += ggml_backend_sched_get_buffer_size(mtp_mirror.sched.get(), backend);
+            }
         }
     }
     return ret;

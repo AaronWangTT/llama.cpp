@@ -85,6 +85,8 @@ struct common_speculative_draft_params {
     // output of common_speculative_draft(): a draft decode call with a row of this sequence returned non-zero, its result and
     // candidates are empty (reset at the start of every call)
     bool failed = false;
+    // No row of the failing call was decoded. Earlier steps of this draft still need rollback.
+    bool no_slot = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

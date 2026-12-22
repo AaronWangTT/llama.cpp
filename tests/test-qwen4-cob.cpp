@@ -3,7 +3,8 @@
 //   test-qwen4-cob -m MODEL --corpus FILE [--depth N] [--depth-other N] [--ctx N] [--shortlist FILE --shortlist-n N]
 //                  [--no-kv-unified] [--no-sched-invariant] [--temp-b T[,T]] [--variants LIST] [--arms LIST]
 //                  [--states DIR | --write-states DIR] [--fresh-pair [--dump-dir DIR]] [--dump FILE]
-//                  [--scope contract|split] [--expect-diff] [--pmin N[,N]] [--u25-off]
+//                  [--scope contract|split] [--expect-diff] [--pmin N[,N]] [--u25-off] [--ref-only [--short-b]]
+//   --short-b: a single prompt token at s0 for short-list target checks. Only for a standalone class-F reference dump.
 //   test-qwen4-cob [--temp-b T[,T]] [--variants LIST] [--arms LIST] [--refs LIST] [--u25-off] --judge [--arms LIST] FILE... [--arms LIST FILE...]...
 //                                       compares the dumps of several processes (no model, no GPU); each dump must hold exactly the arms
 //                                       planned for it: these options (defaults as for a run), a --arms in the list for the dumps after it;
@@ -1209,6 +1210,15 @@ static qwen4_gate_lines g_gate;
 
 static void log_cb(ggml_log_level level, const char * text, void *) {
     g_gate.add(text);
+    if (strncmp(text, "QWEN4_Q8_", sizeof("QWEN4_Q8_") - 1) == 0 ||
+            strncmp(text, "MOE_DOWN4_HIT ", sizeof("MOE_DOWN4_HIT ") - 1) == 0 ||
+            strncmp(text, "QWEN4_KPOOL_MEAN4_HIT ", sizeof("QWEN4_KPOOL_MEAN4_HIT ") - 1) == 0 ||
+            strncmp(text, "QWEN4_MTP_MIRROR_SCHED ", sizeof("QWEN4_MTP_MIRROR_SCHED ") - 1) == 0) {
+        fputs(text, stdout);
+    }
+    if (strncmp(text, "QWEN4_KPOOL_DECODE ", sizeof("QWEN4_KPOOL_DECODE ") - 1) == 0) {
+        fputs(text, stdout);
+    }
     if (strstr(text, "layers to GPU") != nullptr) {
         g_log_offload = text;
     }
@@ -1694,7 +1704,7 @@ struct bstep {
     int n, keep; // n 0: a draft
 };
 
-static const bstep SCRIPT[] = {
+static bstep SCRIPT[] = {
     { "prompt", 512, 0 }, { "decode", 1, 1 }, { "draft", 0, 0 }, { "verify", 4, 2 }, { "draft", 0, 0 }, { "verify", 4, 4 }, { "decode", 1, 1 },
 };
 
@@ -3275,6 +3285,7 @@ int main(int argc, char ** argv) {
     std::string temps_s = "0.6,1.0", variants_s, arms_s = "cob,sep", refs_s, expect_refusal, pmin_s;
     int depth = 8192, depth_other = 8192, n_ctx = 0, shortlist_n = 0;
     bool expect_diff = false, sched_inv = true, unified = true, fresh_pair = false, ref_only = false, cpu = false;
+    bool short_b = false;
     // the U25 arm (--u25-off): the switch acts in this process, every graph class U
     bool u25_off = false;
     // the locked device set of the attention layers of each role, as the witness line prints it (the CPU harness: CPU)
@@ -3329,6 +3340,7 @@ int main(int argc, char ** argv) {
         else if (a == "--dump-dir")           { dump_dir    = next(); continue; }
         else if (a == "--fresh-pair")         { fresh_pair  = true; continue; }
         else if (a == "--ref-only")           { ref_only    = true; continue; }
+        else if (a == "--short-b")            { short_b     = true; continue; }
         else if (a == "--expect-diff")        { expect_diff = true; }
         else if (a == "--expect-refusal")     { expect_refusal = next(); }
         else if (a == "--no-sched-invariant") { sched_inv   = false; }
@@ -3353,6 +3365,14 @@ int main(int argc, char ** argv) {
         for (int j = i0; j <= i; j++) {
             child_args.push_back(argv[j]);
         }
+    }
+    if (short_b) {
+        if (!ref_only || dump.empty() || !judge_files.empty() || !states.empty() || !states_out.empty() || !pmin_s.empty() ||
+                !sched_inv || !unified || expect_diff || !expect_refusal.empty() || cpu || fresh_pair || u25_off || g_check_states || g_planted) {
+            fprintf(stderr, "--short-b requires a standalone unified GPU --ref-only --dump run\n");
+            return 2;
+        }
+        SCRIPT[0].n = 1;
     }
     if (cpu) {
         g_result_tag = " (cpu harness check only, not a GPU result)";
@@ -3473,7 +3493,7 @@ int main(int argc, char ** argv) {
     const char * test_flag_env   = getenv("LLAMA_TEST_FLAG");
     const bool one_seq_off = one_seq_off_env && strcmp(one_seq_off_env, "1") == 0 && test_flag_env && strcmp(test_flag_env, "1") == 0;
     const std::string config = states_config + " sched_invariant=" + std::to_string((int) sched_inv) + (one_seq_off ? " one_seq_off" : "") +
-        (g_check_states ? " check-states" : "") + (u25_off ? " u25_off" : "");
+        (g_check_states ? " check-states" : "") + (u25_off ? " u25_off" : "") + (short_b ? " short-b" : "");
 
     // B alone twice in fresh processes, before this process uses the GPU
     std::string fresh[2];

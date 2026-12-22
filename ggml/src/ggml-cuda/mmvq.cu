@@ -1681,6 +1681,15 @@ static void mul_mat_vec_q_switch_type(
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 #include "mmvq-q8-reuse.cuh"
+#include "mmvq-qwen4-q8.cuh"
+
+bool ggml_cuda_mmvq_packed_supported(int device, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst,
+        const ggml_tensor * ids, const ggml_cuda_mm_fusion_args_host * fusion) {
+    return !ids && !fusion && w && x && dst && qwen4_q8::packed(w) && qwen4_q8::mmvq_weight(device, w) &&
+           x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && x->ne[0] == w->ne[0] && dst->ne[0] == w->ne[1] &&
+           x->ne[1] >= 1 && x->ne[1] <= MMVQ_MAX_BATCH_SIZE && dst->ne[1] == x->ne[1] &&
+           ggml_is_matrix(x) && ggml_is_matrix(dst) && ggml_is_contiguous(x) && ggml_is_contiguous(dst);
+}
 #endif
 
 void ggml_cuda_mul_mat_vec_q(
@@ -1689,6 +1698,19 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if (src0->type == GGML_TYPE_Q8_0 && qwen4_q8::packed(src0)) {
+        GGML_ASSERT(ggml_cuda_mmvq_packed_supported(ctx.device, src0, src1, dst, ids, fusion));
+        ggml_cuda_mul_mat_vec_q_stack(ctx, &src0, 1, src1, static_cast<float *>(dst->data));
+        return;
+    }
+    if (fusion && src0->type == GGML_TYPE_Q8_0) {
+        GGML_ASSERT(!fusion->gate || !qwen4_q8::packed(fusion->gate));
+        GGML_ASSERT(!fusion->shared_up || !qwen4_q8::packed(fusion->shared_up));
+        GGML_ASSERT(!fusion->shared_gate || !qwen4_q8::packed(fusion->shared_gate));
+    }
+#endif
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
@@ -1899,6 +1921,15 @@ void ggml_cuda_mul_mat_vec_q_shared(
         const int64_t s02     = src0->nb[2] / ts_src0;
         const int64_t s03     = src0->nb[3] / ts_src0;
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        if (src0->type == GGML_TYPE_Q8_0 && qwen4_q8::packed(src0)) {
+            GGML_ASSERT(qwen4_q8::mmvq_weight(ctx.device, src0));
+            qwen4_q8::launch_one(src0, nullptr, src1_q8_1_d, dst, stream);
+            qwen4_q8::trace_mmvq(src0, 1);
+            dst += ne01;
+            continue;
+        }
+#endif
         // the strides of a [ne01, 1] dst and of a one-column src1, as in ggml_cuda_mul_mat_vec_q
         mul_mat_vec_q_switch_type(
             src0->data, src0->type, src1_q8_1_d, nullptr, fusion_local, dst, ne10,
@@ -1916,12 +1947,13 @@ struct mmvq_stack_args {
     const void * w[4];
     float      * dst[4];
     int          row_begin[4]; // first stacked row of matrix j, INT32_MAX for an unused slot
+    unsigned     packed_mask = 0;
 };
 
 // The rows of up to 4 Q8_0 matrices stacked; warp y of a block takes stacked row R*blockIdx.x + y. For its row a warp does what the
 // one-warp block of mul_mat_vec_q<GGML_TYPE_Q8_0, ncols_dst, false> does on gfx1103 (RDNA2 parameter table: one warp, one row per block):
 // the same lanes, k order and warp reduction.
-template <int ncols_dst, int R>
+template <int ncols_dst, int R, bool indexed = false, int pair_unroll = 4>
 __launch_bounds__(R*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_stack(
         const mmvq_stack_args args, const void * vy_ptr, const uint32_t ncols_x, const uint32_t nrows_total, const uint32_t stride_row_x,
@@ -1960,7 +1992,9 @@ static __global__ void mul_mat_vec_q_stack(
     const int kbx_offset = row0*stride_row_x;
     const int kqs = vdr * (tid % (qi/vdr));
 
-    if constexpr (ncols_dst == 1) {
+    if (indexed && (args.packed_mask & (1u << j))) {
+        qwen4_q8::mmvq_row<ncols_dst, pair_unroll>(vx, y, row0, stride_col_y, tid, tmp);
+    } else if constexpr (ncols_dst == 1) {
         tmp[0] = mmvq_q8_0_row_unroll4(vx, y, kbx_offset, blocks_per_row_x, tid);
     } else {
         for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
@@ -1989,7 +2023,17 @@ template <int ncols_dst>
 static void mul_mat_vec_q_stack_launch(const mmvq_stack_args & args, const void * vy, const int ncols_x, const int nrows_total,
         const int stride_row_x, const int stride_col_y, cudaStream_t stream) {
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    if (ggml_kperf_on(GGML_KPERF_HIP_MMVQ_RDNA3)) {
+    if (args.packed_mask) {
+        constexpr int R = mmvq_gfx1103_indep_warps;
+        auto kernel = mul_mat_vec_q_stack<ncols_dst, R, true>;
+        if constexpr (ncols_dst >= 2 && ncols_dst <= 4) {
+            if (ggml_kperf_on(GGML_KPERF_QWEN4_GDN_FEW)) {
+                kernel = mul_mat_vec_q_stack<ncols_dst, R, true, 1>;
+            }
+        }
+        kernel<<<(nrows_total + R - 1)/R, dim3(warp_size, R, 1), 0, stream>>>(
+            args, vy, ncols_x, nrows_total, stride_row_x, stride_col_y);
+    } else if (ggml_kperf_on(GGML_KPERF_HIP_MMVQ_RDNA3)) {
         constexpr int R = mmvq_gfx1103_indep_warps;
         mul_mat_vec_q_stack<ncols_dst, R><<<(nrows_total + R - 1)/R, dim3(warp_size, R, 1), 0, stream>>>(
             args, vy, ncols_x, nrows_total, stride_row_x, stride_col_y);
@@ -2037,11 +2081,27 @@ void ggml_cuda_mul_mat_vec_q_stack(
         if (j < n_w) {
             GGML_ASSERT(w[j]->type == GGML_TYPE_Q8_0 && w[j]->ne[0] == ne10 && ggml_is_contiguous(w[j]));
             GGML_ASSERT(w[j]->nb[1] == w[0]->nb[1]);
+            if (qwen4_q8::packed(w[j])) {
+                GGML_ASSERT(qwen4_q8::mmvq_weight(ctx.device, w[j]));
+                args.packed_mask |= 1u << j;
+            }
             nrows += w[j]->ne[1];
             dst   += w[j]->ne[1]*ne11;
         }
     }
     GGML_ASSERT(nrows <= INT32_MAX);
+
+    if (args.packed_mask == 1 && ne11 == 1 && (n_w == 1 ||
+            (n_w == 2 && ne10 == qwen4_q8::chunk && w[1]->ne[1] == 64 && ggml_is_matrix(w[1])))) {
+        qwen4_q8::launch_one(w[0], args.w[1], src1_q8_1_d, args.dst[0], stream);
+        qwen4_q8::trace_mmvq(w[0], ne11);
+        return;
+    }
+    if (args.packed_mask == 1 && n_w == 2 && ne11 == qwen4_q8::gdn_stack4::cols && ne10_padded == qwen4_q8::chunk &&
+            qwen4_q8::gdn_stack4::try_launch(ctx.device, w[0], w[1], src1_q8_1_d, args.dst[0], stream)) {
+        qwen4_q8::trace_mmvq(w[0], ne11);
+        return;
+    }
 
     const int stride_row_x = w[0]->nb[1] / ggml_type_size(GGML_TYPE_Q8_0);
     const int stride_col_y = ne10_padded / QK8_1;
@@ -2057,6 +2117,9 @@ void ggml_cuda_mul_mat_vec_q_stack(
         case 8: mul_mat_vec_q_stack_launch<8>(args, src1_q8_1_d, ne10, nrows, stride_row_x, stride_col_y, stream); break;
         default: GGML_ABORT("mul_mat_vec_q_stack: 1 to 8 columns");
     }
+    if (args.packed_mask) {
+        qwen4_q8::trace_mmvq(w[__builtin_ctz(args.packed_mask)], ne11);
+    }
 }
 #endif // defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 
@@ -2066,6 +2129,10 @@ void ggml_cuda_op_mul_mat_vec_q(
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream) {
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // Split products address canonical rows only.
+    GGML_ASSERT(src0->type != GGML_TYPE_Q8_0 || !qwen4_q8::packed(src0));
+#endif
     const int64_t ne00 = src0->ne[0];
     const int64_t row_diff = row_high - row_low;
 

@@ -5955,8 +5955,18 @@ static int test_target_io(const size_t seed, const float stdev) {
         const common_fit_extra_model extra = { { path }, &mp_dft, &cp_dft, /*.shares_model =*/ false };
         log.errors.clear();
         log.all.clear();
+        target_io_log backend_log;
+        const ggml_log_callback backend_cb = [](ggml_log_level, const char *, void *) {};
+        ggml_log_set(backend_cb, &backend_log);
         const common_params_fit_status status = common_fit_params({ path }, &mp_tgt, &cp_tgt, tensor_split.data(), tbo.data(),
             margins.data(), cp_tgt.n_ctx, &extra, GGML_LOG_LEVEL_ERROR);
+        ggml_log_callback cb = nullptr;
+        void * ud = nullptr;
+        llama_log_get(&cb, &ud);
+        check(cb == target_io_log_cb && ud == &log, "--fit restores the llama logger");
+        ggml_log_get(&cb, &ud);
+        check(cb == backend_cb && ud == &backend_log, "--fit restores the separate ggml logger");
+        ggml_log_set(target_io_log_cb, &log);
         const bool fit_ok = status == COMMON_PARAMS_FIT_STATUS_SUCCESS && log.errors.find(no_other) == std::string::npos &&
             log.all.find("mtp_hnorm") != std::string::npos;
         if (!fit_ok) {

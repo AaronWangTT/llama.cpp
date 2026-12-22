@@ -42,13 +42,15 @@
 // Setup: ABS_BACKEND_DIR must be an absolute path before the explicit backend loader runs (the libraries that the binary links load
 // before main); then the three procs must be in one file, in ABS_BACKEND_DIR (the line "library <path>" names it; its digest is the
 // caller's to check).
-//   hip-qsa-tok-body ABS_BACKEND_DIR [--part guards|forms|lists|fin|poison|loads|near|time]   (default: the first six)
+//   hip-qsa-tok-body ABS_BACKEND_DIR [--part guards|forms|lists|fin|poison|loads|loads-off|near|time]   (default: the first six)
+//   loads-off: run loads with GGML_KPERF_TRACE and GGML_KPERF_OFF both set to qwen4.qsa_pw_pair.
 //   hip-qsa-tok-body --plan         every check name of the default parts and of near; no device
 //   hip-qsa-tok-body --self-check   host only, no device: the case lists, the load rule, the witness layout, the crafted maxima, the
 //                                   plan (unique names, the number locked below)
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-kperf.h"
 #include "hip-fixture-verdict.h"
 #include "ggml-cuda/qwen4-qsa-tok-body-limits.h"
 
@@ -1193,7 +1195,7 @@ static int self_check() {
 
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    const char * usage = "usage: hip-qsa-tok-body ABS_BACKEND_DIR [--part guards|forms|lists|fin|poison|loads|near|time] | --plan | --self-check\n";
+    const char * usage = "usage: hip-qsa-tok-body ABS_BACKEND_DIR [--part guards|forms|lists|fin|poison|loads|loads-off|near|time] | --plan | --self-check\n";
     if (argc == 2 && strcmp(argv[1], "--self-check") == 0) {
         return self_check();
     }
@@ -1214,9 +1216,14 @@ int main(int argc, char ** argv) {
         return 2;
     }
     std::string part;
+    bool loads_off = false;
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--part") == 0 && i + 1 < argc && part.empty()) {
             part = argv[++i];
+            if (part == "loads-off") {
+                loads_off = true;
+                part = "loads";
+            }
             if (std::none_of(g_parts.begin(), g_parts.end(), [&](const auto & x) { return x.first == part; })) {
                 fprintf(stderr, "unknown part %s\n", part.c_str());
                 return 2;
@@ -1286,11 +1293,33 @@ int main(int argc, char ** argv) {
             return 2;
         }
     }
+    int paired = 0;
+    const bool trace_loads = part == "loads" && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_PW_PAIR);
+    if (loads_off && (!trace_loads || ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PW_PAIR))) {
+        ggml_backend_free(g_be);
+        fprintf(stderr, "INVALID loads-off: trace and disable qwen4.qsa_pw_pair\n");
+        return 2;
+    }
+    if (trace_loads) {
+        ggml_log_set([](ggml_log_level, const char * text, void * data) {
+            if (std::strstr(text, "QWEN4_QSA_PW_PAIR_HIT ")) {
+                ++*static_cast<int *>(data);
+            }
+            std::fputs(text, stderr);
+        }, &paired);
+    }
     for (const auto & [name, fn] : g_parts) {
         if ((part.empty() && !by_name_only(name)) || part == name) {
             const int p0 = g_pass, f0 = g_fail, i0 = g_invalid;
             fn();
             printf("part %s: %d passed, %d failed, %d invalid\n", name.c_str(), g_pass - p0, g_fail - f0, g_invalid - i0);
+        }
+    }
+    if (trace_loads) {
+        ggml_log_set(nullptr, nullptr);
+        // One PW call with the witness and one without it.
+        if (paired != (ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PW_PAIR) ? 2 : 0)) {
+            report("loads: wrong PW dispatch", V_FAIL);
         }
     }
     ggml_backend_free(g_be);

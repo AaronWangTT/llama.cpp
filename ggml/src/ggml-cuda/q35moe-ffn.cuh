@@ -1,10 +1,13 @@
 #pragma once
 #include "ggml-q35moe-ffn.h"
 #include "quantize.cuh"
+#include "qwen35-decode.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
+#include <array>
 #include <cfloat>
+#include <cmath>
 #include <type_traits>
 
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1103__)
@@ -47,7 +50,7 @@ static constexpr __device__ q35moe_vec_dot_t q35moe_vec_dot(ggml_type type) {
 }
 
 // warp sums of n products as mul_mat_vec_q<type, 1> makes them: row i starts at block kbx0[i] of vx[i] and takes the ncols quantized values y[i]
-template <ggml_type type, int ncols, int n>
+template <ggml_type type, int ncols, int n, bool dpp = false>
 static __device__ __forceinline__ void q35moe_dots(const void * const * vx, const block_q8_1 * const * y, const int * kbx0, float * tmp) {
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -78,7 +81,7 @@ static __device__ __forceinline__ void q35moe_dots(const void * const * vx, cons
 
 #pragma unroll
     for (int i = 0; i < n; ++i) {
-        tmp[i] = warp_reduce_sum<q35moe_warp>(tmp[i]);
+        tmp[i] = q35moe_dec_reduce<q35moe_warp, dpp>(tmp[i]);
     }
 }
 
@@ -225,23 +228,74 @@ static __device__ __forceinline__ void q35moe_topk(const float * logits, int32_t
     }
 }
 
-// launch 1, blocks of 256 threads: n_expert router rows, the row of the shared expert gate, then n_embd/256 blocks that quantize x
+static const uint32_t * q35moe_router16_find(int device, const ggml_tensor * w);
+
+static __device__ __forceinline__ float2 q35moe_router16_expand(uint32_t pair) {
+    return make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u));
+}
+
+// launch 1: one or two router rows per block, the shared expert gate, then n_embd/256 blocks that quantize x
+constexpr int q35moe_router16_rows = 2;
+
+template <bool packed>
 __launch_bounds__(256, 1)
 static __global__ void q35moe_ffn_router(
-        const float * w_router, const float * w_gate, const float * y_ptr, float * logits, float * gate, block_q8_1 * xq) {
+        const void * w_router, const float * w_gate, const float * y_ptr, float * logits, float * gate, block_q8_1 * xq) {
     constexpr int warp_size  = q35moe_warp;
     constexpr int block_size = 256;
     constexpr int ncols2     = q35moe_n_embd / 2;
 
-    const int row = blockIdx.x;
+    int row = blockIdx.x;
     const int tid = threadIdx.x;
+
+    if constexpr (packed) {
+        constexpr int rows = q35moe_router16_rows;
+        constexpr int waves = block_size/warp_size;
+        constexpr int groups = q35moe_n_expert/rows;
+        static_assert(rows <= waves && waves <= warp_size && groups*rows == q35moe_n_expert, "whole packed router groups");
+        if (row < groups) {
+            const int base = row*rows;
+            float sums[rows] = {};
+#pragma unroll
+            for (int col = tid; col < ncols2; col += block_size) {
+                const float2 y = ((const float2 *) y_ptr)[col];
+#pragma unroll
+                for (int j = 0; j < rows; ++j) {
+                    const float2 x = q35moe_router16_expand(((const uint32_t *) w_router)[(base+j)*ncols2 + col]);
+                    ggml_cuda_mad(sums[j], x.x, y.x);
+                    ggml_cuda_mad(sums[j], x.y, y.y);
+                }
+            }
+            // Keep the two warp reductions of each row in the same order as the F32 path.
+            const int wave = tid/warp_size;
+            const int lane = tid%warp_size;
+            __shared__ float partial[rows][waves];
+#pragma unroll
+            for (int j = 0; j < rows; ++j) {
+                const float sum = warp_reduce_sum<warp_size>(sums[j]);
+                if (lane == 0) {
+                    partial[j][wave] = sum;
+                }
+            }
+            __syncthreads();
+            if (wave < rows) {
+                const float x = lane < waves ? partial[wave][lane] : 0.0f;
+                const float sum = warp_reduce_sum<warp_size>(x);
+                if (lane == 0) {
+                    logits[base+wave] = sum;
+                }
+            }
+            return;
+        }
+        row += q35moe_n_expert - groups;
+    }
 
     if (row > q35moe_n_expert) {
         q35moe_quantize(y_ptr, xq, (block_size*(row - q35moe_n_expert - 1) + tid) / QK8_1);
         return;
     }
 
-    const float * GGML_CUDA_RESTRICT x = row < q35moe_n_expert ? w_router + row*q35moe_n_embd : w_gate;
+    const float * GGML_CUDA_RESTRICT x = row < q35moe_n_expert ? (const float *) w_router + row*q35moe_n_embd : w_gate;
     const float * GGML_CUDA_RESTRICT y = y_ptr;
 
     __shared__ float buf_iw[warp_size];
@@ -281,6 +335,67 @@ static __global__ void q35moe_ffn_router(
     } else {
         gate[0] = 1.0f / (1.0f + expf(-sumf));
     }
+}
+
+// Retain a router copy only when every finite F32 weight round-trips through its high half.
+static __global__ void q35moe_router16_pack(const float * src, uint32_t * dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t v[2];
+    __builtin_memcpy(v, src + 2*i, sizeof(v));
+    dst[i] = (v[0] >> 16) | (v[1] & 0xffff0000u);
+}
+
+static __global__ void q35moe_router16_check(const float * src, const uint32_t * dst, unsigned * error) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t v[2];
+    __builtin_memcpy(v, src + 2*i, sizeof(v));
+    const float2 x = q35moe_router16_expand(dst[i]);
+    if (__float_as_uint(x.x) != v[0] || __float_as_uint(x.y) != v[1] ||
+            (v[0] & 0x7f800000u) == 0x7f800000u || (v[1] & 0x7f800000u) == 0x7f800000u) {
+        atomicOr(error, 1u);
+    }
+}
+
+static bool q35moe_router16_prepare(const ggml_tensor * w, uint32_t * dst, unsigned * mismatch, bool test_logits) {
+    constexpr int pairs = q35moe_n_embd*q35moe_n_expert/2;
+    static_assert(pairs % 256 == 0 && q35moe_n_embd % 2 == 0, "whole router pairs");
+    const auto * src = static_cast<const float *>(w->data);
+    const cudaStream_t stream = cudaStreamPerThread;
+    unsigned error = 0;
+    CUDA_CHECK(cudaMemsetAsync(mismatch, 0, sizeof(error), stream));
+    q35moe_router16_pack<<<pairs/256, 256, 0, stream>>>(src, dst);
+    CUDA_CHECK(cudaGetLastError());
+    q35moe_router16_check<<<pairs/256, 256, 0, stream>>>(src, dst, mismatch);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(&error, mismatch, sizeof(error), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (error || !test_logits) {
+        return !error;
+    }
+
+    // The synthetic fixture checks all logits, including rows outside top-k.
+    std::array<float, q35moe_n_embd> x;
+    for (int i = 0; i < q35moe_n_embd; ++i) {
+        x[i] = ((i*157) % 257 - 128) / 128.0f;
+    }
+    float * input = (float *) (mismatch + 4);
+    float * a = input + q35moe_n_embd;
+    float * b = a + q35moe_n_expert;
+    CUDA_CHECK(cudaMemcpyAsync(input, x.data(), sizeof(x), cudaMemcpyHostToDevice, stream));
+    q35moe_ffn_router<false><<<q35moe_n_expert, 256, 0, stream>>>(src, nullptr, input, a, nullptr, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemsetAsync(b, 0xff, q35moe_n_expert*sizeof(float), stream));
+    q35moe_ffn_router<true><<<q35moe_n_expert/q35moe_router16_rows, 256, 0, stream>>>(dst, nullptr, input, b, nullptr, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+    std::array<float, 2*q35moe_n_expert> logits;
+    CUDA_CHECK(cudaMemcpyAsync(logits.data(), a, sizeof(logits), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    for (int i = 0; i < q35moe_n_expert; ++i) {
+        if (!std::isfinite(logits[i]) || memcmp(&logits[i], &logits[i+q35moe_n_expert], sizeof(float))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // launch 2: one warp per row of the shared expert gate/up, the last block is the top-k
@@ -474,8 +589,17 @@ static void q35moe_ffn1_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     block_q8_1 * hq_shexp = xq + q35moe_n_embd/QK8_1;
     block_q8_1 * hq_exps  = hq_shexp + q35moe_n_ff/QK8_1;
 
-    q35moe_ffn_router<<<q35moe_n_expert + 1 + q35moe_n_embd/256, 256, 0, stream>>>(
-        static_cast<const float *>(w_router), static_cast<const float *>(w_gate), x, logits, gate, xq);
+    const uint32_t * packed = res ? nullptr : q35moe_router16_find(ctx.device, op->src[GGML_Q35MOE_FFN1_GATE_INP]);
+    if (packed) {
+        q35moe_ffn_router<true><<<q35moe_n_expert/q35moe_router16_rows + 1 + q35moe_n_embd/256, 256, 0, stream>>>(
+            packed, static_cast<const float *>(w_gate), x, logits, gate, xq);
+        if (ggml_kperf_trace(GGML_KPERF_QWEN4_ROUTER16)) {
+            GGML_LOG_INFO("ROUTER16_HIT k=%d n=%d rows=%d\n", q35moe_n_embd, q35moe_n_expert, q35moe_router16_rows);
+        }
+    } else {
+        q35moe_ffn_router<false><<<q35moe_n_expert + 1 + q35moe_n_embd/256, 256, 0, stream>>>(
+            w_router, static_cast<const float *>(w_gate), x, logits, gate, xq);
+    }
     CUDA_CHECK(cudaGetLastError());
 
     q35moe_ffn_with_type(up_shexp->type, [&](auto t) {

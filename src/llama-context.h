@@ -347,7 +347,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t runner = nullptr);
 
     // GGML_DISPATCH_WITNESS=1: one log line for the ubatch before its graph is computed (a failure gives a line that marks it lost)
     void dispatch_witness(uint64_t id, const llama_ubatch & ubatch, ggml_cgraph * gf, const char * event, int32_t n_replan) const noexcept;
@@ -362,6 +362,8 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
+    llm_graph_result * prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, const llama_memory_context_i * mctx,
+            bool mirror, bool & reuse, ggml_status & ret);
 
     // host.graph_cache: no graph counts as built (the scheduler or the memory were reset)
     void gf_cache_forget();
@@ -379,7 +381,7 @@ private:
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t runner) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -394,6 +396,8 @@ private:
                 && max_nodes  <= other.max_nodes;
         }
     };
+
+    ggml_backend_sched_ptr make_sched(const sched_params & params);
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
@@ -634,6 +638,14 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // The mirror has one private graph and compute arena. Backends and MTP memory are still shared.
+    struct {
+        bool enabled = false;
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr result;
+        llm_graph_result * active = nullptr;
+    } mtp_mirror;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

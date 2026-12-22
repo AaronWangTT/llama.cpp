@@ -458,11 +458,15 @@ To disable one group, set `GGML_KPERF_OFF` to the entry in the first column. Dis
 | Disable with `GGML_KPERF_OFF` | Also disabled, in dependency order |
 |---|---|
 | `hip.mmq_dense_pipe` | `hip.mmq_dense_fma`, `hip.mmq_dense_valu` |
-| `qwen4.qsa_coarse_v3` | `qwen4.qsa_coarse_epi`, `qwen4.qsa_coarse_gmax2`, `qwen4.qsa_coarse_hloop` |
+| `qwen4.qsa_coarse_v3` | `qwen4.qsa_coarse_epi`, `qwen4.qsa_coarse_gmax2`, `qwen4.qsa_coarse_hloop`, `qwen4.qsa_coarse_pair` |
+| `qwen4.qsa_topk_stream2` | `qwen4.qsa_pa32` |
+| `qwen4.qsa_tok_body` | `qwen4.qsa_pw_pair` |
 | `qwen4.hc_up_occ` | `qwen4.hc_up_fma` |
-| `qwen4.hc_down_q8` | `qwen4.hc_down_split`, `qwen4.hc_down_fma` |
+| `qwen4.hc_down_q8` | `qwen4.hc_down_split`, `qwen4.hc_down_fma`, `qwen4.hc_lo`, `qwen4.hc_up_one`, `qwen4.hc_lo_few`, `qwen4.hc_up_few` |
 
-For example, `GGML_KPERF_OFF=qwen4.hc_down_q8` leaves the HC up path available, whereas disabling their shared parent `qwen4.hc_up_pre` disables both groups. In a separate run, set `GGML_KPERF_TRACE=qwen4.hc_down_q8,qwen4.hc_down_split,qwen4.hc_down_fma` and pass `-lv 4` to `llama-server` to check which of the three paths ran.
+An enabled entry still checks its input. For example, `qwen4.qsa_pa32` requires the `qwen4.qsa_coarse_v3` path and at most 131072 pools. Wider tables keep the 64-bit selector.
+
+`GGML_KPERF_OFF=qwen4.hc_down_q8` leaves the prompt HC up path (`qwen4.hc_up_pre`) available but also disables the one- and four-token HC up fusions. In a separate run, set `GGML_KPERF_TRACE=qwen4.hc_down_q8,qwen4.hc_down_split,qwen4.hc_down_fma` and pass `-lv 4` to `llama-server` to check which of the three prompt paths ran.
 
 - `GGML_KPERF_OFF=all | none | <list>`: turn paths off, for A/B runs. A list item is an entry name (`qwen35moe.fagqa4`) or a family (`hip`, `host`, `qwen35`, `qwen35moe`, `qwen4`); items are separated by `,` or spaces. `all` also turns off the lossy paths. An unknown name aborts the process. The gfx1103 HIP build refuses a list that turns off every `hip.*` entry (`hip`, `all`, or each of them by name) at the start, before the GPU runtime starts: an amdgpu fault seen with `GGML_KPERF_OFF=hip` is not classified. Single `hip.*` entries can still be turned off.
 - `GGML_KPERF_TRACE=all | <list>`: log a line when a path runs (the fixtures in `tests/` use it). The trace lines are info lines of the backend and of libllama: `llama-server` prints them from `-lv 4` on (`LLAMA_ARG_LOG_VERBOSITY=4`). The lines of `GGML_CUDA_GRAPH_DEBUG=1` (HIP graph capture and replay) need `-lv 5`.
@@ -472,6 +476,10 @@ For example, `GGML_KPERF_OFF=qwen4.hc_down_q8` leaves the HC up path available, 
 - `host.prewarm` makes the warm-up at load one full ubatch (`warm-up: N tokens, T ms` in the log) and allocates the pinned staging buffers of the state copies before the server is ready (`prewarm: pinned staging buffers for state copies: ...`), so the first prompt does not allocate GPU and pinned memory while the other models of the machine run. It adds about 1 s to the load of Qwen4-35B-A3B on the 780M.
 - `LLAMA_GRAPH_CACHE_PERMUTE` and `LLAMA_GRAPH_CACHE_FAIL` are test hooks, not tuning options. They require `LLAMA_TEST_FLAG=1`. Leave all three unset in the service.
 - The prompt cache (`--cache-ram`, MiB) stores no state larger than its limit ("exceeds cache size limit, skipping" in the log). The state of a long conversation grows with its depth: with Qwen4-35B-A3B at `-c 524288` a state is about 16 to 17 MiB per 1000 tokens, so with `--cache-ram 4096` conversations deeper than about 240k tokens are not stored and are processed again when they come back.
+
+#### Invariant generation batches
+
+With `--sched-invariant`, all generating slots must fit in one logical batch. For speculative decoding, reserve one row per slot for the sampled token and one for each possible draft token. Set `--batch-size` to at least `slots * (1 + max_draft_tokens_per_slot)`. For example, four slots with up to three draft tokens each need `4 * (1 + 3) = 16` rows. This limit applies to the logical batch, not `--ubatch-size`. The server rejects `ngram-mod` in this mode because it shares a draft table across requests.
 
 #### Paired prompt prefill
 

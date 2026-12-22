@@ -1,5 +1,5 @@
-// Standalone GPU fixture for hip.topk_rows (ggml_top_k of a few long F32 rows in one kernel on gfx1103).
-// The process runs every case with the entry on and starts itself again with GGML_KPERF_OFF=hip.topk_rows for the stock op.
+// Standalone GPU fixture for hip.topk_rows (ggml_top_k of a few long F32 rows on gfx1103).
+// By default the process runs every case with the entry on and starts itself again with GGML_KPERF_OFF=hip.topk_rows for the stock op.
 // Checks per row, against a CPU model of the stock radix path (threshold = k-th largest ordered key, rank = its ties to take):
 //   new path : all k slots equal the model: the keys above the threshold in column order, then the first rank ties in column order
 //   stock op : its tie slots [k - rank, k) equal the model, its first k - rank slots are the same set (stock writes them in atomic order;
@@ -7,9 +7,10 @@
 //              TOP_K order, ties by the lower column)
 //   shift    : the rows of a GEN_SHIFT case hold one row of values at other column offsets, -inf around it (the pools of a
 //              sequence after the pools of the sequences with lower ids in a ubatch): every row must pick the same values
-//   guards   : shapes outside the entry (1024 or 65537 columns, 9 rows) do not take it; GGML_KPERF_TRACE counts the launches
+//   guards   : shapes outside the entry do not take it; GGML_KPERF_TRACE counts the launches
 //              (the stock run has the trace on too and must have none)
-//   hip-topk-rows BACKEND_DIR [--rows FILE] [--bench [--cold]]
+//   hip-topk-rows BACKEND_DIR [--check-long | [--bench [--cold]] [--rows FILE]]
+//   --check-long: check the long synthetic cases in this process only, with trace
 //   --rows FILE: the cases are records of int64 ncols, nrows, k, then ncols*nrows F32 values (e.g. indexer scores of a model run)
 //   --bench    : time per op of stock and new path on a grid of shapes (and the records of --rows); --cold evicts the input from L2 first
 #include "ggml.h"
@@ -45,8 +46,9 @@ enum gen_mode {
     GEN_DESC,        // descending: the top values sit in the first warp
     GEN_OUTLIER,     // [0, 10) and a few 1e30: the k-th value is far below the top byte of the largest (the LDS count of pass 0)
     GEN_NEGATIVE,    // (-10, -1]: negative keys only
-    GEN_SHIFT,       // one row of 480 positives and 120 zeros (the k-th value of k = 512 ties) at the offsets of SHIFT_P0, -inf around it
+    GEN_SHIFT,       // one row of 480 positives and 120 zeros (the k-th value of k = 512 ties) at different offsets, -inf around it
     GEN_MIXED,       // row r takes the mode r % GEN_SHIFT
+    GEN_CROSS_TIES,  // 384 positives and 160 +0.0 across four segments, -0.0 elsewhere
 };
 
 struct test_case {
@@ -72,12 +74,16 @@ static float from_bits(uint32_t b) {
     return f;
 }
 
-// column offsets of the rows of a GEN_SHIFT case (row r: SHIFT_P0[r % 6], at most ncols - SHIFT_N)
-static const int64_t SHIFT_P0[] = { 0, 10, 64, 320, 375, 423 };
-static const int64_t SHIFT_N    = 600;
+static const int64_t SHIFT_N = 600;
 
 static int64_t shift_p0(int64_t ncols, int64_t r) {
-    return std::min(SHIFT_P0[r % 6], ncols - SHIFT_N);
+    if (ncols > 65536) {
+        // Straddle each split and put the last row flush with the end of the input.
+        const int64_t offsets[] = { 0, ncols / 4 - 40, ncols / 2 - 320, 3 * ncols / 4 - 530, ncols / 2 + 64, ncols - SHIFT_N };
+        return offsets[r % 6];
+    }
+    static const int64_t offsets[] = { 0, 10, 64, 320, 375, 423 };
+    return std::min(offsets[r % 6], ncols - SHIFT_N);
 }
 
 static void fill_row(float * x, int64_t n, gen_mode gen, std::mt19937 & rng) {
@@ -136,6 +142,15 @@ static void fill_row(float * x, int64_t n, gen_mode gen, std::mt19937 & rng) {
         case GEN_NEGATIVE:
             for (int64_t i = 0; i < n; ++i) x[i] = -1.0f - 9.0f * u01(rng);
             break;
+        case GEN_CROSS_TIES:
+            GGML_ASSERT(n >= 4 * 136);
+            std::fill(x, x + n, -0.0f);
+            for (int i = 0; i < 4; ++i) {
+                float * mid = x + (2 * i + 1) * n / 8;
+                std::fill(mid - 68, mid - 28, 0.0f);
+                std::fill(mid - 28, mid + 68, float(4 - i));
+            }
+            break;
         case GEN_SHIFT:
         case GEN_MIXED:
             break;
@@ -156,6 +171,18 @@ static std::vector<int32_t> model_row(const float * x, int64_t n, int64_t k, int
     return out;
 }
 
+// The stock op writes the prefix in atomic order. The tie suffix must match for both paths.
+static int64_t check_row(const int32_t * got, const std::vector<int32_t> & ref, int64_t n_gt, bool exact) {
+    int64_t bad = 0;
+    for (int64_t i = 0; i < (int64_t) ref.size(); ++i) {
+        bad += (exact || i >= n_gt) && got[i] != ref[i];
+    }
+    std::vector<int32_t> prefix(got, got + n_gt);
+    std::sort(prefix.begin(), prefix.end());
+    bad += !std::equal(prefix.begin(), prefix.end(), ref.begin());
+    return bad;
+}
+
 static ggml_backend_t open_hip(const char * search_dir) {
     ggml_backend_load_all_from_path(search_dir);
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -169,11 +196,16 @@ static ggml_backend_t open_hip(const char * search_dir) {
 }
 
 static int g_hits = 0;
+static int g_vpt  = 0;
 
 static void log_cb(ggml_log_level level, const char * text, void * user) {
     (void) user;
     if (std::strstr(text, "HIP_TOPK_ROWS_HIT")) {
         g_hits++;
+        const char * vpt = std::strstr(text, " vpt=");
+        if (vpt) {
+            g_vpt = std::atoi(vpt + 5);
+        }
         return;
     }
     if (level >= GGML_LOG_LEVEL_WARN) {
@@ -212,7 +244,7 @@ static double graph_us(ggml_backend_t backend, ggml_cgraph * gf, int n_iter) {
     std::vector<double> t;
     for (int it = 0; it < n_iter; ++it) {
         const auto t0 = std::chrono::steady_clock::now();
-        ggml_backend_graph_compute(backend, gf);
+        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
         const auto t1 = std::chrono::steady_clock::now();
         t.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
     }
@@ -238,17 +270,22 @@ static std::vector<int32_t> run_top_k(ggml_backend_t backend, const test_case & 
         ggml_build_forward_expand(gf, outs.back());
     }
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buf);
     ggml_backend_tensor_set(src, x.data(), 0, ggml_nbytes(src));
+    ggml_backend_tensor_memset(outs[0], 0xff, 0, ggml_nbytes(outs[0]));
     if (cold) {
         std::vector<float> zero(ggml_nelements(flush), 0.0f);
         ggml_backend_tensor_set(flush, zero.data(), 0, ggml_nbytes(flush));
     }
 
-    ggml_backend_graph_compute(backend, gf);
+    GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
     if (us_per_op) {
+        // Do not let the warmup output stand in for the timed result.
+        ggml_backend_tensor_memset(outs[0], 0xff, 0, ggml_nbytes(outs[0]));
+        ggml_backend_synchronize(backend);
         double us = graph_us(backend, gf, n_iter);
         if (cold) {
-            ggml_backend_graph_compute(backend, gs);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gs) == GGML_STATUS_SUCCESS);
             us -= graph_us(backend, gs, n_iter);
         }
         *us_per_op = us / n_rep;
@@ -304,9 +341,30 @@ static const test_case CASES[] = {
     { "shift_1100_T6",           1100, 6,  512, GEN_SHIFT,       60, true  },
     { "shift_4096_T12",          4096, 12, 512, GEN_SHIFT,       61, false },
     { "guard_ncols_1024",        1024, 2,  512, GEN_QWEN4,       37, false },
-    { "guard_ncols_65537",      65537, 1,  512, GEN_QWEN4,       38, false },
     { "guard_nrows_9",           4100, 9,  512, GEN_QWEN4,       39, false },
 };
+
+static const test_case LONG_CASES[] = {
+    { "direct_65536_T4",         65536, 4,  512, GEN_QWEN4,       62, true  },
+    { "qwen4_65537_T1",          65537, 1,  512, GEN_QWEN4,       38, true  },
+    { "qwen4_66624_T4",          66624, 4,  512, GEN_QWEN4,       63, true  },
+    { "qwen4_130880_T4",        130880, 4,  512, GEN_QWEN4,       64, true  },
+    { "cross_ties_131072_T1",   131072, 1,  512, GEN_CROSS_TIES,  65, true  },
+    { "shift_131073_T6",        131073, 6,  512, GEN_SHIFT,       66, true  },
+    { "mixed_131136_T8",        131136, 8,  512, GEN_MIXED,       67, true  },
+    { "last_135168_T1",         135168, 1, 1024, GEN_ASC,         68, true  },
+    { "last_k1_65539_T1",        65539, 1,    1, GEN_ASC,         69, true  },
+    { "min_key_135167_T1",      135167, 1,  513, GEN_NEG_NAN_ALL, 70, true  },
+    { "special_131074_T2",      131074, 2,  255, GEN_SPECIAL,     71, true  },
+    { "outlier_131136_T1",      131136, 1,  512, GEN_OUTLIER,     72, true  },
+    { "guard_ncols_135169",     135169, 1,  512, GEN_QWEN4,       73, false },
+    { "guard_k1025_65537",       65537, 1, 1025, GEN_QWEN4,       74, false },
+    { "guard_nrows_9_65537",     65537, 9,  512, GEN_QWEN4,       75, false },
+};
+
+static bool inside_guards(int64_t nc, int64_t nr, int64_t k) {
+    return nc > 1024 && nr >= 1 && nr <= 8 && k >= 1 && k <= nc && (nc <= 65536 || (nc <= 135168 && k <= 1024));
+}
 
 static bool write_all(FILE * f, const std::vector<int32_t> & v) {
     const uint64_t n = v.size();
@@ -332,6 +390,9 @@ static std::vector<input_case> load_cases(const char * rows_path) {
         for (const test_case & tc : CASES) {
             out.push_back({ tc, make_input(tc) });
         }
+        for (const test_case & tc : LONG_CASES) {
+            out.push_back({ tc, make_input(tc) });
+        }
         return out;
     }
     FILE * f = fopen(rows_path, "rb");
@@ -342,7 +403,7 @@ static std::vector<input_case> load_cases(const char * rows_path) {
     int64_t hdr[3];
     while (fread(hdr, sizeof(hdr), 1, f) == 1) {
         input_case ic;
-        ic.tc = { "rows", hdr[0], hdr[1], hdr[2], GEN_MIXED, 0, hdr[0] > 1024 && hdr[0] <= 65536 && hdr[1] <= 8 };
+        ic.tc = { "rows", hdr[0], hdr[1], hdr[2], GEN_MIXED, 0, inside_guards(hdr[0], hdr[1], hdr[2]) };
         ic.x.resize(hdr[0] * hdr[1]);
         if (fread(ic.x.data(), sizeof(float), ic.x.size(), f) != ic.x.size()) {
             break;
@@ -396,14 +457,56 @@ static std::vector<int32_t> bench_times(ggml_backend_t backend, const std::vecto
     return res;
 }
 
+static bool check_long_rows(ggml_backend_t backend) {
+    const char * off = std::getenv("GGML_KPERF_OFF");
+    const bool stock = off && std::strcmp(off, "hip.topk_rows") == 0;
+    if ((off && *off && !stock) || ggml_kperf_on(GGML_KPERF_HIP_TOPK_ROWS) == stock || !ggml_kperf_trace(GGML_KPERF_HIP_TOPK_ROWS)) {
+        fprintf(stderr, "FAIL: unexpected hip.topk_rows or trace configuration\n");
+        return false;
+    }
+    int count = 0;
+    for (const auto & tc : LONG_CASES) {
+        const bool fast = tc.fast && !stock;
+        const auto x = make_input(tc);
+        g_hits = g_vpt = 0;
+        const auto out = run_top_k(backend, tc, x, 1, 7, nullptr);
+        const int vpt = fast ? (tc.ncols > 65536 ? 33 : 64) : 0;
+        bool ok = g_hits == int(fast) && g_vpt == vpt;
+        for (int64_t r = 0; r < tc.nrows; ++r) {
+            int64_t n_gt;
+            const auto ref = model_row(x.data() + r * tc.ncols, tc.ncols, tc.k, &n_gt);
+            ok &= check_row(out.data() + r * tc.k, ref, n_gt, fast) == 0;
+        }
+        if (!ok) {
+            fprintf(stderr, "FAIL %s cols=%d rows=%d k=%d hits=%d vpt=%d\n", tc.name, int(tc.ncols), int(tc.nrows), int(tc.k), g_hits, g_vpt);
+            return false;
+        }
+        printf("TOPK_CHECK name=%s cols=%d rows=%d k=%d hits=%d vpt=%d\n", tc.name, int(tc.ncols), int(tc.nrows), int(tc.k), g_hits, g_vpt);
+        ++count;
+    }
+    printf("PASS TOPK_CHECK path=%s cases=%d\n", stock ? "stock" : "rows", count);
+    return true;
+}
+
 int main(int argc, char ** argv) {
     // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
     setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc < 2) {
-        fprintf(stderr, "usage: hip-topk-rows BACKEND_DIR [--bench [--cold]] [--rows FILE]\n");
+        fprintf(stderr, "usage: hip-topk-rows BACKEND_DIR [--check-long | [--bench [--cold]] [--rows FILE]]\n");
         return 2;
     }
     const char * dir = argv[1];
+    if (argc >= 3 && std::strcmp(argv[2], "--check-long") == 0) {
+        if (argc != 3) return 2;
+        setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
+        setenv("GGML_KPERF_TRACE", "hip.topk_rows", 1);
+        ggml_log_set(log_cb, nullptr);
+        ggml_backend_t backend = open_hip(dir);
+        if (!backend) return 2;
+        const bool ok = check_long_rows(backend);
+        ggml_backend_free(backend);
+        return ok ? 0 : 1;
+    }
     const char * rows_path = nullptr;
     for (int i = 2; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--rows") == 0) {
@@ -487,7 +590,7 @@ int main(int argc, char ** argv) {
             for (int64_t nr : BENCH_NROWS) {
                 const double s = stock[i] / 100.0, n = mine[i] / 100.0;
                 printf("%6lld %5lld %5d | %9.2f %9.2f | %6.2fx%s\n", (long long) nc, (long long) nr, 512, s, n, s / n,
-                    nc > 1024 && nc <= 65536 && nr <= 8 ? "" : "  (outside the guards: both stock)");
+                    inside_guards(nc, nr, 512) ? "" : "  (outside the guards: both stock)");
                 i++;
             }
         }
@@ -522,19 +625,8 @@ int main(int argc, char ** argv) {
             int64_t n_gt = 0;
             const std::vector<int32_t> ref = model_row(x.data() + r * tc.ncols, tc.ncols, tc.k, &n_gt);
             min_ties = std::min(min_ties, tc.k - n_gt);
-            // exact: all k slots; else the tie slots exactly and the first n_gt slots as a set
-            auto check = [&](const int32_t * o, bool exact) {
-                int64_t bad = 0;
-                for (int64_t i = 0; i < tc.k; ++i) {
-                    bad += (exact || i >= n_gt) && o[i] != ref[i];
-                }
-                std::vector<int32_t> sg(o, o + n_gt);
-                std::sort(sg.begin(), sg.end());
-                bad += !std::equal(sg.begin(), sg.end(), ref.begin());
-                return bad;
-            };
-            bad_new   += check(got.data()   + r * tc.k, tc.fast);
-            bad_stock += check(stock.data() + r * tc.k, false);
+            bad_new   += check_row(got.data()   + r * tc.k, ref, n_gt, tc.fast);
+            bad_stock += check_row(stock.data() + r * tc.k, ref, n_gt, false);
         }
         if (!radix) {
             bad_new += got != stock;

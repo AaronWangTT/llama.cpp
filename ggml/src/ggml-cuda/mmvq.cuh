@@ -4,6 +4,12 @@
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+// A packed weight must not reach ordinary MMVQ on a refusal. The caller supplies canonical data instead.
+bool ggml_cuda_mmvq_packed_supported(int device, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst,
+        const ggml_tensor * ids = nullptr, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+#endif
+
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
 // based on the quantization type and GPU architecture (compute capability).
 int get_mmvq_mmid_max_batch(ggml_type type, int cc);

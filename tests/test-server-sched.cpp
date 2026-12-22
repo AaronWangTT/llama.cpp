@@ -261,6 +261,8 @@
 //           cleared (empty)", no draft of A after the server's line about the failed call (any text that starts "a draft decode call of
 //           this request failed", so a server that drafts again shows it with a count; the drafter's LLAMA_TEST_FLAG line per drafted
 //           sequence), and the next request of A on its slot reuses no token and gives the tokens of A alone
+//           LLAMA_TEST_DRAFT_FULL at step 0 or 1, or one free cell in shared KV: only this draft is lost, the next request reuses
+//           the prefix, and both the target and the draft have one cell per position after the append.
 //   fail-rep: (--sched-invariant) A (slot 0) and B (slot 1) start together; the test hook LLAMA_TEST_BATCH_THROW=0 (with LLAMA_TEST_FLAG=1)
 //           throws once when A joins the batch as a generating slot, after A became the slot of the batch settings: A ends with one error
 //           "got exception: ...", one log line says that slot 0 of the batch settings ended, B completes with the tokens of B alone, the
@@ -6367,6 +6369,22 @@ static void run_units() {
         common_params p;
         p.sampling.backend_sampling = false;
         check(p.sched_piece == 0 && server_sched_invariant_start_error(p).empty(), "units: no explicit piece by default");
+        common_params mod = p;
+        mod.n_parallel = 2;
+        mod.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
+        mod.sched_invariant = false;
+        check(server_sched_invariant_start_error(mod).empty(), "units: ordinary scheduling allows ngram-mod");
+        mod.sched_invariant = true;
+        check(server_sched_invariant_start_error(mod).find("ngram-mod") != std::string::npos, "units: invariant scheduling rejects shared ngram-mod");
+        mod.speculative.types.insert(mod.speculative.types.begin(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+        check(server_sched_invariant_start_error(mod).find("ngram-mod") != std::string::npos, "units: invariant scheduling rejects ngram-mod even after another drafter");
+        mod.speculative.types.back() = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+        check(server_sched_invariant_start_error(mod).empty(), "units: invariant scheduling allows draft-mtp with ngram-simple");
+        common_params small = p;
+        small.sched_invariant = true;
+        small.n_parallel = 2;
+        small.n_batch = 1;
+        check(server_sched_invariant_start_error(small).find("--batch-size") != std::string::npos, "units: reject fewer rows than slots before creating the context");
         p.sched_invariant = true;
         p.sched_piece = 1024;
         p.n_batch = p.n_ubatch = 2048;
@@ -8834,6 +8852,26 @@ static void run_replay(const common_params & params_in) {
     const int verbosity = common_log_get_verbosity_thold();
     common_log_set_verbosity_thold(LOG_LEVEL_TRACE);
 
+    // Two slots need room for two sampled tokens plus six draft tokens in one logical call.
+    for (const kind k : { PROD, NGRAM_SHORT_M }) {
+        for (int n_batch : { 7, 8 }) {
+            common_params params = make(k, true);
+            params.n_parallel = 2;
+            params.n_batch = n_batch;
+            params.n_ubatch = 6;
+            test_server srv;
+            srv_log_lines();
+            const bool started = srv.start(params);
+            srv.stop();
+            const auto lines = srv_log_lines();
+            const bool named = std::any_of(lines.begin(), lines.end(), [](const auto & line) {
+                return line.find("--sched-invariant: --batch-size") != std::string::npos;
+            });
+            check(n_batch == 8 ? started && !named : !started && named,
+                    string_format("replay: two slots with %s, logical batch %d %s verification", name[k], n_batch, n_batch == 8 ? "fits" : "cannot hold"));
+        }
+    }
+
     for (const bool sched : { true, false }) {
         for (const kind k : { PROD, NO_SNAPSHOTS, LONG_DRAFTS, MTP_ZERO, NGRAM_SHORT_M }) {
             const std::string m = std::string("replay: ") + (sched ? "--sched-invariant, " : "without --sched-invariant, ") + name[k] + ": ";
@@ -9594,6 +9632,63 @@ static void run_fail_draft_off(const common_params & params_in) {
         tok_a = r.tokens;
         check(r.ok && tok_a.size() == 24 && r.n_draft > 0, name + ": A alone drafts");
         srv.stop();
+    }
+
+    // Repeat the second-step miss with real cache pressure, without the hook.
+    const json one = { { "n_predict", 1 }, { "temperature", 0.0 }, { "cache_prompt", true } };
+    const std::pair<int, const char *> cases[] = { { 0, "0:0" }, { 1, "1:0" }, { 1, nullptr } };
+    for (const auto & [step, hook] : cases) {
+        const bool fill = hook == nullptr;
+        const std::string label = name + (fill ? ": shared KV full" : ": no room at step " + std::to_string(step));
+        set_env("LLAMA_TEST_DRAFT_FULL", hook);
+        test_server srv;
+        const bool started = srv.start(params);
+        unsetenv("LLAMA_TEST_DRAFT_FULL");
+        if (!started) {
+            check(false, label + ": the server context loads the model");
+            return;
+        }
+
+        if (fill) {
+            // After A's prompt only one cell remains. The second draft step needs another cell.
+            const auto other = make_tokens(params.n_ctx - (int) pa.size() - 1, 52, llama_vocab_n_tokens(srv.vocab));
+            auto idle = srv.post(1, other, one);
+            check(test_server::wait(*idle).ok, label + ": fill the idle slot");
+        }
+        std::vector<std::string> lines;
+        const bool before = take_common_log(lines);
+        auto rd = srv.post(0, pa, data);
+        const auto r = test_server::wait(*rd);
+        if (!take_common_log(lines) || !before) {
+            invalid(label + ": missing common log marker");
+        } else {
+            const auto draws = draw_wits(lines, 0);
+            if (fill) {
+                check(count_lines(lines, "draft decode call at step 1 returned 1") > 0 &&
+                        count_lines(lines, "purging slot 1 ") == 1, label + ": a real draft miss, then eviction of the idle slot");
+            }
+            check(count_lines(lines, k_clog_hook) == (fill ? 0 : 1) && draws.size() > 1 &&
+                    draws.front().draws == string_format("draws %d, proposal []", step),
+                    label + ": the first call drops its proposal and the next call drafts again");
+        }
+        check(r.ok && r.tokens == tok_a && r.n_draft > 0, label + ": A resumes drafting and completes as in the control");
+
+        llama_tokens next = pa;
+        next.insert(next.end(), r.tokens.begin(), r.tokens.end());
+        auto rd2 = srv.post(0, next, one);
+        const auto r2 = test_server::wait(*rd2);
+        check(r2.ok && r2.n_cache == (int) next.size() - 1, label + ": the next request reuses the decoded prefix");
+        srv.stop();
+
+        // n_cache alone does not check the draft context without --sched-invariant.
+        for (auto * ctx : { srv.ctx.get_llama_context(), srv.ctx.get_llama_context_dft() }) {
+            auto * mem = ctx ? llama_get_memory(ctx) : nullptr;
+            auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem);
+            auto * kv = hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(mem);
+            check(kv && kv->get_cells(0).seq_n_cells(0) == next.size() &&
+                    llama_memory_seq_ends_at(mem, 0, (llama_pos) next.size() - 1),
+                    label + (ctx == srv.ctx.get_llama_context() ? ": target" : ": draft") + " has exactly the extended prompt");
+        }
     }
 
     setenv("LLAMA_TEST_DRAFT_FAIL", "1:0", 1);

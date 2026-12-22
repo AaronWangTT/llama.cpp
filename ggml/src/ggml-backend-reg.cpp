@@ -590,8 +590,12 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("zendnn",   silent, dir_path);  // AMD ZenDNN backend
     ggml_backend_load_best("zdnn",     silent, dir_path);  // IBM zDNN backend
     ggml_backend_load_best("cann",     silent, dir_path);
-    ggml_backend_load_best("cuda",     silent, dir_path);
-    ggml_backend_load_best("hip",      silent, dir_path);
+    // Even scoring a candidate loads its library and can start the GPU runtime.
+    const bool load_cuda = getenv("GGML_DISABLE_CUDA") == nullptr;
+    if (load_cuda) {
+        ggml_backend_load_best("cuda", silent, dir_path);
+        ggml_backend_load_best("hip",  silent, dir_path);
+    }
     ggml_backend_load_best("metal",    silent, dir_path);
     ggml_backend_load_best("rpc",      silent, dir_path);
     ggml_backend_load_best("sycl",     silent, dir_path);
@@ -599,7 +603,9 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("virtgpu",  silent, dir_path);
     ggml_backend_load_best("opencl",   silent, dir_path);
     ggml_backend_load_best("hexagon",  silent, dir_path);
-    ggml_backend_load_best("musa",     silent, dir_path);
+    if (load_cuda) {
+        ggml_backend_load_best("musa", silent, dir_path);
+    }
     ggml_backend_load_best("openvino", silent, dir_path);
     ggml_backend_load_best("cpu",      silent, dir_path);
     // check the environment variable GGML_BACKEND_PATH to load an out-of-tree backend

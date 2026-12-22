@@ -33,6 +33,7 @@ class common_params_fit_exception : public std::runtime_error {
 struct common_fit_log_scope {
     common_fit_log_scope(ggml_log_level min_level) : min_level(min_level) {
         llama_log_get(&original_logger.callback, &original_logger.user_data);
+        ggml_log_get(&original_ggml_logger.callback, &original_ggml_logger.user_data);
         llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
             const common_fit_log_scope * self = (const common_fit_log_scope *) user_data;
             const ggml_log_level level_eff = level >= self->min_level ? level : GGML_LOG_LEVEL_DEBUG;
@@ -41,7 +42,8 @@ struct common_fit_log_scope {
     }
 
     ~common_fit_log_scope() {
-        llama_log_set(original_logger.callback, original_logger.user_data);
+        llama_log_set(original_logger.callback, original_logger.user_data); // sets both loggers
+        ggml_log_set(original_ggml_logger.callback, original_ggml_logger.user_data);
     }
 
     common_fit_log_scope(const common_fit_log_scope &) = delete;
@@ -51,7 +53,7 @@ private:
     struct {
         ggml_log_callback callback;
         void * user_data;
-    } original_logger;
+    } original_logger, original_ggml_logger;
     ggml_log_level min_level;
 };
 

@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +35,15 @@ struct llama_kpool_cmp_state {
     std::vector<uint32_t> n_page_own; // [n_region] pages of the sequence below which page_of may be set
     std::vector<int32_t>  page_free;  // free table pages, the next one at the back
 
+    // One sector holds a typical page of 256 pools of four cells. Wider spans use the per-slot check.
+    static constexpr uint32_t sector_size = 1024;
+    struct page_check {
+        uint32_t step, first, last;
+    };
+    std::vector<uint32_t>   sector_stamp; // last write of any cell in the sector
+    std::vector<page_check> checked;      // last full plan of each physical slot page, step 0 if none
+    uint32_t n_page_hits = 0;
+
     uint32_t step      = 0;
     uint32_t n_refresh = 0;     // copies planned in this step
     bool     inflight  = false; // copies planned, the ubatch is not done yet
@@ -51,6 +62,9 @@ struct llama_kpool_cmp_state {
         rec_cell.assign((size_t) n_page*n_page_slot, -1);
         rec_stamp.assign((size_t) n_page*n_page_slot, 0);
         cell_stamp.assign(n_cells, 0);
+        sector_stamp.assign(n_cells/sector_size + (n_cells%sector_size != 0), 0);
+        checked.assign(n_page, page_check{});
+        n_page_hits = 0;
         page_of.assign(n_page_max, -1);
         n_page_own.assign(n_region, 0);
         page_free.resize(n_page);
@@ -82,6 +96,7 @@ struct llama_kpool_cmp_state {
 
     void invalidate() {
         std::fill(rec_cell.begin(), rec_cell.end(), -1);
+        std::fill(checked.begin(), checked.end(), page_check{});
         inflight = false;
     }
 
@@ -93,14 +108,17 @@ struct llama_kpool_cmp_state {
         if (++step == 0) {
             invalidate();
             std::fill(cell_stamp.begin(), cell_stamp.end(), 0);
+            std::fill(sector_stamp.begin(), sector_stamp.end(), 0);
             step = 1;
         }
         n_refresh = 0;
+        n_page_hits = 0;
     }
 
     void wrote(int64_t c) {
         GGML_ASSERT(c >= 0 && c < (int64_t) cell_stamp.size());
         cell_stamp[c] = step;
+        sector_stamp[(size_t) c / sector_size] = step;
     }
 
     // -1 for a sequence without a region (unified ids >= n_seq_max) or when no page is free (sequences that share cells
@@ -132,8 +150,59 @@ struct llama_kpool_cmp_state {
         return (int32_t) ((size_t) e*n_page_slot);
     }
 
-    // the code of the pool at global cell c in slot: the slot, or -2 - slot to copy the row into the slot first
     int32_t plan(int32_t slot, int32_t c) {
+        GGML_ASSERT(slot >= 0 && (size_t) slot < rec_cell.size());
+        checked[(uint32_t) slot / n_page_slot].step = 0;
+        return plan_slot(slot, c);
+    }
+
+    void plan_span(int32_t slot0, const int32_t * cells, int32_t * codes, uint32_t n) {
+        GGML_ASSERT(slot0 >= 0 && n > 0 && n <= n_page_slot && (uint32_t) slot0 % n_page_slot == 0);
+        GGML_ASSERT((int64_t) slot0 + n <= INT32_MAX && (size_t) slot0 + n <= rec_cell.size());
+        checked[(uint32_t) slot0 / n_page_slot].step = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            codes[i] = plan_slot(slot0 + (int32_t) i, cells[i]);
+        }
+    }
+
+    void plan_page(int32_t slot0, const int32_t * cells, int32_t * codes, uint32_t n) {
+        GGML_ASSERT(slot0 >= 0 && n > 0 && n <= n_page_slot && (uint32_t) slot0 % n_page_slot == 0);
+        GGML_ASSERT((int64_t) slot0 + n <= INT32_MAX && (size_t) slot0 + n <= rec_cell.size());
+        auto & page = checked[(uint32_t) slot0 / n_page_slot];
+        // A match proves the same rows in the same slots. Reject even a write in the step that checked them.
+        if (n == n_page_slot && page.step && page.step < step && !inflight &&
+                sector_stamp[page.first] < page.step && sector_stamp[page.last] < page.step &&
+                std::memcmp(cells, rec_cell.data() + slot0, n*sizeof(*cells)) == 0) {
+            std::iota(codes, codes + n, slot0);
+            ++n_page_hits;
+            return;
+        }
+
+        // Do not search for a two-sector bound when the endpoints already disprove it.
+        const uint32_t a = (uint32_t) cells[0] / sector_size;
+        const uint32_t b = (uint32_t) cells[n - 1] / sector_size;
+        if (n != n_page_slot || std::max(a, b) - std::min(a, b) > 1) {
+            plan_span(slot0, cells, codes, n);
+            return;
+        }
+        page.step = 0;
+        int32_t lo = INT32_MAX, hi = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const int32_t c = cells[i];
+            codes[i] = plan_slot(slot0 + (int32_t) i, c);
+            lo = std::min(lo, c);
+            hi = std::max(hi, c);
+        }
+        const uint32_t first = (uint32_t) lo / sector_size;
+        const uint32_t last  = (uint32_t) hi / sector_size;
+        if (n == n_page_slot && last - first <= 1) {
+            page = { step, first, last };
+        }
+    }
+
+private:
+    // The slot, or -2 - slot to copy the row into the slot first. Callers invalidate the previous page check.
+    int32_t plan_slot(int32_t slot, int32_t c) {
         GGML_ASSERT(slot >= 0 && (size_t) slot < rec_cell.size() && c >= 0 && (size_t) c < cell_stamp.size());
         if (rec_cell[slot] == c && rec_stamp[slot] == cell_stamp[c]) {
             return slot;
@@ -153,14 +222,14 @@ enum llama_kpool_mode : int {
     LLAMA_KPOOL_SCORED,     // also the pooled-key cell of every pool for the indexer, and the qwen4.qsa_kcompact plan when asked
 };
 
-// the fewest tokens of a ROWS_ONLY ubatch: 1 to 4 tokens (decode and verify) take the scored path at any depth
+// Base ROWS_ONLY threshold. Targets can also enable T = 1 and T = 2..4 independently.
 static constexpr uint32_t LLAMA_KPOOL_ROWS_MIN_T = 5;
 
 // The k-pool mode of a qwen4exp ubatch of the per-token attention (class F). An MTP draft graph never takes ROWS_ONLY: STORE_ONLY when
-// it only stores K, V and indexer K (draft_store_only, qwen35moe.mtpstore), else SCORED. A target ubatch is ROWS_ONLY when it has at
-// least LLAMA_KPOOL_ROWS_MIN_T tokens of one sequence and none of its rows sees more than n_top complete own pools after the ubatch's own
-// cells (nv_max, see get_kpool_nv_max): the list of each row is then all of its visible own pools and its tail, which no score can
-// change. Else SCORED; also for nv_max UINT32_MAX (not known), whatever n_top is.
+// it only stores K, V and indexer K (draft_store_only, qwen35moe.mtpstore), else SCORED. A target ubatch of one sequence needs at least
+// rows_min_t tokens (2 with qwen4.qsa_rows_few, otherwise 5) or one token with rows_one. No row may see more than n_top complete
+// own pools after the ubatch's own cells (nv_max, see get_kpool_nv_max): the list of each row is then all of its visible own pools
+// and its tail, which no score can change. Else SCORED; also for nv_max UINT32_MAX (not known), whatever n_top is.
 llama_kpool_mode llama_kpool_mode_f(bool draft, bool draft_store_only, uint32_t n_tokens, bool one_owner, uint32_t nv_max, uint32_t n_top);
 
 // qwen4exp: why a ubatch runs the attention of the off path (class U) instead of the per-token attention qwen4.qsa_tok (class F), one bit
@@ -218,12 +287,18 @@ struct llama_qsa_tok_reserve_shape {
     uint32_t top_k      = 0;
     bool     q8         = false; // Q8_0 K and V, else F16
     uint32_t rows_min_t = LLAMA_KPOOL_ROWS_MIN_T;
+    bool     rows_one   = false; // also reserve ROWS_ONLY for T = 1 on the target
     uint32_t rs_t_max   = 0;     // the most tokens of a replay ubatch of one sequence (llama_memory_recurrent::rs_replay_t_max), 0: none
 };
 
 // the padded pool count of a graph with n_pool complete pools (get_n_kpool): the last padded pool is always unused
 inline uint32_t llama_kpool_pad(uint32_t n_pool) {
     return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+}
+
+// ggml_arange needs an exact F32 stop, including the suffix that the graph overwrites.
+constexpr bool llama_kpool_ramp_exact(uint32_t first, uint32_t n_pool, uint32_t kpool) {
+    return first + uint64_t(n_pool)*kpool <= (1u << 24);
 }
 
 //
@@ -366,10 +441,10 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
     // qwen4.qsa_kcompact: compact copies of the pooled keys of a QSA layer, one slot per (sequence, pool), see llama_kpool_cmp_state
-    // the slots form groups of 4 (layout in ggml_qwen4_try_qsa_indexer_kcmp); n_slot is rounded up to a multiple of 4
+    // Q8_0 slots form groups of 4; F16 slots are dense rows. Both use a multiple of 4 slots.
     struct kcmp_layer {
-        ggml_tensor * qs = nullptr; // I8  [indexer_head_size, n_slot]
-        ggml_tensor * d  = nullptr; // F16 [indexer_head_size/QK8_0, n_slot]
+        ggml_tensor * qs = nullptr; // I8 or F16 [indexer_head_size, n_slot]
+        ggml_tensor * d  = nullptr; // F16 [indexer_head_size/QK8_0, n_slot] for Q8_0 only
     };
 
     // the tables exist (a host record without tables is only the test hook below)
@@ -543,6 +618,9 @@ public:
     // the state is not of a ubatch (a reserve).
     uint32_t get_kpool_nv_max() const;
     bool     kpool_one_owner() const; // True when every token of the current ubatch is of the same single sequence.
+    // Window-relative first member of a consecutive prefix up to the last padding block, or UINT32_MAX.
+    uint32_t kpool_prefix_start(uint32_t c0, uint32_t n_kv) const;
+    ggml_tensor * kpool_prefix_idxs(ggml_context * ctx, uint32_t first, ggml_tensor * suffix) const;
     // qwen4.qsa_tok: the class pin of a reserve state of a class-F topology, LLAMA_QSA_TOK_PIN_NONE for every other state
     llama_qsa_tok_pin kpool_reserve_pin() const;
     uint32_t get_kpool_dense_n_kv() const; // see llama_memory_hybrid_idx::get_kpool_dense_n_kv

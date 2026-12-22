@@ -378,7 +378,7 @@ bool indexer_layout_ok(
     return true;
 }
 
-// qwen4.qsa_kcompact: the T < 8 indexer with a Q8_0 k_table and one stream, plus the split slot tables and the per-pool codes
+// qwen4.qsa_kcompact: the single-stream indexer with persistent slot tables and per-pool codes.
 bool kcmp_layout_ok(
         const ggml_tensor * q,
         const ggml_tensor * k_table,
@@ -388,18 +388,24 @@ bool kcmp_layout_ok(
         const ggml_tensor * cmp_qs,
         const ggml_tensor * cmp_d,
         const ggml_tensor * pool_slot) {
-    if (!indexer_layout_ok(q, k_table, pool_cells, weights, pool_mask) || !cmp_qs || !cmp_d || !pool_slot) {
+    if (!indexer_layout_ok(q, k_table, pool_cells, weights, pool_mask) || !cmp_qs || !pool_slot) {
         return false;
     }
-    if (k_table->type != GGML_TYPE_Q8_0 || q->ne[2] >= ggml_qwen4_qsa_vec_max_t || q->ne[3] != 1) {
+    if (q->ne[2] >= ggml_qwen4_qsa_vec_max_t || q->ne[3] != 1) {
         return false;
     }
-    if (cmp_qs->type != GGML_TYPE_I8 || !ggml_is_contiguous(cmp_qs) || cmp_qs->ne[0] != k_table->ne[0] ||
-            cmp_qs->nb[1] != (size_t) cmp_qs->ne[0] || cmp_qs->ne[2] != 1 || cmp_qs->ne[3] != 1) {
-        return false;
-    }
-    if (cmp_d->type != GGML_TYPE_F16 || !ggml_is_contiguous(cmp_d) || cmp_d->ne[0] != k_table->ne[0] / QK8_0 ||
+    if (k_table->type == GGML_TYPE_F16) {
+        if (q->ne[1] != 4 || q->ne[2] != 1 || pool_mask->type != GGML_TYPE_I32 ||
+                cmp_qs->type != GGML_TYPE_F16 || cmp_qs == k_table || cmp_d != nullptr) {
+            return false;
+        }
+    } else if (k_table->type != GGML_TYPE_Q8_0 || cmp_qs->type != GGML_TYPE_I8 || !cmp_d ||
+            cmp_d->type != GGML_TYPE_F16 || !ggml_is_contiguous(cmp_d) || cmp_d->ne[0] != k_table->ne[0] / QK8_0 ||
             cmp_d->ne[1] != cmp_qs->ne[1] || cmp_d->ne[2] != 1 || cmp_d->ne[3] != 1) {
+        return false;
+    }
+    if (cmp_qs->ne[0] != k_table->ne[0] || cmp_qs->ne[2] != 1 || cmp_qs->ne[3] != 1 ||
+            cmp_qs->nb[1] != ggml_row_size(cmp_qs->type, cmp_qs->ne[0]) || !ggml_is_contiguous(cmp_qs)) {
         return false;
     }
     if (pool_slot->type != GGML_TYPE_I32 || !ggml_is_contiguous(pool_slot) || pool_slot->ne[0] != pool_cells->ne[0] ||
@@ -482,7 +488,8 @@ void qsa_indexer_score_cpu(ggml_tensor * dst, F && load_k_row) {
                         sc += dot * w_ptr[h];
                     }
                 }
-                dst_ptr[p] = sc + m_val;
+                // Match qsa_mask_join: a masked infinite dot must not turn into a selectable NaN.
+                dst_ptr[p] = m_val == -INFINITY ? -INFINITY : sc + m_val;
             }
         }
     }
@@ -514,6 +521,29 @@ void qsa_indexer_kcmp_cpu(ggml_tensor * dst, int ith, int, void *) {
     }
     const ggml_tensor * k_table = dst->src[1];
     const int32_t     * cells   = static_cast<const int32_t *>(dst->src[2]->data);
+    if (k_table->type == GGML_TYPE_F16) {
+        ggml_tensor   * copy  = dst->src[5];
+        const int32_t * slots = static_cast<const int32_t *>(dst->src[6]->data);
+        qsa_indexer_score_cpu(dst, [&](int64_t p, float * k_row) {
+            const int32_t v = slots[p];
+            if (v >= 0) {
+                dequant_idx_row_f32(copy, v, k_row);
+                return;
+            }
+            const int32_t cell = cells[p];
+            dequant_idx_row_f32(k_table, cell, k_row);
+            const int64_t slot = -2 - int64_t(v);
+            if (v <= -2 && slot < copy->ne[1]) {
+                char * row = static_cast<char *>(copy->data) + slot * copy->nb[1];
+                if (cell >= 0 && cell < k_table->ne[1]) {
+                    std::memcpy(row, static_cast<const char *>(k_table->data) + cell * k_table->nb[1], copy->nb[1]);
+                } else {
+                    std::memset(row, 0, copy->nb[1]);
+                }
+            }
+        });
+        return;
+    }
     int8_t            * cmp_qs  = static_cast<int8_t *>(dst->src[5]->data);
     ggml_fp16_t       * cmp_d   = static_cast<ggml_fp16_t *>(dst->src[6]->data);
     const int32_t     * slots   = static_cast<const int32_t *>(dst->src[7]->data);
@@ -680,14 +710,17 @@ ggml_tensor * ggml_qwen4_try_qsa_indexer_kcmp(
         ggml_tensor  * cmp_qs,
         ggml_tensor  * cmp_d,
         ggml_tensor  * pool_slot) {
-    if (!ggml_qwen4_qsa_kcmp_enabled() || !kcmp_layout_ok(q, k_table, pool_cells, weights, pool_mask, cmp_qs, cmp_d, pool_slot)) {
+    if (!ggml_qwen4_qsa_kcmp_enabled() || !kcmp_layout_ok(q, k_table, pool_cells, weights, pool_mask, cmp_qs, cmp_d, pool_slot) ||
+            (k_table->type == GGML_TYPE_F16 && !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT_F16))) {
         return nullptr;
     }
 
-    ggml_tensor * args[8] = { q, k_table, pool_cells, weights, pool_mask, cmp_qs, cmp_d, pool_slot };
+    ggml_tensor * args[8] = { q, k_table, pool_cells, weights, pool_mask, cmp_qs, cmp_d };
+    const int n_args = cmp_d ? 8 : 7;
+    args[n_args - 1] = pool_slot;
     return ggml_custom_4d(
             ctx, GGML_TYPE_F32, pool_cells->ne[0], q->ne[2], 1, q->ne[3],
-            args, 8, qsa_indexer_kcmp_cpu, 1, nullptr);
+            args, n_args, qsa_indexer_kcmp_cpu, 1, nullptr);
 }
 
 bool ggml_qwen4_is_qsa_indexer_kcmp(const ggml_tensor * op) {
@@ -696,8 +729,19 @@ bool ggml_qwen4_is_qsa_indexer_kcmp(const ggml_tensor * op) {
     }
     ggml_custom_op_params p;
     std::memcpy(&p, op->op_params, sizeof(p));
-    return p.fun == qsa_indexer_kcmp_cpu &&
-        kcmp_layout_ok(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6], op->src[7]);
+    if (p.fun != qsa_indexer_kcmp_cpu || !op->src[1]) {
+        return false;
+    }
+    const bool f16 = op->src[1]->type == GGML_TYPE_F16;
+    for (int i = f16 ? 7 : 8; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i]) {
+            return false;
+        }
+    }
+    return kcmp_layout_ok(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5],
+                          f16 ? nullptr : op->src[6], op->src[f16 ? 6 : 7]) &&
+           op->type == GGML_TYPE_F32 && op->ne[0] == op->src[2]->ne[0] && op->ne[1] == op->src[0]->ne[2] &&
+           op->ne[2] == 1 && op->ne[3] == 1 && ggml_is_contiguous(op);
 }
 
 bool ggml_qwen4_qsa_indexer_topk_enabled() {

@@ -23,6 +23,8 @@
 
 #if defined(GGML_USE_HIP)
 
+#include "qwen4-q8-layout.h"
+
 #include <type_traits>
 
 static constexpr int   mmq_dense_pipe_J       = 128;
@@ -49,21 +51,28 @@ struct mmq_dense_pipe_regs {
 
 // Byte offsets of the loads of a thread, the same for every stage. The row and stage parts of an address are uniform (scalar), so
 // each load is one instruction with a scalar base and this offset.
+template <bool packed>
 struct mmq_dense_pipe_offsets {
     uint32_t xq;
     uint32_t xd;
     uint32_t y;
 };
 
-template <int nwr, int nwc>
-static __device__ __forceinline__ mmq_dense_pipe_offsets mmq_dense_pipe_get_offsets(const int stride_row_x) {
+template <int nwr, int nwc, bool packed>
+static __device__ __forceinline__ mmq_dense_pipe_offsets<packed> mmq_dense_pipe_get_offsets(const int stride_row_x) {
     typedef mmq_dense_pipe_regs<nwr, nwc> R;
     const int w    = threadIdx.y;
     const int lane = threadIdx.x;
     const int t    = w*32 + lane;
-    mmq_dense_pipe_offsets o;
-    o.xq = (w*stride_row_x + lane/QI8_0)*sizeof(block_q8_0) + offsetof(block_q8_0, qs) + (lane % QI8_0)*sizeof(int);
-    o.xd = ((t/4)*stride_row_x + t%4)*sizeof(block_q8_0) + offsetof(block_q8_0, d);
+    mmq_dense_pipe_offsets<packed> o;
+    if constexpr (packed) {
+        static_assert(QK8_0 == 32 && QI8_0 == 8 && sizeof(half) == sizeof(uint16_t), "packed Q8 row");
+        o.xq = w*stride_row_x*QK8_0 + qwen4_q8::quant_offset(lane/QI8_0, (lane%QI8_0)*sizeof(int));
+        o.xd = t*sizeof(uint16_t);
+    } else {
+        o.xq = (w*stride_row_x + lane/QI8_0)*sizeof(block_q8_0) + offsetof(block_q8_0, qs) + (lane % QI8_0)*sizeof(int);
+        o.xd = ((t/4)*stride_row_x + t%4)*sizeof(block_q8_0) + offsetof(block_q8_0, d);
+    }
     o.y  = t*sizeof(typename R::ytype);
     return o;
 }
@@ -78,13 +87,13 @@ static __device__ __forceinline__ const char * mmq_dense_pipe_sbase(const char *
 }
 
 // stage s: the blocks 4*s .. 4*s + 3 of the I rows from row0, and the y blocks of 128 values of the 128 columns of the tile
-template <int nwr, int nwc, bool check_rows, bool lean>
+template <int nwr, int nwc, bool check_rows, bool lean, bool packed>
 static __device__ __forceinline__ void mmq_dense_pipe_load(mmq_dense_pipe_regs<nwr, nwc> & r, const char * __restrict__ x,
-        const int * __restrict__ y, const mmq_dense_pipe_offsets & o, const int row0, const int nrows, const int stride_row_x, const int s, const int ncols_y) {
+        const int * __restrict__ y, const mmq_dense_pipe_offsets<packed> & o, const int row0, const int nrows, const int stride_row_x, const int s, const int ncols_y) {
     typedef mmq_dense_pipe_regs<nwr, nwc> R;
     // lean: the lane offsets as values of this stage, so that their zero extension stays next to the loads in the loop and each load is
     // one instruction with a scalar base and a 32-bit vector offset
-    mmq_dense_pipe_offsets ol = o;
+    auto ol = o;
     if constexpr (lean) {
         asm("" : "+v"(ol.xq), "+v"(ol.xd), "+v"(ol.y));
     }
@@ -93,7 +102,29 @@ static __device__ __forceinline__ void mmq_dense_pipe_load(mmq_dense_pipe_regs<n
     if constexpr (check_rows) {
         full_rows = row0 + R::I <= nrows;
     }
-    if (full_rows) {
+    if constexpr (packed) {
+        static_assert(lean && R::nt == 256 && R::I == 64 && R::nxd == 1, "packed Q8 tile");
+        // The lane offset covers four consecutive blocks. The stage advances in groups of four blocks across all chunks.
+        const int k = stride_row_x*QK8_0;
+        const int stage = qwen4_q8::quant_offset(4*s, 0);
+#pragma unroll
+        for (int p = 0; p < R::nxq; ++p) {
+            const int row = row0 + p*nwr*nwc;
+            if (!check_rows || row + (int) threadIdx.y < nrows) {
+                const char * xp = mmq_dense_pipe_sbase(x + row*k + stage);
+                __builtin_memcpy(&r.xq[p], xp + ol.xq, sizeof(int));
+            } else {
+                r.xq[p] = 0;
+            }
+        }
+        const int t = threadIdx.y*32 + threadIdx.x;
+        if (!check_rows || row0 + t/4 < nrows) {
+            const char * ds = x + qwen4_q8::scale_base(k, nrows) + qwen4_q8::scale_index(nrows, row0, 4*s)*sizeof(uint16_t);
+            __builtin_memcpy(&r.xd[0], mmq_dense_pipe_sbase(ds) + ol.xd, sizeof(half));
+        } else {
+            r.xd[0] = __float2half(0.0f);
+        }
+    } else if (full_rows) {
 #pragma unroll
         for (int p = 0; p < R::nxq; ++p) {
             const char * xp = xs + (size_t) (row0 + p*nwr*nwc)*stride_row_x*sizeof(block_q8_0);
@@ -312,7 +343,7 @@ static __device__ __forceinline__ void mmq_dense_pipe_compute_lean(const int * _
 
 // grid (G, row tiles, column groups): block (x, y, z) takes column tile z*G + x and row tile y, see mmq_dense_col_group
 // lean (hip.mmq_dense_valu, needs fma_c): (dbuf ? 2 : 1)*I*4 float2 more LDS behind the stage buffers
-template <int nwr, int nwc, bool dbuf, int min_waves, bool check_rows, bool fma_c, bool lean>
+template <int nwr, int nwc, bool dbuf, int min_waves, bool check_rows, bool fma_c, bool lean, bool packed = false>
 __launch_bounds__(32*nwr*nwc, min_waves)
 static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * __restrict__ y, float * __restrict__ dst,
         const int nrows, const int ncols, const int stride_row_x, const int ncols_y, const int stride_col_dst, const int nkb, const int ntj) {
@@ -355,7 +386,7 @@ static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * _
 
     float sum[NJ*tile_C::ne] = {0.0f};
     mmq_dense_pipe_regs<nwr, nwc> r;
-    const mmq_dense_pipe_offsets o = mmq_dense_pipe_get_offsets<nwr, nwc>(stride_row_x);
+    const auto o = mmq_dense_pipe_get_offsets<nwr, nwc, packed>(stride_row_x);
 
 #define MMQ_DENSE_PIPE_COMPUTE(xs_, ys_, das_)                                                      \
     if constexpr (lean) {                                                                           \

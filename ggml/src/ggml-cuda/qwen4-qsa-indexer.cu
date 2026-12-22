@@ -456,6 +456,97 @@ static __device__ __forceinline__ bool kcmp_codes(int32_t * code, const int32_t 
     return code[0] >= 0 && (code[0] & 3) == 0 && code[1] == code[0] + 1 && code[2] == code[0] + 2 && code[3] == code[0] + 3;
 }
 
+// F16 draft: each slot holds one contiguous row. Copy the half bits before conversion, including for masked pools.
+static __global__ void qwen4_qsa_indexer_kcmp_f16(
+        const float * __restrict__ q, const char * __restrict__ table, const int32_t * __restrict__ cells,
+        const float * __restrict__ weights, const char * __restrict__ mask, uint2 * compact,
+        const int32_t * __restrict__ slots, float * __restrict__ dst,
+        const int n_pool, const int n_cells, const int n_slot, const size_t nbq1, const size_t nbk1,
+        unsigned long long * checks_cold, unsigned long long * checks_warm) {
+    constexpr int keys = 4;
+    const int first = (blockIdx.x * blockDim.y + threadIdx.y) * keys;
+    const int lane  = threadIdx.x;
+    if (first >= n_pool) {
+        return;
+    }
+
+    int32_t code[keys];
+    uint2 raw[keys];
+    bool warm = true;
+#pragma unroll
+    for (int j = 0; j < keys; ++j) {
+        code[j] = first + j < n_pool ? slots[first + j] : -1;
+        warm &= uint32_t(code[j]) < uint32_t(n_slot);
+    }
+    if (warm) {
+#pragma unroll
+        for (int j = 0; j < keys; ++j) {
+            raw[j] = compact[int64_t(code[j]) * WARP_SIZE + lane];
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < keys; ++j) {
+            const int slot = code[j];
+            if (uint32_t(slot) < uint32_t(n_slot)) {
+                raw[j] = compact[int64_t(slot) * WARP_SIZE + lane];
+            } else {
+                const int cell = first + j < n_pool ? cells[first + j] : -1;
+                raw[j] = make_uint2(0, 0);
+                if (uint32_t(cell) < uint32_t(n_cells)) {
+                    raw[j] = reinterpret_cast<const uint2 *>(table + int64_t(cell) * nbk1)[lane];
+                }
+                const int64_t copy = -2 - int64_t(slot);
+                if (copy >= 0 && copy < n_slot) {
+                    compact[copy * WARP_SIZE + lane] = raw[j];
+                }
+            }
+        }
+    }
+
+    float4 k[keys];
+#pragma unroll
+    for (int j = 0; j < keys; ++j) {
+        const float2 lo = __half22float2(__builtin_bit_cast(half2, raw[j].x));
+        const float2 hi = __half22float2(__builtin_bit_cast(half2, raw[j].y));
+        k[j] = make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+    float score[keys] = {};
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float4 x = reinterpret_cast<const float4 *>(reinterpret_cast<const char *>(q) + h * nbq1)[lane];
+#pragma unroll
+        for (int j = 0; j < keys; ++j) {
+            float dot = 0.0f;
+            ggml_cuda_mad(dot, x.x, k[j].x);
+            ggml_cuda_mad(dot, x.y, k[j].y);
+            ggml_cuda_mad(dot, x.z, k[j].z);
+            ggml_cuda_mad(dot, x.w, k[j].w);
+            const float sum = qsa_dpp_reduce_sum32(dot);
+            if (lane == 0) {
+                score[j] += (sum > 0.0f ? sum : 0.0f) * weights[h];
+            }
+        }
+    }
+    int visible[2] = {}, nonfinite[2] = {};
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < keys; ++j) {
+            if (first + j < n_pool) {
+                const float m = qsa_mask_val(mask, true, first + j);
+                const float s = qsa_mask_join(score[j], m);
+                dst[first + j] = s;
+                if (m != -INFINITY) {
+                    const int from_slot = code[j] >= 0;
+                    visible[from_slot]++;
+                    nonfinite[from_slot] += ggml_cuda_nonfinite(s);
+                }
+            }
+        }
+    }
+    ggml_cuda_score_check_add(checks_cold, visible[0], nonfinite[0]);
+    ggml_cuda_score_check_add(checks_warm, visible[1], nonfinite[1]);
+}
+
 // qwen4.qsa_kcompact: qwen4_qsa_indexer_vec<.., Q8_0> for one stream that reads each pooled key from the compact tables
 // and refreshes stale slots from K_table in the same pass. Per pool code v: v >= 0 reads slot v, -1 reads K_table at
 // pool_cells, v <= -2 reads K_table and copies the row into slot -2 - v.
@@ -669,6 +760,201 @@ static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_
         }
         qs_cur = qs_nxt;
         d_cur  = d_nxt;
+    }
+    ggml_cuda_score_check_add(checks_cold, n_visible[0], n_nonfinite[0]);
+    ggml_cuda_score_check_add(checks_warm, n_visible[1], n_nonfinite[1]);
+}
+
+// Four queries, four heads and a range mask. Rotate logical lanes so XOR 16,8,4,2,1 becomes physical XOR 8,4,2,1,16.
+// Each half-wave keeps one token of a pair. Only the last reduction crosses the half-wave boundary.
+template <int WARPS_PER_BLOCK>
+static __global__ void __launch_bounds__(WARPS_PER_BLOCK * WARP_SIZE) qwen4_qsa_indexer_kcmp_rot(
+        const float   * __restrict__ Q,
+        const char    * __restrict__ K_table,
+        const int32_t * __restrict__ pool_cells,
+        const int32_t * __restrict__ pool_slot,
+        int32_t       *              cmp_qs,
+        half          *              cmp_d,
+        const float   * __restrict__ W,
+        const char    * __restrict__ M,
+        float         * __restrict__ dst,
+        const int heads,
+        const int tokens,
+        const int n_pool,
+        const int n_cells,
+        const bool range,
+        const size_t nb1,
+        const size_t nbq1, const size_t nbq2,
+        const size_t nbk1,
+        const size_t nbw1,
+        const size_t nbm1,
+        unsigned long long * checks_cold,
+        unsigned long long * checks_warm) {
+    (void) heads;
+    (void) tokens;
+    (void) range;
+    (void) nbm1;
+    const int     i_warp   = __builtin_amdgcn_readfirstlane(threadIdx.y);
+    const int     lane     = threadIdx.x;
+    const int     i_lane   = ((lane & 15) << 1) | (lane >> 4);
+    const int64_t n_chunk  = (int64_t(n_pool) + 3) / 4;
+    const int64_t stride   = int64_t(gridDim.x) * WARPS_PER_BLOCK;
+    const bool    slot_vec = (reinterpret_cast<uintptr_t>(pool_slot) % sizeof(int4)) == 0;
+    int64_t c = int64_t(blockIdx.x) * WARPS_PER_BLOCK + i_warp;
+    if (c >= n_chunk) {
+        return;
+    }
+
+    const int half_wave = lane >> 4;
+    float w[2][4];
+    int2 ranges[2];
+    float4 q[4][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int token = 2 * i + half_wave;
+        ranges[i] = *reinterpret_cast<const int2 *>(M + token * nbm1);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            w[i][h] = reinterpret_cast<const float *>(reinterpret_cast<const char *>(W) + token * nbw1)[h];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const char * row = reinterpret_cast<const char *>(Q) + (t ^ half_wave) * nbq2;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            q[t][h] = reinterpret_cast<const float4 *>(row + (h ^ (lane & 3)) * nbq1)[i_lane];
+        }
+    }
+
+    int n_visible[2] = {};
+    int n_nonfinite[2] = {};
+    int32_t code[4], code_nxt[4];
+    bool grp     = kcmp_codes(code,     pool_slot, 4 * c,            n_pool, slot_vec);
+    bool grp_nxt = kcmp_codes(code_nxt, pool_slot, 4 * (c + stride), n_pool, slot_vec);
+    // As in kcmp, use read-only Q for dummy prefetches. A different warp may be writing a slot.
+    const int32_t * q_as_qs = reinterpret_cast<const int32_t *>(Q);
+    const half    * q_as_d  = reinterpret_cast<const half *>(Q);
+    uint4 qs_cur;
+    uint2 d_cur;
+    kcmp_load_group(qs_cur, d_cur, grp ? cmp_qs : q_as_qs, grp ? cmp_d : q_as_d, grp ? int64_t(code[0]) >> 2 : 0, i_lane);
+
+#pragma unroll 1
+    for (; c < n_chunk; c += stride) {
+        const int64_t i0 = 4 * c;
+        uint4 qs_nxt;
+        uint2 d_nxt;
+        kcmp_load_group(qs_nxt, d_nxt, grp_nxt ? cmp_qs : q_as_qs, grp_nxt ? cmp_d : q_as_d, grp_nxt ? int64_t(code_nxt[0]) >> 2 : 0, i_lane);
+        int32_t code_nn[4];
+        const bool grp_nn = kcmp_codes(code_nn, pool_slot, 4 * (c + 2 * stride), n_pool, slot_vec);
+
+        float4 k[4];
+        if (grp) {
+            // Apply the key XOR to the packed bytes and their scales before widening.
+            const bool lo = (i_lane & 8) != 0;
+            const bool hi = (i_lane & 16) != 0;
+            const uint32_t x = lo ? qs_cur.y : qs_cur.x;
+            const uint32_t y = lo ? qs_cur.x : qs_cur.y;
+            const uint32_t z = lo ? qs_cur.w : qs_cur.z;
+            const uint32_t last = lo ? qs_cur.z : qs_cur.w;
+            qs_cur = make_uint4(hi ? z : x, hi ? last : y, hi ? x : z, hi ? y : last);
+            const uint32_t a = hi ? d_cur.y : d_cur.x;
+            const uint32_t b = hi ? d_cur.x : d_cur.y;
+            d_cur.x = lo ? ((a << 16) | (a >> 16)) : a;
+            d_cur.y = lo ? ((b << 16) | (b >> 16)) : b;
+            k[0] = kcmp_deq(qs_cur.x, __ushort_as_half(uint16_t(d_cur.x & 0xffff)));
+            k[1] = kcmp_deq(qs_cur.y, __ushort_as_half(uint16_t(d_cur.x >> 16)));
+            k[2] = kcmp_deq(qs_cur.z, __ushort_as_half(uint16_t(d_cur.y & 0xffff)));
+            k[3] = kcmp_deq(qs_cur.w, __ushort_as_half(uint16_t(d_cur.y >> 16)));
+        } else {
+            kcmp_keys_slow(k, code, i0, K_table, pool_cells, cmp_qs, cmp_d, n_pool, n_cells, nbk1, i_lane);
+            auto pick = [](bool take, float4 a, float4 b) {
+                return make_float4(take ? a.x : b.x, take ? a.y : b.y, take ? a.z : b.z, take ? a.w : b.w);
+            };
+#pragma unroll
+            for (int j = 0; j < 4; j += 2) {
+                const float4 a = k[j];
+                k[j]     = pick(i_lane & 8, k[j + 1], a);
+                k[j + 1] = pick(i_lane & 8, a, k[j + 1]);
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float4 a = k[j];
+                k[j]     = pick(i_lane & 16, k[j + 2], a);
+                k[j + 2] = pick(i_lane & 16, a, k[j + 2]);
+            }
+        }
+
+        // Physical lane 4*j + h within a half holds head h of key j after the butterfly.
+        const int key = i_lane >> 3;
+        const int64_t i_kv = i0 + key;
+        const int32_t cj = key == 0 ? code[0] : key == 1 ? code[1] : key == 2 ? code[2] : code[3];
+        const int warm = cj >= 0;
+#pragma unroll
+        for (int t = 0; t < 4; t += 2) {
+            float part[2];
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                float v[16];
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float4 qh = q[t + u][h];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float qk = 0.0f;
+                        ggml_cuda_mad(qk, qh.x, k[j].x);
+                        ggml_cuda_mad(qk, qh.y, k[j].y);
+                        ggml_cuda_mad(qk, qh.z, k[j].z);
+                        ggml_cuda_mad(qk, qh.w, k[j].w);
+                        v[4 * j + h] = qk;
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    v[j] += kcmp_xor_lane<8>(v[j + 8]);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    v[j] += kcmp_xor_lane<4>(v[j + 4]);
+                }
+                v[0] += kcmp_xor_lane<2>(v[2]);
+                v[1] += kcmp_xor_lane<2>(v[3]);
+                v[0] += kcmp_xor_lane<1>(v[1]);
+                part[u] = v[0];
+            }
+            const int token = t + half_wave;
+            float sum = part[0] + kcmp_xor_lane<16>(part[1]);
+            sum = (sum > 0.0f) ? sum : 0.0f;
+            const float s1 = kcmp_row_shl<1>(sum);
+            const float s2 = kcmp_row_shl<2>(sum);
+            const float s3 = kcmp_row_shl<3>(sum);
+            if ((lane & 3) == 0 && i_kv < n_pool) {
+                const float * wh = w[t >> 1];
+                float score = 0.0f;
+                score += sum * wh[0];
+                score += s1 * wh[1];
+                score += s2 * wh[2];
+                score += s3 * wh[3];
+                const int2 pr = ranges[t >> 1];
+                const float m_val = i_kv >= pr.x && i_kv < pr.x + pr.y ? 0.0f : -INFINITY;
+                const float s = qsa_mask_join(score, m_val);
+                reinterpret_cast<float *>(reinterpret_cast<char *>(dst) + token * nb1)[i_kv] = s;
+                if (m_val != -INFINITY) {
+                    n_visible[warm]++;
+                    n_nonfinite[warm] += ggml_cuda_nonfinite(s);
+                }
+            }
+        }
+
+        grp = grp_nxt;
+        grp_nxt = grp_nn;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            code[j] = code_nxt[j];
+            code_nxt[j] = code_nn[j];
+        }
+        qs_cur = qs_nxt;
+        d_cur = d_nxt;
     }
     ggml_cuda_score_check_add(checks_cold, n_visible[0], n_nonfinite[0]);
     ggml_cuda_score_check_add(checks_warm, n_visible[1], n_nonfinite[1]);
@@ -1100,7 +1386,7 @@ void qwen4_qsa_indexer_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool qwen4_qsa_indexer_kcmp_supported(int device, const ggml_tensor * dst) {
-    // the identity check also checks the layout (Q8_0 k_table, T < 8, one stream, table shapes)
+    // The identity check includes the table shapes and the F16 T1/H4/range guard.
     if (!ggml_qwen4_is_qsa_indexer_kcmp(dst) || !ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
         return false;
     }
@@ -1123,6 +1409,16 @@ bool qwen4_qsa_indexer_kcmp_supported(int device, const ggml_tensor * dst) {
     }
     if (pool_mask->type == GGML_TYPE_I32 && (pool_mask->nb[1] % 8) != 0) {
         return false;
+    }
+    if (k_table->type == GGML_TYPE_F16) {
+        // A view can have a valid row stride but an unaligned first row, even before allocation.
+        auto aligned = [](const ggml_tensor * t, size_t bytes) {
+            return (t->data ? reinterpret_cast<uintptr_t>(t->data) : t->view_offs) % bytes == 0;
+        };
+        return ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT_F16) && cmp_qs->type == GGML_TYPE_F16 &&
+               q->nb[1] % 16 == 0 && k_table->nb[1] % sizeof(uint2) == 0 &&
+               aligned(q, sizeof(float4)) && aligned(pool_mask, sizeof(int2)) &&
+               aligned(cmp_qs, sizeof(uint2)) && aligned(k_table, sizeof(uint2));
     }
     // the tables are persistent, so their data is known here (16 B and 8 B group loads); the other pointers are checked at launch
     if ((reinterpret_cast<uintptr_t>(cmp_qs->data) % 16) != 0 || (reinterpret_cast<uintptr_t>(cmp_d->data) % 8) != 0) {
@@ -1149,6 +1445,28 @@ void qwen4_qsa_indexer_kcmp_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     GGML_ASSERT(q->ne[3] == 1 && n_batch < ggml_qwen4_qsa_vec_max_t);
     GGML_ASSERT((reinterpret_cast<uintptr_t>(q->data) % 16) == 0);
+    if (k_table->type == GGML_TYPE_F16) {
+        GGML_ASSERT(n_batch == 1 && n_head == 4 && range_mask && q->nb[1] % 16 == 0);
+        GGML_ASSERT(reinterpret_cast<uintptr_t>(pool_mask->data) % 8 == 0);
+        GGML_ASSERT(reinterpret_cast<uintptr_t>(k_table->data) % sizeof(uint2) == 0 && k_table->nb[1] % sizeof(uint2) == 0);
+        GGML_ASSERT(reinterpret_cast<uintptr_t>(cmp_qs->data) % sizeof(uint2) == 0);
+        if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_KCOMPACT)) {
+            GGML_LOG_INFO("QWEN4_QSA_KCMP_F16_HIT T=1 H=4 pool=%d slots=%lld range=1\n", n_pool, (long long) cmp_qs->ne[1]);
+        }
+        constexpr int warps = 8;
+        const dim3 grid((int64_t(n_pool) + 4 * warps - 1) / (4 * warps), 1, 1);
+        const dim3 block(WARP_SIZE, warps);
+        ggml_cuda_kernel_launch(qwen4_qsa_indexer_kcmp_f16,
+            ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream()),
+            reinterpret_cast<const float *>(q->data), reinterpret_cast<const char *>(k_table->data),
+            reinterpret_cast<const int32_t *>(pool_cells->data), reinterpret_cast<const float *>(weights->data),
+            reinterpret_cast<const char *>(pool_mask->data), reinterpret_cast<uint2 *>(cmp_qs->data),
+            reinterpret_cast<const int32_t *>(dst->src[6]->data), reinterpret_cast<float *>(dst->data),
+            n_pool, n_cells, int(cmp_qs->ne[1]), q->nb[1], k_table->nb[1],
+            ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_KCMP_COLD), ctx.score_check_kind(GGML_CUDA_SCORE_CHECK_QSA_KCMP_WARM));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     GGML_ASSERT((reinterpret_cast<uintptr_t>(k_table->data) % 2) == 0);
     GGML_ASSERT((reinterpret_cast<uintptr_t>(cmp_qs->data) % 16) == 0);
     GGML_ASSERT((reinterpret_cast<uintptr_t>(cmp_d->data) % 8) == 0);
@@ -1157,8 +1475,10 @@ void qwen4_qsa_indexer_kcmp_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     // one warp per chunk of 4 pools, at most the blocks that are resident at once; the warps loop over the other chunks
     // (780M scan, n_pool 6400 .. 126976: within 2% of the best grid of 2 .. 32 blocks per CU)
     constexpr int WARPS = 8;
+    const bool four = n_batch == 4 && n_head == 4 && range_mask;
+    auto kernel = four ? qwen4_qsa_indexer_kcmp_rot<WARPS> : qwen4_qsa_indexer_kcmp<WARPS>;
     int max_blocks_per_sm = 1;
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, qwen4_qsa_indexer_kcmp<WARPS>, WARPS * WARP_SIZE, 0));
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, kernel, WARPS * WARP_SIZE, 0));
     const int64_t n_chunk  = (int64_t(n_pool) + 3) / 4;
     const int64_t n_blocks = std::min<int64_t>((n_chunk + WARPS - 1) / WARPS,
                                                int64_t(std::max(max_blocks_per_sm, 1)) * ggml_cuda_info().devices[ctx.device].nsm);
@@ -1170,7 +1490,7 @@ void qwen4_qsa_indexer_kcmp_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     const dim3 block(WARP_SIZE, WARPS);
     const dim3 grid(unsigned(n_blocks), 1, 1);
-    ggml_cuda_kernel_launch(qwen4_qsa_indexer_kcmp<WARPS>,
+    ggml_cuda_kernel_launch(kernel,
         ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream()),
         reinterpret_cast<const float *>(q->data), reinterpret_cast<const char *>(k_table->data),
         reinterpret_cast<const int32_t *>(pool_cells->data), reinterpret_cast<const int32_t *>(pool_slot->data),
@@ -1776,8 +2096,11 @@ enum {
     QSA_TK_ST_PA_ROWS, QSA_TK_ST_PA_OVF, QSA_TK_ST_PA_FEW, QSA_TK_ST_PA_CAND, QSA_TK_ST_PA_GROUPS,
     QSA_TK_ST_T_PA1, QSA_TK_ST_T_PA2, QSA_TK_ST_T_PA3, QSA_TK_ST_T_PA4, QSA_TK_ST_T_PA,
     QSA_TK_ST_PA_GOVF, // the PA_OVF rows with more groups than glist holds: no pass 4, no candidates counted
+    QSA_TK_ST_PA_SPAN, QSA_TK_ST_PA_VALUE,
     QSA_TK_ST_COUNT,
 };
+constexpr size_t QSA_TK_CTRL_BYTES = 256;
+static_assert((4 + QSA_TK_ST_COUNT)*sizeof(uint32_t) <= QSA_TK_CTRL_BYTES, "top-k counters exceed the workspace control block");
 
 // adds the wall clock ticks since t_ph to trace_stats[slot] (trace only, thread 0)
 static __device__ __forceinline__ void qsa_phase_clock(uint32_t * trace_stats, long long & t_ph, const int slot) {
@@ -1862,7 +2185,7 @@ static __device__ __forceinline__ half2 qsa_xor16_h2(const half2 v) {
 // Stage 2 with qwen4.qsa_coarse_v3: the scorer of qwen4_qsa_indexer_wmma_cert_v2 with the keys in registers.
 // 8 warps x 32 pools per block; a warp keeps the B fragments of its 32 pools (128 VGPRs) for all tokens.
 // Tokens go in steps of 16: Q (4 heads), W and the ranges of the next step go through a 2-stage LDS ring, one barrier per step.
-// The epilogue uses selects; each lane stores its halves.
+// PAIR: lane j holds keys 2*j and 2*j+1 instead of j and j+16. The first level of the group maximum is local to the lane.
 // Each output has the operations of cert_v2: the same F16 keys and norm chains, WMMA chains (A = Q, B = K, et = 0..7 from 0),
 // head sum in order h = 0..3 and epilogue. Only the range-mask skip differs (steps of 16 tokens x 256 pools): skipped entries
 // are outside the range of their token, which stage 3 does not read.
@@ -1877,7 +2200,7 @@ static __device__ __forceinline__ half2 qsa_xor16_h2(const half2 v) {
 // the WMMA score: every WMMA input is a finite F16 (qsa_f32_to_f16_ftz gives 0 for NaN, Inf and |x| > 65504, padding is 0), so a
 // score is finite (|score| <= 128 * 65504^2), and for a non-NaN x, max(bits(x), 0) as int32 is bits(x > 0 ? x : 0), also for -0 and
 // subnormals. The Q rows of the ring have 17 chunks instead of 16 with an XOR swizzle: one address per head, immediate offsets.
-template <ggml_type TYPE_K, bool RANGE, bool STORE, bool FAST = false, bool GMAX2 = false, bool HLOOP = false>
+template <ggml_type TYPE_K, bool RANGE, bool STORE, bool FAST = false, bool GMAX2 = false, bool HLOOP = false, bool PAIR = false>
 __launch_bounds__(256, 1)
 static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
         const half    * __restrict__ Q_packed,
@@ -1914,8 +2237,11 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
     using tile_ab = ggml_cuda_mma::tile<MMA_DIM, MMA_DIM / 2, half2, input_layout>;
     static_assert(tile_ab::ne == 8 && tile_qk::ne == 8, "RDNA3 WMMA layout: 16 halves of one row per lane, 8 floats of one column");
     static_assert(TS * 4 * N_C16 == 4 * NWARPS * WARP_SIZE, "4 int4 of Q per thread and step");
-    static_assert(QSA_GM == 8 && MMA_DIM % QSA_GM == 0, "a group maximum is the max over 8 adjacent lanes (xor 1, 2, 4)");
+    static_assert(QSA_GM == 8 && MMA_DIM % QSA_GM == 0, "eight keys per group maximum");
     static_assert(!HLOOP || GMAX2, "qwen4.qsa_coarse_hloop is an instance of qwen4.qsa_coarse_gmax2");
+    static_assert(!PAIR || (TYPE_K == GGML_TYPE_Q8_0 && HLOOP && GMAX2 && FAST && STORE && RANGE), "paired HLOOP only");
+    constexpr int KEYS_PER_LANE = PAIR ? TN : 1;
+    constexpr int GROUP_LANES = QSA_GM / KEYS_PER_LANE;
     constexpr int QROW = HLOOP ? N_C16 + 1 : N_C16; // 16 B chunks per Q row of the ring
     GGML_UNUSED(range_mask); // RANGE
 
@@ -1942,7 +2268,7 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
         bool  local_bad   = false;
 #pragma unroll
         for (int tn = 0; tn < TN; ++tn) {
-            const int     i_kv = start_kv + i_warp * (TN * MMA_DIM) + tn * MMA_DIM + lrow;
+            const int     i_kv = start_kv + i_warp * (TN * MMA_DIM) + (PAIR ? TN * lrow + tn : tn * MMA_DIM + lrow);
             const int32_t cell = (i_kv < n_pool) ? pool_cells[i_kv] : -1;
             half2 kv[32];
             qsa_load_k_half_h2<TYPE_K>(K_table, cell, n_cells, nbk1, hk, kv);
@@ -2152,12 +2478,21 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                 // Byte offsets inside the 16 rows of the step are 32-bit (the launcher takes FAST for n_pool <= 2^26 only).
                 if (full_ring[st] != 0 && start_kv + BN <= n_pool) {
                     bool bad = false;
+                    uint32_t peak = 0;
 #pragma unroll
                     for (int tn = 0; tn < TN; ++tn) {
 #pragma unroll
                         for (int l = 0; l < tile_qk::ne; ++l) {
-                            bad = bad || !(fabsf(score[tn].x[l]) <= 65504.0f);
+                            if constexpr (PAIR) {
+                                peak = max(peak, __float_as_uint(score[tn].x[l]));
+                            } else {
+                                bad = bad || !(fabsf(score[tn].x[l]) <= 65504.0f);
+                            }
                         }
+                    }
+                    if constexpr (PAIR) {
+                        // A negative sign bit (even -0), infinity or NaN also forces the general epilogue.
+                        bad = peak > __float_as_uint(65504.0f);
                     }
                     if (__ballot(bad) == 0) {
                         done = true;
@@ -2165,11 +2500,11 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                         const int64_t  row_t0 = int64_t(i_stream) * n_batch + t0;
                         char * const   s_base = reinterpret_cast<char *>(s_coarse + row_t0 * s_stride + k_w);
                         const uint32_t row_b  = uint32_t(s_stride) * uint32_t(sizeof(half));
-                        const uint32_t lane_b = uint32_t(hk) * row_b + uint32_t(lrow) * uint32_t(sizeof(half));
-                        const bool     has_g   = gmax != nullptr; // without group maxima g_row stays at s_base and is never written
+                        const uint32_t lane_b = uint32_t(hk) * row_b + uint32_t(lrow * KEYS_PER_LANE) * uint32_t(sizeof(half));
+                        const bool     has_g   = PAIR || gmax != nullptr; // without group maxima g_row stays at s_base and is never written
                         char * const   g_base  = has_g ? reinterpret_cast<char *>(gmax + row_t0 * g_stride + k_w / QSA_GM) : s_base;
                         const uint32_t grow_b  = has_g ? uint32_t(g_stride) * uint32_t(sizeof(half)) : 0u;
-                        const uint32_t glane_b = uint32_t(hk) * grow_b + uint32_t(lrow / QSA_GM) * uint32_t(sizeof(half));
+                        const uint32_t glane_b = uint32_t(hk) * grow_b + uint32_t(lrow / GROUP_LANES) * uint32_t(sizeof(half));
                         // the row of entry l goes into a scalar base (opaque, so the compiler does not keep 8 or 16 loop-invariant
                         // lane offsets alive across the token loop); the lane offset is one VGPR
 #pragma unroll
@@ -2179,9 +2514,11 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                             half sh2[TN];
 #pragma unroll
                             for (int tn = 0; tn < TN; ++tn) {
-                                const half sh = __float2half(score[tn].x[l] + 0.0f);
+                                const half sh = __float2half(PAIR ? score[tn].x[l] : score[tn].x[l] + 0.0f);
                                 sh2[tn] = sh;
-                                *reinterpret_cast<half *>(s_row + lane_b + tn * MMA_DIM * sizeof(half)) = sh;
+                                if constexpr (!PAIR) {
+                                    *reinterpret_cast<half *>(s_row + lane_b + tn * MMA_DIM * sizeof(half)) = sh;
+                                }
                                 if (!GMAX2 && has_g) {
                                     float m = __half2float(sh);
                                     m = fmaxf(m, kcmp_xor_lane<1>(m));
@@ -2192,7 +2529,19 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                                     }
                                 }
                             }
-                            if (GMAX2 && has_g) {
+                            if constexpr (PAIR) {
+                                // s_stride is a multiple of eight halves and k_w is a multiple of 32.
+                                *reinterpret_cast<half2 *>(s_row + lane_b) = make_half2(sh2[0], sh2[1]);
+                                // All scores in the short path have nonnegative bits. Their F16 bits have the same order.
+                                const uint32_t x = __half_as_ushort(sh2[0]);
+                                const uint32_t y = __half_as_ushort(sh2[1]);
+                                uint32_t m = max(x, y);
+                                m = max(m, __float_as_uint(kcmp_xor_lane<1>(__uint_as_float(m))));
+                                m = max(m, __float_as_uint(kcmp_xor_lane<2>(__uint_as_float(m))));
+                                if (lrow % GROUP_LANES == 0) {
+                                    *reinterpret_cast<uint16_t *>(g_row + glane_b) = uint16_t(m);
+                                }
+                            } else if (GMAX2 && has_g) {
                                 // the stored halves are finite (checked above), so the max picks one of them: the F32 tree on the
                                 // exact conversions picks the same value, also for subnormal halves (F16 denormals are not flushed)
                                 static_assert(TN == 2, "one half2 per lane: tile 0 low, tile 1 high");
@@ -2224,9 +2573,11 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                     const half * m_row   = reinterpret_cast<const half *>(m_stream + i_batch * nbm1);
                     const int2   pr      = RANGE ? pr_ring[st][8 * hk + l] : make_int2(0, 0);
                     bool fb = false;
+                    float first = -INFINITY;
 #pragma unroll
                     for (int tn = 0; tn < TN; ++tn) {
-                        const int  k_loc   = i_warp * (TN * MMA_DIM) + tn * MMA_DIM + tile_qk::get_j(l);
+                        const int  col     = tile_qk::get_j(l);
+                        const int  k_loc   = i_warp * (TN * MMA_DIM) + (PAIR ? TN * col + tn : tn * MMA_DIM + col);
                         const int  i_kv    = start_kv + k_loc;
                         const bool in_pool = i_kv < n_pool;
                         float mv;
@@ -2243,7 +2594,18 @@ static __global__ void qwen4_qsa_indexer_wmma_cert_v3(
                         if (tok_ok && i_kv < s_stride) {
                             s_coarse[size_t(i_stream * n_batch + i_batch) * s_stride + i_kv] = sh;
                         }
-                        if (gmax != nullptr) {
+                        if constexpr (PAIR) {
+                            if (tn == 0) {
+                                first = __half2float(sh);
+                            } else {
+                                float m = fmaxf(first, __half2float(sh));
+                                m = fmaxf(m, kcmp_xor_lane<1>(m));
+                                m = fmaxf(m, kcmp_xor_lane<2>(m));
+                                if (lrow % GROUP_LANES == 0 && tok_ok && i_kv < s_stride) {
+                                    gmax[size_t(i_stream * n_batch + i_batch) * g_stride + i_kv / QSA_GM] = __float2half(m);
+                                }
+                            }
+                        } else if (gmax != nullptr) {
                             // qwen4.qsa_topk_stream2: the max of the QSA_GM stored scores of 8 adjacent lanes, as cert_v2 writes it
                             // (the stored values are never NaN; a tiny negative score is stored as -0, and where -0 and +0 meet the order of
                             // fmaxf can give the max the other sign bit than cert_v2: the same float value, so the same cut of qwen4.qsa_topk_stream2)
@@ -2964,16 +3326,22 @@ static __device__ __forceinline__ uint64_t qsa_s2_xor_lane(const uint64_t x) {
 #endif
 }
 
+template <int O>
+static __device__ __forceinline__ uint32_t qsa_s2_xor_lane(const uint32_t x) {
+    return __float_as_uint(kcmp_xor_lane<O>(__uint_as_float(x)));
+}
+
 // compare-exchange of the key at index i with the key at i ^ (1 << S) (lane ^ (1 << S)); the lower index keeps
 // the larger key when desc_blk, as in qsa_bitonic_sort
-template <int S>
-static __device__ __forceinline__ uint64_t qsa_s2_cx(const uint64_t v, const int i, const bool desc_blk) {
-    const uint64_t p  = qsa_s2_xor_lane<(1 << S)>(v);
-    const bool     lo = (i & (1 << S)) == 0;
+template <int S, typename Key>
+static __device__ __forceinline__ Key qsa_s2_cx(const Key v, const int i, const bool desc_blk) {
+    const Key  p  = qsa_s2_xor_lane<(1 << S)>(v);
+    const bool lo = (i & (1 << S)) == 0;
     return (lo == desc_blk) ? (v > p ? v : p) : (v < p ? v : p);
 }
 
-static __device__ __forceinline__ uint64_t qsa_s2_cx_s(const uint64_t v, const int s, const int i, const bool desc_blk) {
+template <typename Key>
+static __device__ __forceinline__ Key qsa_s2_cx_s(const Key v, const int s, const int i, const bool desc_blk) {
     switch (s) {
         case 0:  return qsa_s2_cx<0>(v, i, desc_blk);
         case 1:  return qsa_s2_cx<1>(v, i, desc_blk);
@@ -2984,15 +3352,16 @@ static __device__ __forceinline__ uint64_t qsa_s2_cx_s(const uint64_t v, const i
 }
 
 // strides min(k - 1, 5) .. 0 of bitonic stage k (block size 1 << k) on e0 = key i0 and (two) e1 = key i0 + 32, i0 = 64 * wave + lane
+template <typename Key>
 static __device__ __forceinline__ void qsa_s2_reg_stage(
-        uint64_t & e0, uint64_t & e1, const bool two, const int i0, const int k, const bool descending) {
+        Key & e0, Key & e1, const bool two, const int i0, const int k, const bool descending) {
     const int  size = 1 << k;
     const bool d0   = descending == ((i0 & size) == 0);
     const bool d1   = descending == (((i0 + 32) & size) == 0);
     for (int s = min(k - 1, 5); s >= 0; --s) {
         if (s == 5) {
-            const uint64_t mx = e0 > e1 ? e0 : e1;
-            const uint64_t mn = e0 > e1 ? e1 : e0;
+            const Key mx = e0 > e1 ? e0 : e1;
+            const Key mn = e0 > e1 ? e1 : e0;
             e0 = d0 ? mx : mn;
             e1 = d0 ? mn : mx;
         } else {
@@ -3007,14 +3376,14 @@ static __device__ __forceinline__ void qsa_s2_reg_stage(
 // qsa_bitonic_sort with the same network and result for sort_n <= 512 (NSEG == 1) or sort_n == 512 * NSEG: wave w keeps
 // the 64-key segments w, w + 8, ... in registers for the strides <= 32, the strides >= 64 run in LDS between barriers
 // (10 barriers for 512 keys instead of 45, 21 for 2048 instead of 66).
-template <int NSEG>
-static __device__ __forceinline__ void qsa_s2_bitonic_sort_n(uint64_t * arr, const int sort_n, const int tid, const bool descending) {
+template <int NSEG, typename Key>
+static __device__ __forceinline__ void qsa_s2_bitonic_sort_n(Key * arr, const int sort_n, const int tid, const bool descending) {
     const int  lane = tid & (WARP_SIZE - 1);
     const int  w    = tid / WARP_SIZE;
     const bool two  = sort_n >= 64;
     int      i0[NSEG];
     bool     own[NSEG];
-    uint64_t e[2 * NSEG];
+    Key      e[2 * NSEG];
 #pragma unroll
     for (int j = 0; j < NSEG; ++j) {
         i0[j]        = 64 * (w + 8 * j) + lane;
@@ -3056,8 +3425,8 @@ static __device__ __forceinline__ void qsa_s2_bitonic_sort_n(uint64_t * arr, con
                 const int      j0   = ((idx & ~mask) << 1) | (idx & mask);
                 const int      j1   = j0 | stride;
                 const bool     desc = descending ? ((j0 & size) == 0) : ((j0 & size) != 0);
-                const uint64_t a    = arr[j0];
-                const uint64_t b    = arr[j1];
+                const Key      a    = arr[j0];
+                const Key      b    = arr[j1];
                 if (desc ? (a < b) : (a > b)) {
                     arr[j0] = b;
                     arr[j1] = a;
@@ -3089,7 +3458,8 @@ static __device__ __forceinline__ void qsa_s2_bitonic_sort_n(uint64_t * arr, con
 }
 
 // qsa_bitonic_sort for a power of 2 sort_n <= 2048
-static __device__ __forceinline__ void qsa_s2_bitonic_sort(uint64_t * arr, const int sort_n, const int tid, const bool descending) {
+template <typename Key>
+static __device__ __forceinline__ void qsa_s2_bitonic_sort(Key * arr, const int sort_n, const int tid, const bool descending) {
     if (sort_n <= 512) {
         qsa_s2_bitonic_sort_n<1>(arr, sort_n, tid, descending);
     } else if (sort_n == 1024) {
@@ -3151,10 +3521,28 @@ static __device__ __forceinline__ half qsa_s2_half(const int4 v, const int j) {
     return __ushort_as_half(uint16_t((j & 1) ? (x >> 16) : x));
 }
 
+// PA32: the biased half rank (-0 .. 65504) takes 15 bits. The low 17 bits reverse the pool offset for ties.
+// Rank zero is padding. A candidate that cannot be packed sends the row to the streaming selector.
+constexpr uint32_t QSA_PA_SPAN = 1u << 17;
+
+static __host__ __device__ constexpr uint32_t qsa_pa_pack(uint32_t ord, uint32_t rel) {
+    return ord >= 0x7fffu && ord <= 0xfbffu && rel < QSA_PA_SPAN ?
+        ((ord - 0x7ffeu) << 17) | (QSA_PA_SPAN - 1 - rel) : 0;
+}
+
+static __host__ __device__ constexpr uint64_t qsa_pa_unpack(uint32_t key, uint32_t first) {
+    const uint32_t p = first + (~key & (QSA_PA_SPAN - 1));
+    return key ? (uint64_t((key >> 17) + 0x7ffeu) << 32) | ~p : 0;
+}
+
+static_assert(qsa_pa_pack(0x7fff, QSA_PA_SPAN - 1) > 0, "negative zero is a valid candidate");
+static_assert(qsa_pa_pack(0x7ffe, 0) == 0 && qsa_pa_pack(0x8000, QSA_PA_SPAN) == 0, "out-of-range keys require fallback");
+static_assert(qsa_pa_unpack(qsa_pa_pack(0xfbff, QSA_PA_SPAN - 1), 1) == ((uint64_t(0xfbff) << 32) | ~QSA_PA_SPAN), "largest key fields");
+
 // Stage 3 of qwen4.qsa_topk_stream2 (see above); the arguments of qwen4_qsa_stream_topk_refine plus the group maxima.
 // A row that P-A cannot finish gets row_todo[row] = 1 and nothing else; qwen4_qsa_stream_topk_refine runs it afterwards.
 // 8 waves per SIMD (<= 128 VGPRs): 4 blocks per WGP, as many as the LDS allows.
-template <ggml_type TYPE_K>
+template <ggml_type TYPE_K, bool PA32 = false>
 __launch_bounds__(256, 8)
 static __global__ void qwen4_qsa_stream_topk_refine2(
         const float   * __restrict__ Q,
@@ -3230,6 +3618,16 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
         }
     }
 
+    if (PA32 && uint32_t(p_hi - p_lo) > QSA_PA_SPAN) {
+        if (tid == 0) {
+            row_todo[row] = 1;
+            if (trace) {
+                atomicAdd(&trace_stats[QSA_TK_ST_PA_SPAN], 1u);
+            }
+        }
+        return;
+    }
+
     long long t_ph = (trace && tid == 0) ? wall_clock64() : 0;
     auto phase_end = [&](const int slot) {
         if (trace && tid == 0) {
@@ -3246,7 +3644,11 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
 
     __shared__ int32_t  sh_in_slots[QSA_CERT_K_CAP];   //  2,048 B
     __shared__ int32_t  sh_band_pool[QSA_CERT_B_CAP];  //  8,192 B
-    __shared__ uint64_t sh_keys[QSA_CERT_B_CAP];       // 16,384 B: P-A candidates (sorted: S_in, then S_out), then Phase C/D keys
+    using pa_key = std::conditional_t<PA32, uint32_t, uint64_t>;
+    __shared__ union {
+        pa_key   coarse[QSA_CERT_B_CAP];
+        uint64_t exact[QSA_CERT_B_CAP];
+    } keys; // Phase C reuses the storage after all P-A readers finish.
     __shared__ float    sh_q_lds[4 * QSA_IDX_EMBD];    //  2,048 B
     __shared__ float    sh_w_lds[4];                   //     16 B
     __shared__ float    sh_warp_r[NWARPS];
@@ -3284,6 +3686,10 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
     if (tid == 0) {
         sh_cand_cnt  = 0;
         sh_pa_groups = 0;
+        if constexpr (PA32) {
+            // Reuse this flag for unpackable candidates until phase B resets it.
+            sh_band_overflow = 0;
+        }
     }
     __syncthreads();
     const half * gm_row = gmax + size_t(row) * g_stride;
@@ -3424,7 +3830,15 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
                     if (!is_ninf && !(sf < cut)) {
                         const int idx = atomicAdd(&sh_cand_cnt, 1);
                         if (idx < QSA_CERT_B_CAP) {
-                            sh_keys[idx] = (uint64_t(ord) << 32) | uint64_t(~uint32_t(p));
+                            if constexpr (PA32) {
+                                const uint32_t key = qsa_pa_pack(ord, uint32_t(p - p_lo));
+                                if (key == 0) {
+                                    atomicOr(&sh_band_overflow, 1);
+                                }
+                                keys.coarse[idx] = key;
+                            } else {
+                                keys.coarse[idx] = (uint64_t(ord) << 32) | uint64_t(~uint32_t(p));
+                            }
                         }
                     }
                 }
@@ -3433,6 +3847,16 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
     }
     __syncthreads();
     phase_end(QSA_TK_ST_T_PA4);
+    // An unsupported coarse score goes to the original full-range streaming selector.
+    if (PA32 && sh_band_overflow) {
+        if (tid == 0) {
+            if (trace) {
+                atomicAdd(&trace_stats[QSA_TK_ST_PA_VALUE], 1u);
+            }
+            row_todo[row] = 1;
+        }
+        return;
+    }
     const int n_pa = sh_cand_cnt;
     if (trace && tid == 0) {
         const bool pass4 = n_groups <= QSA_CERT_B_CAP;
@@ -3441,7 +3865,7 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
         atomicAdd(&trace_stats[pass4 && n_pa <= QSA_CERT_B_CAP ? QSA_TK_ST_PA_ROWS : QSA_TK_ST_PA_OVF], 1u);
     }
     if (n_groups > QSA_CERT_B_CAP || n_pa > QSA_CERT_B_CAP) {
-        // more candidates than u.sort_keys holds
+        // Too many groups or candidates for the shared arrays.
         if (tid == 0) {
             row_todo[row] = 1;
         }
@@ -3453,16 +3877,16 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
             sort_n <<= 1;
         }
         for (int i = n_pa + tid; i < sort_n; i += 256) {
-            sh_keys[i] = 0ULL;
+            keys.coarse[i] = 0;
         }
         __syncthreads();
-        qsa_s2_bitonic_sort(sh_keys, sort_n, tid, /*descending=*/ true);
+        qsa_s2_bitonic_sort(keys.coarse, sort_n, tid, /*descending=*/ true);
     }
     phase_end(QSA_TK_ST_T_PA);
 
-    // S_in = sh_keys[0 .. k_top - 1] (n_pa >= k_top: every live group with max >= s_bm holds a pool >= cut)
+    // S_in = keys.coarse[0 .. k_top - 1] (n_pa >= k_top: every live group with max >= s_bm holds a pool >= cut)
     for (int slot = tid; slot < k_top; slot += 256) {
-        const uint64_t kv = sh_keys[slot];
+        const uint64_t kv = PA32 ? qsa_pa_unpack(uint32_t(keys.coarse[slot]), p_lo) : keys.coarse[slot];
         top_k_row[slot] = (kv != 0ULL) ? int32_t(~uint32_t(kv & 0xFFFFFFFFu)) : -1;
     }
 
@@ -3477,7 +3901,7 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
         lp_slot[q] = INFINITY;
         p_slot[q]  = 0;
         if (slot < k_top) {
-            const uint64_t kv = sh_keys[slot];
+            const uint64_t kv = PA32 ? qsa_pa_unpack(uint32_t(keys.coarse[slot]), p_lo) : keys.coarse[slot];
             const float    sf = qsa_unpack_coarse_f16(kv);
             const int32_t  p  = int32_t(~uint32_t(kv & 0xFFFFFFFFu));
             const float2   kn = k_norm[p];
@@ -3510,11 +3934,11 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
 
     const float m_in = sh_m_in;
 
-    // Phase B1: exact M_out and B_out = { p in S_out : U_p >= m_in } over the S_out candidates sh_keys[k_top .. n_pa)
+    // Phase B1: exact M_out and B_out = { p in S_out : U_p >= m_in } over the S_out candidates keys.coarse[k_top .. n_pa)
     // (every pool >= cut outside S_in; the pools below the cut have U_p < m_in).
     float th_max_out = -INFINITY;
     for (int i = k_top + tid; i < n_pa; i += 256) {
-        const uint64_t kv = sh_keys[i];
+        const uint64_t kv = PA32 ? qsa_pa_unpack(uint32_t(keys.coarse[i]), p_lo) : keys.coarse[i];
         const int32_t  p  = int32_t(~uint32_t(kv & 0xFFFFFFFFu));
         const float    sf = qsa_unpack_coarse_f16(kv);
         const float2   kn = k_norm[p];
@@ -3602,7 +4026,7 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
     }
     phase_end(QSA_TK_ST_T_BAND);
 
-    // Phase C: 4 threads per pool (1 thread per head), Q / W staged at the start; sh_keys is free after B1.
+    // Phase C: 4 threads per pool (1 thread per head), Q / W staged at the start; keys.exact is free after B1.
     const int head_h     = tid & 3;
     const int pool_slot  = tid >> 2; // 0..63
     int n_visible   = 0;
@@ -3639,7 +4063,7 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
                 n_visible++;
                 n_nonfinite += ggml_cuda_nonfinite(s_exact);
             }
-            sh_keys[bi] = (uint64_t(ord) << 32) | uint64_t(~uint32_t(p));
+            keys.exact[bi] = (uint64_t(ord) << 32) | uint64_t(~uint32_t(p));
         }
     }
 
@@ -3650,17 +4074,17 @@ static __global__ void qwen4_qsa_stream_topk_refine2(
         sort_n <<= 1;
     }
     for (int i = n_band + tid; i < sort_n; i += 256) {
-        sh_keys[i] = 0ULL;
+        keys.exact[i] = 0ULL;
     }
     __syncthreads();
     phase_end(QSA_TK_ST_T_REFINE);
 
     // Phase D: Parallel descending bitonic sort (exact F32 score desc, pool index asc).
-    qsa_s2_bitonic_sort(sh_keys, sort_n, tid, /*descending=*/ true);
+    qsa_s2_bitonic_sort(keys.exact, sort_n, tid, /*descending=*/ true);
 
     // Phase E: Overwrite only the n_bin boundary slots in top_k_row with the exact top n_bin winners.
     for (int j = tid; j < n_bin; j += 256) {
-        const uint64_t kv  = sh_keys[j];
+        const uint64_t kv  = keys.exact[j];
         const float    val = qsa_ordered_to_float(uint32_t(kv >> 32));
         const int32_t  p   = int32_t(~uint32_t(kv & 0xFFFFFFFFu));
         top_k_row[sh_in_slots[j]] = (val > -INFINITY) ? p : -1;
@@ -3842,7 +4266,7 @@ static qsa_topk_ws qsa_topk_ws_layout(const int64_t n_rows, const int n_pool, co
     w.sz_tok_bound = GGML_PAD(size_t(n_rows) * sizeof(float2),                     256);
     w.sz_fb_tok    = GGML_PAD(size_t(n_rows) * sizeof(int32_t),                    256);
     w.sz_todo      = stream2 ? w.sz_fb_tok : 0; // rows that qwen4.qsa_topk_stream2 leaves to stage 3
-    w.sz_ctrl      = 256; // k_max_norms[2], global_k_overflow, any_fallback, trace_stats[QSA_TK_ST_COUNT]
+    w.sz_ctrl      = QSA_TK_CTRL_BYTES; // k_max_norms[2], global_k_overflow, any_fallback, trace_stats[QSA_TK_ST_COUNT]
     return w;
 }
 
@@ -3862,7 +4286,12 @@ void launch_cert_v2_typed(
     const char  * op_name  = dst->name;
     const int64_t n_rows   = int64_t(n_batch) * n_stream;
     const bool    stream2  = ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2);
-    const bool    do_trace = ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK) || (stream2 && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2));
+    const qwen4_qsa_topk_debug * dbg = qsa_topk_debug_req;
+    // Wider tables keep the 64-bit selector instead of falling back to streaming on every row.
+    const bool pa32 = TYPE_K == GGML_TYPE_Q8_0 && stream2 && range_mask && n_stream == 1 && uint32_t(n_pool) <= QSA_PA_SPAN &&
+            (!dbg || dbg->coarse == 3) && qsa_coarse_v3_on(n_batch, n_pool) && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PA32);
+    const bool    trace_pa = pa32 && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_PA32);
+    const bool    do_trace = trace_pa || ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_INDEXER_TOPK) || (stream2 && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_TOPK_STREAM2));
     const qsa_topk_ws ws_lay = qsa_topk_ws_layout(n_rows, n_pool, stream2);
     const int     s_stride = ws_lay.s_stride;
     const int     g_stride = ws_lay.g_stride;
@@ -3914,7 +4343,6 @@ void launch_cert_v2_typed(
     }
 
     // Stage 2: Persistent-K FP16 WMMA coarse scorer (reads K_table exactly 1x, coalesced int4 s_coarse stores).
-    const qwen4_qsa_topk_debug * dbg = qsa_topk_debug_req;
     const bool dbg_copy = dbg != nullptr && (dbg->s_coarse || dbg->k_norm || dbg->ctrl || dbg->fb_tok || dbg->gmax);
     if (dbg_copy && gmax != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(gmax, 0xFF, sz_gmax, stream));
@@ -3947,6 +4375,18 @@ void launch_cert_v2_typed(
         const dim3 block(32, 8);
         const dim3 grid((n_pool + 255) / 256, 1, n_stream);
         if (STORE && range_mask && fast && gmax2 && hloop && qsa_coarse_epi_ok(range_mask, n_pool)) {
+            if constexpr (TYPE_K == GGML_TYPE_Q8_0 && STORE) {
+                if (gmax_v3 != nullptr && qsa_coarse_v3_on(n_batch, n_pool) && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_COARSE_PAIR)) {
+                    if (ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_COARSE_PAIR)) {
+                        GGML_LOG_INFO("QWEN4_QSA_COARSE_PAIR_HIT T=%d P=%d\n", n_batch, n_pool);
+                    }
+                    ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, true, STORE, STORE, STORE, STORE, true>,
+                        ggml_cuda_kernel_launch_params(grid, block, 0, stream),
+                        q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,
+                        n_batch, n_pool, s_stride, n_cells, nem3, range_mask, nbk1, nbm1, nbm3, gmax_v3, g_stride);
+                    return;
+                }
+            }
             ggml_cuda_kernel_launch(qwen4_qsa_indexer_wmma_cert_v3<TYPE_K, true, STORE, STORE, STORE, STORE>,
                 ggml_cuda_kernel_launch_params(grid, block, 0, stream),
                 q_packed, w_packed, k_d, cells_d, m_d, s_coarse, k_norm, k_max_norms, global_k_overflow, fb_tok,
@@ -4017,7 +4457,16 @@ void launch_cert_v2_typed(
         const dim3 grid(uint32_t(n_rows), 1, 1);
         const dim3 block(32, 8, 1);
         if (stream2) {
-            ggml_cuda_kernel_launch(qwen4_qsa_stream_topk_refine2<TYPE_K>,
+            auto refine = qwen4_qsa_stream_topk_refine2<TYPE_K>;
+            if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+                if (pa32) {
+                    if (trace_pa) {
+                        GGML_LOG_INFO("QWEN4_QSA_PA32_HIT T=%d P=%d\n", n_batch, n_pool);
+                    }
+                    refine = qwen4_qsa_stream_topk_refine2<TYPE_K, true>;
+                }
+            }
+            ggml_cuda_kernel_launch(refine,
                 ggml_cuda_kernel_launch_params(grid, block, 0, stream),
                 q_d, k_d, cells_d, w_d, m_d, s_coarse, gmax, k_norm, k_max_norms, tok_bound,
                 global_k_overflow, fb_tok, any_fallback, row_todo, top_k_d, trace_stats,
@@ -4065,9 +4514,7 @@ void launch_cert_v2_typed(
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
-    // Trace-only stats readback: never runs when GGML_KPERF_TRACE does not enable qwen4.qsa_indexer_topk (or
-    // qwen4.qsa_topk_stream2 while that entry is on),
-    // nor while the stream is captured into a HIP graph (a synchronize there aborts the capture).
+    // Trace readback synchronizes the stream, which would abort a graph capture.
     bool stats_readback = do_trace;
 #ifdef USE_CUDA_GRAPH
     if (stats_readback) {
@@ -4080,6 +4527,9 @@ void launch_cert_v2_typed(
         uint32_t st[QSA_TK_ST_COUNT] = { 0 };
         CUDA_CHECK(cudaMemcpyAsync(st, trace_stats, sizeof(st), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (trace_pa) {
+            GGML_LOG_INFO("QWEN4_QSA_PA32_RETRY %s span=%u value=%u\n", op_name, st[QSA_TK_ST_PA_SPAN], st[QSA_TK_ST_PA_VALUE]);
+        }
         const double refined_rows = double(std::max<int64_t>(1, n_rows - int64_t(st[2]) - int64_t(st[3])));
         GGML_LOG_INFO("QWEN4_QSA_INDEXER_TOPK_STATS %s rows=%ld k=%d pool=%d avg_band=%.1f max_band=%u fast_exit=%u fb_rows=%u cand_ovf=%u avg_merges=%.2f\n",
             op_name, long(n_rows), k_top, n_pool,

@@ -11,8 +11,10 @@
 //      - direct dilated causal depthwise conv1d + SiLU replacing concat/im2col/mul_mat/permute/cont/silu.
 
 #include "ggml-q35moe-ffn.h"
+#include "ggml-qwen4-prefill.h"
 #include "ggml-qwen4-qsa.h"
 #include "q35moe-common.cuh"
+#include "qwen4-q8-layout.h"
 #include "sumrows.cuh"
 
 static bool qwen4_hc_device(ggml_backend_cuda_context & ctx) {
@@ -515,25 +517,59 @@ static int qwen4_hc_post_only_run(ggml_backend_cuda_context & ctx, const ggml_cg
     return 2;
 }
 
-// Match UNARY(SIGMOID, marked) -> SCALE(bias==0) -> DSV4_HC_POST(no comb) [+ optional RMS_NORM -> MUL].
-// Returns nodes to skip (2 or 4), 0 if not taken.
+// Match the marked SIGMOID -> SCALE -> HC_POST before allocation and again at dispatch.
+static ggml_tensor * qwen4_hc_post_match(const ggml_cgraph * graph, int i) {
+    if (i + 2 >= graph->n_nodes) {
+        return nullptr;
+    }
+    const ggml_tensor * sig = graph->nodes[i];
+    const ggml_tensor * sc  = graph->nodes[i + 1];
+    ggml_tensor * post = graph->nodes[i + 2];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || !sig->src[0] ||
+            ggml_q35moe_fuse_entry(sig) != GGML_KPERF_QWEN4_HC_FUSE || sc->op != GGML_OP_SCALE || sc->src[0] != sig ||
+            ggml_get_op_params_f32(sc, 1) != 0.0f || post->op != GGML_OP_DSV4_HC_POST || !post->src[0] || !post->src[1] ||
+            post->src[2] != sc || post->src[3] != nullptr) {
+        return nullptr;
+    }
+    return post;
+}
+
+static bool qwen4_hc_post_norm_match(const ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul) {
+    return norm->op == GGML_OP_RMS_NORM && norm->src[0] == post && mul->op == GGML_OP_MUL &&
+        (mul->src[0] == norm || mul->src[1] == norm);
+}
+
+static void qwen4_hc_post_keep(const ggml_cgraph * graph, int i, ggml_backend_graph_optimize_params * params) {
+    ggml_tensor * post = qwen4_hc_post_match(graph, i);
+    if (!post || post->ne[3] != 1 || post->ne[2] < 1 || post->ne[2] > 4 ||
+            (post->ne[2] > 1 && !ggml_kperf_on(GGML_KPERF_QWEN4_HC_KEEP_FEW))) {
+        return;
+    }
+
+    // The fused kernel reads the sigmoid input through post, and both post inputs through the optional norm.
+    ggml_tensor * last = post;
+    if (post->ne[0] == 2048 && i + 4 < graph->n_nodes && qwen4_hc_post_norm_match(post, graph->nodes[i + 3], graph->nodes[i + 4])) {
+        last = graph->nodes[i + 4];
+        params->add_alloc_dep(params->user_data, post->src[0], last);
+        params->add_alloc_dep(params->user_data, post->src[1], last);
+    }
+    params->add_alloc_dep(params->user_data, graph->nodes[i]->src[0], last);
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_KEEP)) {
+        GGML_LOG_INFO("QWEN4_HC_KEEP_HIT norm=%d\n", last != post);
+    }
+}
+
+// Returns nodes to skip (2 or 4), 0 if not taken. Always check the allocated buffers, even with hc_keep.
 static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
-    if (!ggml_kperf_on(GGML_KPERF_QWEN4_HC_FUSE) || !qwen4_hc_device(ctx) || i + 2 >= cgraph->n_nodes) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN4_HC_FUSE) || !qwen4_hc_device(ctx)) {
         return 0;
     }
-    const ggml_tensor * sig  = cgraph->nodes[i];
-    const ggml_tensor * sc   = cgraph->nodes[i + 1];
-    ggml_tensor *       post = cgraph->nodes[i + 2];
-    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
-            ggml_q35moe_fuse_entry(sig) != GGML_KPERF_QWEN4_HC_FUSE) {
+    ggml_tensor * post = qwen4_hc_post_match(cgraph, i);
+    if (!post) {
         return 0;
     }
-    if (sc->op != GGML_OP_SCALE || sc->src[0] != sig || ggml_get_op_params_f32(sc, 1) != 0.0f) {
-        return 0;
-    }
-    if (post->op != GGML_OP_DSV4_HC_POST || post->src[2] != sc || post->src[3] != nullptr) {
-        return 0;
-    }
+    const ggml_tensor * sig = cgraph->nodes[i];
+    const ggml_tensor * sc  = cgraph->nodes[i + 1];
 
     const ggml_tensor * x   = post->src[0];
     const ggml_tensor * res = post->src[1];
@@ -568,8 +604,7 @@ static int qwen4_hc_post_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     if (n_embd == 2048 && i + 4 < cgraph->n_nodes) {
         const ggml_tensor * norm = cgraph->nodes[i + 3];
         ggml_tensor *       mul  = cgraph->nodes[i + 4];
-        if (norm->op == GGML_OP_RMS_NORM && norm->src[0] == post &&
-                mul->op == GGML_OP_MUL && (mul->src[0] == norm || mul->src[1] == norm)) {
+        if (qwen4_hc_post_norm_match(post, norm, mul)) {
             const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
             const bool shape_ok =
                 norm->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
@@ -968,8 +1003,8 @@ static int qwen4_hc_init_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
 // arithmetic for 0-ULP parity; keep both in sync and verify with hip-qwen4-hc-ple.
 //
 
-// Grid: (n_tokens, 1, 1), Block: 256 (each warp of 32 threads handles 128 consecutive floats = 1 block_q8_1_mmq).
-template <bool pfq8, bool actq8, bool decq8>
+// Grid x indexes tokens. Split a single token over grid y in whole waves, never across the HC sum or a Q8_1 block.
+template <bool pfq8, bool actq8, bool decq8, bool split = false>
 __launch_bounds__(256, 2)
 static __global__ void qwen4_hc_pre_q8(
         const float * __restrict__ x,
@@ -988,7 +1023,9 @@ static __global__ void qwen4_hc_pre_q8(
     const float4 * g4     = (const float4 *) gate;
     float4 *       dst4   = (float4 *) dst;
 
-    for (int64_t col4 = threadIdx.x; col4 < n_embd4; col4 += blockDim.x) {
+    const int64_t base = split ? (int64_t) blockIdx.y * blockDim.x : 0;
+    const int64_t step = split ? (int64_t) gridDim.y * blockDim.x : blockDim.x;
+    for (int64_t col4 = base + threadIdx.x; col4 < n_embd4; col4 += step) {
         float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int64_t ih = 0; ih < hc; ++ih) {
             const int64_t idx = (it * hc + ih) * n_embd4 + col4;
@@ -1068,8 +1105,24 @@ static bool qwen4_hc_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgraph 
                 dst->name, (long long) hc, (long long) nt, y_pf != nullptr, y_act != nullptr, y_dec != nullptr);
     }
 
+    // On gfx1103, 32 led the 32/64/128 thread scan at width 2048, saving 0.07 ms/token on top of hc_keep.
+    constexpr int cols = 4 * WARP_SIZE;
+    static_assert(cols % QK8_1 == 0, "each wave must write whole decode blocks");
     const dim3 grid((unsigned) nt, 1, 1);
-    if (y_act != nullptr) {
+    if (nt == 1 && !y_act && !y_pf && n_embd > 0 && n_embd % cols == 0 && n_embd / cols <= 65535 &&
+            ggml_kperf_on(GGML_KPERF_QWEN4_HC_COLS)) {
+        const dim3 split(1, (unsigned) (n_embd / cols), 1);
+        if (y_dec) {
+            qwen4_hc_pre_q8<false, false, true, true><<<split, WARP_SIZE, 0, ctx.stream()>>>(
+                (const float *) x->data, (const float *) gate->data, (float *) dst->data, nullptr, nullptr, y_dec, n_embd, hc, nt, scale);
+        } else {
+            qwen4_hc_pre_q8<false, false, false, true><<<split, WARP_SIZE, 0, ctx.stream()>>>(
+                (const float *) x->data, (const float *) gate->data, (float *) dst->data, nullptr, nullptr, nullptr, n_embd, hc, nt, scale);
+        }
+        if (ggml_kperf_trace(GGML_KPERF_QWEN4_HC_COLS)) {
+            GGML_LOG_INFO("QWEN4_HC_COLS_HIT groups=%u decq8=%d\n", split.y, y_dec != nullptr);
+        }
+    } else if (y_act != nullptr) {
         if (y_pf != nullptr) {
             qwen4_hc_pre_q8<true, true, false><<<grid, 256, 0, ctx.stream()>>>(
                 (const float *) x->data, (const float *) gate->data, (float *) dst->data, y_pf, y_act, nullptr, n_embd, hc, nt, scale);
@@ -1502,7 +1555,7 @@ static int qwen4_hc_up_pre_match(ggml_backend_cuda_context & ctx, const ggml_cgr
             (prec1 != GGML_PREC_UNDEFINED && prec1 != GGML_PREC_Q8)) {
         return -1;
     }
-    if (ggml_backend_buffer_get_usage(w_up->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+    if (ggml_backend_buffer_get_usage(w_up->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || qwen4_q8::packed(w_up)) {
         return -1;
     }
 
@@ -1704,6 +1757,350 @@ static int qwen4_hc_up_pre_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
 }
 
 //
+// qwen4.hc_lo: keep the entire scale output, including the inject suffix. Only the Q8_1 copy has a padded stride.
+template <bool four>
+static __global__ void qwen4_hc_lo(const float * down, float * scaled, float * lo, block_q8_1 * y,
+        int n_lo, int hc, float scale, float bias) {
+    if constexpr (four) {
+        down   += blockIdx.y * (n_lo + hc);
+        scaled += blockIdx.y * (n_lo + hc);
+        lo     += blockIdx.y * n_lo;
+        y      += blockIdx.y * (GGML_PAD(n_lo, MATRIX_ROW_PADDING) / QK8_1);
+    }
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int col = 4 * tid;
+    float4 a = make_float4(0, 0, 0, 0);
+    if (col < n_lo) {
+        const float4 x = ((const float4 *) down)[tid];
+        const float4 s = make_float4(scale*x.x + bias, scale*x.y + bias, scale*x.z + bias, scale*x.w + bias);
+        ((float4 *) scaled)[tid] = s;
+        a = make_float4(ggml_cuda_op_silu_single(s.x), ggml_cuda_op_silu_single(s.y),
+                        ggml_cuda_op_silu_single(s.z), ggml_cuda_op_silu_single(s.w));
+        ((float4 *) lo)[tid] = a;
+    }
+    if (tid < hc) {
+        scaled[n_lo + tid] = scale * down[n_lo + tid] + bias;
+    }
+    q35moe_decq8_store4(a, y, col / QK8_1, (col % QK8_1) / 4);
+}
+
+// Decode HC Up + PRE: one or four tokens, with a private padded Lo per token.
+constexpr int qwen4_hc_one_k = 256;
+constexpr int qwen4_hc_one_e = 2048;
+constexpr int qwen4_hc_one_h = 4;
+constexpr int qwen4_hc_one_waves = 8;
+constexpr int qwen4_hc_lo_stride = GGML_PAD(qwen4_hc_one_k, MATRIX_ROW_PADDING) / QK8_1;
+constexpr int qwen4_hc_mix_stride = qwen4_hc_one_e / QK8_1;
+
+// One group owns one Q8_1 block of the mix. Two waves per stream, 16 consecutive gate rows per wave.
+__launch_bounds__(qwen4_hc_one_waves * WARP_SIZE, 2)
+static __global__ void qwen4_hc_up_one(
+        const block_q8_0 * __restrict__ w, const block_q8_1 * __restrict__ lo,
+        const float4 * __restrict__ x, float4 * __restrict__ dst, block_q8_1 * __restrict__ y_dec, float scale) {
+    constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+    constexpr int lanes = QI8_0 / vdr;
+    constexpr int blocks = qwen4_hc_one_k / QK8_0;
+    constexpr int rows = QK8_1 * qwen4_hc_one_h / qwen4_hc_one_waves;
+    static_assert(blocks * lanes == WARP_SIZE && QK8_0 == QK8_1, "one MMVQ tail per lane");
+    __shared__ __align__(16) float gate[qwen4_hc_one_h * QK8_1];
+    const int lane = threadIdx.x;
+    const int base = threadIdx.y * rows;
+    const int row = (base / QK8_1) * qwen4_hc_one_e + blockIdx.x * QK8_1 + base % QK8_1;
+    const int kb = lane / lanes;
+    const int kqs = vdr * (lane % lanes);
+
+    // mmvq_q8_0_row_unroll4 at K=256: just the tail, then mmvq_dpp_reduce_sum32 (xor 16, 8, 4, 2, 1).
+    float dots[rows];
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+        float dot = 0.0f;
+        dot += vec_dot_q8_0_q8_1(w, lo + kb, (row + r) * blocks + kb, kqs);
+        dots[r] = q35moe_dec_reduce<WARP_SIZE, true>(dot);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < rows; ++r) {
+            gate[base + r] = dots[r];
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.y == 0 && lane < QK8_1 / 4) {
+        const int col4 = blockIdx.x * (QK8_1 / 4) + lane;
+        float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int ih = 0; ih < qwen4_hc_one_h; ++ih) {
+            const float4 xv = x[ih * (qwen4_hc_one_e / 4) + col4];
+            const float4 gv = ((const float4 *) gate)[ih * (QK8_1 / 4) + lane];
+            sum.x = fmaf(xv.x, 1.0f / (1.0f + expf(-gv.x)), sum.x);
+            sum.y = fmaf(xv.y, 1.0f / (1.0f + expf(-gv.y)), sum.y);
+            sum.z = fmaf(xv.z, 1.0f / (1.0f + expf(-gv.z)), sum.z);
+            sum.w = fmaf(xv.w, 1.0f / (1.0f + expf(-gv.w)), sum.w);
+        }
+        const float4 out = make_float4(scale * sum.x, scale * sum.y, scale * sum.z, scale * sum.w);
+        dst[col4] = out;
+        if (y_dec) {
+            q35moe_decq8_store4(out, y_dec, blockIdx.x, lane);
+        }
+    }
+}
+
+// Eight lanes mix one Q8_1 block in the stream order of qwen4_hc_pre_q8.
+static __device__ __forceinline__ void qwen4_hc_up_mix(const float4 * x, const float4 * gate, float4 * dst,
+        block_q8_1 * y_dec, float scale, int it, int lane) {
+    const int col4 = blockIdx.x * (QK8_1 / 4) + lane;
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int ih = 0; ih < qwen4_hc_one_h; ++ih) {
+        const float4 xv = x[(it * qwen4_hc_one_h + ih) * (qwen4_hc_one_e / 4) + col4];
+        const float4 gv = gate[ih * (QK8_1 / 4) + lane];
+        sum.x = fmaf(xv.x, 1.0f / (1.0f + expf(-gv.x)), sum.x);
+        sum.y = fmaf(xv.y, 1.0f / (1.0f + expf(-gv.y)), sum.y);
+        sum.z = fmaf(xv.z, 1.0f / (1.0f + expf(-gv.z)), sum.z);
+        sum.w = fmaf(xv.w, 1.0f / (1.0f + expf(-gv.w)), sum.w);
+    }
+    const float4 out = make_float4(scale * sum.x, scale * sum.y, scale * sum.z, scale * sum.w);
+    dst[it * (qwen4_hc_one_e / 4) + col4] = out;
+    if (y_dec) {
+        q35moe_decq8_store4(out, y_dec, it * qwen4_hc_mix_stride + blockIdx.x, lane);
+    }
+}
+
+// Four-column MMVQ at K=256: one weight fragment per lane and row, shared by all four tokens.
+__launch_bounds__(qwen4_hc_one_waves * WARP_SIZE, 2)
+static __global__ void qwen4_hc_up_four(
+        const block_q8_0 * __restrict__ w, const block_q8_1 * __restrict__ lo,
+        const float4 * __restrict__ x, float4 * __restrict__ dst, block_q8_1 * __restrict__ y_dec, float scale) {
+    constexpr int tokens = 4;
+    constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+    constexpr int lanes = QI8_0 / vdr;
+    constexpr int blocks = qwen4_hc_one_k / QK8_0;
+    constexpr int rows = QK8_1 * qwen4_hc_one_h / qwen4_hc_one_waves;
+    constexpr int lanes_mix = QK8_1 / 4;
+    static_assert(blocks * lanes == WARP_SIZE && QK8_0 == QK8_1 && vdr == 2, "one MMVQ fragment per lane");
+    static_assert(rows == 16 && lanes_mix * tokens == WARP_SIZE, "two waves per stream, one wave for PRE");
+    __shared__ float4 gate[tokens][qwen4_hc_one_h * lanes_mix];
+    const int lane = threadIdx.x;
+    const int base = threadIdx.y * rows;
+    const int row = (base / QK8_1) * qwen4_hc_one_e + blockIdx.x * QK8_1 + base % QK8_1;
+    const int kb = lane / lanes;
+    const int offset = vdr * (lane % lanes) * sizeof(int);
+    int input[tokens][vdr];
+    float scales[tokens];
+#pragma unroll
+    for (int it = 0; it < tokens; ++it) {
+        const auto & a = lo[it * qwen4_hc_lo_stride + kb];
+        __builtin_memcpy(input[it], (const char *) a.qs + offset, sizeof(input[it]));
+        scales[it] = __low2float(a.ds);
+    }
+
+    // Stage four rows at a time so the wave need not keep all 64 sums live.
+#pragma unroll 1
+    for (int r = 0; r < rows; r += 4) {
+        float dots[tokens][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const auto & b = w[(row + r + j) * blocks + kb];
+            int weights[vdr];
+            __builtin_memcpy(weights, (const char *) b.qs + offset, sizeof(weights));
+            const float d = (float) b.d;
+#pragma unroll
+            for (int it = 0; it < tokens; ++it) {
+                float dot = 0.0f;
+                dot += vec_dot_q8_0_q8_1_impl<float, vdr>(weights, input[it], d, scales[it]);
+                dots[it][j] = q35moe_dec_reduce<WARP_SIZE, true>(dot);
+            }
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int it = 0; it < tokens; ++it) {
+                gate[it][(base + r) / 4] = make_float4(dots[it][0], dots[it][1], dots[it][2], dots[it][3]);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.y == 0) {
+        const int it = lane / lanes_mix;
+        qwen4_hc_up_mix(x, gate[it], dst, y_dec, scale, it, lane % lanes_mix);
+    }
+}
+
+static bool qwen4_hc_up_mmvq(ggml_backend_cuda_context & ctx, const ggml_tensor * gate) {
+    const ggml_tensor * w  = gate->src[0];
+    const ggml_tensor * lo = gate->src[1];
+    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const ggml_prec src = ggml_prec_get_src(gate, 1);
+    const ggml_prec acc = ggml_prec_get_acc(gate);
+    return !w->view_src && ggml_is_matrix(w) && ggml_is_contiguous(w) && qwen35_weight_on_device(ctx.device, w) &&
+           w->ne[0] == qwen4_hc_one_k && w->ne[1] == qwen4_hc_one_e * qwen4_hc_one_h && ggml_cuda_should_use_mmvq(w->type, cc, lo->ne[1]) &&
+           !ggml_cuda_should_use_mmq_few(w, lo, nullptr, cc) && !ggml_qwen4_ordered(gate) && gate->op_params[1] == GGML_HINT_NONE &&
+           (src == GGML_PREC_UNDEFINED || src == GGML_PREC_Q8) && (acc == GGML_PREC_UNDEFINED || acc == GGML_PREC_F32) &&
+           gate->type == GGML_TYPE_F32 && !gate->view_src && !gate->src[2] && ggml_is_matrix(gate) && ggml_is_contiguous(gate) &&
+           gate->ne[0] == w->ne[1] && gate->ne[1] == lo->ne[1] && gate->data && q35moe_disjoint(gate, lo, false);
+}
+
+// The packed Lo match already checked the product marks, MMVQ, the SiLU and gate compute flags and the stream.
+static int qwen4_hc_up_decode_match(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int i, int k) {
+    const ggml_tensor * sc   = graph->nodes[i];
+    const ggml_tensor * gate = graph->nodes[k];
+    const ggml_tensor * w    = gate->src[0];
+    const ggml_tensor * lo   = gate->src[1];
+    const int64_t nt = lo->ne[1];
+    constexpr size_t bytes = (qwen4_hc_mix_stride + qwen4_hc_lo_stride) * sizeof(block_q8_1);
+    static_assert(4 * bytes <= ggml_cuda_decq8::size, "space for four mix rows and four private Lo rows");
+    static_assert(qwen4_hc_one_e % MATRIX_ROW_PADDING == 0 && qwen4_hc_mix_stride * sizeof(block_q8_1) % 16 == 0,
+                  "the private Lo starts at an aligned boundary after the last mix block");
+    if (!ctx.decq8.ptr || !q35moe_lf_aligned(ctx.decq8.ptr) || ctx.qwen4_hc_rms.valid || ctx.qwen4_hc_lo.valid ||
+            !(sc->flags & GGML_TENSOR_FLAG_COMPUTE) || !(sc->src[0]->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            (nt != 1 && nt != 4) || (size_t) nt > ggml_cuda_decq8::size / bytes || qwen4_q8::packed(w)) {
+        return -1;
+    }
+    int p = k + 1;
+    while (p < graph->n_nodes && ggml_cuda_is_view_or_noop(graph->nodes[p])) {
+        ++p;
+    }
+    if (p == graph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * dst = graph->nodes[p];
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * rsh = dst->src[1];
+    if (!(dst->flags & GGML_TENSOR_FLAG_COMPUTE) || dst->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(dst, 1) != 1 ||
+            dst->view_src || dst->src[2] || !ggml_is_matrix(dst) || dst->ne[0] != qwen4_hc_one_e || dst->ne[1] != nt ||
+            !x || x->ne[0] != qwen4_hc_one_e || x->ne[1] != qwen4_hc_one_h || x->ne[2] != nt || x->ne[3] != 1 ||
+            !rsh || rsh->op != GGML_OP_RESHAPE || rsh->src[0] != gate || rsh->view_src != gate || rsh->view_offs ||
+            rsh->data != gate->data || !ggml_are_same_shape(rsh, x) || !q35moe_read_only_by(graph, gate, rsh) ||
+            !q35moe_read_only_by(graph, rsh, dst)) {
+        return -1;
+    }
+    const auto buft = w->buffer->buft;
+    for (const ggml_tensor * t : { w, gate, rsh, x, dst, lo, sc }) {
+        const auto buf = t->view_src ? t->view_src->buffer : t->buffer;
+        if (!buf || buf->buft != buft || !t->data || (t != w && t->type != GGML_TYPE_F32) ||
+                !ggml_is_contiguous(t) || !q35moe_lf_aligned(t->data)) {
+            return -1;
+        }
+    }
+    for (const ggml_tensor * out : { sc, lo, gate, dst }) {
+        if (!q35moe_disjoint(out, x, false) || !q35moe_disjoint(out, w, false)) {
+            return -1;
+        }
+    }
+    return q35moe_disjoint(dst, gate, false) ? p : -1;
+}
+
+static int qwen4_hc_lo_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int i) {
+    if (!ggml_kperf_on(GGML_KPERF_QWEN4_HC_LO) || !ggml_kperf_on(GGML_KPERF_QWEN35MOE_DECQ8) || !qwen4_hc_device(ctx)) {
+        return 0;
+    }
+    const ggml_tensor * sc = graph->nodes[i];
+    const ggml_tensor * mm = sc->src[0];
+    if (!mm || mm->op != GGML_OP_MUL_MAT || ggml_q35moe_fuse_entry(mm) != GGML_KPERF_QWEN4_HC_DOWN_Q8 ||
+            !mm->src[0] || mm->src[0]->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(sc) || !ggml_are_same_shape(mm, sc)) {
+        return 0;
+    }
+    const bool four = sc->ne[1] == 4;
+    if (four) {
+        if (!ggml_kperf_on(GGML_KPERF_QWEN4_HC_LO_FEW) || sc->ne[0] != qwen4_hc_one_k + qwen4_hc_one_h ||
+                mm->src[0]->ne[0] != qwen4_hc_one_e * qwen4_hc_one_h ||
+                !(sc->flags & GGML_TENSOR_FLAG_COMPUTE) || !(mm->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            return 0;
+        }
+    } else if (!ggml_is_vector(sc)) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < graph->n_nodes && ggml_cuda_is_view_or_noop(graph->nodes[j])) {
+        ++j;
+    }
+    if (j >= graph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * lo = graph->nodes[j];
+    const ggml_tensor * view = lo->src[0];
+    if (!(lo->flags & GGML_TENSOR_FLAG_COMPUTE) || lo->op != GGML_OP_UNARY || ggml_get_unary_op(lo) != GGML_UNARY_OP_SILU ||
+            !view || view->op != GGML_OP_VIEW || view->view_src != sc || view->view_offs != 0 || view->data != sc->data ||
+            view->type != GGML_TYPE_F32 || view->nb[0] != sizeof(float) || !ggml_is_matrix(lo) || lo->ne[1] != sc->ne[1] ||
+            !ggml_are_same_shape(view, lo) || (four && (view->src[0] != sc || view->nb[1] != sc->nb[1]))) {
+        return 0;
+    }
+    int k = j + 1;
+    while (k < graph->n_nodes && ggml_cuda_is_view_or_noop(graph->nodes[k])) {
+        ++k;
+    }
+    if (k >= graph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * gate = graph->nodes[k];
+    if (!(gate->flags & GGML_TENSOR_FLAG_COMPUTE) || gate->op != GGML_OP_MUL_MAT || gate->src[1] != lo ||
+            ggml_q35moe_fuse_entry(gate) != GGML_KPERF_QWEN4_HC_UP_PRE || !gate->src[0] || gate->src[0]->type != GGML_TYPE_Q8_0 ||
+            q35moe_decq8_consumer(graph, k, lo) != lo) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { mm, sc, lo }) {
+        if (t->type != GGML_TYPE_F32 || !t->data || t->view_src || !ggml_is_contiguous(t) || !q35moe_lf_aligned(t->data)) {
+            return 0;
+        }
+    }
+    const int64_t n_lo = lo->ne[0];
+    const int64_t hc = sc->ne[0] - n_lo;
+    constexpr int64_t capacity = ggml_cuda_decq8::size / sizeof(block_q8_1) * QK8_1;
+    if (n_lo <= 0 || n_lo > capacity || n_lo % QK8_1 || hc < 1 || hc > WARP_SIZE ||
+            !q35moe_disjoint(sc, mm, true) || !q35moe_disjoint(lo, sc, false) || !q35moe_disjoint(lo, mm, false)) {
+        return 0;
+    }
+    const bool up = ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_ONE);
+    const bool mmvq = (four || up) && n_lo == qwen4_hc_one_k && hc == qwen4_hc_one_h && qwen4_hc_up_mmvq(ctx, gate);
+    // Lo packing alone also requires the next product to consume exactly these four contiguous rows.
+    if (four && (!mmvq || q35moe_use_count(graph, lo) != 1)) {
+        return 0;
+    }
+    const bool fuse = up && mmvq && (!four || (ggml_kperf_on(GGML_KPERF_QWEN4_HC_UP_FEW) && ggml_kperf_on(GGML_KPERF_HIP_MMVQ_RDNA3)));
+    int pre = fuse ? qwen4_hc_up_decode_match(ctx, graph, i, k) : -1;
+    block_q8_1 * y_dec = nullptr;
+    if (pre >= 0 && q35moe_decq8_rows(graph, pre + 1, graph->nodes[pre])) {
+        const ggml_tensor * dst = graph->nodes[pre];
+        y_dec = q35moe_decq8_keep(ctx, dst, qwen4_hc_one_e, lo->ne[1], dst);
+        if (!y_dec) {
+            pre = -1;
+        }
+    }
+    block_q8_1 * y = nullptr;
+    if (pre >= 0) {
+        // All groups read all padded Lo rows. Only the mix at the front of decq8 can be published to the graph.
+        y = (block_q8_1 *) ctx.decq8.ptr + lo->ne[1] * qwen4_hc_mix_stride;
+    } else {
+        y = q35moe_decq8_keep(ctx, lo, n_lo, lo->ne[1], lo, true);
+        if (!y) {
+            return 0;
+        }
+    }
+    if (ggml_kperf_trace(four ? GGML_KPERF_QWEN4_HC_LO_FEW : GGML_KPERF_QWEN4_HC_LO)) {
+        GGML_LOG_INFO("QWEN4_HC_LO_HIT nlo=%lld hc=%lld decq8=1%s\n", (long long) n_lo, (long long) hc, four ? " tokens=4" : "");
+    }
+    static_assert(MATRIX_ROW_PADDING % (4 * WARP_SIZE) == 0, "whole waves");
+    const int groups = GGML_PAD(n_lo, MATRIX_ROW_PADDING) / (4 * WARP_SIZE);
+    auto kernel = four ? qwen4_hc_lo<true> : qwen4_hc_lo<false>;
+    kernel<<<dim3(groups, four ? 4 : 1), WARP_SIZE, 0, ctx.stream()>>>((const float *) mm->data, (float *) sc->data, (float *) lo->data,
+            y, n_lo, hc, ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1));
+    if (pre >= 0) {
+        CUDA_CHECK(cudaGetLastError());
+        const ggml_tensor * dst = graph->nodes[pre];
+        const dim3 threads(WARP_SIZE, qwen4_hc_one_waves);
+        auto up_kernel = four ? qwen4_hc_up_four : qwen4_hc_up_one;
+        up_kernel<<<qwen4_hc_mix_stride, threads, 0, ctx.stream()>>>(
+                (const block_q8_0 *) gate->src[0]->data, y, (const float4 *) dst->src[0]->data,
+                (float4 *) dst->data, y_dec, ggml_get_op_params_f32(dst, 0));
+        CUDA_CHECK(cudaGetLastError());
+        if (ggml_kperf_trace(four ? GGML_KPERF_QWEN4_HC_UP_FEW : GGML_KPERF_QWEN4_HC_UP_ONE)) {
+            GGML_LOG_INFO("%s decq8=%d\n", four ? "QWEN4_HC_UP_FEW_HIT" : "QWEN4_HC_UP_ONE_HIT", y_dec != nullptr);
+        }
+        return pre - i;
+    }
+    return j - i;
+}
+
 // 2c. qwen4.hc_down_q8: I=64 x J=128 Q8_0 MMQ for hc_*_down_inject + scale + SiLU + Q8_1(D4)
 //     straight into ctx.qwen4_hc_lo.q8 for qwen4_hc_up_pre_q8.
 //
@@ -2136,7 +2533,7 @@ static int qwen4_hc_down_q8_try(ggml_backend_cuda_context & ctx, const ggml_cgra
     if (w_di->view_src != nullptr || !ggml_is_contiguous(w_di) || w_di->ne[2] != 1 || w_di->ne[3] != 1 ||
             !ggml_is_contiguous(xn) || xn->ne[0] != K || xn->ne[2] != 1 || xn->ne[3] != 1 ||
             (prec1 != GGML_PREC_UNDEFINED && prec1 != GGML_PREC_Q8) ||
-            ggml_backend_buffer_get_usage(w_di->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            ggml_backend_buffer_get_usage(w_di->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || qwen4_q8::packed(w_di)) {
         return 0;
     }
 

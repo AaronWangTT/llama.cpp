@@ -3,6 +3,9 @@
 #include "common.cuh"
 #include "mmid.cuh"
 #include "unary.cuh"
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+#include "qwen4-q8-layout.h"
+#endif
 
 #include <climits>
 #include <cstdint>
@@ -933,8 +936,46 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST) && defined(__gfx1103__)
+// Keep the selected width and the ordinary Q8_0 MMA tile. Only the addresses supplying LDS change.
+template <int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_resident_q8(const char * x, int * tile, int row0, int n, int k, int kb) {
+    constexpr auto cfg = ggml_cuda_mmq_get_config(GGML_TYPE_Q8_0, J, fallback, GGML_PREC_Q8);
+    constexpr int ld = ggml_cuda_mmq_get_sram_stride(GGML_TYPE_Q8_0, J, fallback, GGML_PREC_Q8);
+    constexpr int block_count = 2*MMQ_TILE_NE_K / QI8_0;
+    constexpr int waves = cfg.nthreads / 32;
+    const int lane = threadIdx.x;
+    const int q = qwen4_q8::quant_offset(kb + lane/QI8_0, lane%QI8_0*sizeof(int));
+    const int next = qwen4_q8::quant_offset(kb + lane/QI8_0 + MMQ_TILE_NE_K/QI8_0, lane%QI8_0*sizeof(int));
+    const half * scales = (const half *) (x + qwen4_q8::scale_base(k, n));
+#pragma unroll
+    for (int i0 = 0; i0 < cfg.I; i0 += waves) {
+        const int i = i0 + threadIdx.y;
+        // Fill inactive LDS rows without reading past the weights.
+        int lo = 0, hi = 0;
+        if (!fallback || row0 + i < n) {
+            const char * row = x + (row0 + i)*k;
+            __builtin_memcpy(&lo, row + q, sizeof(lo));
+            __builtin_memcpy(&hi, row + next, sizeof(hi));
+        }
+        tile[i*ld + lane] = lo;
+        tile[i*ld + lane + MMQ_TILE_NE_K] = hi;
+    }
+    const int b = lane % block_count;
+#pragma unroll
+    for (int i0 = 0; i0 < cfg.I; i0 += cfg.nthreads/block_count) {
+        const int i = i0 + (threadIdx.y*32 + lane)/block_count;
+        float scale = 0.0f;
+        if (!fallback || row0 + i < n) {
+            scale = scales[qwen4_q8::scale_index(n, row0 + i, kb + b)];
+        }
+        ((float *) (tile + 2*MMQ_TILE_NE_K))[i*ld + b] = scale;
+    }
+}
+#endif
+
 // has_fusion: x and x_gate are the up and gate weights.
-template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion>
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, bool resident = false>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
@@ -974,7 +1015,16 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST) && defined(__gfx1103__)
+        if constexpr (resident) {
+            static_assert(type == GGML_TYPE_Q8_0 && !has_fusion && !fixup && prec_src1 == GGML_PREC_Q8 && warp_size == 32 && blocks_per_iter == 8, "dense Q8_0 tile");
+            const int row0 = blockIdx.y*I;
+            mmq_load_resident_q8<J, fallback>(x, tile_x, row0, row0 + tile_x_i_max + 1, stride_row_x*QK8_0, kb0);
+        } else
+#endif
+        {
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+        }
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
@@ -1020,7 +1070,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
 
 // col_groups (HIP, dense, one channel and sample): blockIdx.z is a group of gridDim.x column tiles, see launch_mul_mat_q.
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, bool col_groups = false>
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, bool col_groups = false, bool resident = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -1143,7 +1193,7 @@ static __global__ void mul_mat_q(
         const float * gate_scale_tile = gate_scale && ids_dst ? gate_scale + zt : gate_scale;
 
         constexpr bool fixup = false;
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion, resident>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
              tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);

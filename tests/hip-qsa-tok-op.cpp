@@ -39,7 +39,8 @@
 // "hip-qsa-tok-op: OK|FAIL|INVALID (p passed, f failed, i invalid)" of the parts run; exit 0 = OK, 1 = FAIL, 2 = INVALID (or a
 // usage error). Before any part: the device premise
 // (hip-fixture-verdict.h): the backend's device is gfx1103 with wave size 32, else INVALID (exit 2) and no part runs.
-//   hip-qsa-tok-op ABS_BACKEND_DIR [--part op|refuse]   (an absolute path; one --part at most, default both)
+//   hip-qsa-tok-op ABS_BACKEND_DIR [--part op|refuse|pp|pp-off]   (an absolute path; one --part at most, default op and refuse)
+//   pp and pp-off: trace qwen4.qsa_pw_pair and compare PW with Om, with the paired loads on and off respectively.
 //   hip-qsa-tok-op --grid          every set with the forms its contract takes, no device; the counts locked below
 //   hip-qsa-tok-op --self-check    host only, no device: the grid counts, the inputs against their contract, the host plan of the
 //                                  launch (qwen4_qsa_tok_op_refusal, the function supports_op calls) against the contract of every
@@ -54,6 +55,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-qwen4-qsa.h"
+#include "ggml-kperf.h"
 #include "hip-fixture-verdict.h"
 #include "ggml-cuda/qwen4-qsa-tok-op.h"
 #include "ggml-cuda/qwen4-qsa-ws-grant.h"
@@ -173,13 +175,13 @@ struct layout {
     std::vector<int32_t> want_fault; // per token: the bits that must be set (0: none may be)
 };
 
-static layout make_layout(const set_def & d, uint32_t seed) {
+static layout make_layout(const set_def & d, uint32_t seed, bool pp = false) {
     std::mt19937 rng(seed);
     layout l;
     l.n_kv = d.n_kv;
     l.n_tok = d.n_tok;
     l.mode = d.var == V_RO ? GGML_QWEN4_QSA_TOK_ROWS_ONLY : GGML_QWEN4_QSA_TOK_SCORED;
-    l.n_own = d.n_kv - d.n_kv / 8;
+    l.n_own = pp ? d.n_kv : d.n_kv - d.n_kv / 8;
     if (d.var == V_RO) {
         // every token sees at most n_top pools (n_top is 512 for every table past 512 pools)
         l.n_own = std::min(l.n_own, KPOOL * N_TOP_MAX + N_TAIL);
@@ -243,11 +245,11 @@ static layout make_layout(const set_def & d, uint32_t seed) {
             }
         }
         // the list faults: token 0 a valid pick twice (the second valid pick replaced by the first), token 1 a valid pick -1
-        if (t == 0 && d.n_tok >= 2 && kv >= 2) {
+        if (!pp && t == 0 && d.n_tok >= 2 && kv >= 2) {
             pk[1] = pk[0];
             l.want_fault[t] = FAULT_DUP | FAULT_SHORT;
         }
-        if (t == 1 && d.n_tok >= 3 && kv >= 1) {
+        if (!pp && t == 1 && d.n_tok >= 3 && kv >= 1) {
             pk[0] = -1;
             l.want_fault[t] = FAULT_SHORT;
         }
@@ -422,7 +424,7 @@ static std::string g_part;
 static bool g_quiet = false;
 
 static void record(char status, const std::string & what, const std::string & detail) {
-    if (!g_quiet) {
+    if (!g_quiet || (g_part == "pp" && status != 'P')) {
         printf("%s %s%s%s\n", status == 'P' ? "PASS" : status == 'F' ? "FAIL" : "INVALID", what.c_str(), detail.empty() ? "" : ": ", detail.c_str());
     }
     g_res.push_back({ g_part, what, status });
@@ -474,13 +476,18 @@ static size_t n_bit_diff(const std::vector<float> & a, const std::vector<float> 
 }
 
 // the inputs of a set in one buffer of buft (the device's; host buffers in the host checks)
-static bool upload(const set_def & d, const layout & l, uint32_t seed, dev_set & s, ggml_backend_buffer_type_t buft, std::string & why) {
+static bool upload(const set_def & d, const layout & l, uint32_t seed, dev_set & s, ggml_backend_buffer_type_t buft, std::string & why, bool offset = false) {
     ggml_init_params ip = { ggml_tensor_overhead() * 16, nullptr, true };
     s.in.ctx = ggml_init(ip);
     ggml_context * c = s.in.ctx;
     s.q          = ggml_new_tensor_3d(c, GGML_TYPE_F32, D, NH, d.n_tok);
-    s.k          = ggml_new_tensor_3d(c, d.type, D, NKV, d.n_kv);
-    s.v          = ggml_new_tensor_3d(c, d.type, D, NKV, d.n_kv);
+    auto kv = [&]() {
+        ggml_tensor * t = ggml_new_tensor_3d(c, d.type, D, NKV, d.n_kv + int(offset));
+        // One Q8 pair into the buffer: aligned to 4 bytes but not to 8 or 16.
+        return offset ? ggml_view_3d(c, t, D, NKV, d.n_kv, t->nb[1], t->nb[2], 68) : t;
+    };
+    s.k          = kv();
+    s.v          = kv();
     s.pool_range = ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, d.n_tok);
     s.pool_idxs  = ggml_new_tensor_2d(c, GGML_TYPE_I32, KPOOL, l.np);
     s.tail_idxs  = ggml_new_tensor_2d(c, GGML_TYPE_I32, N_TAIL, d.n_tok);
@@ -692,6 +699,57 @@ static bool run_reference(const set_def & d, const layout & l, dev_set & s, std:
     }
     om = std::move(ref[0]);
     return true;
+}
+
+static void pp_pw(const set_def & d, uint32_t seed, bool offset) {
+    const std::string what = "PP_PW " + d.key;
+    const layout l = make_layout(d, seed, true);
+    int32_t form = -1, builder = -1, stride = -1;
+    if (!ggml_qwen4_qsa_tok_choose(d.n_tok, d.n_kv, l.np, KPOOL, N_TAIL, l.n_top, true, l.mode, &form, &builder, &stride) ||
+            form != QWEN4_QSA_TOK_FORM_PW || builder != l.builder || stride != l.n_pack || stride != 2064 || l.n_top != 512) {
+        return invalid(what, "not the expected PW plan");
+    }
+    dev_set s;
+    std::string why;
+    if (!upload(d, l, seed, s, ggml_backend_get_default_buffer_type(g_be), why, offset)) {
+        return invalid(what, why);
+    }
+    if (uintptr_t(s.k->data) % 16 != (offset ? 4u : 0u) || uintptr_t(s.v->data) % 16 != (offset ? 4u : 0u)) {
+        return invalid(what, "unexpected K/V alignment");
+    }
+    std::vector<float> om;
+    if (!run_reference(d, l, s, om) || g_res.back().status != 'P') {
+        return;
+    }
+    if (om.size() != size_t(d.n_tok) * NH * D || !std::all_of(om.begin(), om.end(), [](float x) { return std::isfinite(x); })) {
+        return invalid(what, "bad Om reference");
+    }
+    bool paired = false;
+    ggml_log_set([](ggml_log_level, const char * text, void * data) {
+        if (std::strstr(text, "QWEN4_QSA_PW_PAIR_HIT ")) {
+            *static_cast<bool *>(data) = true;
+        }
+        std::fputs(text, stderr);
+    }, &paired);
+    const op_result r = run_op(s, l, form, true, 3006.5f);
+    ggml_log_set(nullptr, nullptr);
+    if (r.computed && paired != ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PW_PAIR)) {
+        return fail(what, "wrong PW dispatch");
+    }
+    check_form(what, true, r, om);
+    if (!r.computed) {
+        return;
+    }
+    if (!r.fault_why.empty()) {
+        return invalid(what + " faults", r.fault_why);
+    }
+    const fault_judgement fj = fault_verdict(r.fault, l.want_fault);
+    const bool correct = g_res.back().status == 'P';
+    record(fj.status, what + " faults", fj.detail);
+    if (fj.status != 'P' || !correct) {
+        return;
+    }
+    printf("PASS PP_PW T=%d kv=%d pools=%d offset=%d bits_eq=%zu faults=0\n", d.n_tok, d.n_kv, l.np, int(offset), om.size());
 }
 
 static void run_set(const set_def & d, uint32_t seed) {
@@ -1620,7 +1678,7 @@ static int self_check() {
 
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    const char * usage = "usage: hip-qsa-tok-op ABS_BACKEND_DIR [--part op|refuse] | --grid | --self-check\n";
+    const char * usage = "usage: hip-qsa-tok-op ABS_BACKEND_DIR [--part op|refuse|pp|pp-off] | --grid | --self-check\n";
     if (argc == 2 && strcmp(argv[1], "--self-check") == 0) {
         return self_check();
     }
@@ -1640,7 +1698,7 @@ int main(int argc, char ** argv) {
     if (argc == 4 && strcmp(argv[2], "--part") == 0) {
         part = argv[3];
     }
-    if ((argc != 2 && argc != 4) || argv[1][0] != '/' || (argc == 4 && part != "op" && part != "refuse")) {
+    if ((argc != 2 && argc != 4) || argv[1][0] != '/' || (argc == 4 && part != "op" && part != "refuse" && part != "pp" && part != "pp-off")) {
         fprintf(stderr, "%s", usage);
         return 2;
     }
@@ -1708,6 +1766,32 @@ int main(int argc, char ** argv) {
             printf("hip-qsa-tok-op: INVALID (0 passed, 0 failed, 1 invalid)\n");
             return 2;
         }
+    }
+    if (part == "pp" || part == "pp-off") {
+        ggml_kperf_set_model("qwen4exp");
+        if (!ggml_kperf_on(GGML_KPERF_QWEN4_QSA_TOK_BODY) || !ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_PW_PAIR) ||
+                ggml_kperf_on(GGML_KPERF_QWEN4_QSA_PW_PAIR) != (part == "pp")) {
+            fprintf(stderr, "INVALID PP_PW: need tok_body, pw_pair trace and matching pw_pair switch\n");
+            printf("hip-qsa-tok-op: INVALID (0 passed, 0 failed, 1 invalid)\n");
+            ggml_backend_free(g_be);
+            return 2;
+        }
+        g_part = "pp";
+        g_quiet = true;
+        pp_pw({ GGML_TYPE_Q8_0, 135168, 1024, V_SC_CHOSEN, "mid"  }, 701, false);
+        pp_pw({ GGML_TYPE_Q8_0, 524288, 1024, V_SC_CHOSEN, "deep" }, 702, false);
+        pp_pw({ GGML_TYPE_Q8_0, 523264, 2048, V_SC_CHOSEN, "paired" }, 704, false);
+        pp_pw({ GGML_TYPE_Q8_0,  32768, 1001, V_SC_CHOSEN, "tail" }, 703, true);
+        ggml_backend_free(g_be);
+        int np = 0, nf = 0, ni = 0;
+        for (const check_rec & c : g_res) {
+            np += c.status == 'P';
+            nf += c.status == 'F';
+            ni += c.status == 'I';
+        }
+        printf("%s PP_PW cases=4\n", nf ? "FAIL" : ni ? "INVALID" : "PASS");
+        printf("hip-qsa-tok-op: %s (%d passed, %d failed, %d invalid)\n", nf ? "FAIL" : ni ? "INVALID" : "OK", np, nf, ni);
+        return nf ? 1 : ni ? 2 : 0;
     }
     // each part is judged against its locked checks (gate): every expected check exactly once and a PASS
     char verdict = 'O';

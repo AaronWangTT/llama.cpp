@@ -79,6 +79,27 @@ static void step_cases() {
     }
 }
 
+// Keep both graph keys and the visible tensor properties unchanged across the private copy's lifetime.
+static void layout_cases() {
+    ggml_cuda_layout_epoch device, other;
+    uint64_t a = 0, b = 0, c = 0;
+    std::vector<int> first { 1, 2 }, second { 3 }, unrelated { 4 };
+    device.refresh(a, first);
+    check(first.size() == 2, "layout/stable", "keep captured graphs for unchanged weights");
+    device.changed(); // successful registration
+    device.refresh(a, first);
+    other.refresh(c, unrelated);
+    check(first.empty() && second.size() == 1 && unrelated.size() == 1, "layout/publish", "only the computing backend clears its keys");
+    first.push_back(5);
+    device.refresh(a, first);
+    check(first.size() == 1, "layout/replay", "a stable layout permits replay");
+    device.changed(); // retirement, followed by a refusal with no new copy
+    device.refresh(a, first);
+    device.refresh(b, second);
+    other.refresh(c, unrelated);
+    check(first.empty() && second.empty() && unrelated.size() == 1, "layout/retire", "both backends drop stale launches even if one skipped publication");
+}
+
 static void choice_cases() {
     struct c_case { const char * id; bool have, allowed; ggml_cuda_graph_exec_action want; };
     const c_case cs[] = {
@@ -411,6 +432,7 @@ int main(int argc, char ** argv) {
         }
     }
     step_cases();
+    layout_cases();
     choice_cases();
     seq_cases();
     random_cases();

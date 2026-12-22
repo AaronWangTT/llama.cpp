@@ -5,7 +5,8 @@
 //   2. qwen35moe.ffntail (T=64, 128) without trailing residual ADD (3-node tail: sigmoid, mul, add1):
 //      bit-exact vs GGML_KPERF_OFF=qwen35moe.ffntail and trace hit count verified.
 // Usage:
-//   hip-qwen4-ffn ABS_LIBDIR
+//   hip-qwen4-ffn ABS_LIBDIR [router16|routerbad|router16off]
+//   router16off requires GGML_KPERF_OFF=qwen4.router16.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -19,13 +20,30 @@
 #include <cstring>
 #include <vector>
 
+static int g_ffnm_hits = 0;
+static int g_down4_hits = 0;
+static int g_down4_q32_hits = 0;
 static int g_ffntail_hits = 0;
+static int g_router_hits = 0;
+static bool g_router_test = false;
+static bool g_router_bad = false;
+static bool g_router_off = false;
 
 static void log_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
     (void) user_data;
+    if (text && strstr(text, "Q35MOE_FFNM_HIT")) {
+        ++g_ffnm_hits;
+    }
+    if (text && strstr(text, "MOE_DOWN4_HIT dpp")) {
+        ++g_down4_hits;
+        g_down4_q32_hits += strstr(text, "q32=1") != nullptr;
+    }
     if (text && strstr(text, "Q35MOE_FFNTAIL_HIT")) {
         ++g_ffntail_hits;
+    }
+    if (text && strstr(text, "ROUTER16_HIT k=2048 n=256 rows=2")) {
+        ++g_router_hits;
     }
 }
 
@@ -82,6 +100,41 @@ static void quantize_tensor(ggml_tensor * t, const std::vector<float> & src) {
     ggml_backend_tensor_set(t, q.data(), 0, q.size());
 }
 
+static void prepare_router(ggml_backend_t rocm, ggml_tensor * router, ggml_tensor * lossy, ggml_tensor * other, ggml_tensor * wrong) {
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(rocm));
+    auto prepare = (ggml_q35moe_router16_prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_router16_prepare_group");
+    const ggml_tensor * invalid[] = { wrong };
+    GGML_ASSERT(prepare && !prepare(nullptr, 0, false) && !prepare(invalid, 1, false));
+    GGML_ASSERT(ggml_kperf_on(GGML_KPERF_QWEN4_ROUTER16) == !g_router_off);
+    std::vector<uint32_t> bits(ggml_nelements(router));
+    uint32_t seed = 1001;
+    for (auto & b : bits) {
+        seed = seed*1664525u + 1013904223u;
+        b = (seed & 0x807f0000u) | 0x3c000000u;
+    }
+    const size_t bytes = ggml_nbytes(router);
+    const ggml_tensor * batch[] = { router, lossy, other };
+    const uint32_t first = bits.front();
+    bits.front() = 0x7f800000u;
+    ggml_backend_tensor_set(router, bits.data(), 0, bytes);
+    GGML_ASSERT(!prepare(batch, 1, false));
+    bits.front() = first;
+    for (auto & b : bits) { b ^= 0x80000000u; }
+    ggml_backend_tensor_set(other, bits.data(), 0, bytes);
+    bits.back() |= 1u;
+    ggml_backend_tensor_set(lossy, bits.data(), 0, bytes);
+    for (auto & b : bits) { b ^= 0x80000000u; }
+    if (!g_router_bad) {
+        bits.back() &= ~1u;
+    }
+    ggml_backend_tensor_set(router, bits.data(), 0, bytes);
+    const size_t want = g_router_off ? 0 : (g_router_bad ? 1 : 2);
+    GGML_ASSERT(prepare(batch, 3, true) == want && !prepare(batch, 3, false));
+    std::vector<uint32_t> original(bits.size());
+    ggml_backend_tensor_get(router, original.data(), 0, bytes);
+    GGML_ASSERT(original == bits);
+}
+
 // Test 1: ffn1 (T=1) & ffnm (T=2,3,4) with res == nullptr vs stock graph
 static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_down, ggml_type t_sh_up, ggml_type t_sh_down, const char * label) {
     const int64_t n_embd   = ggml_q35moe_n_embd;   // 2048
@@ -100,7 +153,10 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
     ggml_tensor * w_gate_shexp     = ggml_new_tensor_2d(wctx, t_sh_up,       n_embd, n_ff);
     ggml_tensor * w_down_shexp     = ggml_new_tensor_2d(wctx, t_sh_down,     n_ff, n_embd);
 
+    ggml_tensor * lossy = g_router_test ? ggml_dup_tensor(wctx, w_gate_inp) : nullptr;
+    ggml_tensor * other = g_router_test ? ggml_dup_tensor(wctx, w_gate_inp) : nullptr;
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, rocm);
+    GGML_ASSERT(wbuf);
     ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     auto init_f32 = [](ggml_tensor * t, uint32_t seed, float sc) {
@@ -125,7 +181,6 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
             ggml_backend_tensor_set(t, qs[e % uniq].data(), e * slice_nb, slice_nb);
         }
     };
-    init_f32(w_gate_inp, 1001, 0.25f);
     init_f32(w_gate_inp_shexp, 1002, 0.25f);
     init_q_rep(w_up_exps, 1003, 0.2f);
     init_q_rep(w_gate_exps, 1004, 0.2f);
@@ -133,6 +188,11 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
     init_q_rep(w_up_shexp, 1006, 0.2f);
     init_q_rep(w_gate_shexp, 1007, 0.2f);
     init_q_rep(w_down_shexp, 1008, 0.2f);
+    if (g_router_test) {
+        prepare_router(rocm, w_gate_inp, lossy, other, w_gate_inp_shexp);
+    } else {
+        init_f32(w_gate_inp, 1001, 0.25f);
+    }
 
     ggml_tensor * ws[8] = {
         w_gate_inp, w_up_exps, w_gate_exps, w_down_exps,
@@ -144,7 +204,7 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
         std::vector<float> hx(n_embd * n_tok);
         fill_rand(hx, 2000 + n_tok * 31, 0.6f);
 
-        auto run_one = [&](bool fused, std::vector<float> & out, bool with_zero_res = false) -> bool {
+        auto run_one = [&](bool fused, std::vector<float> & out, bool with_zero_res = false, bool replace = false) -> bool {
             ggml_context * gctx = ggml_init({ 32 * 1024 * 1024, nullptr, true });
             ggml_cgraph * gf = ggml_new_graph(gctx);
             ggml_tensor * tx  = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_embd, n_tok);
@@ -207,13 +267,45 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
             ggml_backend_t cpu = ggml_backend_init_by_name("CPU", nullptr);
             ggml_backend_t backends[2] = { rocm, cpu };
             ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
-            ggml_backend_sched_alloc_graph(sched, gf);
-            ggml_backend_tensor_set(tx, hx.data(), 0, ggml_nbytes(tx));
+            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
             if (with_zero_res) {
                 std::vector<float> hz(n_embd * n_tok, 0.0f);
                 ggml_backend_tensor_set(tz, hz.data(), 0, ggml_nbytes(tz));
             }
-            ggml_backend_sched_graph_compute(sched, gf);
+            const bool probe = g_router_test && fused && n_tok == 1 && !with_zero_res;
+            const int repetitions = probe ? 5 : 1;
+            g_router_hits = 0;
+            g_ffnm_hits = g_down4_hits = g_down4_q32_hits = 0;
+            for (int rep = 0; rep < repetitions; ++rep) {
+                std::vector<float> input = hx;
+                if (rep + 1 < repetitions) {
+                    fill_rand(input, 7000 + rep, 0.6f);
+                }
+                ggml_backend_tensor_set(tx, input.data(), 0, ggml_nbytes(tx));
+                GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+            }
+            if (!g_router_test) {
+                const bool dpp = fused && !with_zero_res && n_tok == 4 && (t_down == GGML_TYPE_Q5_K || t_down == GGML_TYPE_Q6_K) &&
+                        ggml_kperf_on(GGML_KPERF_QWEN4_MOE_DOWN4);
+                const bool q32 = t_sh_down == GGML_TYPE_Q8_0 && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FFNM_Q32);
+                GGML_ASSERT(g_ffnm_hits == (int) (fused && n_tok > 1));
+                GGML_ASSERT(g_down4_hits == (int) dpp && g_down4_q32_hits == (int) (dpp && q32));
+            }
+            const bool expected = probe && !g_router_bad && !g_router_off;
+            if (replace) {
+                // The same graph must no longer read the compact copy after the F32 weight changes.
+                GGML_ASSERT(expected);
+                init_f32(w_gate_inp, 1001, 0.25f);
+                g_router_hits = 0;
+                GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+                GGML_ASSERT(g_router_hits == 0);
+            } else {
+                GGML_ASSERT((g_router_hits > 0) == expected && g_router_hits <= repetitions);
+            }
+            if (probe && !replace) {
+                printf("PASS ROUTER16_FIXTURE bad=%d off=%d logits=%d hits=%d reps=%d\n", (int) g_router_bad, (int) g_router_off,
+                        expected ? (int) n_expert : 0, g_router_hits, repetitions);
+            }
 
             out.resize(ggml_nelements(res_t));
             ggml_backend_tensor_get(res_t, out.data(), 0, ggml_nbytes(res_t));
@@ -232,11 +324,53 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
         char tag[96];
         snprintf(tag, sizeof(tag), "ffn_no_res_vs_z[%s](T=%d)", label, n_tok);
         ok &= bit_exact(tag, fused, fused_z);
+        if (n_tok == 1 && g_router_test && !g_router_bad && !g_router_off) {
+            std::vector<float> changed, expected;
+            if (!run_one(true, changed, false, true) || !run_one(false, expected) ||
+                    !bit_exact("router rewrite", changed, expected) || changed == fused) {
+                fprintf(stderr, "FAIL router rewrite [%s]\n", label);
+                ok = false;
+            } else {
+                printf("PASS router rewrite [%s]\n", label);
+            }
+        }
         snprintf(tag, sizeof(tag), "ffn_no_res[%s](T=%d)", label, n_tok);
         if (bit_exact(tag, fused, ref)) {
             printf("PASS %s bit-exact\n", tag);
         } else {
             ok = false;
+        }
+
+        if (!g_router_test && n_tok == 4) {
+            // One-hot prefixes select distinct rankings. Sliding windows cover m=1..4, rotations give full sharing.
+            for (bool full : { false, true }) {
+                std::vector<float> router(n_expert*n_embd, 0.0f);
+                fill_rand(hx, full ? 4001 : 4002, 0.6f);
+                for (int t = 0; t < n_tok; ++t) {
+                    for (int j = 0; j < n_tok; ++j) {
+                        hx[t*n_embd + j] = t == j ? 1.0f : 0.0f;
+                    }
+                    for (int k = 0; k < n_used; ++k) {
+                        const int e = full ? (t + k) % n_used : t + k;
+                        router[e*n_embd + t] = (n_used - k)*0.25f;
+                    }
+                }
+                ggml_backend_tensor_set(w_gate_inp, router.data(), 0, ggml_nbytes(w_gate_inp));
+                const char * name = full ? "expert4_full" : "expert4_mixed";
+                // Run the candidate before a fallback could fill its workspace with results for this input.
+                if (!run_one(true, fused)) {
+                    ok = false;
+                    continue;
+                }
+                const int down_hits = g_down4_hits, q32_hits = g_down4_q32_hits;
+                if (!run_one(false, ref) || !run_one(true, fused_z, true) ||
+                        !bit_exact(name, fused, ref) || !bit_exact(name, fused, fused_z)) {
+                    ok = false;
+                } else {
+                    printf("PASS %s bit-exact down=%d q32_down=%d types=%s/%s\n", name, down_hits, q32_hits,
+                            ggml_type_name(t_up), ggml_type_name(t_down));
+                }
+            }
         }
     }
 
@@ -334,11 +468,14 @@ static bool test_ffntail_no_res(ggml_backend_t rocm, int n_tok) {
 int main(int argc, char ** argv) {
     // line-buffered: each line is one write, so it stays whole in a log that also takes stderr
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s ABS_LIBDIR\n", argv[0]);
+    g_router_bad = argc == 3 && !std::strcmp(argv[2], "routerbad");
+    g_router_off = argc == 3 && !std::strcmp(argv[2], "router16off");
+    g_router_test = g_router_bad || g_router_off || (argc == 3 && !std::strcmp(argv[2], "router16"));
+    if (argc != 2 && !g_router_test) {
+        fprintf(stderr, "usage: %s ABS_LIBDIR [router16|routerbad|router16off]\n", argv[0]);
         return 2;
     }
-    setenv("GGML_KPERF_TRACE", "qwen35moe.ffntail", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35moe.ffnm,qwen4.moe_down4,qwen35moe.ffntail,qwen4.router16", 1);
     ggml_log_set(log_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_t rocm = open_rocm(argv[1]);
@@ -346,6 +483,10 @@ int main(int argc, char ** argv) {
 
     bool ok = true;
     ok &= test_ffn_no_res(rocm, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "trunk_Q5K_Q6K_Q8_0");
+    if (!g_router_test) {
+        ok &= test_ffn_no_res(rocm, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "trunk_Q4K_Q5K_Q8_0");
+        ok &= test_ffn_no_res(rocm, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "guard_Q6K_Q6K_Q8_0");
+    }
     ok &= test_ffn_no_res(rocm, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "trunk_Q4K_Q4K_Q8_0");
     ok &= test_ffn_no_res(rocm, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, "mtp_blk40_Q5K");
     for (int t : { 64, 128 }) {

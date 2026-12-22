@@ -3,6 +3,7 @@
 //
 //   test-cuda-region-filter [--list]
 //   test-cuda-region-filter --arm device [--device NAME] [--list]     (GGML_CUDA_GRAPH_OPT=1; NAME default ROCm0)
+//   test-cuda-region-filter --arm ordered [--device NAME] [--list]    (same, gfx1103 only; also test an ordered projection)
 //
 // On the CPU: the predicate on node sets made by hand, and on the slices the scheduler submits for every set of observed nodes of a
 // graph with one region (the fork attn_norm, three branches, the join kq), the region written as graph_optimize finds it there.
@@ -20,6 +21,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cuda/concurrent-region.h"
+#include "ggml-qwen4-prefill.h"
 
 #include <algorithm>
 #include <cmath>
@@ -490,7 +492,89 @@ static device_run run_device(ggml_backend_dev_t dev, int mask, const std::string
     return res;
 }
 
-static void device_cases(const std::string & dev_name) {
+// An ordered product and an unrelated fork share one split. A later split can populate the same backend's event table.
+static void ordered_cases(ggml_backend_dev_t dev, const device_run & ref) {
+    if (g_list) {
+        check(true, "ordered/mixed", "");
+        check(true, "ordered/other", "");
+        return;
+    }
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    auto * gfx = (int (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_gfx1103");
+    if (!gfx || gfx(dev) != 1) {
+        setup_missing("ordered needs a native gfx1103 HIP backend");
+    }
+
+    region_graph g, other;
+    constexpr int piece = 1024;
+    ggml_tensor * w = ggml_new_tensor_2d(g.ctx, GGML_TYPE_BF16, N_EMBD, N_EMBD);
+    ggml_tensor * x = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, N_EMBD, 2*piece);
+    ggml_tensor * y = ggml_mul_mat(g.ctx, w, x);
+    if (!ggml_qwen4_mark_query(y, w, x, piece)) {
+        setup_missing("cannot mark the ordered product");
+    }
+    ggml_set_output(y);
+    ggml_build_forward_expand(g.gf, y);
+
+    auto * be = ggml_backend_dev_init(dev, nullptr);
+    auto * cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (!be || !cpu) {
+        setup_missing("ordered: missing backend");
+    }
+    auto * buf = ggml_backend_alloc_ctx_tensors(g.ctx, be);
+    auto * other_buf = ggml_backend_alloc_ctx_tensors(other.ctx, be);
+    ggml_backend_t backends[] = { be, cpu };
+    auto * sched = ggml_backend_sched_new(backends, nullptr, 2, 64, false, true);
+    auto * later = ggml_backend_sched_new(backends, nullptr, 2, 64, false, true);
+    if (!buf || !other_buf || !sched || !later) {
+        setup_missing("ordered: allocation failed");
+    }
+    std::vector<float> xv, wv[3];
+    make_inputs(xv, wv);
+    set_inputs(g, xv, wv);
+    std::vector<ggml_bf16_t> identity(N_EMBD*N_EMBD, ggml_fp32_to_bf16(0.0f));
+    for (int i = 0; i < N_EMBD; ++i) {
+        identity[i*N_EMBD + i] = ggml_fp32_to_bf16(1.0f);
+    }
+    std::vector<float> input(2*piece*N_EMBD), output(input.size()), fork(N_EMBD);
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = float(1 + i % 31) * (i < input.size()/2 ? 1.0f : -1.0f);
+    }
+    ggml_backend_tensor_set(w, identity.data(), 0, ggml_nbytes(w));
+    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+    g_log.clear();
+    if (!ggml_backend_sched_alloc_graph(sched, g.gf) || ggml_backend_sched_get_n_splits(sched) != 1 ||
+            ggml_backend_sched_get_tensor_backend(sched, y) != be) {
+        setup_missing("ordered: expected a single HIP split");
+    }
+    for (bool second : { false, true }) {
+        if (second) {
+            g_log.clear();
+            if (!ggml_backend_sched_alloc_graph(later, other.gf)) {
+                setup_missing("ordered: cannot prepare the other split");
+            }
+        }
+        const int regions = count_lines(g_log, "Adding stream at node attn_norm ");
+        ggml_backend_tensor_memset(y, 0, 0, ggml_nbytes(y));
+        if (ggml_backend_sched_graph_compute(sched, g.gf) != GGML_STATUS_SUCCESS) {
+            setup_missing("ordered: cannot execute the mixed graph");
+        }
+        ggml_backend_tensor_get(y, output.data(), 0, ggml_nbytes(y));
+        ggml_backend_tensor_get(g.node[N_NODES - 1], fork.data(), 0, N_EMBD*sizeof(float));
+        check(regions == int(second) && count_lines(g_log, "Launching 3 streams at attn_norm") == 0 &&
+                ref.out.size() == fork.size() && memcmp(ref.out.data(), fork.data(), N_EMBD*sizeof(float)) == 0 &&
+                memcmp(input.data(), output.data(), ggml_nbytes(y)) == 0,
+                second ? "ordered/other" : "ordered/mixed", "only the other split can create a region; both outputs match");
+    }
+    ggml_backend_sched_free(later);
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(other_buf);
+    ggml_backend_buffer_free(buf);
+    ggml_backend_free(cpu);
+    ggml_backend_free(be);
+}
+
+static void device_cases(const std::string & dev_name, bool ordered) {
     ggml_backend_dev_t dev = nullptr;
     if (!g_list) {
         const char * opt = getenv("GGML_CUDA_GRAPH_OPT");
@@ -529,6 +613,11 @@ static void device_cases(const std::string & dev_name) {
         check(err <= answer_tol(ans), "dev/ref/answer", "the output against the known answer: " + fmt_err(err, answer_tol(ans)));
     }
 
+    if (ordered) {
+        ordered_cases(dev, ref);
+        return;
+    }
+
     for (int mask = 0; mask < N_MASKS; ++mask) {
         const std::string id = "dev/" + mask_id(mask);
         const bool want = (mask & ((1 << JOIN) - 1)) == 0;
@@ -560,8 +649,8 @@ int main(int argc, char ** argv) {
             setup_missing(std::string("unknown argument ") + argv[i]);
         }
     }
-    if (arm == "device") {
-        device_cases(dev_name);
+    if (arm == "device" || arm == "ordered") {
+        device_cases(dev_name, arm == "ordered");
         if (!g_list) {
             printf("checks: %d executed, %d failed\n", n_checks, n_failed);
         }

@@ -407,7 +407,8 @@ struct common_speculative_impl {
                     continue;
                 }
                 auto & dp = dparams[s];
-                dp.failed = true;
+                dp.failed  = true;
+                dp.no_slot = rc == 1;
                 if (dp.result) {
                     dp.result->clear();
                 }
@@ -4113,6 +4114,7 @@ bool common_speculative_draft(common_speculative * spec) {
             }
             dp.drafting = false;
             dp.failed   = true;
+            dp.no_slot  = false;
             if (dp.result) {
                 dp.result->clear();
             }
@@ -4135,7 +4137,8 @@ static bool common_speculative_draft_impl(common_speculative * spec, std::vector
 
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
-            dp.failed = false;
+            dp.failed  = false;
+            dp.no_slot = false;
 
             if (dp.drafting) {
                 asked[seq_id] = true;

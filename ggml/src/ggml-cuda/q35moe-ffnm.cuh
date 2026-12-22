@@ -365,7 +365,7 @@ static __global__ void q35moe_ffnm_shexp_down(
 }
 
 // rows row0 .. row0 + rows - 1 of the down of one expert for the m tokens of an owner word
-template <ggml_type type, int m, int rows = q35moe_ffnm_rows>
+template <ggml_type type, int m, int rows, bool dpp = false>
 static __device__ __forceinline__ void q35moe_ffnm_down_rows(
         const void * vdown, const block_q8_1 * hq, const int kbx0, const uint32_t own, const int s, const int row0, float * d) {
     constexpr int blocks_per_row = q35moe_n_ff / ggml_cuda_type_traits<type>::qk;
@@ -385,7 +385,7 @@ static __device__ __forceinline__ void q35moe_ffnm_down_rows(
     }
 
     float tmp[rows*m];
-    q35moe_dots<type, q35moe_n_ff, rows*m>(vx, vy, kbx, tmp);
+    q35moe_dots<type, q35moe_n_ff, rows*m, dpp>(vx, vy, kbx, tmp);
 
 #pragma unroll
     for (int i = 0; i < rows; ++i) {
@@ -400,7 +400,7 @@ static __device__ __forceinline__ void q35moe_ffnm_down_rows(
 
 // launch 5, grid (n_embd/4, n_tok*n_used), one warp per block: the warp of list entry blockIdx.y makes 4 rows of the down of its expert for the
 // tokens that share it
-template <ggml_type type>
+template <ggml_type type, bool dpp = false>
 __launch_bounds__(q35moe_warp, 1)
 static __global__ void q35moe_ffnm_exps_down_list(const void * vdown, const block_q8_1 * hq, const uint2 * list, float * d) {
     constexpr int rows           = q35moe_ffnm_list_rows_down;
@@ -414,17 +414,17 @@ static __global__ void q35moe_ffnm_exps_down_list(const void * vdown, const bloc
     const int kbx0 = ((int) (e.y >> 8)*q35moe_n_embd + row0)*blocks_per_row;
 
     switch (own & 7) {
-        case 1: q35moe_ffnm_down_rows<type, 1, rows>(vdown, hq, kbx0, own, s, row0, d); break;
-        case 2: q35moe_ffnm_down_rows<type, 2, rows>(vdown, hq, kbx0, own, s, row0, d); break;
-        case 3: q35moe_ffnm_down_rows<type, 3, rows>(vdown, hq, kbx0, own, s, row0, d); break;
-        case 4: q35moe_ffnm_down_rows<type, 4, rows>(vdown, hq, kbx0, own, s, row0, d); break;
+        case 1: q35moe_ffnm_down_rows<type, 1, rows, dpp>(vdown, hq, kbx0, own, s, row0, d); break;
+        case 2: q35moe_ffnm_down_rows<type, 2, rows, dpp>(vdown, hq, kbx0, own, s, row0, d); break;
+        case 3: q35moe_ffnm_down_rows<type, 3, rows, dpp>(vdown, hq, kbx0, own, s, row0, d); break;
+        case 4: q35moe_ffnm_down_rows<type, 4, rows, dpp>(vdown, hq, kbx0, own, s, row0, d); break;
         default: break;
     }
 }
 
 // launch 5 with qwen35moe.ffnm_q32, grid (n_embd/4 + ceil(n_embd/(n_tok*n_used)), n_tok*n_used), one warp per block: the blocks of q35moe_ffnm_exps_down_list,
 // then one block per row of the shared expert down for the n_tok tokens (q35moe_ffnm_shexp_down without the quantize blocks)
-template <ggml_type type, ggml_type type_sh, int n_tok>
+template <ggml_type type, ggml_type type_sh, int n_tok, bool dpp = false>
 __launch_bounds__(q35moe_warp, 1)
 static __global__ void q35moe_ffnm_exps_down_sh(
         const void * vdown, const block_q8_1 * hq, const uint2 * list, float * d, const void * vdown_sh, const block_q8_1 * hq_shexp, float * d_shexp) {
@@ -448,10 +448,10 @@ static __global__ void q35moe_ffnm_exps_down_sh(
     const int kbx0 = ((int) (e.y >> 8)*q35moe_n_embd + row0)*blocks_per_row;
 
     switch (own & 7) {
-        case 1: q35moe_ffnm_down_rows<type, 1, rows>(vdown, hq, kbx0, own, s, row0, d); break;
-        case 2: q35moe_ffnm_down_rows<type, 2, rows>(vdown, hq, kbx0, own, s, row0, d); break;
-        case 3: q35moe_ffnm_down_rows<type, 3, rows>(vdown, hq, kbx0, own, s, row0, d); break;
-        case 4: q35moe_ffnm_down_rows<type, 4, rows>(vdown, hq, kbx0, own, s, row0, d); break;
+        case 1: q35moe_ffnm_down_rows<type, 1, rows, dpp>(vdown, hq, kbx0, own, s, row0, d); break;
+        case 2: q35moe_ffnm_down_rows<type, 2, rows, dpp>(vdown, hq, kbx0, own, s, row0, d); break;
+        case 3: q35moe_ffnm_down_rows<type, 3, rows, dpp>(vdown, hq, kbx0, own, s, row0, d); break;
+        case 4: q35moe_ffnm_down_rows<type, 4, rows, dpp>(vdown, hq, kbx0, own, s, row0, d); break;
         default: break;
     }
 }
@@ -604,17 +604,31 @@ static void q35moe_ffnm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     }
 
     q35moe_ffn_with_type(down_exps->type, [&](auto t) {
+        constexpr ggml_type type = decltype(t)::value;
+        const int n_y  = n_tok*q35moe_n_used;
+        const int n_sh = q32 ? (q35moe_n_embd + n_y - 1) / n_y : 0;
+        const dim3 grid(q35moe_n_embd/q35moe_ffnm_list_rows_down + n_sh, n_y);
+        if constexpr (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+            if (n_tok == 4 && ggml_q35moe_ffn_no_res(op) && ggml_kperf_on(GGML_KPERF_QWEN4_MOE_DOWN4)) {
+                if (q32) {
+                    q35moe_ffnm_exps_down_sh<type, GGML_TYPE_Q8_0, 4, true><<<grid, q35moe_warp, 0, stream>>>(
+                        down_exps->data, hq_exps, list, d_exps, down_shexp->data, hq_shexp, d_shexp);
+                } else {
+                    q35moe_ffnm_exps_down_list<type, true><<<grid, q35moe_warp, 0, stream>>>(down_exps->data, hq_exps, list, d_exps);
+                }
+                if (ggml_kperf_trace(GGML_KPERF_QWEN4_MOE_DOWN4)) {
+                    GGML_LOG_INFO("MOE_DOWN4_HIT dpp q32=%d type=%s\n", (int) q32, ggml_type_name(type));
+                }
+                return;
+            }
+        }
         if (q32) {
-            const int n_y  = n_tok*q35moe_n_used;
-            const int n_sh = (q35moe_n_embd + n_y - 1) / n_y; // columns of the shared expert rows
             q35moe_ffnm_with_count(n_tok, [&](auto n) {
-                q35moe_ffnm_exps_down_sh<decltype(t)::value, GGML_TYPE_Q8_0, decltype(n)::value>
-                    <<<dim3(q35moe_n_embd/q35moe_ffnm_list_rows_down + n_sh, n_y), q35moe_warp, 0, stream>>>(
+                q35moe_ffnm_exps_down_sh<type, GGML_TYPE_Q8_0, decltype(n)::value><<<grid, q35moe_warp, 0, stream>>>(
                     down_exps->data, hq_exps, list, d_exps, down_shexp->data, hq_shexp, d_shexp);
             });
         } else {
-            q35moe_ffnm_exps_down_list<decltype(t)::value><<<dim3(q35moe_n_embd/q35moe_ffnm_list_rows_down, n_tok*q35moe_n_used), q35moe_warp, 0, stream>>>(
-                down_exps->data, hq_exps, list, d_exps);
+            q35moe_ffnm_exps_down_list<type><<<grid, q35moe_warp, 0, stream>>>(down_exps->data, hq_exps, list, d_exps);
         }
     });
     CUDA_CHECK(cudaGetLastError());

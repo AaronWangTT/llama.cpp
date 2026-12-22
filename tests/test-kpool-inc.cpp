@@ -210,6 +210,9 @@ struct io_read : llama_io_read_i {
     size_t n_bytes() override { return pos; }
 };
 
+int n_prefix = 0;
+int n_holes  = 0;
+int n_offset = 0;
 int n_calls    = 0;
 int n_pad_skip = 0;
 int n_pad_src     = 0; // padded entries of all calls
@@ -241,6 +244,7 @@ struct runner {
     const uint32_t kpool;
 
     std::unique_ptr<llama_memory_hybrid_idx> mem;
+    ggml_backend_ptr cpu;
     int step = 0;
 
     uint64_t n_written = 0;
@@ -288,7 +292,12 @@ struct runner {
         const int64_t low0 = (int64_t) sinfo.strm[0]*kv_size + it0->second;
 
         for (int variant = 0; variant < 3; ++variant) {
-            ggml_init_params ip = { ggml_tensor_overhead()*16, nullptr, true };
+            const bool check = variant == 0 && n_pool > llama_kpool_pad(0);
+            uint32_t c0 = 0, n_kv = 0;
+            if (check) {
+                ctx.get_kv_window(c0, n_kv);
+            }
+            ggml_init_params ip = { ggml_tensor_overhead()*20 + ggml_graph_overhead_custom(16, false), nullptr, true };
             ggml_context_ptr gctx(ggml_init(ip));
             ggml_context * c = gctx.get();
 
@@ -311,6 +320,9 @@ struct runner {
             ggml_tensor * new_rep  = n_new_g == 0 ? nullptr : ggml_new_tensor_1d(c, GGML_TYPE_I64, n_new_g);
             ggml_tensor * new_pos  = n_new_g == 0 || variant == 1 ? nullptr : ggml_new_tensor_1d(c, GGML_TYPE_I32, 4*n_new_g);
 
+            const uint32_t first = check ? ctx.kpool_prefix_start(c0, n_kv) : UINT32_MAX;
+            ggml_tensor * alt = check ? ggml_new_tensor_2d(c, GGML_TYPE_I32, kpool, first == UINT32_MAX ? n_pool : llama_kpool_pad(0)) : nullptr;
+            ggml_tensor * result = first == UINT32_MAX ? alt : ctx.kpool_prefix_idxs(c, first, alt);
             ggml_backend_buffer_ptr buf;
             if (ggml_get_first_tensor(c) != nullptr) {
                 buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(c, ggml_backend_cpu_buffer_type()));
@@ -321,6 +333,38 @@ struct runner {
             ctx.set_input_kpool(variant < 2 ? LLAMA_KPOOL_SCORED : LLAMA_KPOOL_STORE_ONLY, pool_cells, pool_idxs, pool_mask, tail_idxs,
                     sel_mask, new_idxs, new_rep, &ub, new_pos, nullptr, nullptr, 0, 0, 0);
             ++n_calls;
+
+            if (check) {
+                const int32_t * ref = (const int32_t *) pool_idxs->data;
+                const size_t prefix = size_t(n_pool - llama_kpool_pad(0))*kpool;
+                bool consecutive = true;
+                for (size_t i = 1; i < prefix; ++i) {
+                    consecutive &= ref[i] == ref[i - 1] + 1;
+                }
+                const bool eligible = cfg.by_order && ctx.kpool_one_owner() && ggml_kperf_on(GGML_KPERF_QWEN4_KPOOL_INC);
+                GGML_ASSERT((first != UINT32_MAX) == (eligible && consecutive));
+                n_holes += eligible && !consecutive;
+                ctx.set_input_kpool(LLAMA_KPOOL_SCORED, pool_cells, alt, pool_mask, tail_idxs, nullptr, new_idxs, new_rep,
+                        &ub, new_pos, nullptr, nullptr, 0, c0, n_kv);
+                ++n_calls;
+                if (first != UINT32_MAX) {
+                    ++n_prefix;
+                    n_offset += first != 0 || c0 != 0;
+                    GGML_ASSERT(ctx.kpool_prefix_start(ref[0] + 1, n_kv) == UINT32_MAX);
+                    GGML_ASSERT(ctx.kpool_prefix_start(c0, first + prefix - 1) == UINT32_MAX);
+                    if (!cpu) {
+                        cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+                        GGML_ASSERT(cpu);
+                    }
+                    auto * gf = ggml_new_graph_custom(c, 16, false);
+                    ggml_build_forward_expand(gf, result);
+                    GGML_ASSERT(ggml_backend_graph_compute(cpu.get(), gf) == GGML_STATUS_SUCCESS);
+                }
+                for (size_t i = 0; i < size_t(n_pool)*kpool; ++i) {
+                    const int32_t expected = i < size_t(ctx.get_n_kpool_ub())*kpool ? ref[i] - int32_t(c0) : int32_t(n_kv);
+                    GGML_ASSERT(((const int32_t *) result->data)[i] == expected);
+                }
+            }
 
             // padded new entries re-pool one empty cell; past cell 0 they skipped the cells of sequences
             const int32_t * ni = new_idxs ? (const int32_t *) new_idxs->data : nullptr;
@@ -905,6 +949,22 @@ struct runner {
         decode(0, 6);
 
         persist_variants(0);
+
+        if (cfg.by_order && cfg.unified && cfg.n_seq >= 2) {
+            // A nonzero start, then a hole inside the first block. Drop and regrow across the block boundary.
+            mem->clear(true);
+            prefill(1, 17, 17);
+            prefill(0, 272, 32);
+            GGML_ASSERT(mem->seq_rm(0, 120, -1));
+            prefill(1, 16, 16);
+            prefill(0, 152, 32);
+            std::mt19937 rng(733);
+            for (int r = 0; r < 12; ++r) {
+                const uint32_t keep = 92 + rng()%172;
+                GGML_ASSERT(mem->seq_rm(0, keep, -1));
+                prefill(0, 272 - keep, 32);
+            }
+        }
     }
 };
 
@@ -992,6 +1052,7 @@ int run_child(bool inc, bool persist, int fd) {
         r.pad_src();
     }
 
+    GGML_ASSERT(inc ? n_prefix && n_holes && n_offset : !n_prefix);
     // the fast path ran for every set_input_kpool call, the reference for none: the line is the same for both
     fprintf(out, "calls %d pad_skip %d trace %s\n", n_calls, n_pad_skip, hits == (inc ? n_calls : 0) ? "as expected" : "WRONG");
     fprintf(out, "pad_src %d rep %d bad %d\n", n_pad_src, n_pad_src_rep, n_pad_src_bad);
@@ -1051,6 +1112,10 @@ std::vector<std::string> pooled_lines(const std::string & s) {
 }
 
 int main() {
+    static_assert( llama_kpool_ramp_exact((1u << 24) - 512, 128, 4), "last exact stop");
+    static_assert(!llama_kpool_ramp_exact((1u << 24) - 511, 128, 4), "first rounded stop");
+    static_assert(!llama_kpool_ramp_exact(0, 1u << 30, 4), "pool count must not wrap");
+
     const std::string ref = run_path(false, true);
     const std::string inc = run_path(true,  true);
     const std::string nop = run_path(true,  false);

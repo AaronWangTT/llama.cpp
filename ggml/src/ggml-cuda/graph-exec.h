@@ -5,8 +5,28 @@
 
 #include "ggml-impl.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+
+// Captured launches can hold private weight pointers that are not ggml graph inputs.
+// Only the owning backend touches its graph map. Weight changes still require quiescent users of that buffer.
+struct ggml_cuda_layout_epoch {
+    std::atomic<uint64_t> value { 0 };
+
+    void changed() {
+        value.fetch_add(1, std::memory_order_release);
+    }
+
+    template <typename Cache>
+    void refresh(uint64_t & seen, Cache & graphs) const {
+        const uint64_t now = value.load(std::memory_order_acquire);
+        if (now != seen) {
+            graphs.clear();
+            seen = now;
+        }
+    }
+};
 
 // what one call of graph_compute does with the CUDA graph of its key (nodes[0])
 struct ggml_cuda_graph_step {

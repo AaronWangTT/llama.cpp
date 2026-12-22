@@ -224,6 +224,38 @@ static size_t ggml_cuda_mmq_get_nbytes_src1_dense(const ggml_cuda_mmq_plan & pla
 #include "q35moe-qshare.cuh"
 #include "ggml-qwen4-prefill.h"
 
+namespace qwen4_q8 {
+void unpack(const ggml_tensor * w, void * dst, cudaStream_t stream);
+
+// Dispatch the ordinary tiled product with a resident reader. In particular, do not pad short prompts to J = 128.
+template <int J, bool fallback>
+static void launch_tile(const mmq_args & a, cudaStream_t stream) {
+    constexpr auto cfg = ggml_cuda_mmq_get_config_rdna3(GGML_TYPE_Q8_0, J, fallback);
+    static_assert(cfg.type == GGML_TYPE_Q8_0 && !cfg.stream_k && cfg.K_vram == 256, "dense Q8 tile");
+    const dim3 grid(a.ntj, (a.nrows_x + cfg.I - 1)/cfg.I);
+    const dim3 block(32, cfg.nthreads/32);
+    const uint3 one = init_fastdiv_values(1);
+    const size_t smem = mmq_get_nbytes_shared(cfg, GGML_CUDA_CC_OFFSET_AMD + 0x1103);
+    mul_mat_q<GGML_TYPE_Q8_0, J, fallback, GGML_PREC_Q8, false, true, false, true><<<grid, block, smem, stream>>>(
+        a.x, nullptr, a.y, nullptr, nullptr, a.dst, nullptr, nullptr, a.fusion.glu_op, 0.0f, nullptr, nullptr,
+        init_fastdiv_values(a.ncols_x/QK8_0), a.nrows_x, a.ncols_dst, a.stride_row_x, a.ncols_y, a.nrows_dst,
+        one, one, 0, 0, 0, one, one, 0, 0, 0, init_fastdiv_values(a.ntj));
+}
+
+template <bool fallback>
+static void launch_tiles(const mmq_args & a, cudaStream_t stream) {
+    switch (a.J_best) {
+        case  16: return launch_tile< 16, fallback>(a, stream);
+        case  32: return launch_tile< 32, fallback>(a, stream);
+        case  48: if constexpr (!fallback) { return launch_tile<48, false>(a, stream); } break;
+        case  64: return launch_tile< 64, fallback>(a, stream);
+        case  96: return launch_tile< 96, fallback>(a, stream);
+        case 128: return launch_tile<128, fallback>(a, stream);
+    }
+    GGML_ABORT("unsupported RDNA3 Q8 tile");
+}
+} // namespace qwen4_q8
+
 static thread_local bool qwen4_down_q6_reference = false;
 
 bool ggml_cuda_qwen4_down_q6_reference(bool reference) {
@@ -252,6 +284,7 @@ static bool mmq_dense_pipe_wanted(const ggml_tensor * src0, const ggml_tensor * 
         src0->ne[0] % ggml_cuda_mmq_get_K_vram(src0->type, J, fallback, cc, prec_src1) == 0;
 }
 
+template <bool packed = false>
 static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cudaStream_t stream) {
     constexpr int nwr = 4;
     constexpr int nwc = 2;
@@ -268,11 +301,12 @@ static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cu
     // hip.mmq_dense_valu (needs hip.mmq_dense_fma): per buffer I*4 float2 of LDS more for the (dA, -1.5*2^23*dA) array
     const bool lean  = fma_c && ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_VALU);
 #define MMQ_DENSE_PIPE_LAUNCH(DBUF, MINW, CHECK, FMA, LEAN) \
-    mmq_dense_pipe<nwr, nwc, DBUF, MINW, CHECK, FMA, LEAN><<<block_nums, block_dims, \
+    mmq_dense_pipe<nwr, nwc, DBUF, MINW, CHECK, FMA, LEAN, packed><<<block_nums, block_dims, \
         (DBUF ? 2 : 1)*(nbytes_stage + (LEAN ? I*4*sizeof(float2) : 0)), stream>>>( \
         args.x, args.y, args.dst, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst, args.ncols_x / QK8_0, args.ntj)
 #define MMQ_DENSE_PIPE_LAUNCH_EPI(DBUF, MINW, CHECK) \
-    if (lean) { MMQ_DENSE_PIPE_LAUNCH(DBUF, MINW, CHECK, true, true); } \
+    if constexpr (packed) { MMQ_DENSE_PIPE_LAUNCH(DBUF, MINW, CHECK, true, true); } \
+    else if (lean) { MMQ_DENSE_PIPE_LAUNCH(DBUF, MINW, CHECK, true, true); } \
     else if (fma_c) { MMQ_DENSE_PIPE_LAUNCH(DBUF, MINW, CHECK, true, false); } \
     else { MMQ_DENSE_PIPE_LAUNCH(DBUF, MINW, CHECK, false, false); }
     if (dbuf) {
@@ -445,7 +479,28 @@ void ggml_cuda_mul_mat_q(
     int nthreads_best = plan.nthreads;
     GGML_ASSERT(J_best > 0);
 
+#if defined(GGML_USE_HIP)
+    const bool dense_pipe = !ids && mmq_dense_pipe_wanted(src0, src1, cc, J_best, fallback, prec_src1, fusion != nullptr);
+#endif
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // Keep src0 itself: PFQ8 checks tensor identity even when the producer did not write F32 values.
+    const bool packed = src0->type == GGML_TYPE_Q8_0 && qwen4_q8::packed(src0);
+    const bool direct = packed && !ids && !fusion && id == ctx.device && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 &&
+        ggml_cuda_info().devices[id].warp_size == 32 && prec_src1 == GGML_PREC_Q8 && ggml_is_matrix(src1) &&
+        !src0->view_src && ggml_is_contiguous(src0) && qwen4_q8::supported(ne00, ne01) && s01 == ne00/QK8_0 &&
+        !ggml_cuda_mmq_get_stream_k(src0->type, J_best, fallback, cc, prec_src1) &&
+        (J_best == 16 || J_best == 32 || (J_best == 48 && !fallback) || J_best == 64 || J_best == 96 || J_best == 128) &&
+        (!dense_pipe || (ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_FMA) && ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_VALU)));
+    ggml_cuda_pool_alloc<char> plain_x, plain_gate;
+    if (packed && !direct) {
+        src0_d = plain_x.alloc(ctx.pool(), ggml_nbytes(src0));
+        qwen4_q8::unpack(src0, plain_x.ptr, stream);
+    }
+    if (gate && gate->type == GGML_TYPE_Q8_0 && qwen4_q8::packed(gate)) {
+        fusion_device.gate = plain_gate.alloc(ctx.pool(), ggml_nbytes(gate));
+        qwen4_q8::unpack(gate, plain_gate.ptr, stream);
+    }
+
     // qwen35moe.exptail: the kernel of q35moe-exptail.cuh sets the width of the tile specs
     const bool q35moe_exptail = ids &&
         q35moe_exptail_wanted(src0, src1, ids, dst, cc, ggml_cuda_info().devices[id].warp_size, fallback, prec_src1, fusion != nullptr);
@@ -549,15 +604,39 @@ void ggml_cuda_mul_mat_q(
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device, col_group};
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        if (direct && !dense_pipe) {
+            if (fallback) {
+                qwen4_q8::launch_tiles<true>(args, stream);
+            } else {
+                qwen4_q8::launch_tiles<false>(args, stream);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            if (ggml_kperf_trace(GGML_KPERF_HIP_MMQ_DENSE_PIPE)) {
+                GGML_LOG_INFO("QWEN4_Q8_PP_HIT k=%lld n=%lld cols=%lld tile=%d\n", (long long) ne00, (long long) ne01, (long long) ne11, J_best);
+            }
+            return;
+        }
+#endif
 #if defined(GGML_USE_HIP)
-        if (mmq_dense_pipe_wanted(src0, src1, cc, J_best, fallback, prec_src1, fusion != nullptr)) {
+        if (dense_pipe) {
             if (ggml_kperf_trace(GGML_KPERF_HIP_MMQ_DENSE_PIPE)) {
                 GGML_LOG_INFO("HIP_MMQ_DENSE_PIPE_HIT %s rows=%lld k=%lld cols=%lld group=%d tiles=%lld fma=%d valu=%d\n", dst->name,
                     (long long) ne01, (long long) ne00, (long long) ne11, col_group, (long long) ((ne01 + 63)/64*ntj),
                     ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_FMA) ? 1 : 0,
                     ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_FMA) && ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_VALU) ? 1 : 0);
             }
-            mmq_dense_pipe_launch(args, col_group, stream);
+#if defined(GGML_HIP_GFX1103_FAST)
+            if (direct) {
+                mmq_dense_pipe_launch<true>(args, col_group, stream);
+                if (ggml_kperf_trace(GGML_KPERF_HIP_MMQ_DENSE_PIPE)) {
+                    GGML_LOG_INFO("QWEN4_Q8_PP_HIT k=%lld n=%lld cols=%lld\n", (long long) ne00, (long long) ne01, (long long) ne11);
+                }
+            } else
+#endif
+            {
+                mmq_dense_pipe_launch(args, col_group, stream);
+            }
             CUDA_CHECK(cudaGetLastError());
             return;
         }

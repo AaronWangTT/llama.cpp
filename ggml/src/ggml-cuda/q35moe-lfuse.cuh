@@ -117,11 +117,17 @@ static bool q35moe_decq8_rows(const ggml_cgraph * cgraph, const int first, const
 }
 
 // Makes the rows of out the kept copy and returns its buffer; nullptr if there is no room. last: the last node of the producer.
+// With pad_row the HC producer pads each Q8_1 row separately. dq.ne0 still describes the original F32 output.
 static block_q8_1 * q35moe_decq8_keep(ggml_backend_cuda_context & ctx, const ggml_tensor * out, const int64_t ne0, const int64_t nrows,
-        const ggml_tensor * last) {
+        const ggml_tensor * last, bool pad_row = false) {
     ggml_cuda_decq8 & dq = ctx.decq8;
     dq.valid = false;
-    if (dq.ptr == nullptr || ne0 % MATRIX_ROW_PADDING != 0 || (size_t) (nrows*ne0/QK8_1)*sizeof(block_q8_1) > ggml_cuda_decq8::size) {
+    constexpr int64_t capacity = ggml_cuda_decq8::size / sizeof(block_q8_1) * QK8_1;
+    if (dq.ptr == nullptr || ne0 <= 0 || ne0 > capacity || nrows <= 0 || (pad_row && nrows != 1 && !(nrows == 4 && ne0 == 256))) {
+        return nullptr;
+    }
+    const int64_t stride = pad_row ? GGML_PAD(ne0, MATRIX_ROW_PADDING) : ne0;
+    if (stride % MATRIX_ROW_PADDING != 0 || nrows > capacity / stride) {
         return nullptr;
     }
     dq.valid    = true;

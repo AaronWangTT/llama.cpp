@@ -1153,8 +1153,12 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(mode, pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
+        mctx->set_input_kpool(mode, pool_cells, pool_idxs_in, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos, pool_slot, k_idxs, n_chunk, kv_c0, kv_window ? n_kv : 0, tok_range);
+        if (tok_routed && !tok.draft && !tok.miss && ubatch->n_tokens == 1 && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_ROWS_ONE)) {
+            LLAMA_LOG_INFO("QWEN4_KPOOL_DECODE rows=%d visible=%u budget=%u form=%d\n", (int) tok.rows_only,
+                    mctx->get_kpool_nv_max(), (unsigned) (hparams.indexer_top_k / kpool), tok.form);
+        }
         // the route counters: each ubatch of a routed graph once, also when the graph is reused - staged here, counted when
         // llama_context settles it after graph_compute (llama_qsa_tok_routes::commit / drop)
         if (tok_routed && routes != nullptr) {
@@ -1195,6 +1199,9 @@ public:
             }
             res &= n_kv  == n;
             res &= kv_c0 == c0;
+            if (try_prefix) {
+                res &= prefix_first == mctx->kpool_prefix_start(c0, n);
+            }
         }
         // the pool lists of SCORED and ROWS_ONLY (own pools 63 -> 64 move the padded pool count at a fixed T and n_kv)
         if (pool_idxs != nullptr) {
@@ -1219,6 +1226,9 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
+    ggml_tensor * pool_idxs_in  = nullptr; // full input, or just the last padding block
+    bool          try_prefix    = false;
+    uint32_t      prefix_first  = UINT32_MAX;
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens] or compact I32 [2, n_tokens] ({p0, nv})
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
@@ -1303,7 +1313,7 @@ static bool qwen4exp_try_qsa_custom(
                 ctx, q, k_pool, pool_cells, weights, pool_mask, kcmp->qs, kcmp->d, kcmp->pool_slot);
         const bool ok = cand != nullptr && ggml_backend_dev_supports_op(dev, cand) &&
                 ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kcmp->qs->buffer)) == dev &&
-                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kcmp->d->buffer))  == dev;
+                (kcmp->d == nullptr || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kcmp->d->buffer)) == dev);
         if (out_score) {
             // the graph builds this op only after qwen4exp_use_kcompact passed for the same shapes
             GGML_ASSERT(ok && "qwen4.qsa_kcompact refused after its probe passed");
@@ -1423,7 +1433,16 @@ static bool qwen4exp_use_kcompact(
         }
         any_qsa = true;
         const auto tab = mctx_hyb->get_kcmp(il);
-        if (!mctx_hyb->get_idx_k_storage(il) || tab.qs == nullptr || tab.d == nullptr) {
+        const auto * storage = mctx_hyb->get_idx_k_storage(il);
+        if (!storage || !tab.qs) {
+            return false;
+        }
+        if (storage->type == GGML_TYPE_F16) {
+            if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || (uint32_t) il < hparams.n_layer() ||
+                    n_tokens != 1 || n_idx_h != 4 || !range_mask || tab.qs->type != GGML_TYPE_F16 || tab.d != nullptr) {
+                return false;
+            }
+        } else if (!tab.d) {
             return false;
         }
         ggml_context * pctx = ggml_init({ scratch.size(), scratch.data(), /*no_alloc=*/ true });
@@ -1671,11 +1690,29 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         inp->outputs = n_outputs > 0;
     }
 
+    // qwen4.qsa_kv_window: the sparse attention attends over the window of the cells of the ubatch's sequences, so its kernels
+    // and their launch read the width of these sequences, not that of the whole unified cache (the same cells are selected)
+    inp->n_kv  = mctx_idx->get_n_kv();
+    inp->kv_c0 = 0;
+    inp->kv_window = !store_only && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KV_WINDOW);
+    if (inp->kv_window) {
+        mctx_hyb->get_kv_window(inp->kv_c0, inp->n_kv);
+        if (inp->n_kv < mctx_idx->get_n_kv() && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_KV_WINDOW)) {
+            LLAMA_LOG_INFO("QWEN4_QSA_KV_WINDOW_HIT T=%ld c0=%u kv=%u of %u\n", long(n_tokens), inp->kv_c0, inp->n_kv, mctx_idx->get_n_kv());
+        }
+    }
+    inp->try_prefix = use_kcmp && n_tokens <= 4 && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KCOMPACT_PAGES);
+    if (inp->try_prefix) {
+        inp->prefix_first = mctx_hyb->kpool_prefix_start(inp->kv_c0, inp->n_kv);
+    }
+
     inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     if (!store_only) {
         // ROWS_ONLY: no pooled-key cell (no score, no qwen4.qsa_kcompact plan), see set_input_kpool
         inp->pool_cells = rows_only ? nullptr : ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-        inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+        inp->pool_idxs_in = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->prefix_first == UINT32_MAX ? n_pool : llama_kpool_pad(0));
+        inp->pool_idxs = inp->prefix_first == UINT32_MAX ? inp->pool_idxs_in :
+                mctx_hyb->kpool_prefix_idxs(ctx0, inp->prefix_first, inp->pool_idxs_in);
         inp->pool_mask  = use_pool_range
             ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens)
             : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
@@ -1683,7 +1720,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         if (inp->pool_cells) {
             ggml_set_input(inp->pool_cells);
         }
-        ggml_set_input(inp->pool_idxs);
+        ggml_set_input(inp->pool_idxs_in);
         ggml_set_input(inp->pool_mask);
         ggml_set_input(inp->tail_idxs);
 
@@ -1691,7 +1728,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         if (inp->pool_cells) {
             ggml_build_forward_expand(gf, inp->pool_cells);
         }
-        ggml_build_forward_expand(gf, inp->pool_idxs);
+        // Keep only the host suffix here. Expand its ramp at first attention use, not beside the draft CPU embedding.
+        ggml_build_forward_expand(gf, inp->pool_idxs_in);
         ggml_build_forward_expand(gf, inp->pool_mask);
         ggml_build_forward_expand(gf, inp->tail_idxs);
     }
@@ -1708,17 +1746,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         ggml_build_forward_expand(gf, inp->pool_slot);
     }
 
-    // qwen4.qsa_kv_window: the sparse attention attends over the window of the cells of the ubatch's sequences, so its kernels
-    // and their launch read the width of these sequences, not that of the whole unified cache (the same cells are selected)
-    inp->n_kv  = mctx_idx->get_n_kv();
-    inp->kv_c0 = 0;
-    inp->kv_window = !store_only && ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KV_WINDOW);
-    if (inp->kv_window) {
-        mctx_hyb->get_kv_window(inp->kv_c0, inp->n_kv);
-        if (inp->n_kv < mctx_idx->get_n_kv() && ggml_kperf_trace(GGML_KPERF_QWEN4_QSA_KV_WINDOW)) {
-            LLAMA_LOG_INFO("QWEN4_QSA_KV_WINDOW_HIT T=%ld c0=%u kv=%u of %u\n", long(n_tokens), inp->kv_c0, inp->n_kv, mctx_idx->get_n_kv());
-        }
-    }
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
@@ -1812,6 +1839,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_store(
         for (int64_t i = 0; i < kpool; ++i) {
             ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, nc, rows->nb[2], i*rows->nb[1]);
             pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+#ifdef GGML_HIP_GFX1103_FAST
+            if (i == 0 && n_tokens == 4 && kpool == 4 && idx_dim == 128 && nc >= 1 && nc <= 2 &&
+                    ggml_kperf_on(GGML_KPERF_QWEN4_KPOOL_MEAN4) && qwen4exp_rocm_dev(cparams, model, loras, il) != nullptr) {
+                ggml_q35moe_fuse_mark_entry(pooled_new, GGML_KPERF_QWEN4_KPOOL_MEAN4);
+            }
+#endif
         }
         pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
         pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);

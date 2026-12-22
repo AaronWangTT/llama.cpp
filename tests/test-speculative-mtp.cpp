@@ -61,6 +61,7 @@
 //           - alloc: the first allocation inside common_speculative_draft() fails (std::bad_alloc from the operator new of this test,
 //             armed right before the call): the exception leaves the call with the asked sequence failed, not drafting, without a
 //             proposal
+//           - full: a KV miss after one probabilistic draw leaves no proposal or candidate row
 //           - nmin: probabilistic draft-mtp with n_min 2 and the limit 1 of the sequence: the draft below n_min is dropped with its
 //             candidates (no token, no candidate row)
 //           - holds: server_prompt_memory_holds() and the prompt cache: a state is saved only if the memory ends where its tokens end
@@ -1734,8 +1735,8 @@ static void run_srvfail(common_params & params, llama_model * model, llama_conte
         const auto & dp = common_speculative_get_draft_params(r.spec, SEQ);
         printf("srvfail guard: free_room called %d times, %s, failed %d, drafting %d, %zu tokens\n", n_free, err.empty() ? (ok ? "true" : "false") : err.c_str(),
                 (int) dp.failed, (int) dp.drafting, draft.size());
-        check(n_free == 1 && err == "int 7" && dp.failed && !dp.drafting && draft.empty(),
-                "srvfail guard: the exception leaves the call, the asked sequence failed, not drafting, no proposal");
+        check(n_free == 1 && err == "int 7" && dp.failed && !dp.no_slot && !dp.drafting && draft.empty(),
+                "srvfail guard: a throwing free_room is a failure, not a recoverable KV miss");
     }
 
     // alloc
@@ -1752,6 +1753,30 @@ static void run_srvfail(common_params & params, llama_model * model, llama_conte
                 (int) dp.failed, (int) dp.drafting, draft.size());
         check(g_sf_alloc_fired == 1 && err == "std::exception: std::bad_alloc", "srvfail alloc: the first allocation of the call failed and left the call");
         check(dp.failed && !dp.drafting && draft.empty(), "srvfail alloc: the asked sequence failed, not drafting, no proposal");
+    }
+
+    // A later KV miss must discard the earlier token and its rejection-sampling distribution together.
+    {
+        common_params pn = params;
+        pn.speculative.draft.probabilistic = true;
+        pn.speculative.draft.p_min = 0.0f;
+        setenv("LLAMA_TEST_FLAG", "1", 1);
+        setenv("LLAMA_TEST_DRAFT_FULL", "1:0", 1);
+        mtp_run r(pn, model, ctx_tgt, ctx_dft);
+        unsetenv("LLAMA_TEST_DRAFT_FULL");
+        unsetenv("LLAMA_TEST_FLAG");
+        check(r.eval(P, 0), "srvfail full: P");
+        llama_tokens draft;
+        std::vector<std::vector<llama_token_data>> q;
+        bool ok = true;
+        std::string err;
+        srvfail_draft(r.spec, P, id_last, 3, draft, ok, err, false, &q);
+        const auto & dp = common_speculative_get_draft_params(r.spec, SEQ);
+        check(common_speculative_test_draws(r.spec, SEQ) == 1, "srvfail full: exactly one draw before the KV miss");
+        check(err.empty() && !ok && dp.failed && dp.no_slot && !dp.drafting && draft.empty() && q.empty(),
+                "srvfail full: no partial proposal or candidate distribution survives the failed call");
+        check(common_speculative_draft(r.spec) && !dp.failed && !dp.no_slot,
+                "srvfail full: the next call resets the failure reason, even without a new draft");
     }
 
     // nmin

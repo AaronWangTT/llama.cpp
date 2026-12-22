@@ -36,8 +36,9 @@
 //   cells inside the first one's keep n_kv in one padding step); T 6 at 63 and at 64 own pools are both ROWS_ONLY and differ only in
 //   the padded pool count (64 -> 128). So in a graph the mode alone decides a reuse across 512 -> 513 -> 512, and the pool-list shape
 //   alone one across 63 -> 64.
-// Each path (qwen4.kpool_inc and qwen4.qsa_kv_window on and off) runs in a child process, as the kperf table reads the environment
-// once. A failed check prints its reason (the first 20) and its name; the output closes with the checks of each path, the names of
+// Target: qwen4.qsa_rows_one (T=1) and qwen4.qsa_rows_few (T=2..4) control the 512 -> 513 -> 512 transition, reserve and rewritten pool refresh.
+// Each combination with qwen4.kpool_inc and qwen4.qsa_kv_window runs in a child process, as kperf reads the environment once.
+// A failed check prints its reason (the first 20) and its name; the output closes with the checks of each path, the names of
 // the failed ones and the total, rc 1 on a failed check, a child that failed or a case that did not run (a count of 0).
 
 #include "llama-batch.h"
@@ -915,7 +916,7 @@ struct runner {
 
 // rule part (T-DZ5 at module level; kpool 4, n_top 512): each case in a fresh memory, the cells before the ubatch, then
 // the ubatch; "pre" lists the positions of each sequence, the ubatch is one group per sequence
-void run_rule(llama_model & model, const std::string & name) {
+void run_rule(llama_model & model, const std::string & name, bool few) {
     using grp = std::vector<std::pair<llama_seq_id, std::vector<llama_pos>>>;
     const auto rp = runner::run;
     const llama_kpool_mode RO = LLAMA_KPOOL_ROWS_ONLY;
@@ -936,7 +937,7 @@ void run_rule(llama_model & model, const std::string & name) {
     // the owner gate alone: two owners far below n_top (nv 1) vs one owner at the same T 6 and nv 1
     one("e2-two-owners-low", { { 0, rp(0, 4) }, { 1, rp(0, 4) } }, { { 0, rp(4, 3) }, { 1, rp(4, 3) } }, 1, SC, false);
     one("e3-one-owner-low",  {},                                   { { 0, rp(0, 6) } },                    1, RO, true);
-    one("f-T4",            { { 0, rp(0, 4) } },    { { 0, rp(4, 4) } },         2,   SC); // 1 to 4 tokens: scored
+    one("f-T4",            { { 0, rp(0, 4) } },    { { 0, rp(4, 4) } },         2,   few ? RO : SC);
     one("h-T5-fresh",      {},                     { { 0, rp(0, 5) } },         1,   RO);
     one("i-T1024-fresh",   {},                     { { 0, rp(0, 1024) } },      256, RO);
     one("j1-T1024-to-512", { { 0, rp(0, 1024) } }, { { 0, rp(1024, 1024) } },   512, RO);
@@ -967,10 +968,65 @@ void run_rule(llama_model & model, const std::string & name) {
 }
 
 // key part (T-G1 at module level, kpool 4, n_top 512)
-void run_key(llama_model & model, const std::string & name) {
+void run_key(llama_model & model, const std::string & name, bool rows_one, bool few) {
     const auto rp = runner::run;
     const llama_kpool_mode RO = LLAMA_KPOOL_ROWS_ONLY;
     const llama_kpool_mode SC = LLAMA_KPOOL_SCORED;
+    {
+        const llama_kpool_mode shallow = rows_one ? RO : SC;
+        for (uint32_t nv : { 0u, 1u, 512u }) {
+            check(llama_kpool_mode_f(false, false, 1, true, nv, 512) == shallow, "decode-visible " + name, std::to_string(nv));
+        }
+        check(llama_kpool_mode_f(false, false, 1, true, 4, 3) == SC, "decode-over-budget " + name, "small budget");
+        check(llama_kpool_mode_f(false, false, 1, false, 1, 512) == SC, "decode-owner " + name, "multiple owners");
+        check(llama_kpool_mode_f(false, false, 1, true, UINT32_MAX, UINT32_MAX) == SC, "decode-unknown " + name, "unknown visibility");
+        check(llama_kpool_mode_f(true, false, 1, true, 1, 512) == SC &&
+              llama_kpool_mode_f(true, true, 1, true, 1, 512) == LLAMA_KPOOL_STORE_ONLY, "decode-draft " + name, "draft policy");
+        for (uint32_t t : { 2u, 3u, 4u }) {
+            const llama_kpool_mode expected = few ? RO : SC;
+            check(llama_kpool_mode_f(false, false, t, true, 0, 512) == expected &&
+                  llama_kpool_mode_f(false, false, t, true, 3, 3) == expected &&
+                  llama_kpool_mode_f(false, false, t, true, 4, 3) == SC, "few-budget " + name, std::to_string(t));
+            check(llama_kpool_mode_f(false, false, t, false, 1, 512) == SC &&
+                  llama_kpool_mode_f(false, false, t, true, UINT32_MAX, UINT32_MAX) == SC &&
+                  llama_kpool_mode_f(true, false, t, true, 1, 512) == SC &&
+                  llama_kpool_mode_f(true, true, t, true, 1, 512) == LLAMA_KPOOL_STORE_ONLY, "few-scope " + name, std::to_string(t));
+
+            runner v(model, false, name);
+            const uint32_t start = 2052 - 2*t;
+            v.apply_only({ { 0, rp(0, 1024) } });
+            v.apply_only({ { 0, rp(1024, start - 1024) } });
+            const auto a = v.key_of({ { 0, rp(start, t) } });
+            const auto b = v.key_of({ { 0, rp(start + t, t) } });
+            GGML_ASSERT(v.mem->seq_rm(0, start, -1));
+            const auto c = v.key_of({ { 0, rp(start, t) } });
+            check(a.nv == 512 && b.nv == 513 && c.nv == 512 && a.mode == expected && b.mode == SC && c.mode == expected,
+                    "few-mode " + name, a.str() + " / " + b.str() + " / " + c.str());
+        }
+        // Same padded lists and window, different visible count. Rewinding must switch the mode back.
+        runner r(model, false, name);
+        // A reserve outside the decode scope must still use the target's switch.
+        const char * previous = ggml_kperf_set_thread_model("qwen35moe");
+        r.mem->set_qsa_tok_reserve(false, 1024, 1);
+        check(r.mem->get_qsa_tok_reserve_shape().rows_one == rows_one, "decode-reserve " + name, "target policy");
+        check(r.mem->get_qsa_tok_reserve_shape().rows_min_t == (few ? 2u : 5u), "few-reserve " + name, "target policy");
+        r.mem->set_qsa_tok_reserve(true, 1024, 1);
+        check(!r.mem->get_qsa_tok_reserve_shape().rows_one, "decode-reserve " + name, "draft policy");
+        check(r.mem->get_qsa_tok_reserve_shape().rows_min_t == 5, "few-reserve " + name, "draft policy");
+        r.mem->set_qsa_tok_reserve(false, 0, 0);
+        ggml_kperf_set_thread_model(previous);
+        r.apply_only({ { 0, rp(0, 1024) } });
+        r.apply_only({ { 0, rp(1024, 1024) } });
+        r.apply_only({ { 0, rp(2048, 2) } });
+        const auto a = r.key_of({ { 0, { 2050 } } });
+        const auto b = r.key_of({ { 0, { 2051 } } });
+        GGML_ASSERT(r.mem->seq_rm(0, 2050, -1));
+        const auto c = r.key_of({ { 0, { 2050 } } });
+        check(a.nv == 512 && b.nv == 513 && c.nv == 512 && a.mode == shallow && b.mode == SC && c.mode == shallow,
+                "decode-mode " + name, a.str() + " / " + b.str() + " / " + c.str());
+        check(b.same_but_mode_and_pools(a) && c.same_but_mode_and_pools(a) && a.n_pool == b.n_pool && a.n_pool == c.n_pool,
+                "decode-key " + name, a.str() + " / " + b.str() + " / " + c.str());
+    }
     {
         // sequence 0 in cells 0-999, sequence 1 in cells 1000-1099, sequence 0 again from cell 1100: the cells of sequence 0 span
         // 2148 (512 own pools) and 2154 (513) cells, one padding step of n_kv (2304)
@@ -1003,12 +1059,13 @@ void run_key(llama_model & model, const std::string & name) {
     }
 }
 
-int run_child(bool inc, bool window, int fd) {
+int run_child(bool inc, bool window, bool rows_one, bool few, int fd) {
     for (const char * v : { "GGML_KPERF_OFF", "GGML_KPERF_TRACE" }) {
         unsetenv(v);
     }
     std::string off;
-    for (const auto & [on, name] : { std::make_pair(inc, "qwen4.kpool_inc"), std::make_pair(window, "qwen4.qsa_kv_window") }) {
+    for (const auto & [on, name] : { std::make_pair(inc, "qwen4.kpool_inc"), std::make_pair(window, "qwen4.qsa_kv_window"),
+                                    std::make_pair(rows_one, "qwen4.qsa_rows_one"), std::make_pair(few, "qwen4.qsa_rows_few") }) {
         if (!on) {
             off += std::string(off.empty() ? "" : ",") + name;
         }
@@ -1022,6 +1079,8 @@ int run_child(bool inc, bool window, int fd) {
     ggml_kperf_set_thread_model("qwen4exp");
     GGML_ASSERT(ggml_kperf_on(GGML_KPERF_QWEN4_KPOOL_INC) == inc);
     GGML_ASSERT(ggml_kperf_on(GGML_KPERF_QWEN4_QSA_KV_WINDOW) == window);
+    GGML_ASSERT(ggml_kperf_on(GGML_KPERF_QWEN4_QSA_ROWS_ONE) == rows_one);
+    GGML_ASSERT(ggml_kperf_on(GGML_KPERF_QWEN4_QSA_ROWS_FEW) == few);
 
     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
     auto & hp = model->hparams;
@@ -1052,9 +1111,26 @@ int run_child(bool inc, bool window, int fd) {
     {
         runner r(*model, true, tag + " stamps");
         r.run_stamps();
+        if (rows_one) {
+            // At 2052 all 513 slots are trusted. Rewrite the end of pool 511 without scoring, then cross the budget.
+            GGML_ASSERT(r.mem->seq_rm(0, 2047, -1));
+            r.decode(0, 4, 1, LLAMA_KPOOL_ROWS_ONLY, "decode-rewrite");
+            r.decode(0, 1, 1, LLAMA_KPOOL_SCORED, "decode-recopy");
+            check(r.last_copies == std::vector<int64_t>({ 511, 512 }) && r.last_inplace == 2, "decode-recopy-set " + tag,
+                    "refresh only the two rewritten pools");
+        }
+        if (few) {
+            for (uint32_t t : { 2u, 3u, 4u }) {
+                GGML_ASSERT(r.mem->seq_rm(0, 2048 - t, -1));
+                r.decode(0, t, t, LLAMA_KPOOL_ROWS_ONLY, "few-rewrite");
+                r.decode(0, 4, 4, LLAMA_KPOOL_SCORED, "few-recopy");
+                check(r.last_copies == std::vector<int64_t>({ 511, 512 }) && r.last_inplace == 2, "few-recopy-set " + tag,
+                        "refresh both rewritten pools after T=" + std::to_string(t));
+            }
+        }
     }
-    run_rule(*model, tag + " rule");
-    run_key(*model, tag + " key");
+    run_rule(*model, tag + " rule", few);
+    run_key(*model, tag + " key", rows_one, few);
     {
         runner r(*model, false, tag + " pad");
         r.pad = true;
@@ -1082,7 +1158,7 @@ int run_child(bool inc, bool window, int fd) {
 
 }
 
-int main() {
+static int run_paths(bool rows_one, bool few) {
     int n_total = 0;
     int n_bad   = 0;
     int n_paths = 0;
@@ -1097,7 +1173,7 @@ int main() {
             GGML_ASSERT(pid >= 0);
             if (pid == 0) {
                 close(fds[0]);
-                _exit(run_child(inc, window, fds[1]));
+                _exit(run_child(inc, window, rows_one, few, fds[1]));
             }
             close(fds[1]);
             std::string res;
@@ -1138,6 +1214,18 @@ int main() {
         }
         printf("test-qwen4-kpool-mode: FAIL (%d of %d paths)\n", n_bad, n_paths);
         return 1;
+    }
+    return 0;
+}
+
+int main() {
+    for (bool rows_one : { false, true }) {
+        for (bool few : { false, true }) {
+            printf("test-qwen4-kpool-mode: rows_one=%d few=%d\n", (int) rows_one, (int) few);
+            if (run_paths(rows_one, few) != 0) {
+                return 1;
+            }
+        }
     }
     printf("test-qwen4-kpool-mode: OK\n");
     return 0;

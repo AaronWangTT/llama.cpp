@@ -158,6 +158,9 @@ static llama_qsa_tok_range probe_range(const fsize & c) {
 }
 
 static bool dominates(const fsize & e, const fsize & c) {
+    if (c.rows && c.T == 1 && (e.T != 1 || e.form != c.form)) {
+        return false;
+    }
     return e.ok && e.rows == c.rows && e.vec == c.vec && e.topk == c.topk && e.T >= c.T && e.n_kv >= c.n_kv && e.np >= c.np &&
            e.n_top >= c.n_top && e.n_pack >= c.n_pack && e.out >= c.out && e.ws >= c.ws && e.eh == c.eh && e.grp >= c.grp &&
            e.rest >= c.rest;
@@ -234,7 +237,7 @@ static void cover_config(const llama_qsa_tok_reserve_shape & s, uint32_t size, u
                 }
             }
             for (bool rows : { false, true }) {
-                if (rows && (s.mtp || t < s.rows_min_t)) {
+                if (rows && (s.mtp || (t < s.rows_min_t && !(t == 1 && s.rows_one)))) {
                     continue;
                 }
                 // the call with every pool the window can hold: when it is not class F, a smaller class-F call needs the clamp
@@ -318,8 +321,13 @@ static cover_stats cover_family(bool mtp, bool q8) {
                 s.top_k      = kt.second;
                 s.q8         = q8;
                 s.rows_min_t = 5;
+                s.rows_one   = true;
                 s.eh_group   = eh_group;
                 cover_config(s, size, n_tokens, st);
+                if (!mtp) {
+                    s.rows_min_t = 2;
+                    cover_config(s, size, n_tokens, st);
+                }
             }
             }
         }
@@ -507,6 +515,36 @@ int main() {
             want.emplace_back(t, GF, PW, 'R', false);
         }
         check_list("list-prod-q8", shape(false, 1024, KV, GF, NP, true), want);
+    }
+    // T = 1 target only. Yp1 and Yb2 need separate entries even at the same KV window.
+    for (bool q8 : { false, true }) {
+        for (bool mtp : { false, true }) {
+            for (uint32_t t : { 1u, 4u, 1024u }) {
+                auto s = shape(mtp, t, KV, GF, NP, q8);
+                auto want = rows_of(llama_qsa_tok_reserve_list(s));
+                s.rows_one = true;
+                if (!mtp) {
+                    const auto first = std::find_if(want.begin(), want.end(), [](const row & a) { return std::get<3>(a) == 'R'; });
+                    const auto pos = want.insert(first, { 1, KV, NP, 'R', false });
+                    if (q8) {
+                        want.insert(pos + 1, { 1, KV, 63, 'R', false }); // 64 stored pools pad to 128 and take Yb2
+                    }
+                }
+                check_list("list-rows-one", s, want);
+                s.rows_min_t = 2;
+                if (!mtp) {
+                    for (uint32_t n = 2; n <= 4 && n <= t; ++n) {
+                        const auto pos = std::find_if(want.begin(), want.end(), [n](const row & a) {
+                            return std::get<3>(a) == 'R' && std::get<0>(a) > n;
+                        });
+                        want.insert(pos, { n, KV, NP, 'R', false });
+                    }
+                }
+                check_list("list-rows-few", s, want);
+                s.rs_t_max = 4;
+                check_list("list-rows-few-replay", s, want);
+            }
+        }
     }
     // F16 K and V: no form above 16 tokens, no Yb2, no gf4n: no one-pool or window variant
     check_list("list-prod-f16", shape(false, 1024, KV, GF, NP, false), {
