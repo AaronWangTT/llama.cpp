@@ -19,6 +19,7 @@
 #include "../src/llama-model.h"
 #include "ggml-kperf.h"
 #include "ggml-q35moe-ffn.h"
+#include "ggml-qwen4-qsa.h"
 
 #include <algorithm>
 #include <array>
@@ -4008,8 +4009,8 @@ static int test_sched_check(const size_t seed, const float stdev) {
 // every qwen4exp ubatch runs class U with the one reason sched_only, also on a configuration that could run class F: the
 // witness line and the route lines of the context say the same. A target on the "ROCm" copy of the CPU device that answers as gfx1103
 // (Q8_0 K / V, flash attention, one stream) and a target in the CPU fixture configuration (F16 K / V, as test-server-sched) each decode
-// one ubatch of 8 tokens under the arm; the control is the gfx1103 configuration without the arm (made: it trips no reason), whose
-// ubatch is not counted as sched_only. The lines are read when the context ends (the route lines are printed then).
+// one ubatch of 8 tokens under the arm. Without the arm, the control has class F at configuration time, but its CPU-backed
+// device refuses the op at the ubatch probe (shape_guard, not sched_only). Read the route lines when the context ends.
 struct sched_only_log {
     std::string witness;
     std::vector<std::string> route; // QWEN4_QSA_TOK_HIT / QWEN4_QSA_TOK_MISS lines
@@ -4041,6 +4042,10 @@ static int test_qsa_tok_sched_only(const size_t seed, const float stdev) {
     rocm_reg.iface.get_proc_address = one_seq_reg_proc;
     ggml_backend_device rocm_dev = { cpu_dev->iface, &rocm_reg, cpu_dev->context };
     rocm_dev.iface.get_name = one_seq_dev_name;
+    // The control probes the simulated GPU but executes on the CPU. qsa_tok has no CPU implementation.
+    rocm_dev.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+        return !ggml_qwen4_is_qsa_tok(op) && ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
+    };
 
     tensor_data_params tensor_params = { seed, stdev };
     std::vector<gguf_context_ptr> ggufs;
@@ -4123,15 +4128,18 @@ static int test_qsa_tok_sched_only(const size_t seed, const float stdev) {
         std::string bad;
         if (!made || rc != 0) {
             bad = std::string(made ? "decode rc " + std::to_string(rc) : "not made");
-        } else if (c.arm) {
-            if (sl.witness.find(" class=U ") == std::string::npos || sl.witness.find(" test_arm=sched-only ") == std::string::npos ||
+        } else {
+            const char * expected_class = c.arm ? " class=U " : " class=F ";
+            const char * expected_arm   = c.arm ? " test_arm=sched-only " : " test_arm=none ";
+            const char * expected_miss  = c.arm ? "sched_only" : "shape_guard";
+            if (sl.witness.find(expected_class) == std::string::npos || sl.witness.find(expected_arm) == std::string::npos ||
                     sl.witness.find(" check=passed") == std::string::npos) {
                 bad = "witness: " + sl.witness;
             }
             std::vector<std::string> want = { "QWEN4_QSA_TOK_HIT ctx=target kind=target count=0 inspected=1", miss("all", 1), miss("u25", 0),
                                               miss("other", 1) };
             for (const char * id : ids) {
-                want.push_back(miss(id, strcmp(id, "sched_only") == 0 ? 1 : 0));
+                want.push_back(miss(id, strcmp(id, expected_miss) == 0 ? 1 : 0));
             }
             for (const std::string & w : want) {
                 if (!has(w)) {
@@ -4140,13 +4148,6 @@ static int test_qsa_tok_sched_only(const size_t seed, const float stdev) {
             }
             if (sl.route.size() != want.size()) {
                 bad += (bad.empty() ? "" : "; ") + std::to_string(sl.route.size()) + " route lines, want " + std::to_string(want.size());
-            }
-        } else {
-            if (sl.witness.find(" test_arm=none ") == std::string::npos) {
-                bad = "witness: " + sl.witness;
-            }
-            if (!has(miss("sched_only", 0))) {
-                bad += (bad.empty() ? "" : "; ") + std::string("no line '") + miss("sched_only", 0) + "'";
             }
         }
         LOG("qwen4exp: qsa_tok sched-only, %s: %s%s\n", c.name, bad.empty() ? "OK" : "FAIL: ", bad.c_str());
