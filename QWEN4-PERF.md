@@ -70,14 +70,14 @@ Prefill throughput fell 17.86% from the first row to the last. Generation speed 
 
 ### Operator paths by workload
 
-The [Qwen4 graph](src/models/qwen4exp.cpp) selects paths by shape and backend capabilities, not by the request label. A short prompt tail can take the same path as verification. The table describes possible routes on gfx1103, not guaranteed kernel hits.
+The [Qwen4 graph](src/models/qwen4exp.cpp) selects paths by ubatch shape, context settings and backend capabilities. A short prompt tail can take the same path as verification. The table describes possible routes on gfx1103, not guaranteed kernel hits.
 
 | Operator family | Prompt prefill | Single-token decode | Target verification | MTP draft and mirror |
 | --- | --- | --- | --- | --- |
-| QSA | Per-token route or direct prefill above the sparse floor | Per-token or direct decode | Direct decode for 1-4 rows per stream when eligible, otherwise per-token or fallback | Scored selection for draft; store-only mirror skips attention |
-| Gated DeltaNet | Shared beta/alpha projection, optional fused convolution | One-row builder | Few-row builder with rollback or replay | No recurrent layer in the MTP head |
-| Feed-forward | Shared expert may run before routing | Fused one-row or standard FFN | Fused few-row or standard FFN | Same FFN builder; store-only mirror skips it |
-| Per-layer embeddings | Target n-gram lookups and convolution | Target history update | Target history with rollback | No PLE lookup in the MTP head |
+| QSA | Per-token when eligible; otherwise dense when all pools fit, direct prefill above the sparse floor, or masked attention | Per-token when eligible; otherwise direct decode or fallback | Per-token when eligible; otherwise direct decode for 1-4 rows per stream or the masked fallback | Scored selection for draft; store-only mirror skips attention |
+| Gated DeltaNet | Prompt kernel with optional fused convolution for a single sequence | One-row builder | Few-row builder with rollback or replay | No recurrent layer in the MTP head |
+| Feed-forward | Shared expert may run before routing | Fused one-row or standard FFN | Fused 2-4 token ubatch or standard FFN | Same FFN builder; store-only mirror skips it |
+| Per-layer embeddings | N-gram lookup, convolution and history store | Same lookup, short convolution and new history tail | Same lookup and convolution, with history slots for rollback | No PLE lookup in the MTP head |
 
 ## Checks and limits
 
