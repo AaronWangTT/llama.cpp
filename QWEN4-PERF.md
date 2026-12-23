@@ -33,7 +33,7 @@ Each test starts at depth zero. TG128 does not follow the 4096-token prompt. The
 
 ### Server with MTP
 
-The test ran one active request in four slots sharing 524288 context cells. It used the default checkpoint offsets and a locked-memory limit of 16 GiB. `RANK_FILE` is a vocabulary frequency list for this model, not a model shard. Its contents can affect draft acceptance. See [paired prefill](tools/server/README.md#paired-prompt-prefill) and [draft options](tools/server/README.md) for the configuration constraints.
+The test ran one active request in four slots sharing 524288 context cells. It used the default checkpoint offsets and a locked-memory limit of 16 GiB. The [draft shortlist ranking](scripts/shortlists/mtp-shortlist-rank-new.txt) is a separate file, not a model shard. It contains 114,902 token IDs in priority order. The command sets a budget of 32,768 rows. Changing the ranking can affect draft acceptance. See [paired prefill](tools/server/README.md#paired-prompt-prefill) and [draft options](tools/server/README.md) for the configuration constraints.
 
 ```sh
 HSA_USE_SVM=0 GPU_PINNED_MIN_XFER_SIZE=4194304 build/bin/llama-server \
@@ -43,7 +43,7 @@ HSA_USE_SVM=0 GPU_PINNED_MIN_XFER_SIZE=4194304 build/bin/llama-server \
     --cache-ram 4096 --ctx-checkpoints 8 --checkpoint-keep-system --checkpoint-system-end \
     --checkpoint-pinned-mib 1536 --checkpoint-pinned-prefill --ready-settle 30 \
     --spec-type draft-mtp --spec-draft-n-ubatch 1024 --spec-draft-n-max 3 \
-    --spec-draft-sampling probabilistic --spec-draft-shortlist "$RANK_FILE" \
+    --spec-draft-sampling probabilistic --spec-draft-shortlist scripts/shortlists/mtp-shortlist-rank-new.txt \
     --spec-draft-shortlist-n 32768
 ```
 

@@ -41,3 +41,23 @@ llama-mtp-graft \
 ```
 
 `--dry-run` checks the files and prints the table without writing.
+
+## Reproduce the Qwen4-35B-A3B z5 graft
+
+The [Bash wrapper](graft-qwen4-z5.sh) uses the policy above with the [ChainTuned v5 Q8_0 head](https://huggingface.co/zjj1993/Qwen4-35B-A3B-MTP-ChainTuned).
+Use both Unsloth UD-Q4_K_XL shards and the stock `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` from the same Qwen4-35B-A3B GGUF release. Download the donor separately from the link above. The script pins the input revisions by SHA-256.
+From the repository root, set `models` to the directory containing the two shards, the donor file and the `MTP` subdirectory:
+
+```bash
+cmake --build build --target llama-mtp-graft
+export LLAMA_MTP_GRAFT="$PWD/build/bin/llama-mtp-graft"
+inputs=("$models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        "$models/mtp-Qwen4-35B-A3B-chaintuned-v5-Q8_0.gguf"
+        "$models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+tools/mtp-graft/graft-qwen4-z5.sh dry   "${inputs[@]}" "$models/grafted-z5"
+tools/mtp-graft/graft-qwen4-z5.sh write "${inputs[@]}" "$models/grafted-z5"
+```
+
+Both modes read all four input files to check their SHA-256 with `sha256sum` or `shasum`. `dry` then runs the graft checks without writing. `write` verifies the new first shard against its reference SHA-256 and checks that the second shard links to the verified PLE input. A failed verification returns a nonzero status and leaves any output for inspection. For other model revisions use the generic tool above.
+
+For the [server example](../../QWEN4-PERF.md#server-with-mtp), use `grafted-z5/Qwen4-35B-A3B-UD-Q4_K_XL-z5mtp-00001-of-00002.gguf` as `MODEL`. The [shortlist ranking](../../scripts/shortlists/mtp-shortlist-rank-new.txt) is used at inference time, not by the graft tool.

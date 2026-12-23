@@ -101,3 +101,7 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+
+### Qwen4 draft shortlist
+
+The [Qwen4 draft shortlist](scripts/shortlists/mtp-shortlist-rank-new.txt) includes token frequency statistics derived from text by [Chinese Wikibooks contributors](https://zh.wikibooks.org/), [Chinese Wikinews contributors](https://zh.wikinews.org/) and [Tatoeba contributors](https://tatoeba.org/en/downloads).
