@@ -3324,25 +3324,16 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                             int   il);
 
-#ifdef GGML_HIP_GFX1103_FAST
-        bool build_mvsharen(
-              ggml_tensor * const * w,
-        const ggml_tensor * const * w_s,
-                              int   n_w,
+        void build_gdn_beta_alpha(
                     ggml_tensor *   cur,
-                              int   il,
-                   ggml_tensor **   out);
+                            int     il,
+                        int64_t     n_seq_tokens,
+                        int64_t     n_seqs,
+                    ggml_tensor * & beta,
+                    ggml_tensor * & alpha);
 
-        void build_rs_replay_settle(
-             llm_graph_input_rs * inp,
-                            int   il);
-
-        ggml_tensor * build_layer_attn_linear_one(
-             llm_graph_input_rs * inp,
-                    ggml_tensor * cur,
-                            int   il);
-
-        ggml_tensor * build_layer_attn_linear_few(
+#ifdef GGML_HIP_GFX1103_FAST
+        ggml_tensor * build_layer_attn_linear_fast(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
                             int   il);

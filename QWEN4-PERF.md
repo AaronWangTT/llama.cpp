@@ -68,6 +68,17 @@ Prefill throughput fell 17.86% from the first row to the last. Generation speed 
 - **Prefill kernels.** The gated delta network can normalize heads in its convolution ring for 512 to 2048 rows. The expert down projection can use wider loads for Q6_K weights with shared expert lists and 1024 to 2048 rows. Both paths check the layout and work independently of pairing.
 - **Draft and restore.** MTP tracks pending rows by sequence. Restore checks the target and draft endpoints before accepting a saved state. Physical cache cell order can change across slots; the relevant comparison is the state at each layer and logical position.
 
+### Operator paths by workload
+
+The [Qwen4 graph](src/models/qwen4exp.cpp) selects paths by shape and backend capabilities, not by the request label. A short prompt tail can take the same path as verification. The table describes possible routes on gfx1103, not guaranteed kernel hits.
+
+| Operator family | Prompt prefill | Single-token decode | Target verification | MTP draft and mirror |
+| --- | --- | --- | --- | --- |
+| QSA | Per-token route or direct prefill above the sparse floor | Per-token or direct decode | Direct decode for 1-4 rows per stream when eligible, otherwise per-token or fallback | Scored selection for draft; store-only mirror skips attention |
+| Gated DeltaNet | Shared beta/alpha projection, optional fused convolution | One-row builder | Few-row builder with rollback or replay | No recurrent layer in the MTP head |
+| Feed-forward | Shared expert may run before routing | Fused one-row or standard FFN | Fused few-row or standard FFN | Same FFN builder; store-only mirror skips it |
+| Per-layer embeddings | Target n-gram lookups and convolution | Target history update | Target history with rollback | No PLE lookup in the MTP head |
+
 ## Checks and limits
 
 The test suite covers prompt splitting, mixed owners, checkpoint replay, cross-slot restore, drafted continuation and failed restores. The cross-slot GPU test exercised 22 checks, including a 16-token continuation. In a separate comparison across two builds, 27 paired server requests matched in input and output text digests, cache counts and draft counts. This does not imply that speculative verification and one-token decoding have identical logits.

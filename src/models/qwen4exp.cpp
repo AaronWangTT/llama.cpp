@@ -2284,50 +2284,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * cur = nullptr;
 
 #ifdef GGML_HIP_GFX1103_FAST
-    // qwen4.qsa_pfattn: direct tile-sparse prefill attention skipping [n_kv, T] top_k_mask and F16 KV copy.
-    // Shares the n_kv >= max(4096, 2*n_sel) floor with Layer 1 (hip.sparse_wmma) and defers the exact Stream-K
-    // occupancy check to ggml_backend_dev_supports_op() so every dispatched shape is 0-ULP bit-exact vs Layer 1.
-    // Decode/verify T_seq <= 4 goes to qwen4.qsa_dec_direct below (hip.fasparse_dec rows built from the picks; with that entry
-    // off, to the fill + top_k_mask + hip.fasparse_dec graph).
+    // Direct attention skips the [n_kv, T] mask. Select by rows per stream, including short prompt tails.
     const int64_t t_seq = n_stream > 0 ? q->ne[2] / n_stream : 0;
-    if (cparams.flash_attn && cparams.offload_kqv && cparams.fused_top_k_mask &&
+    const bool direct = cparams.flash_attn && cparams.offload_kqv && cparams.fused_top_k_mask &&
             hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap &&
-            n_stream > 0 && q->ne[2] % n_stream == 0 && t_seq >= 5 &&
-            inp_kpool->n_kv >= std::max<int64_t>(4096, 2LL * inp_kpool->n_sel) &&
-            v->nb[1] <= v->nb[2] && ggml_qwen4_qsa_pfattn_enabled()) {
+            n_stream > 0 && q->ne[2] % n_stream == 0 && v->nb[1] <= v->nb[2];
+
+    // qwen4.qsa_pfattn shares the hip.sparse_wmma floor and Stream-K occupancy check for exact results.
+    // qwen4.qsa_dec_direct requires hip.fasparse_dec. Both fall back to the masked graph below.
+    const bool prefill = direct && t_seq >= 5 && inp_kpool->n_kv >= std::max<int64_t>(4096, 2LL * inp_kpool->n_sel) &&
+            ggml_qwen4_qsa_pfattn_enabled();
+    const bool decode = direct && t_seq >= 1 && t_seq <= 4 && ggml_qwen4_qsa_dec_enabled();
+    if (prefill || decode) {
         if (ggml_backend_dev_t dev = qwen4exp_rocm_dev(cparams, model, loras, il)) {
-            ggml_tensor * q_p = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2] / n_stream, n_stream,
-                    q->nb[1], q->nb[2], q->nb[2] * (q->ne[2] / n_stream), 0);
+            ggml_tensor * q_p = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], t_seq, n_stream,
+                    q->nb[1], q->nb[2], q->nb[2] * t_seq, 0);
             q_p = ggml_permute(ctx0, q_p, 0, 2, 1, 3);
             ggml_tensor * k_p = ggml_permute(ctx0, k, 0, 2, 1, 3);
             ggml_tensor * v_p = ggml_permute(ctx0, v, 0, 2, 1, 3);
 
-            ggml_tensor * cand = ggml_qwen4_try_qsa_pfattn(
-                    ctx0, q_p, k_p, v_p,
-                    inp_kpool->pool_idxs, inp_kpool->tail_idxs, sel_in.top_k, sel_in.score,
-                    static_cast<int32_t>(inp_kpool->n_sel), kq_scale);
-            if (cand != nullptr && ggml_backend_dev_supports_op(dev, cand)) {
-                cur = ggml_reshape_2d(ctx0, cand, cand->ne[0] * cand->ne[1], cand->ne[2] * cand->ne[3]);
-                cb(cur, "kqv_out", il);
-            }
-        }
-    }
-
-    // qwen4.qsa_dec_direct: 1 to 4 tokens per stream build the K/V row list of hip.fasparse_dec straight from the picks,
-    // without the [n_kv, T] top_k_mask. The device accepts the op only when the reference op below takes hip.fasparse_dec.
-    if (cur == nullptr && cparams.flash_attn && cparams.offload_kqv && cparams.fused_top_k_mask &&
-            hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap &&
-            n_stream > 0 && q->ne[2] % n_stream == 0 && t_seq >= 1 && t_seq <= 4 &&
-            v->nb[1] <= v->nb[2] && ggml_qwen4_qsa_dec_enabled()) {
-        if (ggml_backend_dev_t dev = qwen4exp_rocm_dev(cparams, model, loras, il)) {
-            ggml_tensor * q_p = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2] / n_stream, n_stream,
-                    q->nb[1], q->nb[2], q->nb[2] * (q->ne[2] / n_stream), 0);
-            q_p = ggml_permute(ctx0, q_p, 0, 2, 1, 3);
-            ggml_tensor * k_p = ggml_permute(ctx0, k, 0, 2, 1, 3);
-            ggml_tensor * v_p = ggml_permute(ctx0, v, 0, 2, 1, 3);
-
-            ggml_tensor * cand = ggml_qwen4_try_qsa_dec(
-                    ctx0, q_p, k_p, v_p,
+            const auto build = prefill ? ggml_qwen4_try_qsa_pfattn : ggml_qwen4_try_qsa_dec;
+            ggml_tensor * cand = build(ctx0, q_p, k_p, v_p,
                     inp_kpool->pool_idxs, inp_kpool->tail_idxs, sel_in.top_k, sel_in.score,
                     static_cast<int32_t>(inp_kpool->n_sel), kq_scale);
             if (cand != nullptr && ggml_backend_dev_supports_op(dev, cand)) {
@@ -2468,79 +2445,36 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     return cur;
 }
 
-#ifdef GGML_HIP_GFX1103_FAST
-bool llama_model_qwen4exp::graph::build_mvsharen(ggml_tensor * const * w, const ggml_tensor * const * w_s, int n_w, ggml_tensor * cur, int il,
-        ggml_tensor ** out) {
-    if (cur->ne[1] < 2) {
-        return false;
-    }
-    return build_q35moe_mvshare(w, w_s, n_w, cur, il, out, "qwen4exp");
-}
-
-void llama_model_qwen4exp::graph::build_rs_replay_settle(
-        llm_graph_input_rs * inp,
-        int                  il) {
-    build_q35moe_rs_replay_settle(inp, il);
-}
-
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear_one(
-        llm_graph_input_rs * inp,
-        ggml_tensor *        cur,
-        int                  il) {
+void llama_model_qwen4exp::graph::build_gdn_beta_alpha(
+        ggml_tensor *   cur,
+        int             il,
+        int64_t         n_seq_tokens,
+        int64_t         n_seqs,
+        ggml_tensor * & beta,
+        ggml_tensor * & alpha) {
+    const auto & layer = model.layers[il];
     const int64_t num_v_heads = hparams.ssm_dt_rank;
-    const int64_t head_v_dim  = hparams.ssm_d_state;
+    if (layer.ssm_beta_alpha_cat) {
+        // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
+        ggml_tensor * ba = build_lora_mm(layer.ssm_beta_alpha_cat, cur);
+        cb(ba, "beta_alpha", il);
 
-    q35moe_gdn_hooks hooks;
-    hooks.arch_tag     = "qwen4exp";
-    hooks.gate_sigmoid = qwen4exp_gdn_gate_sigmoid;
-    hooks.has_ba_f32   = false;
-    hooks.head_v_dim   = head_v_dim;
-    hooks.project      = [&](ggml_tensor * x, int layer_i, int64_t, ggml_backend_dev_t, bool,
-                             ggml_tensor * & qkv_mixed, ggml_tensor * & z, ggml_tensor * & beta, ggml_tensor * & alpha) {
-        const auto & layer = model.layers[layer_i];
-        const size_t fs = sizeof(float);
-        if (layer.wqkv_z && layer.ssm_beta_alpha_cat && layer.ssm_beta_alpha_cat->ne[1] == 2*num_v_heads) {
-            ggml_tensor * const w[]         = { layer.wqkv_z, layer.ssm_beta_alpha_cat };
-            const ggml_tensor * const w_s[] = { nullptr, nullptr };
-            ggml_tensor * out[2] = {};
-            if (build_q35moe_mvshare(w, w_s, 2, x, layer_i, out, "qwen4exp", "linear_attn_shared")) {
-                ggml_tensor * qkvz = out[0];
-                ggml_tensor * ba   = out[1];
-                const int64_t n_z   = head_v_dim * num_v_heads;
-                const int64_t n_qkv = qkvz->ne[0] - n_z;
-                qkv_mixed = ggml_view_3d(ctx0, qkvz, n_qkv, 1, 1, qkvz->nb[1], qkvz->nb[1], 0);
-                z         = ggml_view_2d(ctx0, qkvz, n_z,   1,    qkvz->nb[1], n_qkv*fs);
-                beta      = ggml_view_4d(ctx0, ba, 1, num_v_heads, 1, 1, fs, ba->nb[1], ba->nb[1], 0);
-                alpha     = ggml_view_3d(ctx0, ba, num_v_heads, 1, 1, ba->nb[1], ba->nb[1], num_v_heads*fs);
-            }
-        }
-        if (!qkv_mixed) {
-            auto qkvz = build_qkvz(x, layer_i);
-            qkv_mixed = qkvz.first;
-            z         = qkvz.second;
-        }
-        if (!beta) {
-            if (layer.ssm_beta_alpha_cat) {
-                ggml_tensor * ba = build_lora_mm(layer.ssm_beta_alpha_cat, x);
-                cb(ba, "beta_alpha", layer_i);
-                beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, 1, 1, ggml_element_size(ba), ba->nb[1], ba->nb[1], 0);
-                alpha = ggml_view_3d(ctx0, ba, num_v_heads, 1, 1, ba->nb[1], ba->nb[1], ggml_row_size(ba->type, num_v_heads));
-            } else {
-                beta  = ggml_reshape_4d(ctx0, build_lora_mm(layer.ssm_beta,  x, layer.ssm_beta_s),  1, num_v_heads, 1, 1);
-                alpha = ggml_reshape_3d(ctx0, build_lora_mm(layer.ssm_alpha, x, layer.ssm_alpha_s), num_v_heads, 1, 1);
-            }
-        }
-    };
-    hooks.make_conv_state = [&](llm_graph_input_rs * in, ggml_tensor * st, ggml_tensor * qkv, int64_t ksz, int64_t ch, int layer_i) {
-        return build_conv_state_at(in, st, qkv, ksz - 1, ch, layer_i);
-    };
-    hooks.norm_gated = [&](ggml_tensor * in, ggml_tensor * w, ggml_tensor * g, int layer_i) {
-        return build_norm_gated(in, w, g, layer_i);
-    };
-    return build_q35moe_gdn_one(inp, cur, il, hooks);
+        beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
+                ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
+        alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
+                ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
+    } else {
+        beta = build_lora_mm(layer.ssm_beta, cur, layer.ssm_beta_s);
+        beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+
+        alpha = build_lora_mm(layer.ssm_alpha, cur, layer.ssm_alpha_s);
+        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+    }
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear_few(
+#ifdef GGML_HIP_GFX1103_FAST
+// Decode and verification use the same projections. The shared GDN builders check the batch and replay state.
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear_fast(
         llm_graph_input_rs * inp,
         ggml_tensor *        cur,
         int                  il) {
@@ -2560,11 +2494,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear_few(
             ggml_tensor * const w[]         = { layer.wqkv_z, layer.ssm_beta_alpha_cat };
             const ggml_tensor * const w_s[] = { nullptr, nullptr };
             ggml_tensor * out[2] = {};
-            if (build_q35moe_mvshare(w, w_s, 2, x, layer_i, out, "qwen4exp")) {
+            if (build_q35moe_mvshare(w, w_s, 2, x, layer_i, out, "qwen4exp", "linear_attn_shared")) {
                 ggml_tensor * qkvz = out[0];
                 ggml_tensor * ba   = out[1];
-                cb(qkvz, "linear_attn_qkvz", layer_i);
-                cb(ba, "beta_alpha", layer_i);
+                // The one-row path names only the shared projection, not its views.
+                if (n_t > 1) {
+                    cb(qkvz, "linear_attn_qkvz", layer_i);
+                    cb(ba, "beta_alpha", layer_i);
+                }
                 const int64_t n_z   = head_v_dim * num_v_heads;
                 const int64_t n_qkv = qkvz->ne[0] - n_z;
                 qkv_mixed = ggml_view_3d(ctx0, qkvz, n_qkv, n_t, 1, qkvz->nb[1], qkvz->nb[1]*n_t, 0);
@@ -2579,15 +2516,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear_few(
             z         = qkvz.second;
         }
         if (!beta) {
-            if (layer.ssm_beta_alpha_cat) {
-                ggml_tensor * ba = build_lora_mm(layer.ssm_beta_alpha_cat, x);
-                cb(ba, "beta_alpha", layer_i);
-                beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_t, 1, ggml_element_size(ba), ba->nb[1], ba->nb[1]*n_t, 0);
-                alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_t, 1, ba->nb[1], ba->nb[1]*n_t, ggml_row_size(ba->type, num_v_heads));
-            } else {
-                beta  = ggml_reshape_4d(ctx0, build_lora_mm(layer.ssm_beta,  x, layer.ssm_beta_s),  1, num_v_heads, n_t, 1);
-                alpha = ggml_reshape_3d(ctx0, build_lora_mm(layer.ssm_alpha, x, layer.ssm_alpha_s), num_v_heads, n_t, 1);
-            }
+            build_gdn_beta_alpha(x, layer_i, n_t, 1, beta, alpha);
         }
     };
     hooks.make_conv_state = [&](llm_graph_input_rs * in, ggml_tensor * st, ggml_tensor * qkv, int64_t ksz, int64_t ch, int layer_i) {
@@ -2596,6 +2525,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear_few(
     hooks.norm_gated = [&](ggml_tensor * in, ggml_tensor * w, ggml_tensor * g, int layer_i) {
         return build_norm_gated(in, w, g, layer_i);
     };
+    if (ggml_tensor * one = build_q35moe_gdn_one(inp, cur, il, hooks)) {
+        return one;
+    }
     return build_q35moe_gdn_few(inp, cur, il, hooks);
 }
 #endif
@@ -2624,13 +2556,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     GGML_ASSERT(!cparams.rs_replay || !mctx_cur->gdn_replay());
     const bool replay_ub = mctx_cur->gdn_replay() && mctx_cur->rs_replay_ubatch(ubatch);
     if (mctx_cur->gdn_replay() && !replay_ub) {
-        build_rs_replay_settle(inp, il);
+        build_q35moe_rs_replay_settle(inp, il);
     }
-    if (ggml_tensor * one = build_layer_attn_linear_one(inp, cur, il)) {
-        return one;
-    }
-    if (ggml_tensor * few = build_layer_attn_linear_few(inp, cur, il)) {
-        return few;
+    if (ggml_tensor * fast = build_layer_attn_linear_fast(inp, cur, il)) {
+        return fast;
     }
     GGML_ASSERT(!replay_ub && "a replay ubatch takes the few path");
 #endif
@@ -2648,22 +2577,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
-    if (model.layers[il].ssm_beta_alpha_cat) {
-        // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
-        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
-        cb(ba, "beta_alpha", il);
-
-        beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
-                ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
-        alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
-                ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
-    } else {
-        beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
-        beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
-
-        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
-        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
-    }
+    build_gdn_beta_alpha(cur, il, n_seq_tokens, n_seqs, beta, alpha);
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
 
@@ -2882,20 +2796,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     }
 #endif
 
+    // Prefill can schedule the shared expert before routing. Both orders build the same projection.
+    auto build_shared_expert = [&]() {
+        const auto & layer = model.layers[il];
+        ggml_tensor * shared = build_ffn(cur,
+            layer.ffn_up_shexp,   nullptr, layer.ffn_up_shexp_s,
+            layer.ffn_gate_shexp, nullptr, layer.ffn_gate_shexp_s,
+            layer.ffn_down_shexp, nullptr, layer.ffn_down_shexp_s,
+            nullptr,
+            LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(shared, "ffn_shexp", il);
+#ifdef GGML_HIP_GFX1103_FAST
+        qwen4exp_shgluq8_mark(shared, layer.ffn_down_shexp, cparams, model, loras, il, cur->ne[1]);
+#endif
+        return shared;
+    };
+
     ggml_tensor * ffn_shexp   = nullptr;
     ggml_tensor * shared_gate = nullptr;
 #ifdef GGML_HIP_GFX1103_FAST
     const bool shexp_first = model.layers[il].ffn_up_shexp != nullptr &&
         qwen4exp_prompt_order(GGML_KPERF_QWEN35MOE_FFNTAIL, "qwen35moe.ffntail", cparams, model, loras, il, cur->ne[1]);
     if (shexp_first) {
-        ffn_shexp = build_ffn(cur,
-            model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-            model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-            model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
-            NULL,
-            LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
-        qwen4exp_shgluq8_mark(ffn_shexp, model.layers[il].ffn_down_shexp, cparams, model, loras, il, cur->ne[1]);
+        ffn_shexp = build_shared_expert();
         ggml_build_forward_expand(gf, ffn_shexp);
 
         shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
@@ -2925,17 +2848,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
         if (ffn_shexp == nullptr) {
-            ffn_shexp =
-                build_ffn(cur,
-                    model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                    model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                    model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
-                    NULL,
-                    LLM_FFN_SILU, LLM_FFN_PAR, il);
-            cb(ffn_shexp, "ffn_shexp", il);
-#ifdef GGML_HIP_GFX1103_FAST
-            qwen4exp_shgluq8_mark(ffn_shexp, model.layers[il].ffn_down_shexp, cparams, model, loras, il, cur->ne[1]);
-#endif
+            ffn_shexp = build_shared_expert();
 
             // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
             shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);

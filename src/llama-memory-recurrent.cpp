@@ -1095,7 +1095,7 @@ uint32_t llama_memory_recurrent::rs_replay_t_max() const {
         return 0;
     }
 #ifdef GGML_HIP_GFX1103_FAST
-    // the limit of the graph (build_layer_attn_linear_few)
+    // Keep replay batches within the limit of build_q35moe_gdn_few.
     return std::min<uint32_t>(n_rs_seq + 1, (uint32_t) ggml_q35moe_gdn_few_max());
 #else
     return n_rs_seq + 1;
