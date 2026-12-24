@@ -1703,15 +1703,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--checkpoint-stride"}, "N",
-        "checkpoint text prompts at positive multiples of N instead of relative offsets (0 = disabled)",
+        {"--checkpoint-stride"}, "N[,T]",
+        "checkpoint text prompts every N tokens, optionally every T tokens from the last complete 2*T block (0 = disabled)",
         [](common_params & params, const std::string & value) {
             size_t end = 0;
             const int stride = std::stoi(value, &end);
-            if (stride < 0 || end != value.size()) {
-                throw std::invalid_argument("checkpoint-stride must be a non-negative integer");
+            if (stride < 0 || (end < value.size() && value[end] != ',')) {
+                throw std::invalid_argument("checkpoint-stride expects N or N,T");
             }
-            params.checkpoint_stride = stride;
+            int tail = 0;
+            if (end < value.size()) {
+                const std::string suffix = value.substr(end + 1);
+                tail = std::stoi(suffix, &end);
+                if (end != suffix.size() || tail <= 0 || tail >= stride || stride % tail != 0) {
+                    throw std::invalid_argument("checkpoint-stride T must be a positive proper divisor of N");
+                }
+            }
+            params.checkpoint_stride      = stride;
+            params.checkpoint_tail_stride = tail;
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_STRIDE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

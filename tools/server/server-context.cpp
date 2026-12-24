@@ -3554,7 +3554,8 @@ private:
 
     bool checkpoint_at_end(const server_slot & slot) const {
         if (const int32_t stride = checkpoint_stride(slot); stride > 0) {
-            return slot.task->n_tokens() % stride == 0;
+            const auto n = slot.task->n_tokens();
+            return server_checkpoint_on_grid(n, n, stride, params_base.checkpoint_tail_stride);
         }
         const auto & offsets = params_base.checkpoint_offsets;
         return std::find(offsets.begin(), offsets.end(), 0) != offsets.end();
@@ -5788,6 +5789,9 @@ private:
 
                     bool do_checkpoint = can_checkpoint(slot);
                     const int32_t stride = checkpoint_stride(slot);
+                    const auto on_grid = [&](int64_t pos) {
+                        return server_checkpoint_on_grid(pos, slot.task->n_tokens(), stride, params_base.checkpoint_tail_stride);
+                    };
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -5924,7 +5928,7 @@ private:
                         // Count from the beginning of this slot, not from a restored prefix or the start of the shared batch.
                         if (do_checkpoint && stride > 0) {
                             const auto pos = slot.prompt.n_tokens();
-                            if (pos % stride == 0 || is_head(pos)) {
+                            if (on_grid(pos) || is_head(pos)) {
                                 break;
                             }
                             continue;
@@ -6027,7 +6031,7 @@ private:
 
                     if (stride > 0) {
                         // An unrelated batch limit or message boundary must not create an off-grid checkpoint.
-                        do_checkpoint = do_checkpoint && (is_head_start || (n_tokens_start > 0 && n_tokens_start % stride == 0));
+                        do_checkpoint = do_checkpoint && (is_head_start || on_grid(n_tokens_start));
                     } else {
                         do_checkpoint = do_checkpoint && (
                                 slot.prompt.checkpoints.empty() ||

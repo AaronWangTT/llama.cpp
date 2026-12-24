@@ -73,6 +73,21 @@ std::vector<bool> server_ckpt_kept(const std::vector<int64_t> & n_tokens, const 
 // checkpoints that a slot keeps (another conversation, a restored state) do not move the breaks.
 bool server_user_cut(const common_chat_msg_spans & spans, int32_t pos, int32_t min_step);
 
+// Absolute text positions. Start the finer grid at the last complete pair of tail intervals,
+// including the boundary itself even when it falls between two coarse checkpoints.
+inline bool server_checkpoint_on_grid(int64_t pos, int64_t total, int32_t stride, int32_t tail) {
+    if (stride <= 0 || pos <= 0 || pos > total) {
+        return false;
+    }
+    if (tail > 0) {
+        const int64_t pair = 2LL * tail;
+        if (pos >= total - total % pair - pair) {
+            return pos % tail == 0;
+        }
+    }
+    return pos % stride == 0;
+}
+
 // A custom offset can exceed the batch size. Only the default offsets are capped.
 inline bool server_checkpoint_cut(int32_t remaining, int32_t piece, int32_t n_batch, const std::vector<int32_t> & offsets) {
     if (remaining <= 0) {

@@ -534,6 +534,27 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+static void test_server_checkpoint_grid(testing & t) {
+    auto cuts = [](int total, int start, int tail = 256) {
+        std::vector<int> result;
+        for (int pos = start + 1; pos <= total; ++pos) {
+            if (server_checkpoint_on_grid(pos, total, 1024, tail)) {
+                result.push_back(pos);
+            }
+        }
+        return result;
+    };
+    t.assert_true("short prompt", cuts(511, 0) == std::vector<int>({ 256 }));
+    t.assert_true("aligned endpoint", cuts(8192, 6144) == std::vector<int>({ 7168, 7680, 7936, 8192 }));
+    t.assert_true("308 remainder", cuts(8500, 7168) == std::vector<int>({ 7680, 7936, 8192, 8448 }));
+    t.assert_true("511 remainder", cuts(8703, 7168) == std::vector<int>({ 7680, 7936, 8192, 8448 }));
+    t.assert_true("next fine block", cuts(8704, 7168) == std::vector<int>({ 8192, 8448, 8704 }));
+    t.assert_true("off-grid resume", cuts(8882, 8682) == std::vector<int>({ 8704 }));
+    t.assert_true("no fine stride", cuts(8882, 7168, 0) == std::vector<int>({ 8192 }));
+    t.assert_true("no initial save", !server_checkpoint_on_grid(0, 512, 1024, 256));
+    t.assert_true("disabled grid", !server_checkpoint_on_grid(512, 512, 0, 0));
+}
+
 // --checkpoint-keep-system and --checkpoint-system-end: the context checkpoints that stay when the list is full
 static void test_server_ckpt_kept(testing & t) {
     auto kept = [](std::vector<int64_t> n_tokens, std::vector<int64_t> heads, int32_t n_max) {
@@ -2534,6 +2555,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_checkpoint_grid", test_server_checkpoint_grid);
     t.test("server_ckpt_kept", test_server_ckpt_kept);
     t.test("server_sched_split", test_server_sched_split);
     t.test("tokens_same_text", test_tokens_same_text);

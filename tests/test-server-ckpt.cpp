@@ -320,13 +320,14 @@ static void run_stop(const common_params & params_base, const std::string & mtp_
 }
 
 // Absolute cuts survive off-grid appends and ignore message positions and the ordinary minimum spacing.
-static void run_stride(common_params params) {
+static void run_stride(common_params params, bool tiered) {
     params.n_parallel             = 1;
     params.n_ctx                  = 256;
     params.n_batch                = 64;
     params.n_ubatch               = 16;
-    params.n_ctx_checkpoints      = 4;
-    params.checkpoint_stride      = 16;
+    params.n_ctx_checkpoints      = tiered ? 8 : 4;
+    params.checkpoint_stride      = tiered ? 32 : 16;
+    params.checkpoint_tail_stride = tiered ? 8 : 0;
     params.checkpoint_keep_system = true;
     params.checkpoint_min_step    = 2000;
     params.cache_ram_mib          = 0;
@@ -338,7 +339,7 @@ static void run_stride(common_params params) {
         return;
     }
     const int n_vocab = llama_vocab_n_tokens(srv.vocab);
-    auto prompt = make_tokens(96, 41, n_vocab);
+    auto prompt = make_tokens(144, 41, n_vocab);
     auto request = [&](int n, int expected, int predict = 1) {
         const auto spans = make_spans({ { COMMON_CHAT_ROLE_SYSTEM, 0 }, { COMMON_CHAT_ROLE_USER, 23 } }, n);
         const json data = { { "n_predict", predict }, { "temperature", 0.0 }, { "cache_prompt", true },
@@ -348,6 +349,24 @@ static void run_stride(common_params params) {
                 string_format("stride: prompt %d reuses %d tokens (got %d)", n, expected, r.n_cache).c_str());
         return r;
     };
+
+    if (tiered) {
+        request(96, 0); // saves 32, 64, 80, 88, 96
+        prompt[72] = prompt[73];
+        request(90, 64); // 72 is on the new grid, but not in the old state
+        request(90, 88);
+        const auto endpoint = request(120, 90, 2);
+        check(endpoint.tokens.size() == 2, "stride: generation advanced past the aligned endpoint");
+        if (!endpoint.tokens.empty() && endpoint.tokens[0] == prompt[120]) {
+            prompt[120] = prompt[121];
+        }
+        request(121, 120);
+        request(128, 121);
+        request(128, 120);
+        prompt[80] = prompt[81];
+        request(85, 80); // an older fine point survived the move to a coarser grid
+        return;
+    }
 
     request(29, 0);
     const auto endpoint = request(64, 29, 2);
@@ -393,7 +412,8 @@ int main(int argc, char ** argv) {
 
     run_system_end(params, true);
     run_system_end(params, false);
-    run_stride(params);
+    run_stride(params, false);
+    run_stride(params, true);
 
     if (!mtp_model.empty()) {
         run_stop(params, mtp_model);

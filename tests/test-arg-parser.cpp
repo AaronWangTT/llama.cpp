@@ -305,16 +305,20 @@ static void test(void) {
     }
 
     {
-        for (const auto * bad : { "-1", "512x", "999999999999999999999999" }) {
+        for (const auto * bad : { "-1", "512x", "999999999999999999999999", "512,", "0,256", "512,0", "512,-1",
+                                  "512,512", "512,1024", "512,192", "512,256x", "512,256,128", "512,999999999999" }) {
             common_params p;
             argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-stride", bad};
             assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
         }
         common_params p;
-        assert(p.checkpoint_stride == 0);
+        assert(p.checkpoint_stride == 0 && p.checkpoint_tail_stride == 0);
+        argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-stride", "1024,256"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        assert(p.checkpoint_stride == 1024 && p.checkpoint_tail_stride == 256);
         argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-stride", "512"};
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
-        assert(p.checkpoint_stride == 512 && p.checkpoint_offsets.empty());
+        assert(p.checkpoint_stride == 512 && p.checkpoint_tail_stride == 0 && p.checkpoint_offsets.empty());
         common_params conflict;
         argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-offsets", "0", "--checkpoint-stride", "512"};
         assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), conflict, LLAMA_EXAMPLE_SERVER));
