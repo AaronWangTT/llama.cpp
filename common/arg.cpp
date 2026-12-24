@@ -911,6 +911,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.mmproj_use_gpu = params.mmproj_device != nullptr;
     }
 
+    if (params.checkpoint_stride > 0 && !params.checkpoint_offsets.empty()) {
+        throw std::invalid_argument("--checkpoint-stride and --checkpoint-offsets are mutually exclusive");
+    }
+
     if (params.prompt_cache_all && (params.interactive || params.interactive_first)) {
         throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
     }
@@ -1698,6 +1702,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.checkpoint_min_step = value;
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--checkpoint-stride"}, "N",
+        "checkpoint text prompts at positive multiples of N instead of relative offsets (0 = disabled)",
+        [](common_params & params, const std::string & value) {
+            size_t end = 0;
+            const int stride = std::stoi(value, &end);
+            if (stride < 0 || end != value.size()) {
+                throw std::invalid_argument("checkpoint-stride must be a non-negative integer");
+            }
+            params.checkpoint_stride = stride;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_STRIDE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--checkpoint-offsets"}, "N0,N1,...",
         "checkpoint this many tokens before the prompt ends; 0 also saves the completed text prompt (default: ubatch size + 4, 4)",

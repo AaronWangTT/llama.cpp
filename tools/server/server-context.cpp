@@ -3548,7 +3548,14 @@ private:
                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0);
     }
 
-    bool checkpoint_at_end() const {
+    int32_t checkpoint_stride(const server_slot & slot) const {
+        return slot.task->tokens.has_mtmd ? 0 : params_base.checkpoint_stride;
+    }
+
+    bool checkpoint_at_end(const server_slot & slot) const {
+        if (const int32_t stride = checkpoint_stride(slot); stride > 0) {
+            return slot.task->n_tokens() % stride == 0;
+        }
         const auto & offsets = params_base.checkpoint_offsets;
         return std::find(offsets.begin(), offsets.end(), 0) != offsets.end();
     }
@@ -3558,11 +3565,17 @@ private:
 
         const auto heads = ckpt_heads(slot);
 
+        // A restored grid point is already present. Check before eviction, even at capacity.
+        const bool grid = checkpoint_stride(slot) > 0;
+        if (grid && !slot.prompt.checkpoints.empty() && slot.prompt.checkpoints.back()->n_tokens == slot.prompt.n_tokens() - n_tokens_cur) {
+            return;
+        }
+
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
         // --checkpoint-keep-system: the kept checkpoints stay anyway, the next one is not too close to them
-        {
+        if (!grid) {
             const auto kept = ckpt_kept(slot, heads);
 
             int64_t last = -1;
@@ -5657,7 +5670,7 @@ private:
                             // --checkpoint-keep-system: a context checkpoint near the end of the prefix shared with this or another state (system prompt and tools), the next prompt with that prefix starts there
                             // it is 64 tokens before the end: a prompt that differs a little earlier (another value in the same line) can start there too
                             // --sched-invariant: not done, the other states would move the breaks of this prompt
-                            if (params_base.checkpoint_keep_system && !params_base.sched_invariant) {
+                            if (params_base.checkpoint_keep_system && !params_base.sched_invariant && checkpoint_stride(slot) == 0) {
                                 const int32_t n_ckpt = std::max(n_prefix, n_shared_other(slot, input_tokens)) - 64;
                                 if (n_ckpt - n_past >= std::max(1, params_base.checkpoint_min_step)) {
                                     slot.n_tokens_ckpt_shared = n_ckpt;
@@ -5774,6 +5787,7 @@ private:
                     }
 
                     bool do_checkpoint = can_checkpoint(slot);
+                    const int32_t stride = checkpoint_stride(slot);
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -5907,6 +5921,15 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
                         n_piece++;
 
+                        // Count from the beginning of this slot, not from a restored prefix or the start of the shared batch.
+                        if (do_checkpoint && stride > 0) {
+                            const auto pos = slot.prompt.n_tokens();
+                            if (pos % stride == 0 || is_head(pos)) {
+                                break;
+                            }
+                            continue;
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         // --sched-invariant: min step past the last user message break of the prompt, see server_user_cut()
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -5979,7 +6002,7 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end && !is_offset_start && !is_shared_end && !is_head_start && !params_base.checkpoint_mid_prompt) {
+                        if (stride == 0 && !is_user_start && !near_prompt_end && !is_offset_start && !is_shared_end && !is_head_start && !params_base.checkpoint_mid_prompt) {
                             do_checkpoint = false;
                         }
                     }
@@ -5997,16 +6020,20 @@ private:
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
                     // An append can start at the previous prompt's endpoint. Do not evict another checkpoint to save it again.
-                    if (do_checkpoint && checkpoint_at_end() && slot.stats.n_prompt_cached == (uint64_t) n_tokens_start &&
+                    if (do_checkpoint && checkpoint_at_end(slot) && slot.stats.n_prompt_cached == (uint64_t) n_tokens_start &&
                             !slot.prompt.checkpoints.empty() && slot.prompt.checkpoints.back()->n_tokens == n_tokens_start) {
                         do_checkpoint = false;
                     }
 
-                    // no need to create checkpoints that are too close together, unless it's the last user message
-                    do_checkpoint = do_checkpoint && (
-                            slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end || is_offset_start || is_shared_end || is_head_start ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                    if (stride > 0) {
+                        // An unrelated batch limit or message boundary must not create an off-grid checkpoint.
+                        do_checkpoint = do_checkpoint && (is_head_start || (n_tokens_start > 0 && n_tokens_start % stride == 0));
+                    } else {
+                        do_checkpoint = do_checkpoint && (
+                                slot.prompt.checkpoints.empty() ||
+                                is_last_user_message || near_prompt_end || is_offset_start || is_shared_end || is_head_start ||
+                                n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                    }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
@@ -6758,8 +6785,8 @@ private:
 
                 GGML_ASSERT(slot.task->need_sampling());
 
-                // Offset 0 needs the last target row and the completed draft mirror, before sampling mutates the slot.
-                if (checkpoint_at_end() && can_checkpoint(slot) && !slot.task->is_parent() && !slot.task->is_child() &&
+                // Aligned endpoints and offset 0 need the last target row and the completed draft mirror before sampling.
+                if (checkpoint_at_end(slot) && can_checkpoint(slot) && !slot.task->is_parent() && !slot.task->is_child() &&
                         !slot.task->is_stateless() && !slot.prompt.tokens.has_mtmd && slot.prompt.n_tokens() > 1 &&
                         slot.prompt.n_tokens() == slot.task->n_tokens() && server_prompt_memory_holds(slot.prompt.tokens, ctx_tgt, slot.id) &&
                         (!ctx_dft || (dft_mirror && server_prompt_memory_holds(slot.prompt.tokens, ctx_dft, slot.id)))) {

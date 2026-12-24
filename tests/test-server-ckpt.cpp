@@ -319,6 +319,55 @@ static void run_stop(const common_params & params_base, const std::string & mtp_
     srv.stop();
 }
 
+// Absolute cuts survive off-grid appends and ignore message positions and the ordinary minimum spacing.
+static void run_stride(common_params params) {
+    params.n_parallel             = 1;
+    params.n_ctx                  = 256;
+    params.n_batch                = 64;
+    params.n_ubatch               = 16;
+    params.n_ctx_checkpoints      = 4;
+    params.checkpoint_stride      = 16;
+    params.checkpoint_keep_system = true;
+    params.checkpoint_min_step    = 2000;
+    params.cache_ram_mib          = 0;
+    params.speculative.types      = {};
+
+    test_server srv;
+    if (!srv.start(params)) {
+        check(false, "stride: load recurrent model");
+        return;
+    }
+    const int n_vocab = llama_vocab_n_tokens(srv.vocab);
+    auto prompt = make_tokens(96, 41, n_vocab);
+    auto request = [&](int n, int expected, int predict = 1) {
+        const auto spans = make_spans({ { COMMON_CHAT_ROLE_SYSTEM, 0 }, { COMMON_CHAT_ROLE_USER, 23 } }, n);
+        const json data = { { "n_predict", predict }, { "temperature", 0.0 }, { "cache_prompt", true },
+                            { "ignore_eos", true }, { "return_tokens", true } };
+        const auto r = srv.complete(llama_tokens(prompt.begin(), prompt.begin() + n), spans, data);
+        check(r.ok && r.n_cache == expected,
+                string_format("stride: prompt %d reuses %d tokens (got %d)", n, expected, r.n_cache).c_str());
+        return r;
+    };
+
+    request(29, 0);
+    const auto endpoint = request(64, 29, 2);
+    // Diverge from the generated token. Only a post-decode endpoint can recover all 64 prompt rows.
+    if (!endpoint.tokens.empty() && endpoint.tokens[0] == prompt[64]) {
+        prompt[64] = prompt[65];
+    }
+    request(65, 64);
+    request(80, 65);
+    request(80, 64); // exact replay needs logits, not the endpoint
+    prompt[48] = prompt[49];
+    request(55, 48); // the preceding grid point survived the append and replay
+    prompt[32] = prompt[33];
+    request(37, 16); // 32 was evicted, 16 was protected, and the user boundary at 23 was not saved
+    prompt[32] = prompt[34];
+    request(38, 32); // the replacement branch recreated 32
+    prompt[31] = prompt[32];
+    request(39, 16); // old states beyond the common prefix cannot be reused
+}
+
 int main(int argc, char ** argv) {
     common_params params;
 
@@ -344,6 +393,7 @@ int main(int argc, char ** argv) {
 
     run_system_end(params, true);
     run_system_end(params, false);
+    run_stride(params);
 
     if (!mtp_model.empty()) {
         run_stop(params, mtp_model);

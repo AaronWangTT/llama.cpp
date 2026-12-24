@@ -304,6 +304,22 @@ static void test(void) {
         assert(p.checkpoint_offsets == std::vector<int32_t>({2048, 0}));
     }
 
+    {
+        for (const auto * bad : { "-1", "512x", "999999999999999999999999" }) {
+            common_params p;
+            argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-stride", bad};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        }
+        common_params p;
+        assert(p.checkpoint_stride == 0);
+        argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-stride", "512"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        assert(p.checkpoint_stride == 512 && p.checkpoint_offsets.empty());
+        common_params conflict;
+        argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-offsets", "0", "--checkpoint-stride", "512"};
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), conflict, LLAMA_EXAMPLE_SERVER));
+    }
+
     printf("test-arg-parser: test valid usage\n\n");
 
     argv = {"binary_name", "-m", "model_file.gguf"};

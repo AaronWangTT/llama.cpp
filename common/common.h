@@ -685,6 +685,7 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    int32_t checkpoint_stride   = 0;     // absolute text prompt checkpoint interval, 0 = use offsets
     std::vector<int32_t> checkpoint_offsets;     // context checkpoints that many tokens before the end of the prompt, empty = default
     bool    checkpoint_mid_prompt = false; // context checkpoints between the batches of a prompt, min step apart
     bool    checkpoint_keep_system = false; // context checkpoint at the end of a prefix shared with another state, the first checkpoint stays
