@@ -64,18 +64,23 @@ static void check(bool ok, const char * what) {
 struct counts {
     int gluq8   = 0;
     int upq8    = 0;
+    int split   = 0; // split products that also write the quantized SwiGLU
     int kept    = 0; // qshare: products that quantized and kept their input
     int shared  = 0; // qshare: products that took the input of the product before
     int addnorm = 0;
     int pfres   = 0; // qwen35moe.pfres kernels: none at 2560 values
     bool operator==(const counts & o) const {
-        return gluq8 == o.gluq8 && upq8 == o.upq8 && kept == o.kept && shared == o.shared && addnorm == o.addnorm && pfres == o.pfres;
+        return gluq8 == o.gluq8 && upq8 == o.upq8 && split == o.split && kept == o.kept && shared == o.shared && addnorm == o.addnorm && pfres == o.pfres;
     }
 };
 static counts g_got;
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
     int nodes = 0, a = 0, b = 0;
+    if (std::strstr(text, "QWEN35_XS_SPLIT_HIT") && std::strstr(text, "upq8=1")) {
+        g_got.split++;
+        return;
+    }
     if (std::strstr(text, "QWEN35_UPQ8_HIT")) {
         g_got.upq8++;
         return;
@@ -448,7 +453,7 @@ static const test_case cases[] = {
 
 int main(int argc, char ** argv) {
     check(argc == 2, "usage: qwen35-hip-pffuse ABS_LIBDIR");
-    setenv("GGML_KPERF_TRACE", "qwen35.upq8,qwen35.gluq8,qwen35.qshare,qwen35.pfaddnorm,qwen35moe.pfres", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35.xs_split,qwen35.upq8,qwen35.gluq8,qwen35.qshare,qwen35.pfaddnorm,qwen35moe.pfres", 1);
     const bool gluq8   = ggml_kperf_on(GGML_KPERF_QWEN35_GLUQ8);
     const bool qshare  = ggml_kperf_on(GGML_KPERF_QWEN35_QSHARE);
     const bool addnorm = ggml_kperf_on(GGML_KPERF_QWEN35_PFADDNORM);
@@ -477,7 +482,7 @@ int main(int argc, char ** argv) {
 
     std::normal_distribution<float> nd(0.0f, 1.0f);
     // 8: MMVQ; 100: a partial tile; more than 128: a Q6_K product on hipBLAS with qwen35.q6k_mmq off
-    static const int64_t sizes[] = { 512, 9, 16, 64, 100, 128, 192, 8 };
+    static const int64_t sizes[] = { 512, 9, 16, 64, 100, 128, 192, 385, 448, 576, 8 };
     uint64_t hash    = 0xcbf29ce484222325ull;
     long     n_count = 0;
     for (const int64_t n : sizes) {
@@ -517,10 +522,13 @@ int main(int argc, char ** argv) {
             if (!gluq8) {
                 want.gluq8 = 0;
             }
+            if (ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) && (n == 448 || n == 576)) {
+                want.split = want.upq8;
+            }
             const bool ok = g_got == want;
-            std::printf("%4lld tokens, %s: hash %016llx, gluq8 %d upq8 %d kept %d shared %d addnorm %d pfres %d (expected %d %d %d %d %d %d)%s\n",
-                (long long) n, tc.name, (unsigned long long) h, g_got.gluq8, g_got.upq8, g_got.kept, g_got.shared, g_got.addnorm, g_got.pfres,
-                want.gluq8, want.upq8, want.kept, want.shared, want.addnorm, want.pfres, ok ? "" : " COUNT");
+            std::printf("%4lld tokens, %s: hash %016llx, gluq8 %d upq8 %d split %d kept %d shared %d addnorm %d pfres %d (expected %d %d %d %d %d %d %d)%s\n",
+                (long long) n, tc.name, (unsigned long long) h, g_got.gluq8, g_got.upq8, g_got.split, g_got.kept, g_got.shared, g_got.addnorm, g_got.pfres,
+                want.gluq8, want.upq8, want.split, want.kept, want.shared, want.addnorm, want.pfres, ok ? "" : " COUNT");
             n_count += !ok;
         }
     }

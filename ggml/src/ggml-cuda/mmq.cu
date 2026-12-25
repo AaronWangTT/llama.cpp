@@ -581,23 +581,24 @@ void ggml_cuda_mul_mat_q(
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
         if (mmq_kquant_xs_wanted(src0, src1, dst, cc, J_best, fallback, prec_src1, fusion != nullptr)) {
+            const bool split = src0->type == GGML_TYPE_Q4_K && s1 >= ne01 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT);
+            const mmq_kquant_xs_tiling t = mmq_kquant_xs_get_tiling(ne11, split);
             if (ggml_kperf_trace(GGML_KPERF_HIP_MMQ_KQUANT_XS)) {
-                const mmq_kquant_xs_tiling t = mmq_kquant_xs_get_tiling(ne11);
                 GGML_LOG_INFO("HIP_MMQ_KQUANT_XS_HIT %s type=%s rows=%lld k=%lld cols=%lld J=%d group=%d\n", dst->name, ggml_type_name(src0->type),
                     (long long) ne01, (long long) ne00, (long long) ne11, t.J, t.G);
             }
             ggml_cuda_upq8 & upq8 = ctx.q35moe_upq8;
             if (upq8.glu && !upq8.made && upq8.glu->src[1] == dst) {
                 GGML_ASSERT(upq8.size >= (size_t) ne11*(ne01/QK8_1_MMQ)*sizeof(block_q8_1_mmq));
-                ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, upq8.q8, ne01, s01, ne11, s1, ne00 / QK_K, stream,
+                ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, upq8.q8, ne01, s01, ne11, s1, ne00 / QK_K, t, stream,
                     (const float *) upq8.glu->src[0]->data, upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4);
                 upq8.made = true;
                 if (ggml_kperf_trace(GGML_KPERF_QWEN35_UPQ8)) {
                     GGML_LOG_INFO("QWEN35_UPQ8_HIT rows=%lld k=%lld cols=%lld J=%d d4=%d\n", (long long) ne01, (long long) ne00,
-                        (long long) ne11, mmq_kquant_xs_get_tiling(ne11).J, int(upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4));
+                        (long long) ne11, t.J, int(upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4));
                 }
             } else {
-                ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, dst_d, ne01, s01, ne11, s1, ne00 / QK_K, stream);
+                ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, dst_d, ne01, s01, ne11, s1, ne00 / QK_K, t, stream);
             }
             CUDA_CHECK(cudaGetLastError());
             return;
@@ -892,9 +893,10 @@ static bool qwen35_upq8_site(const ggml_cgraph * graph, const int i, const int i
     const ggml_tensor * up   = graph->nodes[i];
     const ggml_tensor * glu  = graph->nodes[i + 1];
     const ggml_tensor * down = graph->nodes[i + 2];
+    // The two tilings cover exactly the same complete widths: full J128 tiles and optionally a full J64.
     if (gate->op != GGML_OP_MUL_MAT || !(gate->flags & GGML_TENSOR_FLAG_COMPUTE) || gate->view_src ||
             glu->src[0] != gate || glu->src[1] != up || gate->src[1] != up->src[1] || up->src[0]->type != GGML_TYPE_Q4_K ||
-            gate->src[0]->type != GGML_TYPE_Q4_K || up->ne[0] % MATRIX_ROW_PADDING != 0 || up->ne[1] % mmq_kquant_xs_get_tiling(up->ne[1]).J != 0) {
+            gate->src[0]->type != GGML_TYPE_Q4_K || up->ne[0] % MATRIX_ROW_PADDING != 0 || up->ne[1] % 64 != 0) {
         return false;
     }
     const auto buft = ggml_backend_cuda_buffer_type(id);

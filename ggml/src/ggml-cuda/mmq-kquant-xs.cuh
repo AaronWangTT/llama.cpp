@@ -33,18 +33,24 @@ static constexpr float mmq_kquant_xs_magic_f = 12582912.0f;
 struct mmq_kquant_xs_tiling {
     int J;
     int G;
+    int tail; // columns served by a separate 64-column tile, or zero
 };
 
-static mmq_kquant_xs_tiling mmq_kquant_xs_get_tiling(const int64_t ncols) {
-    if (ncols <= 64 || (ncols % 128 != 0 && ncols % 128 <= 64)) {
-        return { 64, 0 };
+static inline mmq_kquant_xs_tiling mmq_kquant_xs_get_tiling(const int64_t ncols, const bool split) {
+    const int rem = ncols % 128;
+    if (ncols <= 64 || (rem != 0 && rem <= 64)) {
+        // Only split if the full tiles can use the paired column order.
+        if (split && ncols / 128 >= 3) {
+            return { 128, 2, rem };
+        }
+        return { 64, 0, 0 };
     }
-    return { 128, (ncols + 127)/128 >= 3 ? 2 : 0 };
+    return { 128, (ncols + 127)/128 >= 3 ? 2 : 0, 0 };
 }
 
 // mmq-kquant-xs.cu: nrows % 64 == 0, ncols >= 64, y is the Q8_1 copy of mul_mat_q for the type
 void ggml_cuda_mmq_kquant_xs(ggml_type type, const char * x, const int * y, void * dst, int64_t nrows, int64_t stride_row_x,
-        int64_t ncols, int64_t stride_col_dst, int64_t nkb, cudaStream_t stream, const float * gate = nullptr, bool d4 = false);
+        int64_t ncols, int64_t stride_col_dst, int64_t nkb, mmq_kquant_xs_tiling t, cudaStream_t stream, const float * gate = nullptr, bool d4 = false);
 
 template <ggml_type type> struct mmq_kquant_xs_traits;
 template <> struct mmq_kquant_xs_traits<GGML_TYPE_Q4_K> {
@@ -414,7 +420,7 @@ static __device__ __forceinline__ void mmq_kquant_xs_write_up(const float * __re
 
 // grid (G, row tiles, column groups): block (x, y, z) takes column tile z*G + x and row tile y (G = number of column tiles: no groups)
 // sk: a warp whose columns all lie past the end skips its products (it still loads and unpacks x)
-template <ggml_type type, int nw, int jw, bool e2, bool sk, bool upq8>
+template <ggml_type type, int nw, int jw, bool e2, bool sk, bool upq8, bool tail>
 __launch_bounds__(32*nw) __attribute__((amdgpu_waves_per_eu(4)))
 static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __restrict__ y, void * __restrict__ out,
         const int stride_row_x, const int ncols_y, const int stride_col_dst, const int nkb, const int ntj, const float * gate, const bool d4) {
@@ -431,7 +437,10 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
         return;
     }
     const int row0 = blockIdx.y*mmq_kquant_xs_I;
-    const int colw = jt*J + threadIdx.y*jw;
+    // Use absolute columns for gate, packed outputs and F32 stores. Q8_1 stages keep the full pitch.
+    static_assert(!tail || (type == GGML_TYPE_Q4_K && J == 64 && (sk || upq8)), "short Q4_K tail");
+    const int col0 = tail ? ncols_y/128*128 : 0;
+    const int colw = col0 + jt*J + threadIdx.y*jw;
     const int jl   = threadIdx.x % 16;
     const int stride_row_bytes = stride_row_x*sizeof(typename mmq_kquant_xs_traits<type>::block);
     const int ns = 2*nkb;

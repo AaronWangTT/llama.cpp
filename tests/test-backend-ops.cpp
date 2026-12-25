@@ -13531,6 +13531,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Q4_K: cover two K stages with a one-column tail, and split after even and odd numbers of full tiles.
+    for (const auto & nk : std::vector<std::array<int64_t, 2>>{{385, 256}, {513, 256}, {820, 2560}, {900, 4096}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, nk[0], nk[1], {1, 1}, {1, 1}));
+    }
+
 #if 0
     {
         // Test paths in OpenCL
