@@ -205,7 +205,7 @@ int main(int argc, char ** argv) {
         return fa_ref_setup({}) ? 0 : 2;
     }
     if (!ref) {
-        setenv("GGML_KPERF_OFF", "qwen35moe.pfkeep", 1); // the pfqpre kernel, not the kernel inside it
+        setenv("GGML_KPERF_OFF", "qwen35.pfslice,qwen35moe.pfkeep", 1); // the pfqpre kernel, not the kernel inside it
     }
     setenv("GGML_KPERF_TRACE", "qwen35.pfvalu,qwen35moe.pfvalu,qwen35.pfqpre,qwen35moe.pfqpre,qwen35moe.pfkeep", 1);
     if (ref_fa && !fa_ref_setup({})) {

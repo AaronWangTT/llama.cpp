@@ -1,7 +1,7 @@
-// Fixture for qwen35moe.pfslice (ggml/src/ggml-cuda/qwen35-pfslice.cuh).
-// FLASH_ATTN_EXT with K/V row lists in the shapes of the prompt attention of qwen35moe (head size 256, GQA 8) and of qwen35 (GQA 4, which has no pfslice kernel), F16 and Q8_0 K/V.
-// The fixture runs every case on ROCm0 with the entries on and counts the Q35MOE_PFSLICE_HIT lines: one per op that passes the guards of the candidate row, none for the others.
-// Before its own cases it runs itself with GGML_KPERF_OFF=qwen35moe.pfslice (the pfkeep kernel) and with every entry of the FLASH_ATTN_EXT code off by name (FA_REF_OFF of hip-fa-ref.h,
+// Fixture for qwen35.pfslice and qwen35moe.pfslice (ggml/src/ggml-cuda/qwen35-pfslice.cuh).
+// FLASH_ATTN_EXT with K/V row lists in the shapes of the prompt attention of qwen35moe (head size 256, GQA 8) and of qwen35 (GQA 4 with F16 KV), F16 and Q8_0 K/V.
+// The fixture runs every case on ROCm0 with the entries on and counts the *_PFSLICE_HIT lines: one per op that passes the guards of the candidate row, none for the others.
+// Before its own cases it runs itself with GGML_KPERF_OFF=qwen35.pfslice,qwen35moe.pfslice (the pfkeep kernel) and with every entry of the FLASH_ATTN_EXT code off by name (FA_REF_OFF of hip-fa-ref.h,
 // not GGML_KPERF_OFF=all: the stock kernels), and compares the results bit for bit with both. That reference run checks before it loads a backend that each FA entry is off:
 // if one is on, the setup is invalid (exit 2) before any check of the fixture. Exit: 0 all checks passed, 1 a check failed, 2 the setup is invalid.
 // "ABS_LIBDIR --preflight" runs only that check, in the process itself, without a backend (exit 0 or 2).
@@ -42,7 +42,7 @@ static void check(bool ok, const char * what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
 }
 
-static int g_slice  = 0; // Q35MOE_PFSLICE_HIT lines
+static int g_slice  = 0; // *_PFSLICE_HIT lines
 static int g_keep   = 0; // Q35MOE_PFKEEP_HIT lines
 static int g_unused = 0; // "is not used" lines (occupancy of a kernel not the one of the stock kernel)
 static int g_rerun  = 0; // values of a later compute of a case that differ from its first compute
@@ -98,8 +98,12 @@ static bool is_cpu_case(const fa_case & fc) {
     return fc.n_kv <= 1024 || (fc.gqa == 8 && fc.nh == 2 && fc.n_seq == 1 && fc.n_kv == MIN_ROWS && !fc.shuffle && (fc.n_tok == MIN_TOKENS || fc.n_tok == MIN_TOKENS - 15));
 }
 
-// a block is two output tiles of 8 tokens of a KV head, the last block of an odd number of tiles has one
+// A pair covers 32 queries with GQA4, 16 with GQA8.
 static int want_slice(const fa_case & fc) {
+    if (fc.gqa == 4) {
+        return fc.type == GGML_TYPE_F16 && fc.n_seq == 1 && fc.n_kv >= MIN_ROWS && fc.n_kv % 256 == 0 &&
+            ((fc.n_tok + 31)/32)*fc.nh >= MIN_BLOCKS;
+    }
     const int64_t blocks = (((fc.n_tok + 7)/8 + 1)/2)*fc.nh;
     return want_keep(fc) && fc.n_seq == 1 && fc.n_kv >= MIN_ROWS && blocks >= MIN_BLOCKS ? 1 : 0;
 }
@@ -309,10 +313,18 @@ static std::vector<fa_case> make_cases() {
         for (int64_t n_tok : { 8, 40, 64, 256 }) {
             cases.push_back({ 8, 4096, 4000, n_tok, 2, 1, type, true, false });
         }
-        // GQA 4 (qwen35): no pfslice kernel
+        // GQA4 pairs F16 rows only.
         cases.push_back({ 4, 4096, 4000, 1024, 4, 1, type, true, false });
         cases.push_back({ 4, 4096, 4000,  512, 4, 1, type, false, false });
     }
+    for (int64_t q : {480, 481, 513, 1001}) {
+        cases.push_back({ 4, 4096, 3900, q, 4, 1, GGML_TYPE_F16, true, false });
+    }
+    cases.push_back({ 4, 3840, 3800, 512, 4, 1, GGML_TYPE_F16, false, false });
+    cases.push_back({ 4, 4096, 4000, 512, 4, 2, GGML_TYPE_F16, false, false });
+    cases.push_back({ 4, 8704, 8704, 512, 4, 1, GGML_TYPE_F16, false, false, 4 });
+    cases.push_back({ 4, 9216, 8999, 1024, 4, 1, GGML_TYPE_F16, true, false });
+    cases.push_back({ 4, 8192, 7960, 1024, 2, 1, GGML_TYPE_F16, false, true });
     // replay: the same graph 4 times, a full ubatch in position order and a partial one with an odd number of output tiles on a shuffled list
     for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
         cases.push_back({ 8, 8192, 7224, 1024, 2, 1, type, false, false, 4 });
@@ -332,11 +344,13 @@ int main(int argc, char ** argv) {
     if (preflight) {
         return fa_ref_setup({}) ? 0 : 2;
     }
-    setenv("GGML_KPERF_TRACE", "qwen35moe.pfslice,qwen35moe.pfkeep", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35.pfslice,qwen35moe.pfslice,qwen35moe.pfkeep", 1);
     if (ref_fa && !fa_ref_setup({})) {
         return 2;
     }
     const bool on = ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFSLICE);
+    const bool on4 = ggml_kperf_on(GGML_KPERF_QWEN35_PFSLICE);
+    check(ref ? !on4 : on4, "unexpected qwen35.pfslice state");
     check(ref ? !on : on, ref ? "the reference runs must have qwen35moe.pfslice off" : "qwen35moe.pfslice is off (GGML_KPERF_OFF)");
     check(ref_fa || (ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFKEEP) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_FA8Q8)), "qwen35moe.pfkeep or qwen35moe.fa8q8 is off (GGML_KPERF_OFF)");
 
@@ -382,7 +396,7 @@ int main(int argc, char ** argv) {
         if (std::strcmp(mode, "fa-ref") == 0) {
             fa_ref_set_off();
         } else {
-            setenv("GGML_KPERF_OFF", "qwen35moe.pfslice", 1);
+            setenv("GGML_KPERF_OFF", "qwen35.pfslice,qwen35moe.pfslice", 1);
         }
         FILE * f = nullptr;
         const int rc = fa_ref_run("q35moe-hip-pfslice", argv[1], mode, &f);
@@ -463,6 +477,8 @@ int main(int argc, char ** argv) {
     const fa_case c4160 = { 8, 4160, 4160, 512, 2, 1, GGML_TYPE_F16, false, false };
     const bool takes_4096 = takes_op(hip, c4096);
     const bool takes_4160 = takes_op(hip, c4160);
+    const fa_case gqa4_4160 = { 4, 4160, 4160, 512, 4, 1, GGML_TYPE_F16, false, false };
+    check(!takes_op(hip, gqa4_4160), "GQA4 accepts an unaligned list without a mask scan");
     std::printf("hash %016llx, pfslice lines %d of %d, pfkeep lines %d of %d (reference runs: pfslice %d / %d, pfkeep %d / %d), not used lines %d (reference runs %d / %d), "
         "%d replayed computes of pfslice ops, %d values differ between the computes of a case (reference runs %d / %d), "
         "%ld values not finite in the cases with special values (%ld of them with finite values too), worst cpu nmse %.2e (%d of the cpu cases took pfslice), "

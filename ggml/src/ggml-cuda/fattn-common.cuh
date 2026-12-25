@@ -1885,8 +1885,9 @@ void launch_fattn(
             pair = true;
             blocks_num.x = ((ntiles_x + 1) / 2) * ntiles_z_gqa * K->ne[2] * Q->ne[3];
             dst_tmp_meta.alloc(size_t(blocks_num.x) * pair_pool_f2);
-            if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_PFSLICE)) {
-                GGML_LOG_INFO("Q35MOE_PFSLICE_HIT %s kv=%lld q=%lld s=%lld\n", KQV->name, (long long) n_kv, (long long) Q->ne[1], (long long) Q->ne[3]);
+            if (ggml_kperf_trace(ncols2 == 4 ? GGML_KPERF_QWEN35_PFSLICE : GGML_KPERF_QWEN35MOE_PFSLICE)) {
+                GGML_LOG_INFO("%s_PFSLICE_HIT %s kv=%lld q=%lld s=%lld\n", ncols2 == 4 ? "QWEN35" : "Q35MOE", KQV->name,
+                    (long long) n_kv, (long long) Q->ne[1], (long long) Q->ne[3]);
             }
         }
     } else {

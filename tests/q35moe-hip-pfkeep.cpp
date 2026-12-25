@@ -222,7 +222,7 @@ int main(int argc, char ** argv) {
         return fa_ref_setup({}) ? 0 : 2;
     }
     if (!ref) {
-        setenv("GGML_KPERF_OFF", "qwen35moe.pfslice", 1); // the pfkeep kernel, not the kernel inside it
+        setenv("GGML_KPERF_OFF", "qwen35.pfslice,qwen35moe.pfslice", 1); // the pfkeep kernel, not the kernel inside it
     }
     setenv("GGML_KPERF_TRACE", "qwen35moe.pfkeep,qwen35.pfqpre,qwen35moe.pfqpre,qwen35moe.pfslice", 1);
     if (ref_fa && !fa_ref_setup({})) {
@@ -272,7 +272,7 @@ int main(int argc, char ** argv) {
         if (std::strcmp(mode, "fa-ref") == 0) {
             fa_ref_set_off();
         } else {
-            setenv("GGML_KPERF_OFF", "qwen35moe.pfkeep", 1);
+            setenv("GGML_KPERF_OFF", "qwen35.pfslice,qwen35moe.pfkeep", 1);
         }
         FILE * f = nullptr;
         const int rc = fa_ref_run("q35moe-hip-pfkeep", argv[1], mode, &f);

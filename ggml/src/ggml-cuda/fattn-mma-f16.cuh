@@ -2203,16 +2203,13 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             if constexpr (ncols2 == 8) {
                 keep_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE | QWEN35_PFX_KEEP>;
             }
-            // pfslice: blocks of two output tiles, one instance (8 queries x 8 query heads per KV head), for one sequence.
-            // It needs QWEN35_PS_MIN_BLOCKS blocks on QWEN35_PS_MIN_ROWS rows to be faster than the pfkeep kernel: a block is twice as long and has a fixed part (the pool, the combine).
+            // Pair only full output tiles in launch_fattn, never change the Stream-K split.
             const ggml_tensor * Q = KQV->src[0];
             const int64_t slice_blocks = (((Q->ne[1] + ncols1 - 1) / ncols1 + 1) / 2) * K->ne[2];
-            const bool slice_ok = ncols1 == 8 && ncols2 == 8 && Q->ne[2] == 8*K->ne[2] && Q->ne[3] == 1 && n_kv_rows >= QWEN35_PS_MIN_ROWS &&
-                slice_blocks >= QWEN35_PS_MIN_BLOCKS;
-            fattn_kernel_t slice_kernel = nullptr;
-            if constexpr (ncols1 == 8 && ncols2 == 8) {
-                slice_kernel = qwen35_pfslice_f16<DKQ, DV, ncols1, ncols2>;
-            }
+            const bool slice_ok = Q->ne[2] == ncols2*K->ne[2] && Q->ne[3] == 1 && n_kv_rows >= QWEN35_PS_MIN_ROWS &&
+                slice_blocks >= QWEN35_PS_MIN_BLOCKS && (!q35 || (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && n_kv_rows % 256 == 0));
+            constexpr size_t slice_bytes = q35 ? QWEN35_PS4_NBYTES_SHARED : QWEN35_PS_NBYTES_SHARED;
+            fattn_kernel_t slice_kernel = qwen35_pfslice_f16<DKQ, DV, ncols1, ncols2>;
             constexpr int n_cand = 6;
             const qwen35_pf_candidate cand[n_cand] = {
                 // pfattn: the base kernel
@@ -2225,8 +2222,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 { q35 ? GGML_KPERF_QWEN35_PFQPRE : GGML_KPERF_QWEN35MOE_PFQPRE,  1, true,        false, ncols2 == 8, false, qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE>, "PFQPRE" },
                 // pfkeep: the pfqpre kernel with the Q fragments of the first k steps of a K stage in registers (8 query heads per KV head)
                 { GGML_KPERF_QWEN35MOE_PFKEEP,                                    3, ncols2 == 8, false, true,        false, keep_kernel,                                                                  "PFKEEP" },
-                // pfslice: two output tiles and one row slice set per block, the K/V tiles run twice; launch_fattn logs Q35MOE_PFSLICE_HIT when it runs
-                { GGML_KPERF_QWEN35MOE_PFSLICE,                                   4, slice_ok,    false, false,       true,  slice_kernel,                                                                 nullptr  },
+                // pfslice: two output tiles and one row slice set per block, the K/V tiles run twice; launch_fattn logs the hit when it runs
+                { q35 ? GGML_KPERF_QWEN35_PFSLICE : GGML_KPERF_QWEN35MOE_PFSLICE, q35 ? 3 : 4, slice_ok,    false, false,       true,  slice_kernel,                                                                 nullptr  },
             };
             static int split[GGML_CUDA_MAX_DEVICES][n_cand] = {};
             int run  = -1;
@@ -2235,7 +2232,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 const qwen35_pf_candidate & c = cand[i];
                 if (c.base != run || !c.guard || !ggml_kperf_on(c.entry) ||
                         !qwen35_pf_same_split(split[id][i], fattn_kernel, nthreads, nbytes_shared_total, c.kernel,
-                            c.pair ? QWEN35_PS_NBYTES_SHARED : QWEN35_PF_NBYTES_SHARED, c.entry, __func__)) {
+                            c.pair ? slice_bytes : QWEN35_PF_NBYTES_SHARED, c.entry, __func__)) {
                     continue;
                 }
                 if (c.pair) {
@@ -2253,7 +2250,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 const bool f16_KV = !c.q8; // launch_fattn makes F16 copies of quantized K/V
                 launch_fattn<DV, ncols1, ncols2, T_K, T_V>
                     (ctx, dst, c.kernel, nwarps, QWEN35_PF_NBYTES_SHARED, nbatch_fa, f16_KV, f16_KV, true, false, warp_size_host, false, c.planar,
-                     pair >= 0 ? cand[pair].kernel : nullptr, QWEN35_PS_NBYTES_SHARED, QWEN35_PS_POOL_F2_PER_BLOCK, /*zero_masked_V =*/ true);
+                     pair >= 0 ? cand[pair].kernel : nullptr, slice_bytes, QWEN35_PS_POOL_F2_PER_BLOCK, /*zero_masked_V =*/ true);
                 return;
             }
         }

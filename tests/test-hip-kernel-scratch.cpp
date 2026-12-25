@@ -33,6 +33,7 @@
 static const char * const DEFAULT_PATTERNS[] = {
     "qwen35_pfattn_f16ILi256ELi256ELi8ELi8E",
     "qwen35_pfslice_f16ILi256ELi256ELi8ELi8E",
+    "qwen35_pfslice_f16ILi256ELi256ELi16ELi4E",
     // hip.mmq_dense_valu: mmq_dense_pipe<4, 2, dbuf, min_waves, check_rows, fma_c = true, lean = true> (mmq-dense-pipe.cuh), the dense Q8_0
     // prompt products; the instance without dbuf is held at 160 vector registers by 6 waves per SIMD
     "mmq_dense_pipeILi4ELi2ELb0ELi6ELb0ELb1ELb1E",

@@ -9,8 +9,11 @@
 // The other Q fragments are in shared memory, padded like the rows of QWEN35_PF_STRIDE.
 #define QWEN35_PS_STRIDE_Q ((16 - QWEN35_PS_NKEEP)*8 + 4)
 
-// Shared memory: Q of 128 columns without the kept k steps, K or V of one row slice set (32 rows, or 128 pairs of elements), the mask tile of 16 queries.
-#define QWEN35_PS_NBYTES_SHARED ((128*QWEN35_PS_STRIDE_Q + 128*QWEN35_PF_STRIDE_VT)*sizeof(half2) + 16*(64 + 8)*sizeof(half))
+// GQA4 pairs 32 queries instead of 16. Store only the 32 keys of the current pass to stay within 64 KiB.
+#define QWEN35_PS_QKV_BYTES ((128*QWEN35_PS_STRIDE_Q + 128*QWEN35_PF_STRIDE_VT)*sizeof(half2))
+#define QWEN35_PS_NBYTES_SHARED (QWEN35_PS_QKV_BYTES + 16*(64 + 8)*sizeof(half))
+#define QWEN35_PS4_NBYTES_SHARED (QWEN35_PS_QKV_BYTES + 32*(32 + 8)*sizeof(half))
+static_assert(QWEN35_PS4_NBYTES_SHARED <= 64*1024, "GQA4 shared memory");
 
 // The kernel runs for this many blocks or more (497 tokens and more with 2 KV heads: 63 output tiles are 32 blocks per head) on a row list of this many rows or more, otherwise the pfkeep kernel runs.
 // Measured on gfx1103 with 2 KV heads: 32 blocks are 1 to 2 ms per ubatch slower than pfkeep at 4k to 102k rows, and a list of up to 2048 rows 0.3 to 2 ms.
@@ -43,7 +46,28 @@ static __device__ __forceinline__ float qwen35_ps_crs(const float cms0, const fl
     return __builtin_fmaf(rs0, cms0, p1);
 }
 
-// qwen35moe.pfslice: the output tiles 2*J and 2*J + 1 of qwen35_pfattn_f16<256, 256, 8, 8> in one block of 8 waves, with the same results. Whole output tiles only, K/V rows by number.
+// One half-wave loads a query for the two slices r0..r0+15 and 32+r0..47+r0. Keep the even and odd keys separate.
+static __device__ __forceinline__ void qwen35_ps4_load_mask(uint32_t * M, const half * mask, const int stride, const int k0,
+        const int j0, const uint3 ne01, const int r0) {
+    const int key = r0 + (threadIdx.x % 16)/8*32 + (threadIdx.x % 8)*2;
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int j = fastmodulo(j0 + q*16 + threadIdx.y*2 + threadIdx.x/16, ne01);
+        ggml_cuda_memcpy_1<sizeof(half2)>(M + q, mask + int64_t(j)*stride + k0 + key);
+    }
+}
+
+static __device__ __forceinline__ void qwen35_ps4_store_mask(half * tile, const uint32_t * M) {
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int j = q*16 + threadIdx.y*2 + threadIdx.x/16;
+        uint16_t * row = (uint16_t *) (tile + j*(32 + 8));
+        row[threadIdx.x % 16]      = M[q] & 0xffffu;
+        row[16 + threadIdx.x % 16] = M[q] >> 16;
+    }
+}
+
+// Pair two whole output tiles (8 x 8 or 16 x 4) in one block of eight waves.
 // Wave y is the column group y % 4 of output tile 2*J + y/4.
 // All waves of a block work on the same row slice set of a K/V tile of 64 rows: the rows r0 .. r0 + 15 and 32 + r0 .. 32 + r0 + 15.
 // The block runs its K/V tiles with r0 = 0, then again with r0 = 16.
@@ -80,7 +104,8 @@ static __device__ __forceinline__ void qwen35_pfslice_tile(
                             const int32_t s31,  const int64_t s32,  const int64_t s33) {
     GGML_UNUSED_VARS(sinks_in, max_bias, m0_, m1_, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31);
 #if defined(FLASH_ATTN_AVAILABLE) && defined(AMD_WMMA_256B_AVAILABLE)
-    static_assert(DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8, "the kernel is written for this shape");
+    static_assert(DKQ == 256 && DV == 256 && ((ncols1 == 8 && ncols2 == 8) || (ncols1 == 16 && ncols2 == 4)), "paired tiles");
+    constexpr int mask_cols = ncols2 == 4 ? 32 : 64;
     constexpr int ncols  = ncols1 * ncols2;
     constexpr int nwarps = 8;
     constexpr int nkeep  = QWEN35_PS_NKEEP;
@@ -132,7 +157,7 @@ static __device__ __forceinline__ void qwen35_pfslice_tile(
 
     const int pad = indices ? max(indices[0], 0) : 0; // the row of a padding entry, see ggml_cuda_fa_row
 
-    // K/V tiles of the two output tiles: tile 0 always, then the tiles below the stop of the output tile, as in qwen35_pfattn_f16. A missing second output tile only has tile 0. launch_fattn always has the mask scan for this kernel: the op only reaches the 8 x 8 instance with a row list of a multiple of 256 rows. Without it all tiles run, as in qwen35_pfattn_f16.
+    // K/V tiles of the two output tiles: tile 0 always, then the tiles below the stop of the output tile, as in qwen35_pfattn_f16. A missing second output tile only has tile 0. Without a mask scan all tiles run, as in qwen35_pfattn_f16.
     int stop0 = iter_k;
     int stop1 = 0;
     if (KV_max_ptr) {
@@ -244,7 +269,11 @@ static __device__ __forceinline__ void qwen35_pfslice_tile(
         const uint32_t row0 = (threadIdx.y / 4)*32 + r0 + (threadIdx.y % 4)*4;
         qwen35_ps_load_index(idx, row0, indices);
         qwen35_pf_load_rows_off<none>(R, K_c, stride_K_b, idx, pad);
-        qwen35_pf_load_mask<16, nwarps>(M, mask_h, stride_mask, 0, 2*J*ncols1, ne01);
+        if constexpr (ncols2 == 4) {
+            qwen35_ps4_load_mask(M, mask_h, stride_mask, 0, 2*J*ncols1, ne01, r0);
+        } else {
+            qwen35_pf_load_mask<16, nwarps>(M, mask_h, stride_mask, 0, 2*J*ncols1, ne01);
+        }
 
         __syncthreads();
 
@@ -260,7 +289,11 @@ static __device__ __forceinline__ void qwen35_pfslice_tile(
             T_C_KQ  KQ_C[2];
             T_B_VKQ B[2];
 
-            qwen35_pf_store_mask_eo<16, nwarps, nbatch_fa>(tile_mask, M);
+            if constexpr (ncols2 == 4) {
+                qwen35_ps4_store_mask(tile_mask, M);
+            } else {
+                qwen35_pf_store_mask_eo<16, nwarps, nbatch_fa>(tile_mask, M);
+            }
 
             // tile_Q does not change in the loop, so the first fragment that is not kept can be read before the barrier
             T_B_KQ Q_B0;
@@ -271,7 +304,7 @@ static __device__ __forceinline__ void qwen35_pfslice_tile(
 
             qwen35_pf_load_rows_off<none>(R, V_c, stride_V_b, idx, pad);
             // V rows of padding entries get +0 at the store, see qwen35_pf_put_neg
-            qwen35_pf_put_neg<nbatch_fa>(tile_mask, 0, idx);
+            qwen35_pf_put_neg<mask_cols>(tile_mask, 0, idx);
             if (has_next) {
                 qwen35_ps_load_index(idx, k_VKQ_0 + nbatch_fa + row0, indices);
             }
@@ -285,12 +318,13 @@ static __device__ __forceinline__ void qwen35_pfslice_tile(
                 float KQ_rowsum_add[cols_per_thread] = {0.0f};
 
                 {
-                    // the keys i0 + 2*l + lane/16 of KQ_C[h] are at (lane/16)*32 + i0/2 + l of the row of the query, i0 = h*32 + r0
-                    const int j = threadIdx.y*2 + (threadIdx.x % 16) / ncols2;
+                    // A lane reads eight keys of one parity. GQA4 has already selected the pass at load time.
+                    const int j = (threadIdx.y*16 + threadIdx.x % 16) / ncols2;
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
                         __align__(16) half mv[T_C_KQ::ne];
-                        ggml_cuda_memcpy_1<sizeof(mv)>(mv, tile_mask + j*(nbatch_fa + 8) + (threadIdx.x / 16)*(nbatch_fa/2) + h*16 + r0/2);
+                        const int offset = ncols2 == 4 ? h*8 : h*16 + r0/2;
+                        ggml_cuda_memcpy_1<sizeof(mv)>(mv, tile_mask + j*(mask_cols + 8) + (threadIdx.x / 16)*(mask_cols/2) + offset);
 #pragma unroll
                         for (int l = 0; l < T_C_KQ::ne; ++l) {
                             KQ_C[h].x[l] += __half2float(mv[l]);
@@ -371,7 +405,7 @@ static __device__ __forceinline__ void qwen35_pfslice_tile(
 
             qwen35_pf_sync<true>();
 
-            qwen35_pf_zero_rows(R, qwen35_pf_get_neg<nbatch_fa>(tile_mask, 0));
+            qwen35_pf_zero_rows(R, qwen35_pf_get_neg<mask_cols>(tile_mask, 0));
             qwen35_pf_store_rows_t(tile_KV, R);
 
             if (active) {
@@ -381,7 +415,11 @@ static __device__ __forceinline__ void qwen35_pfslice_tile(
 
             if (has_next) {
                 qwen35_pf_load_rows_off<none>(R, K_c, stride_K_b, idx, pad);
-                qwen35_pf_load_mask<16, nwarps>(M, mask_h, stride_mask, k_VKQ_0 + nbatch_fa, 2*J*ncols1, ne01);
+                if constexpr (ncols2 == 4) {
+                    qwen35_ps4_load_mask(M, mask_h, stride_mask, k_VKQ_0 + nbatch_fa, 2*J*ncols1, ne01, r0);
+                } else {
+                    qwen35_pf_load_mask<16, nwarps>(M, mask_h, stride_mask, k_VKQ_0 + nbatch_fa, 2*J*ncols1, ne01);
+                }
             }
 
             if (active) {

@@ -377,6 +377,8 @@ const std::vector<fa_case> & cases() {
         { "q35_list_t2_fagqa4",   "qwen35",    16, 4,    2, F16, MASK_LIST,  16384,  2048, 2003, 1, true,  "QWEN35_FAGQA4_HIT" },
         { "q35_list_t8_fagqa4",   "qwen35",    16, 4,    8, F16, MASK_LIST,  16384,  2048, 2003, 1, true,  "QWEN35_FAGQA4_HIT" },
         { "q35_list_t16_f16",     "qwen35",    16, 4,   16, F16, MASK_LIST,  16384,  2048, 2003, 1, true,  "QWEN35_PFQPRE_HIT" },
+        { "q35_list_t1024_slice", "qwen35",    16, 4, 1024, F16, MASK_LIST,  16384,  4096, 4005, 1, true,  "QWEN35_PFSLICE_HIT" },
+        { "q35_empty_t512_slice", "qwen35",    16, 4,  512, F16, MASK_LIST,  16384,  4096,    0, 1, false, "QWEN35_PFSLICE_HIT", 256, true },
         { "q35_list_t64_f16",     "qwen35",    16, 4,   64, F16, MASK_LIST,  16384,  2048, 2003, 1, true,  "QWEN35_PFQPRE_HIT" },
         { "q35_list_2seq_t1",     "qwen35",    16, 4,    1, F16, MASK_LIST,  16384,  1024,  903, 2, true,  "QWEN35_FAGQA_HIT" },
         { "q35_list_2seq_t8",     "qwen35",    16, 4,    8, F16, MASK_LIST,  16384,  1024,  903, 2, true,  "QWEN35_FAGQA4_HIT" },
@@ -416,7 +418,7 @@ std::vector<std::string> case_scopes() {
 // variant of runs)
 const char * const RUNS[] = {
     nullptr, FA_REF_OFF, "hip.fa_rows_f16", "qwen35moe.fa8q8", "qwen35moe.fagqa", "qwen35moe.fagqa4", "qwen35moe.fa4valu", "qwen35moe.fa4pipe",
-    "qwen35.fagqa", "qwen35.fagqa4", "qwen35moe.pfslice", "qwen35moe.pfkeep", "qwen35moe.pfvalu", "qwen35.pfqpre", "qwen35.pfvalu",
+    "qwen35.fagqa", "qwen35.fagqa4", "qwen35moe.pfslice", "qwen35moe.pfkeep", "qwen35moe.pfvalu", "qwen35.pfqpre", "qwen35.pfvalu", "qwen35.pfslice",
 };
 constexpr int N_RUNS = int(sizeof(RUNS)/sizeof(RUNS[0]));
 
@@ -444,6 +446,7 @@ bool set_run_off(const int r) {
         case 12: setenv("GGML_KPERF_OFF", "qwen35moe.pfvalu", 1);  break;
         case 13: setenv("GGML_KPERF_OFF", "qwen35.pfqpre", 1);     break;
         case 14: setenv("GGML_KPERF_OFF", "qwen35.pfvalu", 1);     break;
+        case 15: setenv("GGML_KPERF_OFF", "qwen35.pfslice", 1);    break;
         default: return false;
     }
     const char * off = std::getenv("GGML_KPERF_OFF");
