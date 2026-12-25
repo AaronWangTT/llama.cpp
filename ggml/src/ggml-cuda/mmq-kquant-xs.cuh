@@ -18,6 +18,7 @@
 // fma rounds once. This needs a finite d: with an infinite d, e2 gives NaN (inf - inf) where mul_mat_q gives +-inf.
 
 #include <type_traits>
+#include "unary.cuh"
 
 #if defined(GGML_USE_HIP)
 
@@ -42,8 +43,8 @@ static mmq_kquant_xs_tiling mmq_kquant_xs_get_tiling(const int64_t ncols) {
 }
 
 // mmq-kquant-xs.cu: nrows % 64 == 0, ncols >= 64, y is the Q8_1 copy of mul_mat_q for the type
-void ggml_cuda_mmq_kquant_xs(ggml_type type, const char * x, const int * y, float * dst, int64_t nrows, int64_t stride_row_x,
-        int64_t ncols, int64_t stride_col_dst, int64_t nkb, cudaStream_t stream);
+void ggml_cuda_mmq_kquant_xs(ggml_type type, const char * x, const int * y, void * dst, int64_t nrows, int64_t stride_row_x,
+        int64_t ncols, int64_t stride_col_dst, int64_t nkb, cudaStream_t stream, const float * gate = nullptr, bool d4 = false);
 
 template <ggml_type type> struct mmq_kquant_xs_traits;
 template <> struct mmq_kquant_xs_traits<GGML_TYPE_Q4_K> {
@@ -340,12 +341,83 @@ static __device__ __forceinline__ void mmq_kquant_xs_compute(const int * __restr
     }
 }
 
+// qwen35.upq8: transpose one 16-column tile per wave in the now unused X buffers. Each half-wave then
+// reads one column as 16 groups of four contiguous rows, as in the dense q35moe_gluq8 kernel.
+static constexpr int mmq_kquant_xs_up_stride = 66;
+
+template <int nct>
+static __device__ __forceinline__ void mmq_kquant_xs_write_up(const float * __restrict__ sum, float * __restrict__ tile,
+        const float * __restrict__ gate, block_q8_1_mmq * __restrict__ yq, const int row0, const int colw, const int rows,
+        const int ncols, const bool d4) {
+    constexpr int S = mmq_kquant_xs_up_stride;
+    const int h  = threadIdx.x / 16;
+    const int jl = threadIdx.x % 16;
+    float * xs = tile + threadIdx.y*16*S;
+#pragma unroll
+    for (int ct = 0; ct < nct; ++ct) {
+        if constexpr (nct > 1) {
+            if (ct != 0) {
+                __syncthreads();
+            }
+        }
+#pragma unroll
+        for (int rt = 0; rt < 4; ++rt) {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                xs[jl*S + rt*16 + 2*l + h] = sum[(rt*nct + ct)*8 + l];
+            }
+        }
+        __syncthreads();
+
+        // Two consecutive 64-row tiles own disjoint halves of the same 128-row block.
+        const int row = row0 + 4*jl;
+        const int iqs = row % QK8_1_MMQ;
+#pragma unroll 1
+        for (int j = 0; j < 16; j += 2) {
+            const int col = colw + ct*16 + j + h;
+            const float4 g = *(const float4 *) (gate + (size_t) col*rows + row);
+            const float * u = xs + (j + h)*S + 4*jl;
+            const float4 v = make_float4(ggml_cuda_op_silu_single(g.x)*u[0], ggml_cuda_op_silu_single(g.y)*u[1],
+                                         ggml_cuda_op_silu_single(g.z)*u[2], ggml_cuda_op_silu_single(g.w)*u[3]);
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                amax = fmaxf(amax, __shfl_xor(amax, offset, WARP_SIZE));
+            }
+            const float inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+            char4 q;
+            q.x = roundf(v.x*inv);
+            q.y = roundf(v.y*inv);
+            q.z = roundf(v.z*inv);
+            q.w = roundf(v.w*inv);
+            const float scale = amax == 0.0f ? 0.0f : 1.0f / inv;
+            int total = 0;
+            if (!d4) {
+                total = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+#pragma unroll
+                for (int offset = 4; offset > 0; offset >>= 1) {
+                    total += __shfl_xor(total, offset, WARP_SIZE);
+                }
+            }
+            block_q8_1_mmq & b = yq[(size_t) (row/QK8_1_MMQ)*ncols + col];
+            memcpy(b.qs + iqs, &q, sizeof(q));
+            if (iqs % 32 == 0) {
+                if (d4) {
+                    b.d4[iqs/32] = scale;
+                } else {
+                    b.ds4[iqs/32] = make_half2(scale, scale*float(total));
+                }
+            }
+        }
+    }
+}
+
 // grid (G, row tiles, column groups): block (x, y, z) takes column tile z*G + x and row tile y (G = number of column tiles: no groups)
 // sk: a warp whose columns all lie past the end skips its products (it still loads and unpacks x)
-template <ggml_type type, int nw, int jw, bool e2, bool sk>
+template <ggml_type type, int nw, int jw, bool e2, bool sk, bool upq8>
 __launch_bounds__(32*nw) __attribute__((amdgpu_waves_per_eu(4)))
-static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __restrict__ y, float * __restrict__ dst,
-        const int stride_row_x, const int ncols_y, const int stride_col_dst, const int nkb, const int ntj) {
+static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __restrict__ y, void * __restrict__ out,
+        const int stride_row_x, const int ncols_y, const int stride_col_dst, const int nkb, const int ntj, const float * gate, const bool d4) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
     typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR> tile_C;
     constexpr int nt  = 32*nw;
@@ -398,6 +470,14 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
         __syncthreads();
     }
 
+    if constexpr (upq8) {
+        static_assert(type == GGML_TYPE_Q4_K && !sk && nw == 4 && tile_C::ne == 8, "full Q4_K tiles");
+        static_assert(nw*16*mmq_kquant_xs_up_stride <= 2*si, "reuse X buffers");
+        mmq_kquant_xs_write_up<nct>(sum, (float *) mmq_kquant_xs_smem, gate, (block_q8_1_mmq *) out, row0, colw,
+                                   stride_col_dst, ncols_y, d4);
+        return;
+    }
+    float * dst = (float *) out;
     const int h = threadIdx.x / 16;
 #pragma unroll
     for (int rt = 0; rt < 4; ++rt) {
@@ -415,7 +495,7 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
         }
     }
 #else
-    GGML_UNUSED_VARS(x, y, dst, stride_row_x, ncols_y, stride_col_dst, nkb, ntj);
+    GGML_UNUSED_VARS(x, y, out, stride_row_x, ncols_y, stride_col_dst, nkb, ntj, gate, d4);
     NO_DEVICE_CODE;
 #endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
 }

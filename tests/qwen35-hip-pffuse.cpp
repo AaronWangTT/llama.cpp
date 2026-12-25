@@ -1,4 +1,5 @@
 // Fixture for the prompt kernels of qwen35 (Qwen3.5 dense, 2560 values per token) on gfx1103:
+//   qwen35.upq8       a dense Q4_K up product writes the quantized SwiGLU values on full XS tiles
 //   qwen35.gluq8      the SwiGLU of the feed-forward writes the Q8_1 copy that the down product on MMQ reads (q35moe-exptail.cuh, mmq.cu)
 //   qwen35.qshare     the Q4_K / Q5_K products of one block input share one Q8_1 copy (q35moe-qshare.cuh)
 //   qwen35.pfaddnorm  the residual add and the block norm after it in one kernel (q35moe-pfq8.cuh)
@@ -62,18 +63,23 @@ static void check(bool ok, const char * what) {
 // counts of the trace lines of the backend since the last reset
 struct counts {
     int gluq8   = 0;
+    int upq8    = 0;
     int kept    = 0; // qshare: products that quantized and kept their input
     int shared  = 0; // qshare: products that took the input of the product before
     int addnorm = 0;
     int pfres   = 0; // qwen35moe.pfres kernels: none at 2560 values
     bool operator==(const counts & o) const {
-        return gluq8 == o.gluq8 && kept == o.kept && shared == o.shared && addnorm == o.addnorm && pfres == o.pfres;
+        return gluq8 == o.gluq8 && upq8 == o.upq8 && kept == o.kept && shared == o.shared && addnorm == o.addnorm && pfres == o.pfres;
     }
 };
 static counts g_got;
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
     int nodes = 0, a = 0, b = 0;
+    if (std::strstr(text, "QWEN35_UPQ8_HIT")) {
+        g_got.upq8++;
+        return;
+    }
     if (std::strstr(text, "QWEN35_GLUQ8_HIT")) {
         g_got.gluq8++;
         return;
@@ -206,6 +212,7 @@ struct expect {
     bool on_mmq;  // the products run on MMQ (more than 8 tokens)
     bool q6_mmq;  // a Q6_K product runs on MMQ
     bool gluq8, qshare, pfaddnorm;
+    bool up4, up6;
 };
 
 // counts of a block input read by products of a list: n_take products that may take a copy (Q4_K / Q5_K), the first one of them first
@@ -285,7 +292,7 @@ static const test_case cases[] = {
         [](graph & g, const model & m, const data & d) {
             g.out(ffn(g, m, norm(g, m, var(g, d.x, N, d.n)), W_DOWN6, true));
         },
-        [](const expect & e) { counts c = shared_input(e, 2); c.gluq8 = e.gluq8 && e.on_mmq && e.q6_mmq; return c; } },
+        [](const expect & e) { counts c = shared_input(e, 2); c.gluq8 = e.gluq8 && e.on_mmq && e.q6_mmq; c.upq8 = e.up6; return c; } },
     { "block norm, a node that is not a product reads it first",
         [](graph & g, const model & m, const data & d) {
             ggml_tensor * x = norm(g, m, var(g, d.x, N, d.n));
@@ -325,6 +332,7 @@ static const test_case cases[] = {
             counts c = shared_input(e, 2);
             c.kept *= 2; c.shared *= 2;
             c.gluq8   = e.gluq8 && e.on_mmq;
+            c.upq8    = e.up4;
             c.addnorm = 2*(e.pfaddnorm && e.on_mmq);
             return c;
         } },
@@ -389,12 +397,12 @@ static const test_case cases[] = {
         [](graph & g, const model & m, const data & d) {
             g.out(ffn(g, m, var(g, d.x, N, d.n), W_DOWN4, true));
         },
-        [](const expect & e) { counts c = shared_input(e, 2); c.gluq8 = e.on_mmq; return c; } },
+        [](const expect & e) { counts c = shared_input(e, 2); c.gluq8 = e.on_mmq; c.upq8 = e.up4; return c; } },
     { "feed-forward, Q6_K down",
         [](graph & g, const model & m, const data & d) {
             g.out(ffn(g, m, var(g, d.x, N, d.n), W_DOWN6, true));
         },
-        [](const expect & e) { counts c = shared_input(e, 2); c.gluq8 = e.on_mmq && e.q6_mmq; return c; } },
+        [](const expect & e) { counts c = shared_input(e, 2); c.gluq8 = e.on_mmq && e.q6_mmq; c.upq8 = e.up6; return c; } },
     { "two feed-forwards in a row",
         [](graph & g, const model & m, const data & d) {
             ggml_tensor * x = var(g, d.x, N, d.n);
@@ -405,6 +413,7 @@ static const test_case cases[] = {
             counts c = shared_input(e, 2);
             c.kept *= 2; c.shared *= 2;
             c.gluq8 = e.on_mmq + (e.on_mmq && e.q6_mmq);
+            c.upq8 = e.up4 + e.up6;
             return c;
         } },
     { "feed-forward, not marked (eval callback)",
@@ -412,6 +421,13 @@ static const test_case cases[] = {
             g.out(ffn(g, m, var(g, d.x, N, d.n), W_DOWN4, false));
         },
         [](const expect & e) { return shared_input(e, 2); } },
+    { "feed-forward, a second reader of up",
+        [](graph & g, const model & m, const data & d) {
+            ggml_tensor * glu = nullptr;
+            g.out(ffn(g, m, var(g, d.x, N, d.n), W_DOWN4, true, &glu));
+            g.out(ggml_sqr(g.c, glu->src[1]));
+        },
+        [](const expect & e) { counts c = shared_input(e, 2); c.gluq8 = e.gluq8 && e.on_mmq; return c; } },
     { "feed-forward, a second reader of the SwiGLU",
         [](graph & g, const model & m, const data & d) {
             ggml_tensor * glu = nullptr;
@@ -432,7 +448,7 @@ static const test_case cases[] = {
 
 int main(int argc, char ** argv) {
     check(argc == 2, "usage: qwen35-hip-pffuse ABS_LIBDIR");
-    setenv("GGML_KPERF_TRACE", "qwen35.gluq8,qwen35.qshare,qwen35.pfaddnorm,qwen35moe.pfres", 1);
+    setenv("GGML_KPERF_TRACE", "qwen35.upq8,qwen35.gluq8,qwen35.qshare,qwen35.pfaddnorm,qwen35moe.pfres", 1);
     const bool gluq8   = ggml_kperf_on(GGML_KPERF_QWEN35_GLUQ8);
     const bool qshare  = ggml_kperf_on(GGML_KPERF_QWEN35_QSHARE);
     const bool addnorm = ggml_kperf_on(GGML_KPERF_QWEN35_PFADDNORM);
@@ -482,6 +498,8 @@ int main(int argc, char ** argv) {
         e.on_mmq    = n > 8;
         e.q6_mmq    = q6kmmq || n <= 128;
         e.gluq8     = gluq8;
+        e.up4       = gluq8 && ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8) && ggml_kperf_on(GGML_KPERF_HIP_MMQ_KQUANT_XS) && n % 64 == 0;
+        e.up6       = e.up4 && q6kmmq;
         e.qshare    = qshare;
         e.pfaddnorm = addnorm;
 
@@ -500,9 +518,9 @@ int main(int argc, char ** argv) {
                 want.gluq8 = 0;
             }
             const bool ok = g_got == want;
-            std::printf("%4lld tokens, %s: hash %016llx, gluq8 %d kept %d shared %d addnorm %d pfres %d (expected %d %d %d %d %d)%s\n",
-                (long long) n, tc.name, (unsigned long long) h, g_got.gluq8, g_got.kept, g_got.shared, g_got.addnorm, g_got.pfres,
-                want.gluq8, want.kept, want.shared, want.addnorm, want.pfres, ok ? "" : " COUNT");
+            std::printf("%4lld tokens, %s: hash %016llx, gluq8 %d upq8 %d kept %d shared %d addnorm %d pfres %d (expected %d %d %d %d %d %d)%s\n",
+                (long long) n, tc.name, (unsigned long long) h, g_got.gluq8, g_got.upq8, g_got.kept, g_got.shared, g_got.addnorm, g_got.pfres,
+                want.gluq8, want.upq8, want.kept, want.shared, want.addnorm, want.pfres, ok ? "" : " COUNT");
             n_count += !ok;
         }
     }

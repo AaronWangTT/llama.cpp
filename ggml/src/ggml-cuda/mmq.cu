@@ -520,6 +520,14 @@ void ggml_cuda_mul_mat_q(
         char * src1_q8_1_d   = nullptr;
         bool   quantize_src1 = true;
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        // qwen35.upq8: consume the private SwiGLU copy, never the qshare input of gate and up.
+        if (ctx.q35moe_upq8.made && ctx.q35moe_upq8.glu == src1) {
+            GGML_ASSERT(ctx.q35moe_glu == src1 && ctx.q35moe_upq8.size >= nbytes_src1_q8_1 &&
+                ctx.q35moe_upq8.ds_layout == mmq_get_q8_1_ds_layout(src0->type));
+            src1_q8_1_d = (char *) ctx.q35moe_upq8.q8;
+            quantize_src1 = false;
+            ctx.q35moe_glu = nullptr;
+        } else
         // qwen35moe.pfq8: the node that made src1 also wrote its Q8_1 copy
         if (q35moe_pfq8_take(ctx, src0, src1, dst, cc, fallback, prec_src1, fusion != nullptr, ne10_padded, nbytes_src1_q8_1)) {
             quantize_src1 = false;
@@ -578,7 +586,19 @@ void ggml_cuda_mul_mat_q(
                 GGML_LOG_INFO("HIP_MMQ_KQUANT_XS_HIT %s type=%s rows=%lld k=%lld cols=%lld J=%d group=%d\n", dst->name, ggml_type_name(src0->type),
                     (long long) ne01, (long long) ne00, (long long) ne11, t.J, t.G);
             }
-            ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, dst_d, ne01, s01, ne11, s1, ne00 / QK_K, stream);
+            ggml_cuda_upq8 & upq8 = ctx.q35moe_upq8;
+            if (upq8.glu && !upq8.made && upq8.glu->src[1] == dst) {
+                GGML_ASSERT(upq8.size >= (size_t) ne11*(ne01/QK8_1_MMQ)*sizeof(block_q8_1_mmq));
+                ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, upq8.q8, ne01, s01, ne11, s1, ne00 / QK_K, stream,
+                    (const float *) upq8.glu->src[0]->data, upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4);
+                upq8.made = true;
+                if (ggml_kperf_trace(GGML_KPERF_QWEN35_UPQ8)) {
+                    GGML_LOG_INFO("QWEN35_UPQ8_HIT rows=%lld k=%lld cols=%lld J=%d d4=%d\n", (long long) ne01, (long long) ne00,
+                        (long long) ne11, mmq_kquant_xs_get_tiling(ne11).J, int(upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4));
+                }
+            } else {
+                ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, dst_d, ne01, s01, ne11, s1, ne00 / QK_K, stream);
+            }
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -861,28 +881,68 @@ bool ggml_cuda_q35moe_gluq8(ggml_backend_cuda_context & ctx, const ggml_cgraph *
 #endif
 }
 
-// qwen35moe.upq8: node i is the up product of the routed experts, node i + 1 their SwiGLU and node i + 2 the down product that reads it (q35moe_upq8_site).
-// The up product runs as ggml_cuda_mul_mat_id would run it, but its kernel writes the Q8_1 copy of the SwiGLU values that the down product reads.
-// Neither the up output nor the SwiGLU output is written.
+#if defined(GGML_HIP_GFX1103_FAST)
+// The dense gate has run. Up and down keep their original XS dispatch and share only a pool buffer.
+static bool qwen35_upq8_site(const ggml_cgraph * graph, const int i, const int id, const int cc) {
+    if (i < 1 || i + 2 >= graph->n_nodes || !ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8) ||
+            !ggml_can_fuse(graph, i, { GGML_OP_MUL_MAT, GGML_OP_GLU }) || qwen35_gluq8_site(graph, i + 1, cc) != GGML_KPERF_QWEN35_GLUQ8) {
+        return false;
+    }
+    const ggml_tensor * gate = graph->nodes[i - 1];
+    const ggml_tensor * up   = graph->nodes[i];
+    const ggml_tensor * glu  = graph->nodes[i + 1];
+    const ggml_tensor * down = graph->nodes[i + 2];
+    if (gate->op != GGML_OP_MUL_MAT || !(gate->flags & GGML_TENSOR_FLAG_COMPUTE) || gate->view_src ||
+            glu->src[0] != gate || glu->src[1] != up || gate->src[1] != up->src[1] || up->src[0]->type != GGML_TYPE_Q4_K ||
+            gate->src[0]->type != GGML_TYPE_Q4_K || up->ne[0] % MATRIX_ROW_PADDING != 0 || up->ne[1] % mmq_kquant_xs_get_tiling(up->ne[1]).J != 0) {
+        return false;
+    }
+    const auto buft = ggml_backend_cuda_buffer_type(id);
+    for (const ggml_tensor * t : { gate, up, glu, down, (const ggml_tensor *) up->src[1] }) {
+        if (!t->data || !t->buffer || ggml_backend_buffer_get_type(t->buffer) != buft || !ggml_is_matrix(t) || !ggml_is_contiguous(t) || t->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * node : { up, down }) {
+        const ggml_tensor * w = node->src[0];
+        const ggml_tensor * x = node->src[1];
+        if (!w->data || w->view_src || !w->buffer || ggml_backend_buffer_get_type(w->buffer) != buft || !ggml_is_contiguous(w) ||
+                ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || w->ne[0] != x->ne[0] ||
+                w->ne[1] != node->ne[0] || x->ne[1] != node->ne[1] || !ggml_cuda_should_use_mmq(w->type, cc, x->ne[1], 0)) {
+            return false;
+        }
+        const auto plan = ggml_cuda_mmq_get_plan(w, x, nullptr, ggml_prec_get_src(node, 1), cc, ggml_cuda_info().devices[id].smpbo);
+        if (!plan.J || !mmq_kquant_xs_wanted(w, x, node, cc, plan.J, plan.fallback, plan.prec_src1, false)) {
+            return false;
+        }
+    }
+    const auto layout = mmq_get_q8_1_ds_layout(down->src[0]->type);
+    return layout == MMQ_Q8_1_DS_LAYOUT_DS4 || layout == MMQ_Q8_1_DS_LAYOUT_D4;
+}
+#endif
+
+// The up product writes the Q8_1 copy of SwiGLU directly. Its private buffer lives through the down launch on the same stream.
 bool ggml_cuda_q35moe_upq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
 #if defined(GGML_HIP_GFX1103_FAST)
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
-    // a captured graph stays on qwen35moe.gluq8: the entry was only checked in graphs that run node by node
-    if (ctx.curr_stream_no != 0 || ctx.qshare.captured || ggml_cuda_info().devices[id].warp_size != WARP_SIZE ||
-            !q35moe_upq8_site(cgraph, i, cc, ggml_cuda_info().devices[id].warp_size)) {
+    const bool experts = cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID;
+    const int warp_size = ggml_cuda_info().devices[id].warp_size;
+    if (ctx.curr_stream_no != 0 || ctx.qshare.captured || warp_size != WARP_SIZE ||
+            !(experts ? q35moe_upq8_site(cgraph, i, cc, warp_size) : (id == ctx.device && qwen35_upq8_site(cgraph, i, id, cc)))) {
         return false;
     }
     ggml_tensor *       up   = cgraph->nodes[i];
     const ggml_tensor * glu  = cgraph->nodes[i + 1];
     ggml_tensor *       down = cgraph->nodes[i + 2];
-    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_UPQ8)) {
+    if (experts && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_UPQ8)) {
         GGML_LOG_INFO("Q35MOE_UPQ8_HIT %s -> %s -> %s types=%s,%s tokens=%lld\n", up->name, glu->name, down->name, ggml_type_name(up->src[0]->type),
             ggml_type_name(down->src[0]->type), (long long) down->ne[2]);
     }
-    // the line of qwen35moe.gluq8 counts its sites; at this one the kernel q35moe_gluq8 does not run
-    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GLUQ8)) {
-        GGML_LOG_INFO("Q35MOE_GLUQ8_HIT %s -> %s type=%s tokens=%lld\n", glu->name, down->name, ggml_type_name(down->src[0]->type), (long long) down->ne[2]);
+    // Count GLUQ8 sites even when the standalone SwiGLU kernel does not run.
+    if (ggml_kperf_trace(experts ? GGML_KPERF_QWEN35MOE_GLUQ8 : GGML_KPERF_QWEN35_GLUQ8)) {
+        GGML_LOG_INFO("%s %s -> %s type=%s tokens=%lld\n", experts ? "Q35MOE_GLUQ8_HIT" : "QWEN35_GLUQ8_HIT",
+            glu->name, down->name, ggml_type_name(down->src[0]->type), (long long) (experts ? down->ne[2] : down->ne[1]));
     }
     // the Q8_1 copy of the SwiGLU values with the padding of any tile width
     const size_t nbytes = (glu->ne[1]*glu->ne[2]*(glu->ne[0]/QK8_1_MMQ) + 128)*sizeof(block_q8_1_mmq);
@@ -895,11 +955,11 @@ bool ggml_cuda_q35moe_upq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
     ctx.q35moe_upq8.made      = false;
     // qwen35moe.qshare / idshare: the product is the node that the graph loop computes
     ctx.qshare.node = up;
-    ggml_cuda_mul_mat_q(ctx, up->src[0], up->src[1], up->src[2], up);
+    ggml_cuda_mul_mat_q(ctx, up->src[0], up->src[1], experts ? up->src[2] : nullptr, up);
     GGML_ASSERT(ctx.q35moe_upq8.made && "the up product did not write the Q8_1 copy");
     ctx.qshare.node = down;
     ctx.q35moe_glu  = glu;
-    ggml_cuda_mul_mat_q(ctx, down->src[0], glu, down->src[2], down);
+    ggml_cuda_mul_mat_q(ctx, down->src[0], glu, experts ? down->src[2] : nullptr, down);
     GGML_ASSERT(ctx.q35moe_glu == nullptr && "the down product did not take the SwiGLU values");
     ctx.qshare.node = nullptr;
     ctx.q35moe_upq8 = {};

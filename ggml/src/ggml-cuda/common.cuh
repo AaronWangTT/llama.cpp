@@ -1535,7 +1535,7 @@ struct ggml_cuda_actq8 {
     int n_made_graph = 0, n_taken_graph = 0;
 };
 
-// qwen35moe.upq8 (mmq.cu): the up product of the routed experts writes the Q8_1 copy of their SwiGLU values for the down product.
+// qwen35.upq8 and qwen35moe.upq8 (mmq.cu): up writes the Q8_1 copy of SwiGLU for down.
 // Set for the up, SwiGLU and down nodes of one site only.
 struct ggml_cuda_upq8 {
     const ggml_tensor * glu       = nullptr; // the SwiGLU node of the site

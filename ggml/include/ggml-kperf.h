@@ -222,7 +222,8 @@ extern "C" {
     X(QWEN4_HC_UP_ONE,       "qwen4.hc_up_one",       true,  "qwen4.hc_lo",         "",                         "qwen4exp",            "gfx1103: fuse the Q8_0 up product with the gated HC mix for 4 streams, width 2048 and low rank 256 (one token, also four with qwen4.hc_up_few)") \
     X(QWEN4_HC_LO_FEW,       "qwen4.hc_lo_few",       true,  "qwen4.hc_lo",         "",                         "qwen4exp",            "gfx1103: pack four padded HC low-rank rows for the Q8_0 up product") \
     X(QWEN4_HC_UP_FEW,       "qwen4.hc_up_few",       true,  "qwen4.hc_up_one",     "",                         "qwen4exp",            "gfx1103: share HC up weights across four tokens and consume the gates in the same kernel (also requires qwen4.hc_lo_few and hip.mmvq_rdna3)") \
-    X(QWEN4_ROUTER16,        "qwen4.router16",        true,  "qwen35moe.ffn1",      "",                         "qwen4exp",            "gfx1103: read two router rows per block from an exact high-half copy in the one-token FFN without a residual, keep F32 for prefill")
+    X(QWEN4_ROUTER16,        "qwen4.router16",        true,  "qwen35moe.ffn1",      "",                         "qwen4exp",            "gfx1103: read two router rows per block from an exact high-half copy in the one-token FFN without a residual, keep F32 for prefill") \
+    X(QWEN35_UPQ8,           "qwen35.upq8",           true,  "qwen35.gluq8",        "",                         "qwen35",              "gfx1103: the dense Q4_K up product writes the Q8_1 blocks of SwiGLU for down")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,
