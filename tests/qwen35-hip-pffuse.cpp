@@ -74,9 +74,19 @@ struct counts {
     }
 };
 static counts g_got;
+static int dm4 = 0, dm5 = 0, dm_up = 0;
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
     int nodes = 0, a = 0, b = 0;
+    if (std::strstr(text, "QWEN35_XS_DM4_HIT")) {
+        dm4++;
+        dm_up += std::strstr(text, "upq8=1") != nullptr;
+        return;
+    }
+    if (std::strstr(text, "QWEN35_XS_DM5_HIT")) {
+        dm5++;
+        return;
+    }
     if (std::strstr(text, "QWEN35_XS_SPLIT_HIT") && std::strstr(text, "upq8=1")) {
         g_got.split++;
         return;
@@ -451,9 +461,47 @@ static const test_case cases[] = {
         [](const expect & e) { return shared_input(e, 2); } },
 };
 
+// Compare the hash with both XS scale entries off, Q4_K only and both on.
+static void test_scales(const model & m, std::mt19937_64 & rng) {
+    const bool q4 = ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4);
+    const bool q5 = ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM5);
+    check(ggml_kperf_on(GGML_KPERF_QWEN35_Q6K_MMQ) && ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8), "need both down layouts");
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+    uint64_t hash = 0xcbf29ce484222325ull;
+    int calls = 0;
+    for (int n : { 127, 128, 256, 448, 512, 513, 1024 }) {
+        std::vector<float> input(N*n);
+        for (int i = 0; i < N*n; ++i) {
+            input[i] = (i/32) % 97 ? dist(rng) : 0.0f;
+        }
+        for (int w : { W_GATE, W_QKV, W_DOWN4, W_DOWN6 }) {
+            const bool down = w == W_DOWN4 || w == W_DOWN6;
+            graph g;
+            ggml_tensor * x = var(g, input, N, n);
+            g.out(down ? ffn(g, m, x, w, true) : mm(g, m, w, x));
+            const int a = dm4, b = dm5, c = dm_up;
+            const auto got = run(m, g);
+            const int q4_products = down ? 2 + (w == W_DOWN4) : int(w == W_GATE);
+            check(dm4 - a == (q4 && n % 128 == 0 ? q4_products : 0) && dm5 - b == int(q5 && n % 128 == 0 && w == W_QKV) &&
+                  dm_up - c == int(q4 && n % 128 == 0 && down), "XS scale dispatch");
+            check(got.size() == size_t(n)*(down ? N : defs[w].ne[1]), "XS output size");
+            for (float v : got) {
+                check(std::isfinite(v), "nonfinite XS product");
+            }
+            const auto * bytes = (const unsigned char *) got.data();
+            for (size_t i = 0; i < got.size()*sizeof(float); ++i) {
+                hash = (hash ^ bytes[i])*0x100000001b3ull;
+            }
+            ++calls;
+        }
+    }
+    std::printf("PASS scales calls=%d dm4=%d dm5=%d fused=%d hash=%016llx\n", calls, dm4, dm5, dm_up, (unsigned long long) hash);
+}
+
 int main(int argc, char ** argv) {
-    check(argc == 2, "usage: qwen35-hip-pffuse ABS_LIBDIR");
-    setenv("GGML_KPERF_TRACE", "qwen35.xs_split,qwen35.upq8,qwen35.gluq8,qwen35.qshare,qwen35.pfaddnorm,qwen35moe.pfres", 1);
+    const bool scales = argc == 3 && !std::strcmp(argv[2], "--scales");
+    check(argc == 2 || scales, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales]");
+    setenv("GGML_KPERF_TRACE", scales ? "qwen35.xs_dm4,qwen35.xs_dm5" : "qwen35.xs_split,qwen35.upq8,qwen35.gluq8,qwen35.qshare,qwen35.pfaddnorm,qwen35moe.pfres", 1);
     const bool gluq8   = ggml_kperf_on(GGML_KPERF_QWEN35_GLUQ8);
     const bool qshare  = ggml_kperf_on(GGML_KPERF_QWEN35_QSHARE);
     const bool addnorm = ggml_kperf_on(GGML_KPERF_QWEN35_PFADDNORM);
@@ -478,6 +526,15 @@ int main(int argc, char ** argv) {
     for (int j = 0; j < N_W; ++j) {
         std::vector<char> bytes = random_weight(defs[j].type, ggml_nbytes(m.w[j]), rng);
         ggml_backend_tensor_set(m.w[j], bytes.data(), 0, bytes.size());
+    }
+
+    if (scales) {
+        test_scales(m, rng);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+        ggml_backend_free(m.be);
+        ggml_backend_free(m.cpu);
+        return 0;
     }
 
     std::normal_distribution<float> nd(0.0f, 1.0f);

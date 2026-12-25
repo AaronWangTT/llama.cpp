@@ -254,7 +254,7 @@ static __device__ __forceinline__ void mmq_kquant_xs_load_y(mmq_kquant_xs_regs_y
 }
 
 // the products of one stage for the 64 rows x 16*nct columns of a warp; the y units of stage s_next are loaded as they are freed
-template <ggml_type type, int nct, bool e2>
+template <ggml_type type, int nct, bool e2, bool prefetch_dm>
 static __device__ __forceinline__ void mmq_kquant_xs_compute(const int * __restrict__ buf, mmq_kquant_xs_regs_y<type, nct> & b,
         float * __restrict__ sum, const int * __restrict__ y, const uint32_t (&yoff)[nct], const int ncols_y, const int s_next) {
     typedef tile<16,  4, int, DATA_LAYOUT_I_MAJOR_MIRRORED> tile_A;
@@ -263,15 +263,33 @@ static __device__ __forceinline__ void mmq_kquant_xs_compute(const int * __restr
     const int h = threadIdx.x / 16;
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         const half2 * xdm = (const half2 *) (buf + mmq_kquant_xs_I*mmq_kquant_xs_qs);
+        // Prefetch the next row tile and its scale pairs, never across the stage barrier.
+        tile_A8 next_a;
+        alignas(16) half2 next_dm[8];
+        const auto read = [&](tile_A8 & A, half2 * dmr, int u, int rt) {
+            load_ldmatrix(A, buf + rt*16*mmq_kquant_xs_qs + 8*u, mmq_kquant_xs_qs);
+            *(int4 *) (dmr + 0) = *(const int4 *) (xdm + ((u*4 + rt)*2 + h)*8 + 0);
+            *(int4 *) (dmr + 4) = *(const int4 *) (xdm + ((u*4 + rt)*2 + h)*8 + 4);
+        };
+        if constexpr (prefetch_dm) {
+            read(next_a, next_dm, 0, 0);
+            __builtin_amdgcn_sched_barrier(0);
+        }
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
 #pragma unroll
             for (int rt = 0; rt < 4; ++rt) {
                 tile_A8 A;
-                load_ldmatrix(A, buf + rt*16*mmq_kquant_xs_qs + 8*u, mmq_kquant_xs_qs);
-                half2 dmr[8];
-                *(int4 *) (dmr + 0) = *(const int4 *) (xdm + ((u*4 + rt)*2 + h)*8 + 0);
-                *(int4 *) (dmr + 4) = *(const int4 *) (xdm + ((u*4 + rt)*2 + h)*8 + 4);
+                alignas(16) half2 dmr[8];
+                if constexpr (prefetch_dm) {
+                    A = next_a;
+                    memcpy(dmr, next_dm, sizeof(dmr));
+                    if (u != 3 || rt != 3) {
+                        read(next_a, next_dm, u + (rt == 3), (rt + 1) % 4);
+                    }
+                } else {
+                    read(A, dmr, u, rt);
+                }
 #pragma unroll
                 for (int ct = 0; ct < nct; ++ct) {
                     tile_C C;
@@ -284,6 +302,13 @@ static __device__ __forceinline__ void mmq_kquant_xs_compute(const int * __restr
                         const float2 dmA = __half22float2(dmr[l]);
                         sum[(rt*nct + ct)*tile_C::ne + l] += dmA.x*dsB.x*C.x[l];
                         sum[(rt*nct + ct)*tile_C::ne + l] += dmA.y*dsB.y;
+                    }
+                }
+                // Bound live accumulators so the compiler can issue the next LDS loads early.
+                if constexpr (prefetch_dm) {
+#pragma unroll
+                    for (int l = 0; l < nct*tile_C::ne; ++l) {
+                        asm volatile("" : "+v"(sum[rt*nct*tile_C::ne + l]));
                     }
                 }
                 __builtin_amdgcn_sched_barrier(0);
@@ -420,7 +445,7 @@ static __device__ __forceinline__ void mmq_kquant_xs_write_up(const float * __re
 
 // grid (G, row tiles, column groups): block (x, y, z) takes column tile z*G + x and row tile y (G = number of column tiles: no groups)
 // sk: a warp whose columns all lie past the end skips its products (it still loads and unpacks x)
-template <ggml_type type, int nw, int jw, bool e2, bool sk, bool upq8, bool tail>
+template <ggml_type type, int nw, int jw, bool e2, bool sk, bool upq8, bool tail, bool prefetch_dm>
 __launch_bounds__(32*nw) __attribute__((amdgpu_waves_per_eu(4)))
 static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __restrict__ y, void * __restrict__ out,
         const int stride_row_x, const int ncols_y, const int stride_col_dst, const int nkb, const int ntj, const float * gate, const bool d4) {
@@ -438,6 +463,7 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
     }
     const int row0 = blockIdx.y*mmq_kquant_xs_I;
     // Use absolute columns for gate, packed outputs and F32 stores. Q8_1 stages keep the full pitch.
+    static_assert(!prefetch_dm || (J == 128 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)), "scale prefetch tile");
     static_assert(!tail || (type == GGML_TYPE_Q4_K && J == 64 && (sk || upq8)), "short Q4_K tail");
     const int col0 = tail ? ncols_y/128*128 : 0;
     const int colw = col0 + jt*J + threadIdx.y*jw;
@@ -473,7 +499,7 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
         const int sn = min(s + 1, ns - 1);
         mmq_kquant_xs_load_x<type, nt>(r, x, row0, stride_row_bytes, sn);
         if (active) {
-            mmq_kquant_xs_compute<type, nct, e2>(mmq_kquant_xs_smem + (s % 2)*si, b, sum, y, yoff, ncols_y, sn);
+            mmq_kquant_xs_compute<type, nct, e2, prefetch_dm>(mmq_kquant_xs_smem + (s % 2)*si, b, sum, y, yoff, ncols_y, sn);
         }
         mmq_kquant_xs_store_x<type, nt, e2>(r, mmq_kquant_xs_smem + ((s + 1) % 2)*si, sn);
         __syncthreads();
