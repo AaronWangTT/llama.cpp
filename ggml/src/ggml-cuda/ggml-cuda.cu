@@ -107,6 +107,7 @@
 #endif
 #include "ggml.h"
 #include "ggml-kperf.h"
+#include "ggml-qwen35-convpf.h"
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 #include "ggml-qwen4-prefill.h"
 #endif
@@ -5565,7 +5566,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_CUSTOM && ggml_cuda_q35moe_gdnpf_conv_supported(cuda_ctx->device, node)) {
         int skip = 0;
         if (float * state_dst = ggml_cuda_try_gdnpf_conv_cache_fusion(cgraph, i, skip)) {
-            if (ggml_kperf_on(GGML_KPERF_QWEN4_GDN_RING) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8_NOF32) && !qwen4_gdn_ring_reference) {
+            if (ggml_get_op_params_i32(node, ggml_q35moe_gdnpf_conv_slot_model) == ggml_qwen35_convl2_model_qwen35moe &&
+                    ggml_kperf_on(GGML_KPERF_QWEN4_GDN_RING) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFQ8_NOF32) && !qwen4_gdn_ring_reference) {
                 const auto next = [cgraph](int j) {
                     while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
                         ++j;

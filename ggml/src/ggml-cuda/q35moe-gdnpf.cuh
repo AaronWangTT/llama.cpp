@@ -840,8 +840,11 @@ static __global__ void q35moe_gdnpf_conv(
 // (16-byte aligned view, rows of 4 floats), the blocks of the value heads within gridDim.z (65535)
 static bool q35moe_gdnpf_conv_supported(const int device, const ggml_tensor * op) {
     const auto & info = ggml_cuda_info().devices[device];
-    if (info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || info.warp_size != 32 || !ggml_q35moe_is_gdnpf_conv(op) ||
-            !ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS4)) {
+    if (info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || info.warp_size != 32 || !ggml_q35moe_is_gdnpf_conv(op)) {
+        return false;
+    }
+    const bool dense = ggml_get_op_params_i32(op, ggml_q35moe_gdnpf_conv_slot_model) == ggml_qwen35_convl2_model_qwen35;
+    if (!ggml_kperf_on(dense ? GGML_KPERF_QWEN35_GDNPF_LDS4 : GGML_KPERF_QWEN35MOE_GDNPF_LDS4)) {
         return false;
     }
     const ggml_tensor * cur = op->src[0];
@@ -881,9 +884,10 @@ static void q35moe_gdnpf_conv_launch(ggml_backend_cuda_context & ctx, ggml_tenso
     float * dst_d   = (float *) op->data;
     float * state_d = state_dst ? state_dst : dst_d + S_v * H * n_tokens;
 
-    if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_CONV)) {
-        GGML_LOG_INFO("Q35MOE_GDNPF_CONV_HIT heads=%lld k_heads=%lld tokens=%lld state=%s\n", (long long) H, (long long) n_k, (long long) n_tokens,
-            state_dst ? "cache" : "tail");
+    const bool dense = ggml_get_op_params_i32(op, ggml_q35moe_gdnpf_conv_slot_model) == ggml_qwen35_convl2_model_qwen35;
+    if (ggml_kperf_trace(dense ? GGML_KPERF_QWEN35_GDNPF_CONV : GGML_KPERF_QWEN35MOE_GDNPF_CONV)) {
+        GGML_LOG_INFO("%s_GDNPF_CONV_HIT heads=%lld k_heads=%lld tokens=%lld state=%s\n", dense ? "QWEN35" : "Q35MOE",
+            (long long) H, (long long) n_k, (long long) n_tokens, state_dst ? "cache" : "tail");
     }
     const dim3 grid(8, 1, (S_v / q35moe_gdnpf_lds_bcols<NC>()) * (H / 8));
     const dim3 block(32, q35moe_gdnpf_sync_warps, 1);
@@ -951,14 +955,15 @@ static void q35moe_gdnpf_launch(
         // gdnpf_lds: float4 loads of q, k and v rows, float4 stores of the output
         const bool a16 = (((uintptr_t) q_d | (uintptr_t) k_d | (uintptr_t) v_d | (uintptr_t) dst_d) % 16) == 0 &&
             (sq1 | sq2 | sq3 | sv1 | sv2 | sv3) % 4 == 0;
-        if (!qwen35 && a16 && ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS)) {
-            if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_LDS)) {
+        const ggml_kperf lds4_entry = qwen35 ? GGML_KPERF_QWEN35_GDNPF_LDS4 : GGML_KPERF_QWEN35MOE_GDNPF_LDS4;
+        if (a16 && (qwen35 ? ggml_kperf_on(lds4_entry) : ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS))) {
+            if (!qwen35 && ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_LDS)) {
                 GGML_LOG_INFO("Q35MOE_GDNPF_LDS_HIT heads=%lld tokens=%lld sequences=%lld\n", (long long) H, (long long) n_tokens, (long long) n_seqs);
             }
-            if (ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS4)) {
+            if (qwen35 || ggml_kperf_on(lds4_entry)) {
                 // gdnpf_lds4: 4 state columns per lane, one block per value head
-                if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_GDNPF_LDS4)) {
-                    GGML_LOG_INFO("Q35MOE_GDNPF_LDS4_HIT heads=%lld tokens=%lld sequences=%lld\n", (long long) H, (long long) n_tokens, (long long) n_seqs);
+                if (ggml_kperf_trace(lds4_entry)) {
+                    GGML_LOG_INFO("%s_GDNPF_LDS4_HIT heads=%lld tokens=%lld sequences=%lld\n", qwen35 ? "QWEN35" : "Q35MOE", (long long) H, (long long) n_tokens, (long long) n_seqs);
                 }
                 const dim3 grid_lds4(8, n_seqs, (S_v / q35moe_gdnpf_lds_bcols<q35moe_gdnpf_lds4_cols>()) * (H / 8));
                 q35moe_gdnpf_lds4<<<grid_lds4, block_sync, 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,

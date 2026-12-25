@@ -225,7 +225,9 @@ extern "C" {
     X(QWEN4_ROUTER16,        "qwen4.router16",        true,  "qwen35moe.ffn1",      "",                         "qwen4exp",            "gfx1103: read two router rows per block from an exact high-half copy in the one-token FFN without a residual, keep F32 for prefill") \
     X(QWEN35_UPQ8,           "qwen35.upq8",           true,  "qwen35.gluq8",        "",                         "qwen35",              "gfx1103: the dense Q4_K up product writes the Q8_1 blocks of SwiGLU for down") \
     X(QWEN35_XS_SPLIT,       "qwen35.xs_split",       true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: use 128-column tiles before a short dense Q4_K tail") \
-    X(QWEN35_PFSLICE,        "qwen35.pfslice",        true,  "qwen35.pfqpre",       "",                         "qwen35",              "gfx1103: pair two GQA4 F16 prefill tiles and share K/V slices")
+    X(QWEN35_PFSLICE,        "qwen35.pfslice",        true,  "qwen35.pfqpre",       "",                         "qwen35",              "gfx1103: pair two GQA4 F16 prefill tiles and share K/V slices") \
+    X(QWEN35_GDNPF_LDS4,     "qwen35.gdnpf_lds4",     true,  "qwen35.gdnpf_sync",   "",                         "qwen35",              "gfx1103: share dense prompt GDN inputs across four state columns per lane") \
+    X(QWEN35_GDNPF_CONV,     "qwen35.gdnpf_conv",     true,  "qwen35.gdnpf_lds4",   "",                         "qwen35",              "gfx1103: stage convolution, SiLU and Q/K normalization in the single-sequence GDN kernel")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,

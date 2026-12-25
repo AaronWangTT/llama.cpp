@@ -935,9 +935,19 @@ if (GGML_HIP AND GGML_CUDA_FA AND TARGET ggml-hip AND NOT WIN32)
                 foreach(hip_fixture ${LLAMA_TEST_HIP_SHARED})
                     llama_test(${hip_fixture} LABEL hip-gfx1103-shared ARGS $<TARGET_FILE_DIR:ggml-hip>)
                 endforeach()
+                llama_test(q35moe-hip-gdnpf NAME q35moe-hip-gdnpf-dense-guard LABEL hip-gfx1103-shared ARGS --dense-guard)
+                llama_test(q35moe-hip-gdnpf NAME q35moe-hip-gdnpf-dense LABEL hip-gfx1103-shared ARGS $<TARGET_FILE_DIR:ggml-hip> --dense)
+                foreach(variant "sync=qwen35.gdnpf_lds4" "lds4=qwen35.gdnpf_conv")
+                    string(REPLACE "=" ";" pair "${variant}")
+                    list(GET pair 0 variant_name)
+                    list(GET pair 1 variant_off)
+                    llama_test(q35moe-hip-gdnpf NAME q35moe-hip-gdnpf-dense-${variant_name} LABEL hip-gfx1103-shared ARGS $<TARGET_FILE_DIR:ggml-hip> --dense)
+                    set_tests_properties(q35moe-hip-gdnpf-dense-${variant_name} PROPERTIES ENVIRONMENT "GGML_KPERF_OFF=${variant_off}")
+                endforeach()
                 # the runs that the header of q35moe-hip-gdnpf asks for: both sync kernels off, and each entry off alone
                 foreach(variant
                         "sync-off=qwen35moe.gdnpf_sync,qwen35.gdnpf_sync" "q35moe-sync-off=qwen35moe.gdnpf_sync" "qwen35-sync-off=qwen35.gdnpf_sync"
+                        "qwen35-lds4-off=qwen35.gdnpf_lds4" "qwen35-conv-off=qwen35.gdnpf_conv"
                         "lds-off=qwen35moe.gdnpf_lds" "lds4-off=qwen35moe.gdnpf_lds4" "conv-off=qwen35moe.gdnpf_conv")
                     string(REPLACE "=" ";" variant "${variant}")
                     list(GET variant 0 variant_name)

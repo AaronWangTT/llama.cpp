@@ -217,9 +217,18 @@ bool ggml_q35moe_gdnpf_conv_enabled() {
     return ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_CONV);
 }
 
-ggml_tensor * ggml_q35moe_try_gdnpf_conv(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * past, ggml_tensor * weight, ggml_tensor * g,
-        ggml_tensor * beta, ggml_tensor * state, const int64_t n_k_heads, const float eps, const float scale) {
-    if (!ggml_q35moe_gdnpf_conv_enabled() || !gdnpf_conv_layout(cur, past, weight, g, beta, state, n_k_heads)) {
+bool ggml_qwen35_gdnpf_conv_enabled() {
+    return ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_CONV) && ggml_qwen35_convpf_enabled() && ggml_qwen35_convl2_enabled();
+}
+
+static bool gdnpf_conv_on(const int32_t model) {
+    return (model == ggml_qwen35_convl2_model_qwen35 && ggml_qwen35_gdnpf_conv_enabled()) ||
+        (model == ggml_qwen35_convl2_model_qwen35moe && ggml_q35moe_gdnpf_conv_enabled());
+}
+
+static ggml_tensor * try_gdnpf_conv(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * past, ggml_tensor * weight, ggml_tensor * g,
+        ggml_tensor * beta, ggml_tensor * state, const int64_t n_k_heads, const float eps, const float scale, const int32_t model) {
+    if (!gdnpf_conv_on(model) || !gdnpf_conv_layout(cur, past, weight, g, beta, state, n_k_heads)) {
         return nullptr;
     }
     const int64_t H = state->ne[2];
@@ -228,7 +237,18 @@ ggml_tensor * ggml_q35moe_try_gdnpf_conv(ggml_context * ctx, ggml_tensor * cur, 
     ggml_set_op_params_i32(op, ggml_q35moe_gdnpf_conv_slot_n_k_heads, (int32_t) n_k_heads);
     ggml_set_op_params_f32(op, ggml_q35moe_gdnpf_conv_slot_eps,       eps);
     ggml_set_op_params_f32(op, ggml_q35moe_gdnpf_conv_slot_scale,     scale);
+    ggml_set_op_params_i32(op, ggml_q35moe_gdnpf_conv_slot_model,     model);
     return op;
+}
+
+ggml_tensor * ggml_q35moe_try_gdnpf_conv(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * past, ggml_tensor * weight, ggml_tensor * g,
+        ggml_tensor * beta, ggml_tensor * state, const int64_t n_k_heads, const float eps, const float scale) {
+    return try_gdnpf_conv(ctx, cur, past, weight, g, beta, state, n_k_heads, eps, scale, ggml_qwen35_convl2_model_qwen35moe);
+}
+
+ggml_tensor * ggml_qwen35_try_gdnpf_conv(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * past, ggml_tensor * weight, ggml_tensor * g,
+        ggml_tensor * beta, ggml_tensor * state, const int64_t n_k_heads, const float eps, const float scale) {
+    return try_gdnpf_conv(ctx, cur, past, weight, g, beta, state, n_k_heads, eps, scale, ggml_qwen35_convl2_model_qwen35);
 }
 
 bool ggml_q35moe_is_gdnpf_conv(const ggml_tensor * op) {
@@ -237,9 +257,9 @@ bool ggml_q35moe_is_gdnpf_conv(const ggml_tensor * op) {
     }
     ggml_custom_op_params p;
     static_assert(sizeof(p) <= ggml_q35moe_gdnpf_conv_slot_n_k_heads*sizeof(int32_t) &&
-        (ggml_q35moe_gdnpf_conv_slot_scale + 1)*sizeof(int32_t) <= GGML_MAX_OP_PARAMS, "the gdnpf_conv slots must follow the custom op params");
+        (ggml_q35moe_gdnpf_conv_slot_model + 1)*sizeof(int32_t) <= GGML_MAX_OP_PARAMS, "the gdnpf_conv slots must follow the custom op params");
     std::memcpy(&p, op->op_params, sizeof(p));
-    if (p.fun != gdnpf_conv_cpu || p.userdata || p.n_tasks != 1 || !ggml_q35moe_gdnpf_conv_enabled()) {
+    if (p.fun != gdnpf_conv_cpu || p.userdata || p.n_tasks != 1 || !gdnpf_conv_on(ggml_get_op_params_i32(op, ggml_q35moe_gdnpf_conv_slot_model))) {
         return false;
     }
     for (int j = 6; j < GGML_MAX_SRC; ++j) {

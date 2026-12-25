@@ -587,7 +587,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
             conv_kernel_size == ggml_qwen35_convpf_n_conv && qkv_mixed->ne[0] == conv_channels) {
         // a layer that is not on that device keeps the stock ops
         if (const auto dev_pf = qwen35_rocm_dev(cparams, model, loras); dev_pf && model.dev_layer(il) == dev_pf) {
-            ggml_context_ptr probe{ggml_init({3*ggml_tensor_overhead(), nullptr, true})};
+            ggml_context_ptr probe{ggml_init({4*ggml_tensor_overhead(), nullptr, true})};
             ggml_tensor * past = ggml_new_tensor_2d(probe.get(), GGML_TYPE_F32, conv_kernel_size - 1, conv_channels);
             auto * candidate = ggml_qwen35_try_convpf(probe.get(), qkv_mixed, past, conv_kernel);
             if (candidate && ggml_backend_dev_supports_op(dev_pf, candidate)) {
@@ -596,17 +596,41 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
                 conv_states = ggml_reshape_2d(ctx0, conv_states, conv_kernel_size - 1, conv_channels);
 
-                // qwen35.convl2: the op also runs the L2 norms of q and k (from 32 tokens, the batches it was tested on)
-                ggml_tensor * conv_l2 = head_k_dim == ggml_qwen35_head_dim && n_seq_tokens >= ggml_qwen35_convpf_min_n_tokens ?
-                    ggml_qwen35_try_convpf_l2(ctx0, qkv_mixed, conv_states, conv_kernel, 2*head_k_dim*num_k_heads, eps_norm/(float) head_k_dim,
-                            1.0f/sqrtf((float) head_k_dim), ggml_qwen35_convl2_model_qwen35) : nullptr;
-                conv_output_silu = conv_l2 ? conv_l2 : ggml_qwen35_try_convpf(ctx0, qkv_mixed, conv_states, conv_kernel);
-                GGML_ASSERT(conv_output_silu != nullptr);
-                // the op reads the old state, so it goes into the graph before the store of the new state
-                ggml_build_forward_expand(gf, conv_output_silu);
-                if (conv_l2) {
-                    // q_conv and k_conv are after the L2 norm
-                    split_qkv(conv_output_silu);
+                const float l2_eps   = eps_norm/(float) head_k_dim;
+                const float l2_scale = 1.0f/sqrtf((float) head_k_dim);
+                // Gather both old states before either cache row is replaced. The device checks the head layout and token threshold.
+                if (head_k_dim == ggml_qwen35_head_dim && head_v_dim == head_k_dim && !cparams.rs_replay && ggml_qwen35_gdnpf_conv_enabled()) {
+                    auto * p_state = ggml_new_tensor_4d(probe.get(), GGML_TYPE_F32, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+                    auto * fused = ggml_qwen35_try_gdnpf_conv(probe.get(), qkv_mixed, past, conv_kernel, gate, beta, p_state, num_k_heads, l2_eps, l2_scale);
+                    if (fused && ggml_backend_dev_supports_op(dev_pf, fused)) {
+                        ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+                        state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+                        cb(state, "state_predelta", il);
+                        ggml_tensor * gdn = ggml_qwen35_try_gdnpf_conv(ctx0, qkv_mixed, conv_states, conv_kernel, gate, beta, state, num_k_heads, l2_eps, l2_scale);
+                        GGML_ASSERT(gdn != nullptr);
+                        ggml_build_forward_expand(gf, gdn);
+                        output = ggml_view_4d(ctx0, gdn, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+                                head_v_dim*fs, d_inner*fs, d_inner*n_seq_tokens*fs, 0);
+                        cb(output, "attn_output", il);
+                        ggml_tensor * tail = ggml_view_2d(ctx0, gdn, hparams.n_embd_s(), n_seqs,
+                                hparams.n_embd_s()*fs, d_inner*n_seq_tokens*fs);
+                        cb(tail, "new_state", il);
+                        ggml_tensor * dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs,
+                                ssm_states_all->nb[1], mctx_cur->get_head()*ssm_states_all->nb[1]);
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
+                    }
+                }
+                if (!output) {
+                    // qwen35.convl2: the op also runs the L2 norms of q and k (from 32 tokens, the batches it was tested on)
+                    ggml_tensor * conv_l2 = head_k_dim == ggml_qwen35_head_dim && n_seq_tokens >= ggml_qwen35_convpf_min_n_tokens ?
+                        ggml_qwen35_try_convpf_l2(ctx0, qkv_mixed, conv_states, conv_kernel, 2*head_k_dim*num_k_heads, l2_eps,
+                                l2_scale, ggml_qwen35_convl2_model_qwen35) : nullptr;
+                    conv_output_silu = conv_l2 ? conv_l2 : ggml_qwen35_try_convpf(ctx0, qkv_mixed, conv_states, conv_kernel);
+                    GGML_ASSERT(conv_output_silu != nullptr);
+                    ggml_build_forward_expand(gf, conv_output_silu);
+                    if (conv_l2) {
+                        split_qkv(conv_output_silu);
+                    }
                 }
 
                 // new state: the last tokens of qkv_mixed, the same values as the tail of the concat tensor
@@ -620,7 +644,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     }
 #endif
 
-    ggml_tensor * conv_input = prep || conv_output_silu ? nullptr : build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
+    ggml_tensor * conv_input = prep || output || conv_output_silu ? nullptr : build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
 
 #ifdef GGML_HIP_GFX1103_FAST
     // with the fused delta net the state stays in the cache: no copy of it here
@@ -630,13 +654,13 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 #endif
 
     ggml_tensor * state = nullptr;
-    if (!gdn_one) {
+    if (!output && !gdn_one) {
         state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
         state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
         cb(state, "state_predelta", il);
     }
 
-    if (!prep) {
+    if (!output && !prep) {
         if (!conv_output_silu) {
             ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
             cb(conv_output_proper, "conv_output_raw", il);
@@ -653,12 +677,14 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         }
     }
 
-    cb(q_conv, "q_conv_predelta", il);
-    cb(k_conv, "k_conv_predelta", il);
-    cb(v_conv, "v_conv_predelta", il);
+    if (!output) {
+        cb(q_conv, "q_conv_predelta", il);
+        cb(k_conv, "k_conv_predelta", il);
+        cb(v_conv, "v_conv_predelta", il);
+    }
 
 #ifdef GGML_HIP_GFX1103_FAST
-    if (gdn_one) {
+    if (gdn_one && !output) {
         auto make = [&](ggml_context * ctx) {
             return ggml_qwen35_try_gdn1(ctx, q_conv, k_conv, v_conv, gate, beta, ssm_states_all, inp->s_copy_main, cell_of(ctx, ssm_states_all));
         };

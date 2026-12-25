@@ -1,3 +1,5 @@
+// With --dense after ABS_LIBDIR: compare the dense output, whole state cache and raw convolution history against
+// the ordinary graph, including a continuation that reads both updated states. --dense-guard is host-only.
 // Fixture for qwen35moe.gdnpf_sync and qwen35.gdnpf_sync (ggml/src/ggml-cuda/q35moe-gdnpf.cuh): the delta net node of a prompt batch with the mark of the qwen35moe or qwen35 graph against the node without the mark (the stock kernel of one slot). The attention output and the state must have the same bits.
 // Cases: token counts around the barrier period (128) and its multiples, odd counts, batches below the 512 tokens that the kernel needs, 1 to 8 sequences, q and k as tensors and as views of the conv output, the state as the tail of the node and through the copy into a state cache, gates at and below the range limit of expf, and head counts that the order map does not take (these must run the kernel of before).
 // The fixture sets GGML_KPERF_TRACE and counts the Q35MOE_GDNPF_SYNC_HIT and QWEN35_GDNPF_SYNC_HIT lines apart: one line with the prefix of its model per marked node that the kernel takes while its entry is on, none else. "hash" covers all results; it must be the same in all runs.
@@ -47,6 +49,9 @@ static void check(bool ok, const char * what) {
 static int sync_hits[2] = { 0, 0 };
 static int lds_hits     = 0;
 static int lds4_hits    = 0;
+static int dense_lds4   = 0;
+static int dense_conv   = 0;
+static int dense_cache  = 0;
 static int conv_hits    = 0;
 static int conv_cache   = 0; // conv hits with state=cache (the cpy into the cache fused into the op)
 
@@ -55,6 +60,11 @@ static void log_callback(enum ggml_log_level, const char * text, void *) {
         lds_hits++;
     } else if (std::strstr(text, "Q35MOE_GDNPF_LDS4_HIT")) {
         lds4_hits++;
+    } else if (std::strstr(text, "QWEN35_GDNPF_LDS4_HIT")) {
+        dense_lds4++;
+    } else if (std::strstr(text, "QWEN35_GDNPF_CONV_HIT")) {
+        dense_conv++;
+        dense_cache += std::strstr(text, "state=cache") != nullptr;
     } else if (std::strstr(text, "Q35MOE_GDNPF_CONV_HIT")) {
         conv_hits++;
         conv_cache += std::strstr(text, "state=cache") != nullptr;
@@ -156,6 +166,7 @@ struct ccase {
     int  cell  = -1;    // state cache row, -1: no cache, the state is read from the tail of the op
     bool alias = false; // with a cache: the old state is the cache row too (in place)
     int  x_off = 0;     // floats before the cur view in its rows (1: not 16-byte aligned, the op is refused)
+    bool dense = false; // QKV without a Z suffix
 };
 
 struct cinputs {
@@ -164,9 +175,9 @@ struct cinputs {
 
 // fused: the gdnpf_conv op; else the convl2 op and the marked delta net node. Returns the attention output and the state;
 // empty if the op is not there (entry off) or the backend does not take it
-static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bool fused, const cinputs & in) {
+static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bool fused, const cinputs & in, bool reference = false) {
     const size_t  fs  = sizeof(float);
-    const int     KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL, XS = C + VAL;
+    const int     KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL, XS = tc.dense ? C : C + VAL;
     const int64_t D_S = (int64_t) S*S*tc.h;
     const float   eps = 1e-6f/(float) S, l2s = 1.0f/sqrtf((float) S);
     ggml_context * c  = ggml_init({64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
@@ -188,13 +199,15 @@ static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bo
     }
     ggml_tensor * gdn  = nullptr;
     if (fused) {
-        gdn = ggml_q35moe_try_gdnpf_conv(c, x, past, w, g, b, s, tc.h_k, eps, l2s);
+        const auto make = tc.dense ? ggml_qwen35_try_gdnpf_conv : ggml_q35moe_try_gdnpf_conv;
+        gdn = make(c, x, past, w, g, b, s, tc.h_k, eps, l2s);
         if (!gdn || !ggml_backend_supports_op(be, gdn)) {
             ggml_free(c);
             return {};
         }
     } else {
-        ggml_tensor * cv = ggml_qwen35_try_convpf_l2(c, x, past, w, 2*KEY, eps, l2s, ggml_qwen35_convl2_model_qwen35moe);
+        const int model = tc.dense ? ggml_qwen35_convl2_model_qwen35 : ggml_qwen35_convl2_model_qwen35moe;
+        ggml_tensor * cv = ggml_qwen35_try_convpf_l2(c, x, past, w, 2*KEY, eps, l2s, model);
         if (!cv) {
             ggml_free(c);
             return {};
@@ -203,7 +216,13 @@ static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bo
         ggml_tensor * k = ggml_view_4d(c, cv, S, tc.h_k, tc.n_t, 1, S*fs, C*fs, C*fs*tc.n_t, KEY*fs);
         ggml_tensor * v = ggml_view_4d(c, cv, S, tc.h,   tc.n_t, 1, S*fs, C*fs, C*fs*tc.n_t, 2*KEY*fs);
         gdn = ggml_gated_delta_net_ext(c, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
-        ggml_q35moe_gdnpf_mark(gdn);
+        if (!reference) {
+            if (tc.dense) {
+                ggml_qwen35_gdnpf_mark(gdn);
+            } else {
+                ggml_q35moe_gdnpf_mark(gdn);
+            }
+        }
     }
     ggml_tensor * out;
     if (st) {
@@ -213,6 +232,12 @@ static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bo
         out = ggml_cont(c, ggml_view_2d(c, gdn, VAL, tc.n_t, VAL*fs, 0));
     } else {
         out = ggml_cont(c, gdn);
+    }
+    if (tc.dense) {
+        // Commit the unmodified last three QKV rows, only after the old history has been consumed.
+        ggml_build_forward_expand(gf, gdn);
+        ggml_tensor * last = ggml_view_2d(c, x, C, 3, x->nb[1], (tc.n_t - 3)*x->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(c, ggml_transpose(c, last), past));
     }
     ggml_set_output(out);
     ggml_build_forward_expand(gf, out);
@@ -237,6 +262,11 @@ static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bo
     if (st) {
         ggml_backend_tensor_get(st, res.data() + ggml_nelements(out), 0, ggml_nbytes(st));
     }
+    if (tc.dense) {
+        const size_t tail = res.size();
+        res.resize(tail + 3*C);
+        ggml_backend_tensor_get(past, res.data() + tail, 0, ggml_nbytes(past));
+    }
     ggml_gallocr_free(ga);
     ggml_free(c);
     return res;
@@ -245,7 +275,7 @@ static std::vector<float> run_conv(ggml_backend_t be, const ccase & tc, const bo
 static void fill_conv_inputs(cinputs & in, const ccase & tc, std::mt19937 & rng) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::uniform_real_distribution<float> ud(0.0f, 1.0f);
-    const int KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL, XS = C + VAL;
+    const int KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL, XS = tc.dense ? C : C + VAL;
     in.x.resize((size_t) XS*tc.n_t); in.past.resize((size_t) 3*C); in.w.resize((size_t) 4*C); in.gb.resize((size_t) 2*tc.h*tc.n_t);
     in.s0.resize((size_t) S*S*tc.h);
     for (auto & val : in.x)    { val = nd(rng); }
@@ -332,13 +362,96 @@ static void ring_guard() {
     std::puts("GDN ring guard PASS");
 }
 
+// The dense constructor must not depend on the MoE entry even when both are present in the binary.
+static void dense_guard() {
+    ggml_kperf_set_model("qwen35");
+    ggml_context * c = ggml_init({32*ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor * cur = ggml_new_tensor_2d(c, GGML_TYPE_F32, 8192, 512);
+    ggml_tensor * old = ggml_new_tensor_2d(c, GGML_TYPE_F32, 3, 8192);
+    ggml_tensor * w   = ggml_new_tensor_2d(c, GGML_TYPE_F32, 4, 8192);
+    ggml_tensor * g   = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, 32, 512, 1);
+    ggml_tensor * b   = ggml_dup_tensor(c, g);
+    ggml_tensor * st  = ggml_new_tensor_4d(c, GGML_TYPE_F32, S, S, 32, 1);
+    const auto make = [&](int heads) { return ggml_qwen35_try_gdnpf_conv(c, cur, old, w, g, b, st, heads, 1.e-6f/S, 1.0f/sqrtf(float(S))); };
+    auto * op = make(16);
+    check((op != nullptr) == ggml_qwen35_gdnpf_conv_enabled(), "dense switch");
+    check(!ggml_q35moe_try_gdnpf_conv(c, cur, old, w, g, b, st, 16, 1.e-6f/S, 1.0f/sqrtf(float(S))), "MoE scope");
+    if (op) {
+        check(ggml_q35moe_is_gdnpf_conv(op) && op->ne[0] == S*32 && op->ne[1] == 512+S, "dense layout");
+        check(!make(15), "wrong Q/K heads");
+        b->nb[2] += sizeof(float);
+        check(!make(16) && !ggml_q35moe_is_gdnpf_conv(op), "strided beta");
+        b->nb[2] -= sizeof(float);
+        ggml_kperf_set_model(nullptr); // set_model otherwise accumulates the enabled architectures
+        ggml_kperf_set_model("qwen4exp");
+        check(!ggml_q35moe_is_gdnpf_conv(op) && !make(16), "wrong model for dense op");
+    }
+    ggml_free(c);
+    std::puts("PASS dense GDN layout and model guards");
+}
+
+static void dense_state(ggml_backend_t hip) {
+    ggml_kperf_set_model("qwen35");
+    const bool lds4 = ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_LDS4);
+    const bool conv = ggml_qwen35_gdnpf_conv_enabled();
+    check(ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_SYNC) && (!conv || lds4), "dense state modes");
+    std::mt19937 rng(913);
+    uint64_t hash = 0xcbf29ce484222325ull;
+    int calls = 0;
+    for (const int cell : {-1, 0, 2}) {
+        cinputs in;
+        std::vector<float> history, state, weights;
+        for (const int n : { 511, 512, 513, 1024, 519 }) {
+            const ccase tc = { 16, 32, n, cell, cell >= 0, 0, true };
+            constexpr int C = 8192, V = 4096;
+            fill_conv_inputs(in, tc, rng);
+            if (history.empty()) {
+                weights = in.w;
+            } else {
+                in.w = weights;
+                in.past = history;
+                (cell < 0 ? in.s0 : in.s_all) = state;
+            }
+            const bool fused = conv && n >= 512;
+            const auto ref = run_conv(hip, tc, false, in, true);
+            const int l = dense_lds4, h = sync_hits[1], c = dense_conv, k = dense_cache;
+            if (!fused) {
+                check(run_conv(hip, tc, true, in).empty(), "dense conv fallback");
+            }
+            const auto got = run_conv(hip, tc, fused, in);
+            check(!ref.empty() && ref.size() == got.size() && !std::memcmp(ref.data(), got.data(), ref.size()*sizeof(float)), "dense output or cache mismatch");
+            check(std::all_of(got.begin(), got.end(), [](float x) { return std::isfinite(x); }), "nonfinite dense output");
+            check(dense_conv-c == int(fused) && dense_cache-k == int(fused && cell >= 0) &&
+                dense_lds4-l == int(!fused && lds4 && n >= 512) && sync_hits[1]-h == int(!fused && n >= 512), "dense launch counts");
+            state.assign(got.begin() + V*n, got.end() - 3*C);
+            history.assign(got.end() - 3*C, got.end());
+            check(state.size() == (cell < 0 ? in.s0 : in.s_all).size(), "dense recurrent cache size");
+            for (int j = 0; j < C; ++j) {
+                for (int t = 0; t < 3; ++t) {
+                    check(history[3*j+t] == in.x[(n-3+t)*C+j], "dense raw history");
+                }
+            }
+            hash = fnv(hash, got);
+            ++calls;
+        }
+    }
+    check(!conv_hits && !lds4_hits && !lds_hits && !sync_hits[0], "wrong GDN model");
+    std::printf("PASS dense calls=%d sync=%d lds4=%d conv=%d cache=%d hash=%016llx\n", calls, sync_hits[1], dense_lds4, dense_conv, dense_cache,
+        (unsigned long long) hash);
+}
+
 int main(int argc, char ** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--dense-guard")) {
+        dense_guard();
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--ring-guard")) {
         ring_guard();
         return 0;
     }
-    check(argc == 2, "usage: q35moe-hip-gdnpf ABS_LIBDIR|--ring-guard");
-    setenv("GGML_KPERF_TRACE", "qwen35moe.gdnpf_sync,qwen35.gdnpf_sync,qwen35moe.gdnpf_lds,qwen35moe.gdnpf_lds4,qwen35moe.gdnpf_conv", 1);
+    const bool dense = argc == 3 && !strcmp(argv[2], "--dense");
+    check(argc == 2 || dense, "usage: q35moe-hip-gdnpf ABS_LIBDIR [--dense] | --ring-guard | --dense-guard");
+    setenv("GGML_KPERF_TRACE", "qwen35moe.gdnpf_sync,qwen35.gdnpf_sync,qwen35.gdnpf_lds4,qwen35.gdnpf_conv,qwen35moe.gdnpf_lds,qwen35moe.gdnpf_lds4,qwen35moe.gdnpf_conv", 1);
     const bool on_moe = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_SYNC);
     const bool on_q35 = ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_SYNC);
     const bool on_lds = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_LDS);
@@ -348,6 +461,11 @@ int main(int argc, char ** argv) {
     ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
     check(hip != nullptr, "backend ROCm0");
     ggml_log_set(log_callback, nullptr);
+    if (dense) {
+        dense_state(hip);
+        ggml_backend_free(hip);
+        return 0;
+    }
 
     // the kernel takes batches of 512 tokens or more (q35moe_gdnpf_sync_min_tokens), the barrier period is 128 (q35moe_gdnpf_sync_tokens)
     constexpr int MIN_TOKENS = 512;
@@ -415,7 +533,7 @@ int main(int argc, char ** argv) {
             const int h1[2] = { sync_hits[0], sync_hits[1] };
             const int l1 = lds_hits + lds4_hits;
             const int lh = lds_hits;
-            const int l4 = lds4_hits;
+            const int l4 = lds4_hits, dense4 = dense_lds4;
             const std::vector<float> got = run_gdn(hip, tc, model, in);
             // the line must have the prefix of the model of the mark
             const int hits = sync_hits[q35] - h1[q35], other = sync_hits[!q35] - h1[!q35], want = on && shape_ok ? 1 : 0;
@@ -429,7 +547,7 @@ int main(int argc, char ** argv) {
                 not_finite += !std::isfinite(got[i]);
             }
             const bool bad = diff != 0 || not_finite != 0 || h1[0] + h1[1] != h0 || hits != want || other != 0 || l1 != l0 || lds != want_lds ||
-                lds4 != want_lds4;
+                lds4 != want_lds4 || dense_lds4 - dense4 != int(q35 && want && tc.pad % 4 == 0 && ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_LDS4));
             n_bad   += bad;
             n_cases++;
             hash = fnv(hash, got);
@@ -451,7 +569,7 @@ int main(int argc, char ** argv) {
     };
     int n_conv_cases = 0, n_conv_skipped = 0;
     for (const ccase & tc : ccases) {
-        const int KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL, XS = C + VAL;
+        const int KEY = S*tc.h_k, VAL = S*tc.h, C = 2*KEY + VAL, XS = tc.dense ? C : C + VAL;
         cinputs in;
         fill_conv_inputs(in, tc, rng);
         // exact zeros and negative zeros in the inputs of the conv, and a token row of zero q and k inputs
