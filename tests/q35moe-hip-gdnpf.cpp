@@ -390,10 +390,12 @@ static void dense_guard() {
     std::puts("PASS dense GDN layout and model guards");
 }
 
-static void dense_state(ggml_backend_t hip) {
+static void dense_state(ggml_backend_t hip, bool small) {
     ggml_kperf_set_model("qwen35");
     const bool lds4 = ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_LDS4);
     const bool conv = ggml_qwen35_gdnpf_conv_enabled();
+    const bool short_conv = conv && ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_SMALL);
+    const std::vector<int> widths = small ? std::vector<int>{ 255, 256, 257, 384, 448, 511, 512 } : std::vector<int>{ 511, 512, 513, 1024, 519 };
     check(ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_SYNC) && (!conv || lds4), "dense state modes");
     std::mt19937 rng(913);
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -401,7 +403,7 @@ static void dense_state(ggml_backend_t hip) {
     for (const int cell : {-1, 0, 2}) {
         cinputs in;
         std::vector<float> history, state, weights;
-        for (const int n : { 511, 512, 513, 1024, 519 }) {
+        for (const int n : widths) {
             const ccase tc = { 16, 32, n, cell, cell >= 0, 0, true };
             constexpr int C = 8192, V = 4096;
             fill_conv_inputs(in, tc, rng);
@@ -412,8 +414,9 @@ static void dense_state(ggml_backend_t hip) {
                 in.past = history;
                 (cell < 0 ? in.s0 : in.s_all) = state;
             }
-            const bool fused = conv && n >= 512;
-            const auto ref = run_conv(hip, tc, false, in, true);
+            const bool fused = conv && (n >= 512 || (short_conv && n >= 256));
+            // Below 512 the real unfused prompt uses the ordered kernel, not the generic delta net.
+            const auto ref = run_conv(hip, tc, false, in, !small || n >= 512);
             const int l = dense_lds4, h = sync_hits[1], c = dense_conv, k = dense_cache;
             if (!fused) {
                 check(run_conv(hip, tc, true, in).empty(), "dense conv fallback");
@@ -450,7 +453,8 @@ int main(int argc, char ** argv) {
         return 0;
     }
     const bool dense = argc == 3 && !strcmp(argv[2], "--dense");
-    check(argc == 2 || dense, "usage: q35moe-hip-gdnpf ABS_LIBDIR [--dense] | --ring-guard | --dense-guard");
+    const bool small = argc == 3 && !strcmp(argv[2], "--dense-small");
+    check(argc == 2 || dense || small, "usage: q35moe-hip-gdnpf ABS_LIBDIR [--dense|--dense-small] | --ring-guard | --dense-guard");
     setenv("GGML_KPERF_TRACE", "qwen35moe.gdnpf_sync,qwen35.gdnpf_sync,qwen35.gdnpf_lds4,qwen35.gdnpf_conv,qwen35moe.gdnpf_lds,qwen35moe.gdnpf_lds4,qwen35moe.gdnpf_conv", 1);
     const bool on_moe = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF_SYNC);
     const bool on_q35 = ggml_kperf_on(GGML_KPERF_QWEN35_GDNPF_SYNC);
@@ -461,8 +465,8 @@ int main(int argc, char ** argv) {
     ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
     check(hip != nullptr, "backend ROCm0");
     ggml_log_set(log_callback, nullptr);
-    if (dense) {
-        dense_state(hip);
+    if (dense || small) {
+        dense_state(hip, small);
         ggml_backend_free(hip);
         return 0;
     }

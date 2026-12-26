@@ -3092,6 +3092,154 @@ static ggml_cuda_mul_mat_kind ggml_cuda_mul_mat_get_kind(const int device, const
 }
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+// Called after the ordinary 2560-wide pfaddnorm checks. Do not skip any F32 value that can escape this step.
+static int qwen35_normq_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int i) {
+    const ggml_tensor * add  = graph->nodes[i];
+    const ggml_tensor * norm = graph->nodes[i + 1];
+    const ggml_tensor * mul  = graph->nodes[i + 2];
+    const int first = i + 3;
+    if (first >= graph->n_nodes || !ggml_cuda_mmq_xs_q45_width(mul->ne[1]) || mul->ne[1] > UINT16_MAX || mul->view_src ||
+            !ggml_kperf_on(GGML_KPERF_QWEN35_QSHARE) || !ggml_kperf_on(GGML_KPERF_HIP_MMQ_KQUANT_XS) ||
+            ctx.qshare.captured || ctx.q35moe_upq8.glu || ctx.q35moe_glu || ctx.device != ggml_cuda_get_device()) {
+        return 0;
+    }
+    ggml_tensor * prod = graph->nodes[first];
+    if (prod->op != GGML_OP_MUL_MAT || prod->src[1] != mul || !prod->src[0]) {
+        return 0;
+    }
+    const bool ffn = q35moe_pfmmn_name_ends_with(prod->src[0], ".ffn_gate.weight");
+    const ggml_kperf entry = ffn ? GGML_KPERF_QWEN35_NORMQ_FFN : GGML_KPERF_QWEN35_NORMQ_ATTN;
+    if (!ggml_kperf_on(entry)) {
+        return 0;
+    }
+    if (ffn) {
+        if (mul->ne[1] % 64 != 0 || first + 3 >= graph->n_nodes || (mul->flags & GGML_TENSOR_FLAG_OUTPUT) || q35moe_use_count(graph, mul) != 2 ||
+                !q35moe_disjoint(mul, add, false)) {
+            return 0;
+        }
+    } else if (!q35moe_pfmmn_name_ends_with(prod->src[0], ".attn_q.weight") && !q35moe_pfmmn_name_ends_with(prod->src[0], ".attn_qkv.weight")) {
+        return 0;
+    }
+    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
+    const auto local = [buft](const ggml_tensor * t) {
+        return t && t->data && t->buffer && ggml_backend_buffer_get_type(t->buffer) == buft;
+    };
+    if (!local(mul) || !local(add) || !local(norm->src[0]) || !local(mul->src[1]) || !local(add->src[0]) || !local(add->src[1]) ||
+            !ggml_is_vector(mul->src[1]) || add->src[0]->nb[1] > INT_MAX || add->src[1]->nb[1] > INT_MAX) {
+        return 0;
+    }
+    for (int j = first; j <= first + int(ffn); ++j) {
+        const ggml_tensor * node = graph->nodes[j];
+        const ggml_tensor * w = node->src[0];
+        if (node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) || node->src[1] != mul || node->src[2] ||
+                node->view_src || ggml_qwen4_ordered(node) || node->op_params[1] != GGML_HINT_NONE || ggml_prec_get_acc(node) != GGML_PREC_UNDEFINED ||
+                (ggml_prec_get_src(node, 1) != GGML_PREC_UNDEFINED && ggml_prec_get_src(node, 1) != GGML_PREC_Q8) ||
+                !local(w) || (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K) || w->ne[0] != mul->ne[0] || w->ne[1] <= 0 || w->ne[1] > INT_MAX ||
+                ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || !ggml_is_matrix(w) || !ggml_is_contiguous(w) || w->view_src ||
+                !local(node) || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || !ggml_is_matrix(node) ||
+                node->ne[0] != w->ne[1] || node->ne[1] != mul->ne[1] || !q35moe_disjoint(node, mul, false) || !q35moe_disjoint(node, w, false) ||
+                ggml_cuda_mul_mat_get_kind(ctx.device, w, mul, node, true) != GGML_CUDA_MUL_MAT_KIND_MMQ) {
+            return 0;
+        }
+    }
+    block_q8_1_mmq * q8 = ggml_cuda_mmq_normq_input(ctx, graph, first, ffn);
+    if (!q8) {
+        return 0;
+    }
+    const int rows = mul->ne[1];
+    const auto launch = [&](auto write_f32) {
+        q35moe_pfq8_norm<1024, true, true, decltype(write_f32)::value><<<rows, 1024, 32*sizeof(float), ctx.stream()>>>(
+            (const float *) add->src[0]->data, (const float *) add->src[1]->data, (float *) add->data, add->src[1]->nb[1]/sizeof(float),
+            (float *) mul->data, mul->ne[0], add->src[0]->nb[1]/sizeof(float), ggml_get_op_params_f32(norm, 0), (const float *) mul->src[1]->data, q8, rows);
+    };
+    if (ffn) { launch(std::false_type{}); } else { launch(std::true_type{}); }
+    CUDA_CHECK(cudaGetLastError());
+    auto & qs = ctx.qshare;
+    const int taken = qs.n_taken_graph;
+    qs.node = prod;
+    ggml_cuda_mul_mat_q(ctx, prod->src[0], mul, nullptr, prod);
+    qs.node = nullptr;
+    GGML_ASSERT(qs.n_taken_graph == taken + 1);
+    if (ffn) {
+        // Up must take the same input. It still produces its own, separate DS4 or D4 copy for down.
+        const bool ran = ggml_cuda_q35moe_upq8(ctx, graph, first + 1);
+        GGML_ASSERT(ran && qs.n_taken_graph == taken + 2);
+        qs.valid = false;
+        qs.producer = nullptr;
+    }
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35_PFADDNORM)) {
+        GGML_LOG_INFO("QWEN35_PFADDNORM_HIT %s k=%lld tokens=%d copy=1\n", mul->name, (long long) mul->ne[0], rows);
+    }
+    if (ggml_kperf_trace(entry)) {
+        GGML_LOG_INFO("QWEN35_NORMQ_%s_HIT tokens=%d\n", ffn ? "FFN" : "ATTN", rows);
+    }
+    return ffn ? 6 : 3;
+}
+
+// CONT(gate view), SIGMOID, MUL(attention, sigmoid) and the only reader of that product.
+static int qwen35_agate_ds4_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int i) {
+    if (i + 3 >= graph->n_nodes || !ggml_kperf_on(GGML_KPERF_QWEN35_AGATE_DS4)) {
+        return 0;
+    }
+    const ggml_tensor * copy = graph->nodes[i];
+    const ggml_tensor * sig  = graph->nodes[i + 1];
+    const ggml_tensor * mul  = graph->nodes[i + 2];
+    ggml_tensor *       prod = graph->nodes[i + 3];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != copy ||
+            mul->op != GGML_OP_MUL || ggml_q35moe_fuse_entry(mul) != GGML_KPERF_QWEN35_AGATE_DS4 || mul->src[1] != sig ||
+            prod->op != GGML_OP_MUL_MAT || prod->src[1] != mul || prod->src[2] || prod->view_src || !(prod->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            ggml_qwen4_ordered(prod) || prod->op_params[1] != GGML_HINT_NONE || ggml_prec_get_acc(prod) != GGML_PREC_UNDEFINED ||
+            (ggml_prec_get_src(prod, 1) != GGML_PREC_UNDEFINED && ggml_prec_get_src(prod, 1) != GGML_PREC_Q8) ||
+            ctx.curr_stream_no != 0 || ctx.qshare.captured || ctx.q35moe_upq8.glu || ctx.q35moe_glu ||
+            !q35moe_pfq8_gfx1103(ctx) || ctx.device != ggml_cuda_get_device()) {
+        return 0;
+    }
+    const ggml_tensor * g = copy->src[0];
+    const ggml_tensor * a = mul->src[0];
+    const ggml_tensor * w = prod->src[0];
+    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
+    const auto local = [buft](const ggml_tensor * t) {
+        return t && t->data && t->buffer && ggml_backend_buffer_get_type(t->buffer) == buft && ggml_cuda_is_aligned(t, 16);
+    };
+    if (!local(g) || g->type != GGML_TYPE_F32 || g->op != GGML_OP_VIEW || g->ne[0] != 256 || g->ne[1] < 1 || g->ne[1] > 512 ||
+            !ggml_cuda_mmq_xs_q45_width(g->ne[2]) || g->ne[2] > UINT16_MAX || g->ne[3] != 1 || g->nb[0] != sizeof(float) ||
+            g->nb[1] != 512*sizeof(float) || g->nb[2] != g->ne[1]*g->nb[1] || !local(a) || a->type != GGML_TYPE_F32 ||
+            !ggml_is_matrix(a) || !ggml_is_contiguous(a) || a->ne[0] != g->ne[0]*g->ne[1] || a->ne[1] != g->ne[2] ||
+            a->ne[0] % MATRIX_ROW_PADDING || ggml_nelements(a) > INT_MAX ||
+            !local(w) || w->type != GGML_TYPE_Q4_K || w->view_src || !ggml_is_matrix(w) || !ggml_is_contiguous(w) ||
+            w->ne[0] != a->ne[0] || w->ne[1] <= 0 || w->ne[1] > INT_MAX || !q35moe_pfmmn_name_ends_with(w, ".attn_output.weight") ||
+            ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            !local(prod) || prod->type != GGML_TYPE_F32 || !ggml_is_matrix(prod) || !ggml_is_contiguous(prod) ||
+            prod->ne[0] != w->ne[1] || prod->ne[1] != a->ne[1]) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { copy, sig, mul }) {
+        if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || (t->flags & GGML_TENSOR_FLAG_OUTPUT) || q35moe_use_count(graph, t) != 1 ||
+                t->view_src || !local(t) || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, a)) {
+            return 0;
+        }
+    }
+    if (!q35moe_disjoint(prod, mul, false) || !q35moe_disjoint(prod, w, false) ||
+            ggml_cuda_mul_mat_get_kind(ctx.device, w, mul, prod, true) != GGML_CUDA_MUL_MAT_KIND_MMQ) {
+        return 0;
+    }
+    const size_t size = ggml_cuda_mmq_private_ds4_size(prod);
+    if (!size) {
+        return 0;
+    }
+    // The first launch reads both live inputs and writes private storage only. The output may then reuse their memory.
+    ggml_cuda_pool_alloc<char> q8(ctx.pool(), size);
+    const dim3 grid(a->ne[0]/512, a->ne[1]);
+    q35moe_pfq8_sgate<true><<<grid, 128, 0, ctx.stream()>>>((const float *) g->data, (const float *) a->data, nullptr,
+        a->ne[0], (block_q8_1_mmq *) q8.ptr, a->ne[1], g->nb[1]/sizeof(float), g->nb[2]/sizeof(float));
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_mmq_private_ds4(ctx, prod, q8);
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35_AGATE_DS4)) {
+        GGML_LOG_INFO("QWEN35_AGATE_DS4_HIT tokens=%lld\n", (long long) a->ne[1]);
+    }
+    return 3;
+}
+
 // qwen35.gnorm_ds4: one private MMQ input for the marked gated norm and its only projection.
 static int qwen35_gnorm_ds4_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, const int i) {
     const ggml_tensor * norm = graph->nodes[i];
@@ -3156,7 +3304,7 @@ static int qwen35_gnorm_ds4_try(ggml_backend_cuda_context & ctx, const ggml_cgra
             ggml_cuda_mul_mat_get_kind(ctx.device, proj, flat, prod, true) != GGML_CUDA_MUL_MAT_KIND_MMQ) {
         return 0;
     }
-    const size_t size = ggml_cuda_mmq_gnorm_ds4_size(prod);
+    const size_t size = ggml_cuda_mmq_private_ds4_size(prod);
     if (!size) {
         return 0;
     }
@@ -3169,7 +3317,7 @@ static int qwen35_gnorm_ds4_try(ggml_backend_cuda_context & ctx, const ggml_cgra
         z->nb[1]/sizeof(float), z->nb[2]/sizeof(float), z->nb[3]/sizeof(float),
         ggml_get_op_params_f32(norm, 0), (const float *) w->data, (block_q8_1_mmq *) q8.ptr, n_tokens);
     CUDA_CHECK(cudaGetLastError());
-    ggml_cuda_mmq_gnorm_ds4(ctx, prod, q8);
+    ggml_cuda_mmq_private_ds4(ctx, prod, q8);
     if (ggml_kperf_trace(GGML_KPERF_QWEN35_GNORM_DS4)) {
         GGML_LOG_INFO("QWEN35_GNORM_DS4_HIT heads=%d tokens=%lld\n", n_heads, (long long) n_tokens);
     }
@@ -5638,6 +5786,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 0;
     }
     if (node->op == GGML_OP_CONT) {
+        if (const int skip = qwen35_agate_ds4_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
         if (const int skip = qwen4_kpool_mean4_try(*cuda_ctx, cgraph, i)) {
             return skip;
         }

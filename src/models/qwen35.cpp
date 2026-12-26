@@ -396,7 +396,16 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
 
+#ifdef GGML_HIP_GFX1103_FAST
+    ggml_tensor * gated = cur;
+#endif
     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+#ifdef GGML_HIP_GFX1103_FAST
+    if (cur->op == GGML_OP_MUL_MAT && cur->src[0] == model.layers[il].wo && cur->src[1] == gated &&
+            model.layers[il].wo->type == GGML_TYPE_Q4_K && qwen35_pf_mark(GGML_KPERF_QWEN35_AGATE_DS4, cparams, model, loras, il, gated->ne[1])) {
+        ggml_q35moe_fuse_mark_entry(gated, GGML_KPERF_QWEN35_AGATE_DS4);
+    }
+#endif
     cb(cur, "attn_output", il);
 
     return cur;

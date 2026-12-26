@@ -233,7 +233,11 @@ extern "C" {
     X(QWEN35_XS_PACK,        "qwen35.xs_pack",        true,  "qwen35.xs_dm4",       "",                         "qwen35",              "gfx1103: use private Q4_K prefill weights within GGML_QWEN35_XS_PACK_MIB, default 0") \
     X(QWEN35_XS_ROLL5,       "qwen35.xs_roll5",       true,  "qwen35.xs_dm5",       "",                         "qwen35",              "gfx1103: use four waves and two rolling activation slots in full Q5_K prefill tiles") \
     X(QWEN35_XS_VEC6,        "qwen35.xs_vec6",        true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: vector loads in full Q6_K prefill tiles already on MMQ") \
-    X(QWEN35_GNORM_DS4,      "qwen35.gnorm_ds4",      true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: write gated GDN head norms directly as Q8_1 blocks with sums for the Q5_K prefill projection")
+    X(QWEN35_GNORM_DS4,      "qwen35.gnorm_ds4",      true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: write gated GDN head norms directly as Q8_1 blocks with sums for the Q5_K prefill projection") \
+    X(QWEN35_NORMQ_FFN,      "qwen35.normq_ffn",      true,  "qwen35.pfaddnorm",    "",                         "qwen35",              "gfx1103: write the quantized FFN input in the residual norm when qshare, K-quant XS and UPQ8 are active") \
+    X(QWEN35_NORMQ_ATTN,     "qwen35.normq_attn",     true,  "qwen35.pfaddnorm",    "",                         "qwen35",              "gfx1103: write the DS4 attention input in the residual norm when qshare and K-quant XS are active") \
+    X(QWEN35_AGATE_DS4,      "qwen35.agate_ds4",      true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: read the strided attention gate and quantize the gated input for the dense Q4_K output projection") \
+    X(QWEN35_GDNPF_SMALL,    "qwen35.gdnpf_small",    true,  "qwen35.gdnpf_conv",   "",                         "qwen35",              "gfx1103: also use the fused convolution and LDS4 GDN kernel for 256 to 511 tokens of one sequence")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,

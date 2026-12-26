@@ -341,7 +341,7 @@ static bool mmq_kquant_xs_wanted(const ggml_tensor * src0, const ggml_tensor * s
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
             // 65 to 99 columns: mul_mat_q takes one tile of 72 to 104 columns and is faster than one tile of 128
-            if (src1->ne[1] > 64 && src1->ne[1] < 100) {
+            if (!ggml_cuda_mmq_xs_q45_width(src1->ne[1])) {
                 return false;
             }
             break;
@@ -393,8 +393,8 @@ static int mmq_dense_col_group(const ggml_tensor * src0, const ggml_tensor * src
 
 static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_cuda_pool_alloc<char> ** gnorm_ds4) {
-    GGML_UNUSED(gnorm_ds4);
+        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_cuda_pool_alloc<char> ** private_ds4) {
+    GGML_UNUSED(private_ds4);
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -521,10 +521,10 @@ static void ggml_cuda_mul_mat_q_impl(
         char * src1_q8_1_d   = nullptr;
         bool   quantize_src1 = true;
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
-        if (gnorm_ds4) {
-            GGML_ASSERT(*gnorm_ds4 && (*gnorm_ds4)->ptr && (*gnorm_ds4)->actual_size >= nbytes_src1_q8_1 &&
-                src0->type == GGML_TYPE_Q5_K && prec_src1 == GGML_PREC_Q8 && ne10 == ne10_padded && !fusion && !ctx.q35moe_upq8.glu);
-            src1_q8_1_d = (*gnorm_ds4)->ptr;
+        if (private_ds4) {
+            GGML_ASSERT(*private_ds4 && (*private_ds4)->ptr && (*private_ds4)->actual_size >= nbytes_src1_q8_1 &&
+                (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) && prec_src1 == GGML_PREC_Q8 && ne10 == ne10_padded && !fusion && !ctx.q35moe_upq8.glu);
+            src1_q8_1_d = (*private_ds4)->ptr;
             quantize_src1 = false;
         } else
         // qwen35.upq8: consume the private SwiGLU copy, never the qshare input of gate and up.
@@ -608,9 +608,9 @@ static void ggml_cuda_mul_mat_q_impl(
                 }
             } else {
                 ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, dst_d, ne01, s01, ne11, s1, ne00 / QK_K, t, stream, nullptr, false, xs_pack);
-                if (gnorm_ds4) {
-                    GGML_ASSERT(src1_q8_1_d == (*gnorm_ds4)->ptr);
-                    *gnorm_ds4 = nullptr;
+                if (private_ds4) {
+                    GGML_ASSERT(src1_q8_1_d == (*private_ds4)->ptr);
+                    *private_ds4 = nullptr;
                 }
             }
             CUDA_CHECK(cudaGetLastError());
@@ -864,7 +864,7 @@ void ggml_cuda_mul_mat_q(
 }
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
-size_t ggml_cuda_mmq_gnorm_ds4_size(const ggml_tensor * dst) {
+size_t ggml_cuda_mmq_private_ds4_size(const ggml_tensor * dst) {
     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * x = dst->src[1];
@@ -876,10 +876,10 @@ size_t ggml_cuda_mmq_gnorm_ds4_size(const ggml_tensor * dst) {
     return ggml_cuda_mmq_get_nbytes_src1_dense(plan, x, ggml_cuda_mmq_get_src1_padding(plan.J, plan.nthreads));
 }
 
-void ggml_cuda_mmq_gnorm_ds4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_pool_alloc<char> & q8) {
+void ggml_cuda_mmq_private_ds4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_pool_alloc<char> & q8) {
     const auto * pending = &q8;
     ggml_cuda_mul_mat_q_impl(ctx, dst->src[0], dst->src[1], nullptr, dst, nullptr, &pending);
-    GGML_ASSERT(!pending && "the XS projection did not take the gated norm copy");
+    GGML_ASSERT(!pending && "the XS projection did not take its private DS4 copy");
 }
 #endif
 
@@ -959,6 +959,31 @@ static bool qwen35_upq8_site(const ggml_cgraph * graph, const int i, const int i
     }
     const auto layout = mmq_get_q8_1_ds_layout(down->src[0]->type);
     return layout == MMQ_Q8_1_DS_LAYOUT_DS4 || layout == MMQ_Q8_1_DS_LAYOUT_D4;
+}
+
+// Reserve the same DS4 copy the first MMQ would have made. The caller runs that product before returning to the graph loop.
+block_q8_1_mmq * ggml_cuda_mmq_normq_input(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int first, bool ffn) {
+    const int id = ctx.device;
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if (ffn && !qwen35_upq8_site(graph, first + 1, id, cc)) {
+        return nullptr;
+    }
+    size_t size = 0;
+    for (int j = first; j <= first + int(ffn); ++j) {
+        const ggml_tensor * prod = graph->nodes[j];
+        const size_t need = ggml_cuda_mmq_private_ds4_size(prod);
+        if (!need || !q35moe_qshare_weight(prod->src[0])) {
+            return nullptr;
+        }
+        size = std::max(size, need);
+    }
+    const ggml_tensor * prod = graph->nodes[first];
+    const ggml_tensor * x = prod->src[1];
+    ctx.qshare.valid = false;
+    const bool reused = q35moe_qshare_take(ctx, x, nullptr, MMQ_Q8_1_DS_LAYOUT_DS4, x->ne[0], 0, 0, size, 0, 0, 0, ctx.stream());
+    GGML_ASSERT(!reused);
+    ctx.qshare.producer = prod;
+    return (block_q8_1_mmq *) ctx.qshare.q8.ptr;
 }
 #endif
 

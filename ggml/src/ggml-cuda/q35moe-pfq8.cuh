@@ -110,7 +110,7 @@ static __device__ __forceinline__ void q35moe_actq8_store(const float4 xi, block
 // block norm: the do_vec path of rms_norm_f32<block_size, 1, true, true> for one row of ncols <= 4*block_size values per block and a
 // weight row that all rows share (512 threads for 2048 values, 1024 for 2560). add: x = x + b as k_bin_bcast<op_add>, x is written to sum.
 // y: the Q8_1 copy, nullptr for none.
-template <int block_size, bool add>
+template <int block_size, bool add, bool ds4 = false, bool f32 = true>
 static __global__ void q35moe_pfq8_norm(const float * x, const float * b, float * sum, const int64_t stride_b, float * dst, const int ncols,
         const int64_t stride_row, const float eps, const float * mul, block_q8_1_mmq * y, const int nrows) {
     ggml_cuda_pdl_lc();
@@ -163,10 +163,14 @@ static __global__ void q35moe_pfq8_norm(const float * x, const float * b, float 
     r.y *= m.y;
     r.z *= m.z;
     r.w *= m.w;
-    dst4[tid] = r;
+    if constexpr (f32) {
+        dst4[tid] = r;
+    }
 
-    // a warp holds the 128 values of one block_q8_1_mmq
-    if (y != nullptr) {
+    // A warp holds one block. Dense XS indexes the blocks by K first, then token.
+    if constexpr (ds4) {
+        q35moe_actq8_store(r, nullptr, 0, y, (int64_t) (tid/32)*nrows + row, (4*tid) % QK8_1_MMQ);
+    } else if (y != nullptr) {
         q35moe_pfq8_store(r, y, (int64_t) (tid/32)*nrows + row, (4*tid) % QK8_1_MMQ);
     }
 }
@@ -298,23 +302,31 @@ static __global__ void q35moe_pfq8_gnorm(const float * x, const float * z, float
 }
 
 // attention gate: unary_gated_op_kernel<op_sigmoid>, sigmoid(gate)*attn, rows of ncols values, 4 values per thread
-static __global__ void q35moe_pfq8_sgate(const float * gate, const float * attn, float * dst, const int ncols, block_q8_1_mmq * y, const int n_tokens) {
+template <bool ds4>
+static __global__ void q35moe_pfq8_sgate(const float * gate, const float * attn, float * dst, const int ncols, block_q8_1_mmq * y, const int n_tokens,
+        const int64_t stride_head, const int64_t stride_token) {
     const int token = blockIdx.y;
     const int i0    = 4*(blockIdx.x*blockDim.x + threadIdx.x);
     if (i0 >= ncols) {
         return;
     }
     const int64_t i_row = (int64_t) token*ncols + i0;
-    const float4 g = *(const float4 *) (gate + i_row);
+    // The DS4 producer reads each 256-value gate head directly from the joint query/gate projection.
+    const int64_t ig = ds4 ? token*stride_token + (i0/256)*stride_head + i0%256 : i_row;
+    const float4 g = *(const float4 *) (gate + ig);
     const float4 a = *(const float4 *) (attn + i_row);
     float4 o;
     o.x = (1.0f / (1.0f + expf(-g.x))) * a.x;
     o.y = (1.0f / (1.0f + expf(-g.y))) * a.y;
     o.z = (1.0f / (1.0f + expf(-g.z))) * a.z;
     o.w = (1.0f / (1.0f + expf(-g.w))) * a.w;
-    *(float4 *) (dst + i_row) = o;
-
-    q35moe_pfq8_store(o, y, (int64_t) (i0/QK8_1_MMQ)*n_tokens + token, i0 % QK8_1_MMQ);
+    const int64_t ib = (int64_t) (i0/QK8_1_MMQ)*n_tokens + token;
+    if constexpr (ds4) {
+        q35moe_actq8_store(o, nullptr, 0, y, ib, i0 % QK8_1_MMQ);
+    } else {
+        *(float4 *) (dst + i_row) = o;
+        q35moe_pfq8_store(o, y, ib, i0 % QK8_1_MMQ);
+    }
 }
 
 // The statements of fwht_cuda<64, float> for the row of 64 values at src in one warp: reg[i] holds value i*32 + lane.
@@ -743,7 +755,7 @@ static bool q35moe_pfq8_sgate_try(ggml_backend_cuda_context & ctx, const ggml_cg
     q35moe_pfq8_trace("sgate", src1);
     const int ncols = mul->ne[0];
     const dim3 grid(ncols/(4*128), mul->ne[1], 1);
-    q35moe_pfq8_sgate<<<grid, 128, 0, ctx.stream()>>>((const float *) gate->data, (const float *) attn->data, (float *) mul->data, ncols, y, mul->ne[1]);
+    q35moe_pfq8_sgate<false><<<grid, 128, 0, ctx.stream()>>>((const float *) gate->data, (const float *) attn->data, (float *) mul->data, ncols, y, mul->ne[1], 0, 0);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -858,6 +870,8 @@ struct q35moe_pfq8_addnorm_rules {
 static const q35moe_pfq8_addnorm_rules q35moe_pfq8_addnorm_qwen35 = { GGML_KPERF_QWEN35_PFADDNORM, 2560, 1024, 9 };
 static const q35moe_pfq8_addnorm_rules q35moe_pfq8_addnorm_moe    = { GGML_KPERF_QWEN35MOE_PFRES,  2048, 512,  q35moe_pfq8_min_tokens };
 
+static int qwen35_normq_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int i);
+
 // residual add and block norm: nodes i..i + 2 = ADD (marked), RMS_NORM, MUL(norm, weight row); returns the nodes to skip, 0 if not taken
 static int q35moe_pfq8_addnorm_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     const ggml_tensor * add = cgraph->nodes[i];
@@ -905,6 +919,11 @@ static int q35moe_pfq8_addnorm_try(ggml_backend_cuda_context & ctx, const ggml_c
     if (!q35moe_disjoint(add, a, true) || !q35moe_disjoint(add, b, true) || !q35moe_disjoint(mul, a, true) || !q35moe_disjoint(mul, b, true) ||
             !q35moe_disjoint(mul, add, true) || !q35moe_disjoint(mul, w, false) || !q35moe_disjoint(add, w, false)) {
         return 0;
+    }
+    if (r == &q35moe_pfq8_addnorm_qwen35) {
+        if (const int skip = qwen35_normq_try(ctx, cgraph, i)) {
+            return skip;
+        }
     }
     // qwen35moe: the copy of the norm for the dense Q8_0 products after it, as q35moe_pfq8_norm_try makes it
     static const char * const suffixes[] = {

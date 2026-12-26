@@ -1,4 +1,6 @@
 // Fixture for the prompt kernels of qwen35 (Qwen3.5 dense, 2560 values per token) on gfx1103:
+//   qwen35.normq_ffn and normq_attn write DS4 in the residual norm for the following projections (--normq)
+//   qwen35.agate_ds4  attention gate from the Q/gate view directly to a DS4 projection input (--agate)
 //   qwen35.gnorm_ds4  the gated delta net norm writes DS4 activations for a Q5_K output product (--gnorm)
 //   qwen35.upq8       a dense Q4_K up product writes the quantized SwiGLU values on full XS tiles
 //   qwen35.gluq8      the SwiGLU of the feed-forward writes the Q8_1 copy that the down product on MMQ reads (q35moe-exptail.cuh, mmq.cu)
@@ -34,7 +36,7 @@ constexpr int N    = 2560;
 constexpr int N_FF = 9216;
 
 enum { W_GATE, W_UP, W_DOWN4, W_DOWN6, W_QKV, W_Z, W_BETA, W_ALPHA, W_Q, W_K, W_V4, W_V6, W_NORM,
-       W_SSM_NORM, W_SSM_NORM_64, W_SSM_OUT, W_SSM_SMALL, W_SSM_24H, W_SSM_Q4, W_SSM_ROWS, W_SSM_OTHER, W_SSM_30H, N_W };
+       W_SSM_NORM, W_SSM_NORM_64, W_SSM_OUT, W_SSM_SMALL, W_SSM_24H, W_SSM_Q4, W_SSM_ROWS, W_SSM_OTHER, W_SSM_30H, W_AGATE, W_AGATE_SMALL, W_AGATE_Q5, W_AGATE_OTHER, N_W };
 
 struct weight_def {
     const char * name;
@@ -67,6 +69,11 @@ static const weight_def defs[N_W] = {
     { "blk.5.ssm_out.weight",      GGML_TYPE_Q5_K, { 4096, 480  } },
     { "blk.3.attn_output.weight",  GGML_TYPE_Q5_K, { 4096, 512  } },
     { "blk.6.ssm_out.weight",      GGML_TYPE_Q5_K, { 3840, 512  } },
+    // --agate only
+    { "blk.3.attn_output.weight", GGML_TYPE_Q4_K, { 4096, N    } },
+    { "blk.7.attn_output.weight", GGML_TYPE_Q4_K, { 3072, 512  } },
+    { "blk.3.attn_output.weight", GGML_TYPE_Q5_K, { 4096, N    } },
+    { "blk.0.ssm_out.weight",     GGML_TYPE_Q4_K, { 4096, N    } },
 };
 
 static void check(bool ok, const char * what) {
@@ -89,11 +96,25 @@ struct counts {
 static counts g_got;
 static int dm4 = 0, dm5 = 0, dm_up = 0;
 static int packed = 0, packed_up = 0, roll5 = 0, vec6 = 0;
+static int normq_ffn = 0, normq_attn = 0;
+static int agate_hits = 0;
 static int gnorm_hits = 0;
 static char gnorm_line[96];
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
     int nodes = 0, a = 0, b = 0;
+    if (std::strstr(text, "QWEN35_NORMQ_FFN_HIT")) {
+        ++normq_ffn;
+        return;
+    }
+    if (std::strstr(text, "QWEN35_NORMQ_ATTN_HIT")) {
+        ++normq_attn;
+        return;
+    }
+    if (std::strstr(text, "QWEN35_AGATE_DS4_HIT")) {
+        ++agate_hits;
+        return;
+    }
     if (std::strstr(text, "QWEN35_GNORM_DS4_HIT")) {
         check(!std::strcmp(text, gnorm_line), "gnorm trace shape");
         ++gnorm_hits;
@@ -397,6 +418,10 @@ static const test_case cases[] = {
             c.gluq8   = e.gluq8 && e.on_mmq;
             c.upq8    = e.up4;
             c.addnorm = 2*(e.pfaddnorm && e.on_mmq);
+            if (e.qshare && e.pfaddnorm && ggml_kperf_on(GGML_KPERF_HIP_MMQ_KQUANT_XS) && (e.n == 64 || e.n >= 100)) {
+                c.shared += int(e.up4 && ggml_kperf_on(GGML_KPERF_QWEN35_NORMQ_FFN));
+                c.shared += int(ggml_kperf_on(GGML_KPERF_QWEN35_NORMQ_ATTN));
+            }
             return c;
         } },
     { "residual add, block norm, products; the add not marked (eval callback)",
@@ -817,12 +842,180 @@ static void test_gnorm(const model & m, std::mt19937_64 & rng) {
     std::printf("PASS gnorm cases=%d hits=%d hash=%016llx\n", n_cases, gnorm_hits, (unsigned long long) hash);
 }
 
+// Exercise both layouts of FFN down and the F32 consumers of the attention input.
+static void test_normq(const model & m, std::mt19937_64 & rng) {
+    enum class mode { normal, second_reader, expose_norm, unmarked_glu, bare_add };
+    const bool on_ffn  = ggml_kperf_on(GGML_KPERF_QWEN35_NORMQ_FFN);
+    const bool on_attn = ggml_kperf_on(GGML_KPERF_QWEN35_NORMQ_ATTN);
+    check(ggml_kperf_on(GGML_KPERF_QWEN35_Q6K_MMQ) && ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8) &&
+          ggml_kperf_on(GGML_KPERF_QWEN35_QSHARE) && ggml_kperf_on(GGML_KPERF_HIP_MMQ_KQUANT_XS), "normq fixture prerequisites");
+    int calls = 0;
+    uint64_t hash = 0xcbf29ce484222325ull;
+    auto test = [&](int w, int n, mode how = mode::normal) {
+        const bool ff = w == W_DOWN4 || w == W_DOWN6;
+        const bool eligible = how == mode::normal && (n == 64 || n >= 100);
+        const uint64_t seed = rng();
+        ++calls;
+        std::vector<float> ref[2];
+        for (bool mark : { false, true }) {
+            graph g;
+            std::vector<float> init(N*n);
+            auto * a = var(g, init, N, n);
+            auto * b = var(g, init, N, n);
+            auto * sum = ggml_add(g.c, a, b);
+            if (mark) {
+                if (how == mode::bare_add) {
+                    ggml_q35moe_fuse_mark(sum);
+                } else {
+                    ggml_q35moe_fuse_mark_entry(sum, GGML_KPERF_QWEN35_PFADDNORM);
+                }
+            }
+            g.out(sum);
+            auto * x = norm(g, m, sum);
+            if (ff) {
+                g.out(ffn(g, m, x, w, how != mode::unmarked_glu));
+                if (how == mode::second_reader) { g.out(ggml_sqr(g.c, x)); }
+                if (how == mode::expose_norm) { g.out(x); }
+            } else {
+                g.out(mm(g, m, w, x));
+                g.out(mm(g, m, w == W_Q ? W_K : W_Z, x));
+                g.out(mm(g, m, w == W_Q ? W_V6 : W_ALPHA, x));
+                g.out(x);
+            }
+            auto * sched = allocate(m, g);
+            std::mt19937_64 gen(seed);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (auto & input : g.in_f32) {
+                    for (size_t i = 0; i < input.second.size(); ++i) {
+                        input.second[i] = (i/32)%83 == 0 ? 0.0f : float(int(gen()%2049)-1024)/1024.0f;
+                    }
+                }
+                for (auto * t : g.outputs) {
+                    ggml_backend_tensor_memset(t, mark != bool(pass) ? 0xff : 0, 0, ggml_nbytes(t));
+                }
+                const int before_ffn = normq_ffn, before_attn = normq_attn, before_up = g_got.upq8;
+                const auto got = compute(sched, g);
+                const bool use_up = ff && n%64 == 0 && how != mode::unmarked_glu;
+                check(normq_ffn - before_ffn == int(mark && eligible && use_up && on_ffn), "normq FFN dispatch");
+                check(normq_attn - before_attn == int(mark && eligible && !ff && on_attn), "normq attention dispatch");
+                check(g_got.upq8 - before_up == int(use_up), "normq lost UPQ8");
+                if (!mark) {
+                    for (float v : got) { check(std::isfinite(v), "nonfinite normq reference"); }
+                    ref[pass] = got;
+                    continue;
+                }
+                check(got.size() == ref[pass].size() && !std::memcmp(got.data(), ref[pass].data(), got.size()*sizeof(float)), "normq mismatch");
+                check(!pass || got != ref[0], "normq replay unchanged");
+                const auto * data = (const unsigned char *) got.data();
+                for (size_t i = 0; i < got.size()*sizeof(float); ++i) { hash = (hash ^ data[i])*0x100000001b3ull; }
+            }
+            ggml_backend_sched_free(sched);
+        }
+    };
+    for (int n : { 8, 63, 64, 65, 96, 99, 100, 128, 256, 448, 512, 513, 1024 }) {
+        for (int w : { W_DOWN4, W_DOWN6, W_Q, W_QKV }) { test(w, n); }
+    }
+    for (mode how : { mode::second_reader, mode::expose_norm, mode::unmarked_glu, mode::bare_add }) {
+        test(W_DOWN4, 256, how);
+    }
+    test(W_QKV, 256, mode::bare_add);
+    std::printf("PASS normq cases=%d ffn=%d attn=%d hash=%016llx\n", calls, normq_ffn, normq_attn, (unsigned long long) hash);
+}
+
+static void test_agate(const model & m, std::mt19937_64 & rng) {
+    enum class mode { regular, unmarked, expose_copy, expose_sig, expose_mul, copy_reader, cpu_reader, dim128, silu, reversed };
+    const bool on = ggml_kperf_on(GGML_KPERF_QWEN35_AGATE_DS4);
+    uint64_t hash = 0xcbf29ce484222325ull;
+    int calls = 0;
+    auto test = [&](int w, int n, mode how = mode::regular) {
+        const bool eligible = how == mode::regular && (n == 64 || n >= 100) && (w == W_AGATE || w == W_AGATE_SMALL);
+        const int k = m.w[w]->ne[0];
+        const int h = how == mode::dim128 ? 128 : 256;
+        const uint64_t seed = rng();
+        ++calls;
+        std::vector<float> ref[2];
+        for (bool mark : { false, true }) {
+            graph g;
+            auto * qg = var(g, std::vector<float>(2*k*n), 2*k, n);
+            auto * a = var(g, std::vector<float>(k*n), k, n);
+            g.step(qg);
+            g.step(a);
+            auto * gate = ggml_view_3d(g.c, qg, h, k/h, n, 2*h*sizeof(float), qg->nb[1], h*sizeof(float));
+            auto * copy = ggml_cont_2d(g.c, gate, k, n);
+            auto * sig = how == mode::silu ? ggml_silu(g.c, copy) : ggml_sigmoid(g.c, copy);
+            auto * mul = how == mode::reversed ? ggml_mul(g.c, sig, a) : ggml_mul(g.c, a, sig);
+            if (mark && how != mode::unmarked) { ggml_q35moe_fuse_mark_entry(mul, GGML_KPERF_QWEN35_AGATE_DS4); }
+            ggml_backend_buffer_t private_buf = nullptr;
+            if (w == W_AGATE_SMALL) {
+                private_buf = ggml_backend_alloc_ctx_tensors(g.c, m.be);
+                check(private_buf != nullptr, "agate intermediates");
+            }
+            g.out(mm(g, m, w, mul));
+            ggml_tensor * cpu = nullptr;
+            switch (how) {
+                case mode::expose_copy: g.out(copy); break;
+                case mode::expose_sig:  g.out(sig); break;
+                case mode::expose_mul:  g.out(mul); break;
+                case mode::copy_reader: g.out(ggml_sqr(g.c, copy)); break;
+                case mode::cpu_reader:  cpu = ggml_sqr(g.c, sig); g.out(cpu); break;
+                default: break;
+            }
+            auto * sched = allocate(m, g, cpu);
+            std::mt19937_64 gen(seed);
+            for (int pass = 0; pass < 2; ++pass) {
+                const uint8_t poison = mark != bool(pass) ? 0xff : 0;
+                for (auto & in : g.in_f32) {
+                    for (size_t j = 0; j < in.second.size(); ++j) {
+                        in.second[j] = (j/32)%83 ? float(int(gen()%4097)-2048)/256.0f : 0.0f;
+                    }
+                }
+                for (auto * t : { copy, sig, mul, g.outputs.front() }) {
+                    ggml_backend_tensor_memset(t, poison, 0, ggml_nbytes(t));
+                }
+                const int before = agate_hits;
+                const bool hit = mark && on && eligible;
+                const auto got = compute(sched, g);
+                check(agate_hits - before == int(hit) && !packed, "agate dispatch");
+                if (!mark) {
+                    for (float v : got) { check(std::isfinite(v), "nonfinite agate reference"); }
+                    ref[pass] = got;
+                    continue;
+                }
+                check(got.size() == ref[pass].size() && !std::memcmp(got.data(), ref[pass].data(), got.size()*sizeof(float)), "agate mismatch");
+                check(!pass || got != ref[0], "agate replay unchanged");
+                if (hit && private_buf) {
+                    std::vector<uint8_t> bytes(ggml_nbytes(mul));
+                    for (auto * t : { copy, sig, mul }) {
+                        ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
+                        check(std::all_of(bytes.begin(), bytes.end(), [=](uint8_t b) { return b == poison; }), "agate wrote F32");
+                    }
+                }
+                const auto * data = (const unsigned char *) got.data();
+                for (size_t i = 0; i < got.size()*sizeof(float); ++i) { hash = (hash ^ data[i])*0x100000001b3ull; }
+            }
+            ggml_backend_sched_free(sched);
+            ggml_backend_buffer_free(private_buf);
+        }
+    };
+    for (int n : { 8, 63, 64, 65, 96, 99, 100, 128, 256, 384, 448, 512, 513, 1024 }) { test(W_AGATE, n); }
+    for (int w : { W_AGATE_SMALL, W_AGATE_Q5, W_AGATE_OTHER }) { test(w, 256); }
+    for (mode how : { mode::unmarked, mode::expose_copy, mode::expose_sig, mode::expose_mul, mode::copy_reader,
+                      mode::cpu_reader, mode::dim128, mode::silu, mode::reversed }) {
+        test(W_AGATE, 128, how);
+    }
+    std::printf("PASS agate cases=%d hits=%d hash=%016llx\n", calls, agate_hits, (unsigned long long) hash);
+}
+
 int main(int argc, char ** argv) {
     const bool scales = argc == 3 && !std::strcmp(argv[2], "--scales");
     const bool xs = argc == 3 && !std::strcmp(argv[2], "--xs");
     const bool gnorm = argc == 3 && !std::strcmp(argv[2], "--gnorm");
-    check(argc == 2 || scales || xs || gnorm, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales|--xs|--gnorm]");
-    setenv("GGML_KPERF_TRACE", gnorm ? "qwen35.gnorm_ds4,qwen35.xs_roll5,qwen35.xs_pack" : xs ? "qwen35.xs_pack,qwen35.xs_roll5,qwen35.xs_vec6" :
+    const bool normq = argc == 3 && !std::strcmp(argv[2], "--normq");
+    const bool agate = argc == 3 && !std::strcmp(argv[2], "--agate");
+    check(argc == 2 || scales || xs || gnorm || agate || normq, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales|--xs|--gnorm|--agate|--normq]");
+    setenv("GGML_KPERF_TRACE", normq ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8" :
+            agate ? "qwen35.agate_ds4,qwen35.xs_pack" :
+            gnorm ? "qwen35.gnorm_ds4,qwen35.xs_roll5,qwen35.xs_pack" : xs ? "qwen35.xs_pack,qwen35.xs_roll5,qwen35.xs_vec6" :
             scales ? "qwen35.xs_dm4,qwen35.xs_dm5" : "qwen35.xs_split,qwen35.upq8,qwen35.gluq8,qwen35.qshare,qwen35.pfaddnorm,qwen35moe.pfres", 1);
     const bool gluq8   = ggml_kperf_on(GGML_KPERF_QWEN35_GLUQ8);
     const bool qshare  = ggml_kperf_on(GGML_KPERF_QWEN35_QSHARE);
@@ -837,8 +1030,8 @@ int main(int argc, char ** argv) {
     check(m.be && m.cpu, "backends");
 
     std::mt19937_64 rng(2560);
-    const int first = gnorm ? W_SSM_NORM : W_GATE;
-    const int end = gnorm ? N_W : W_SSM_NORM;
+    const int first = agate ? W_AGATE : gnorm ? W_SSM_NORM : W_GATE;
+    const int end = agate ? N_W : gnorm ? W_AGATE : W_SSM_NORM;
     ggml_context * wctx = ggml_init({(N_W + 1)*ggml_tensor_overhead(), nullptr, true});
     for (int j = first; j < end; ++j) {
         m.w[j] = ggml_new_tensor_2d(wctx, defs[j].type, defs[j].ne[0], xs && j == W_QKV ? 8192 : defs[j].ne[1]);
@@ -852,8 +1045,12 @@ int main(int argc, char ** argv) {
         ggml_backend_tensor_set(m.w[j], bytes.data(), 0, bytes.size());
     }
 
-    if (scales || xs || gnorm) {
-        if (gnorm) {
+    if (scales || xs || gnorm || agate || normq) {
+        if (normq) {
+            test_normq(m, rng);
+        } else if (agate) {
+            test_agate(m, rng);
+        } else if (gnorm) {
             test_gnorm(m, rng);
         } else if (xs) {
             test_xs(m, rng);

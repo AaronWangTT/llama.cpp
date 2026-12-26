@@ -1808,9 +1808,15 @@ bool ggml_cuda_q35moe_gluq8(ggml_backend_cuda_context & ctx, const ggml_cgraph *
 bool ggml_cuda_q35moe_upq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 
 #if defined(GGML_HIP_GFX1103_FAST)
+// Short Q4_K/Q5_K products either use MMVQ or keep the narrower generic MMQ tiles.
+static inline bool ggml_cuda_mmq_xs_q45_width(int64_t n) {
+    return n == 64 || n >= 100;
+}
+
 // Zero if the ordinary projection would not take XS with a DS4 input.
-size_t ggml_cuda_mmq_gnorm_ds4_size(const ggml_tensor * dst);
-void ggml_cuda_mmq_gnorm_ds4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_pool_alloc<char> & q8);
+size_t ggml_cuda_mmq_private_ds4_size(const ggml_tensor * dst);
+block_q8_1_mmq * ggml_cuda_mmq_normq_input(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int first, bool ffn);
+void ggml_cuda_mmq_private_ds4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_pool_alloc<char> & q8);
 
 bool ggml_cuda_qwen4_down_q6_reference(bool reference);
 void ggml_cuda_xs_pack_weight(const ggml_tensor * w, void * dst, cudaStream_t stream);
