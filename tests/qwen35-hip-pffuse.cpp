@@ -2,6 +2,7 @@
 //   qwen35.normq_ffn and normq_attn write DS4 in the residual norm for the following projections (--normq)
 //   qwen35.agate_ds4  attention gate from the Q/gate view directly to a DS4 projection input (--agate)
 //   qwen35.gnorm_ds4  the gated delta net norm writes DS4 activations for a Q5_K output product (--gnorm)
+//   qwen35.xs_share, qwen35.xs_wide     shared weights and wide remainders (--edge)
 //   qwen35.xs_narrow, qwen35.xs_edge6   two-wave tails after full tiles (--edge)
 //   qwen35.xs_body    full J128 tiles before a short Q4_K / Q5_K tail (--body)
 //   qwen35.upq8       a dense Q4_K up product writes the quantized SwiGLU values, also on partial XS tiles with qwen35.upq8_tail (--body)
@@ -108,11 +109,51 @@ struct body_counts {
     int q4 = 0, q5 = 0, tail = 0;
     int split = 0, d4 = 0, xs5 = 0;
     int narrow4 = 0, narrow5 = 0, edge6 = 0, split32 = 0;
+    int share4 = 0, share5 = 0, share6 = 0, share_up = 0, share_d4 = 0;
+    int wide4 = 0, wide5 = 0, wide6 = 0, wide_up = 0;
 };
 static body_counts g_body;
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
     int nodes = 0, a = 0, b = 0;
+    if (std::strstr(text, "QWEN35_XS_SHARE_HIT")) {
+        int n, rows, k, prefix, dot, up, d4;
+        char type[8];
+        check(std::sscanf(text, "QWEN35_XS_SHARE_HIT type=%7s rows=%d k=%d cols=%d prefix=%d dot=%d upq8=%d d4=%d",
+                          type, &rows, &k, &n, &prefix, &dot, &up, &d4) == 8 && n == g_body.cols && rows%128 == 0 &&
+              prefix >= 256 && prefix%128 == 0 && prefix + 128 + dot == n && dot >= 1 && dot <= 4, "shared tile extent");
+        check((!up || !std::strcmp(type, "q4_K")) && (!d4 || up) && (n >= 512 || rows >= 2048), "shared tile layout");
+        if (!std::strcmp(type, "q6_K")) {
+            ++g_body.share6;
+        } else {
+            check(dot <= 2, "Q4/Q5 shared columns");
+            if (!std::strcmp(type, "q5_K")) { ++g_body.share5; }
+            else { check(!std::strcmp(type, "q4_K"), "shared type"); ++g_body.share4; }
+        }
+        g_body.share_up += up;
+        g_body.share_d4 += d4;
+        return;
+    }
+    if (std::strstr(text, "QWEN35_XS_WIDE_HIT")) {
+        int n, rows, k, width, up;
+        char type[8];
+        check(std::sscanf(text, "QWEN35_XS_WIDE_HIT type=%7s rows=%d k=%d cols=%d J=%d upq8=%d",
+                          type, &rows, &k, &n, &width, &up) == 6 && n == g_body.cols && rows%128 == 0 &&
+              n >= 417 && n%128 > 32 && width >= n%128, "wide tile extent");
+        const int r = n%128;
+        if (!std::strcmp(type, "q4_K")) {
+            check(width == (r <= 48 ? 48 : 96), "wide Q4 width");
+            ++g_body.wide4;
+        } else if (!std::strcmp(type, "q5_K")) {
+            check(!up && width == (r <= 48 ? 48 : r <= 96 ? 96 : 128), "wide Q5 width");
+            ++g_body.wide5;
+        } else {
+            check(!up && !std::strcmp(type, "q6_K") && width == (r <= 48 ? 48 : r <= 64 ? 64 : 128), "wide Q6 width");
+            ++g_body.wide6;
+        }
+        g_body.wide_up += up;
+        return;
+    }
     if (std::strstr(text, "QWEN35_XS_NARROW_HIT")) {
         int n, rows, k;
         char type[8];
@@ -129,7 +170,7 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
     if (std::strstr(text, "QWEN35_XS_EDGE6_HIT")) {
         int n, rows, k;
         check(std::sscanf(text, "QWEN35_XS_EDGE6_HIT rows=%d k=%d cols=%d", &rows, &k, &n) == 3 && n == g_body.cols &&
-              n >= 385 && n%128 >= 1 && n%128 <= 32 && ((k == N && rows == 1024) || (k == N_FF && rows == N)), "Q6 edge shape");
+              n >= 385 && n%128 >= 1 && n%128 <= 32 && ((k == N && rows == 1024) || (k == N_FF && (rows == N || rows == 1920 || rows == 2048))), "Q6 edge shape");
         ++g_body.edge6;
         return;
     }
@@ -975,12 +1016,29 @@ static void test_normq(const model & m, std::mt19937_64 & rng, bool body, bool e
                     check(g_body.tail - before.tail == int(use_up && n%64 != 0), "partial up dispatch");
                     check(g_body.d4 - before.d4 == int(use_up && w == W_DOWN6), "down layout");
                     if (edge) {
-                        const bool eligible_tail = short_tail && n%128 <= 32;
-                        const bool narrow = eligible_tail && ggml_kperf_on(GGML_KPERF_QWEN35_XS_NARROW);
-                        const int narrow4 = narrow && split && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4) ? q4 : 0;
+                        const int r = n%128;
+                        const bool narrow = short_tail && r <= 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_NARROW);
+                        const bool edge6 = short_tail && r <= 32 && w == W_DOWN6 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6);
+                        const bool body4 = full && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4);
+                        const bool body5 = full && !ff && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5);
+                        const bool share = ggml_kperf_on(GGML_KPERF_QWEN35_XS_SHARE) && (ff || n >= 512);
+                        const int shared4 = narrow && body4 && share && r <= 2 ? q4 : 0;
+                        const int shared5 = int(narrow && body5 && share && r <= 2);
+                        const int shared6 = int(edge6 && share && r <= 4);
+                        check(g_body.share4 - before.share4 == shared4 && g_body.share5 - before.share5 == shared5 &&
+                              g_body.share6 - before.share6 == shared6, "shared dispatch");
+                        check(g_body.share_up - before.share_up == int(use_up && shared4) &&
+                              g_body.share_d4 - before.share_d4 == int(use_up && shared4 && w == W_DOWN6), "shared up layout");
+                        const int narrow4 = (narrow && body4 ? q4 : 0) - shared4;
                         check(g_body.narrow4 - before.narrow4 == narrow4 && g_body.split32 - before.split32 == narrow4, "narrow Q4 dispatch");
-                        check(g_body.narrow5 - before.narrow5 == int(narrow && !ff && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5)), "narrow Q5 dispatch");
-                        check(g_body.edge6 - before.edge6 == int(eligible_tail && w == W_DOWN6 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6)), "narrow down Q6 dispatch");
+                        check(g_body.narrow5 - before.narrow5 == int(narrow && body5) - shared5, "narrow Q5 dispatch");
+                        check(g_body.edge6 - before.edge6 == int(edge6) - shared6, "narrow down Q6 dispatch");
+                        const bool wide = n >= 417 && r > 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_WIDE);
+                        const bool wide4 = wide && body4 && (r <= 48 || (ff && r >= 65 && r <= 96));
+                        const bool wide5 = wide && body5 && (r <= 48 || r >= 65);
+                        const bool wide6 = wide && w == W_DOWN6 && (r <= 64 || ggml_kperf_on(GGML_KPERF_QWEN35_XS_VEC6));
+                        check(g_body.wide4 - before.wide4 == (wide4 ? q4 : 0) && g_body.wide_up - before.wide_up == int(wide4 && use_up) &&
+                              g_body.wide5 - before.wide5 == int(wide5) && g_body.wide6 - before.wide6 == int(wide6), "wide dispatch");
                     }
                 }
                 check(normq_ffn - before_ffn == int(mark && eligible && use_up && on_ffn), "normq FFN dispatch");
@@ -1000,18 +1058,25 @@ static void test_normq(const model & m, std::mt19937_64 & rng, bool body, bool e
         }
     };
     if (edge) {
-        // Adjacent sides of each decision, including an odd pair, a short body and two Q6 shapes.
-        for (int n : { 257, 383, 384, 385, 386, 399, 400, 401, 415, 416, 417, 447, 448, 449, 509, 510, 511, 512, 513,
-                       514, 516, 520, 528, 529, 544, 545, 575, 576, 577, 897, 900, 912, 1023, 1024 }) {
+        // Both sides of the shared, split and single-grid decisions, including a five-tile Q6 body.
+        for (int n : { 257, 321, 383, 384, 385, 386, 387, 388, 389, 399, 400, 401, 415, 416, 417, 432, 433, 447, 448, 449,
+                       464, 465, 480, 481, 509, 510, 511, 512, 513, 514, 515, 516, 517, 520, 528, 529, 544, 545, 560, 561,
+                       575, 576, 577, 608, 609, 673, 801, 897, 900, 912, 1023, 1024 }) {
             for (int w : { W_DOWN4, W_DOWN6, W_QKV }) { test(w, n); }
             std::vector<float> input(N*n);
             for (float & v : input) { v = float(int(rng()%2049)-1024)/1024.0f; }
             graph g;
             g.out(mm(g, m, W_V6, var(g, input, N, n)));
-            const int before = g_body.edge6;
+            const body_counts before = g_body;
             const auto got = run(m, g);
             check(got.size() == size_t(1024)*n, "Q6 attention result size");
-            check(g_body.edge6 - before == int(n >= 385 && n%128 > 0 && n%128 <= 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6)), "narrow attention Q6 dispatch");
+            const int r = n%128;
+            const bool small6 = n >= 385 && r > 0 && r <= 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6);
+            const bool share6 = small6 && n >= 513 && r <= 4 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SHARE);
+            const bool wide6 = n >= 417 && r > 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_WIDE) &&
+                    (r <= 64 ? n >= 768 : ggml_kperf_on(GGML_KPERF_QWEN35_XS_VEC6));
+            check(g_body.edge6 - before.edge6 == int(small6 && !share6) && g_body.share6 - before.share6 == int(share6) &&
+                  g_body.wide6 - before.wide6 == int(wide6), "Q6 attention dispatch");
             for (float v : got) { check(std::isfinite(v), "nonfinite Q6 attention result"); }
             const auto * bytes = (const unsigned char *) got.data();
             for (size_t i = 0; i < got.size()*sizeof(float); ++i) { hash = (hash ^ bytes[i])*0x100000001b3ull; }
@@ -1019,25 +1084,58 @@ static void test_normq(const model & m, std::mt19937_64 & rng, bool body, bool e
         }
         test(W_DOWN4, 513, mode::unmarked_glu);
         test(W_DOWN6, 385, mode::expose_norm);
-        // A shortened K dimension retains the parent row pitch. It cannot use the dense narrow path.
-        g_body.cols = 513;
-        for (int w : { W_QKV, W_V6 }) {
-            graph g;
-            const int k = N - 256;
-            auto * sub = ggml_view_2d(g.c, m.w[w], k, 128, m.w[w]->nb[1], 0);
-            std::vector<float> input(k*g_body.cols);
-            for (float & v : input) { v = float(int(rng()%2049)-1024)/1024.0f; }
-            auto * x = var(g, input, k, g_body.cols);
-            g.out(ggml_mul_mat(g.c, sub, x));
-            const body_counts before = g_body;
-            const auto got = run(m, g);
-            check(!got.empty() && g_body.narrow5 == before.narrow5 && g_body.edge6 == before.edge6, "narrow row pitch fallback");
-            for (float v : got) { check(std::isfinite(v), "nonfinite strided result"); }
-            const auto * bytes = (const unsigned char *) got.data();
-            for (size_t i = 0; i < got.size()*sizeof(float); ++i) { hash = (hash ^ bytes[i])*0x100000001b3ull; }
-            ++calls;
+        // At three complete column tiles, 30 and 32 row blocks straddle both grid thresholds.
+        for (int rows : { 1920, 2048 }) {
+            for (int n : { 385, 417, 449 }) {
+                g_body.cols = n;
+                const int w = n == 449 ? W_GATE : W_DOWN6;
+                const int k = defs[w].ne[0];
+                graph g;
+                auto * sub = ggml_view_2d(g.c, m.w[w], k, rows, m.w[w]->nb[1], 0);
+                std::vector<float> input(k*n);
+                for (float & v : input) { v = float(int(rng()%2049)-1024)/1024.0f; }
+                g.out(ggml_mul_mat(g.c, sub, var(g, input, k, n)));
+                const body_counts before = g_body;
+                const auto got = run(m, g);
+                const bool narrow = n == 385 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6);
+                const bool shared = narrow && rows == 2048 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SHARE);
+                const bool wide = rows == 2048 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_WIDE);
+                const bool wide4 = n == 449 && wide && ggml_kperf_on(GGML_KPERF_QWEN35_XS_BODY) &&
+                        ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4);
+                check(g_body.share6 - before.share6 == int(shared) && g_body.edge6 - before.edge6 == int(narrow && !shared) &&
+                      g_body.wide6 - before.wide6 == int(wide && n == 417) && g_body.wide4 - before.wide4 == int(wide4), "row grid cutoff");
+                check(got.size() == size_t(rows)*n, "row grid result size");
+                for (float v : got) { check(std::isfinite(v), "nonfinite row grid result"); }
+                const auto * bytes = (const unsigned char *) got.data();
+                for (size_t i = 0; i < got.size()*sizeof(float); ++i) { hash = (hash ^ bytes[i])*0x100000001b3ull; }
+                ++calls;
+            }
         }
-        std::printf("PASS edge cases=%d narrow4=%d narrow5=%d edge6=%d hash=%016llx\n", calls, g_body.narrow4, g_body.narrow5, g_body.edge6, (unsigned long long) hash);
+        // A shortened K dimension retains the parent row pitch. It cannot use the dense narrow path.
+        for (int n : { 513, 577 }) {
+            g_body.cols = n;
+            for (int w : { W_QKV, W_V6 }) {
+                graph g;
+                const int k = N - 256;
+                auto * sub = ggml_view_2d(g.c, m.w[w], k, 128, m.w[w]->nb[1], 0);
+                std::vector<float> input(k*g_body.cols);
+                for (float & v : input) { v = float(int(rng()%2049)-1024)/1024.0f; }
+                auto * x = var(g, input, k, g_body.cols);
+                g.out(ggml_mul_mat(g.c, sub, x));
+                const body_counts before = g_body;
+                const auto got = run(m, g);
+                check(!got.empty() && g_body.narrow5 == before.narrow5 && g_body.edge6 == before.edge6 &&
+                      g_body.share5 == before.share5 && g_body.share6 == before.share6 && g_body.wide5 == before.wide5 &&
+                      g_body.wide6 == before.wide6, "row pitch fallback");
+                for (float v : got) { check(std::isfinite(v), "nonfinite strided result"); }
+                const auto * bytes = (const unsigned char *) got.data();
+                for (size_t i = 0; i < got.size()*sizeof(float); ++i) { hash = (hash ^ bytes[i])*0x100000001b3ull; }
+                ++calls;
+            }
+        }
+        std::printf("PASS edge cases=%d narrow4=%d narrow5=%d edge6=%d share4=%d share5=%d share6=%d wide4=%d wide5=%d wide6=%d hash=%016llx\n",
+                calls, g_body.narrow4, g_body.narrow5, g_body.edge6, g_body.share4, g_body.share5, g_body.share6,
+                g_body.wide4, g_body.wide5, g_body.wide6, (unsigned long long) hash);
         return;
     }
     if (body) {
@@ -1154,7 +1252,7 @@ int main(int argc, char ** argv) {
     const bool edge = argc == 3 && !std::strcmp(argv[2], "--edge");
     const bool body = edge || (argc == 3 && !std::strcmp(argv[2], "--body"));
     check(argc == 2 || scales || xs || gnorm || agate || normq || body, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales|--xs|--gnorm|--agate|--normq|--body|--edge]");
-    setenv("GGML_KPERF_TRACE", edge ? "qwen35.xs_narrow,qwen35.xs_edge6,qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8,qwen35.upq8_tail,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
+    setenv("GGML_KPERF_TRACE", edge ? "qwen35.xs_share,qwen35.xs_wide,qwen35.xs_narrow,qwen35.xs_edge6,qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8,qwen35.upq8_tail,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
             body ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8,qwen35.upq8_tail,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
             normq ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8" :
             agate ? "qwen35.agate_ds4,qwen35.xs_pack" :

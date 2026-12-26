@@ -379,10 +379,10 @@ static __device__ __forceinline__ void mmq_kquant_xs_compute(const int * __restr
 // reads one column as 16 groups of four contiguous rows, as in the dense q35moe_gluq8 kernel.
 static constexpr int mmq_kquant_xs_up_stride = 66;
 
-template <int nct, bool check_cols = false>
+template <int nct, bool check_cols = false, bool mask_waves = false>
 static __device__ __forceinline__ void mmq_kquant_xs_write_up(const float * __restrict__ sum, float * __restrict__ tile,
         const float * __restrict__ gate, block_q8_1_mmq * __restrict__ yq, const int row0, const int colw, const int rows,
-        const int ncols, const bool d4) {
+        const int ncols, const bool d4, const bool active = true) {
     constexpr int S = mmq_kquant_xs_up_stride;
     const int h  = threadIdx.x / 16;
     const int jl = threadIdx.x % 16;
@@ -402,6 +402,10 @@ static __device__ __forceinline__ void mmq_kquant_xs_write_up(const float * __re
             }
         }
         __syncthreads();
+        // A loader-only wave must reach both transpose barriers, but cannot own output columns.
+        if constexpr (mask_waves) {
+            if (!active) { continue; }
+        }
 
         // Two consecutive 64-row tiles own disjoint halves of the same 128-row block.
         const int row = row0 + 4*jl;

@@ -241,8 +241,8 @@ static __global__ void full(const char * __restrict__ x, const int * __restrict_
 
 template<ggml_type type, bool up = false>
 static void launch(const char * x, const int * y, void * dst, int m, int n, int nkb, int group, cudaStream_t stream,
-        const float * gate = nullptr, bool d4 = false) {
-    const int ntj = n/128;
+        const float * gate = nullptr, bool d4 = false, int tiles = 0) {
+    const int ntj = tiles > 0 ? tiles : n/128;
     const int g = group > 0 ? group : ntj;
     constexpr int lds = 2*mmq_kquant_xs_stage_ints<type, type == GGML_TYPE_Q6_K>()*sizeof(int);
     const int stride = nkb*sizeof(typename mmq_kquant_xs_traits<type>::block);
