@@ -237,7 +237,9 @@ extern "C" {
     X(QWEN35_NORMQ_FFN,      "qwen35.normq_ffn",      true,  "qwen35.pfaddnorm",    "",                         "qwen35",              "gfx1103: write the quantized FFN input in the residual norm when qshare, K-quant XS and UPQ8 are active") \
     X(QWEN35_NORMQ_ATTN,     "qwen35.normq_attn",     true,  "qwen35.pfaddnorm",    "",                         "qwen35",              "gfx1103: write the DS4 attention input in the residual norm when qshare and K-quant XS are active") \
     X(QWEN35_AGATE_DS4,      "qwen35.agate_ds4",      true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: read the strided attention gate and quantize the gated input for the dense Q4_K output projection") \
-    X(QWEN35_GDNPF_SMALL,    "qwen35.gdnpf_small",    true,  "qwen35.gdnpf_conv",   "",                         "qwen35",              "gfx1103: also use the fused convolution and LDS4 GDN kernel for 256 to 511 tokens of one sequence")
+    X(QWEN35_GDNPF_SMALL,    "qwen35.gdnpf_small",    true,  "qwen35.gdnpf_conv",   "",                         "qwen35",              "gfx1103: also use the fused convolution and LDS4 GDN kernel for 256 to 511 tokens of one sequence") \
+    X(QWEN35_XS_BODY,        "qwen35.xs_body",        true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: use full Q4_K and Q5_K prefill kernels before a short tail") \
+    X(QWEN35_UPQ8_TAIL,      "qwen35.upq8_tail",      true,  "qwen35.upq8",         "",                         "qwen35",              "gfx1103: write the quantized SwiGLU result for partial dense Q4_K up tiles")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,

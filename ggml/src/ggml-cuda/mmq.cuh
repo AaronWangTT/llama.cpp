@@ -1813,6 +1813,10 @@ static inline bool ggml_cuda_mmq_xs_q45_width(int64_t n) {
     return n == 64 || n >= 100;
 }
 
+static inline bool ggml_cuda_mmq_xs_upq8_width(int64_t n) {
+    return ggml_cuda_mmq_xs_q45_width(n) && (n % 64 == 0 || ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8_TAIL));
+}
+
 // Zero if the ordinary projection would not take XS with a DS4 input.
 size_t ggml_cuda_mmq_private_ds4_size(const ggml_tensor * dst);
 block_q8_1_mmq * ggml_cuda_mmq_normq_input(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int first, bool ffn);

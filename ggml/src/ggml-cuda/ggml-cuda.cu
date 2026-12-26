@@ -3113,7 +3113,7 @@ static int qwen35_normq_try(ggml_backend_cuda_context & ctx, const ggml_cgraph *
         return 0;
     }
     if (ffn) {
-        if (mul->ne[1] % 64 != 0 || first + 3 >= graph->n_nodes || (mul->flags & GGML_TENSOR_FLAG_OUTPUT) || q35moe_use_count(graph, mul) != 2 ||
+        if (!ggml_cuda_mmq_xs_upq8_width(mul->ne[1]) || first + 3 >= graph->n_nodes || (mul->flags & GGML_TENSOR_FLAG_OUTPUT) || q35moe_use_count(graph, mul) != 2 ||
                 !q35moe_disjoint(mul, add, false)) {
             return 0;
         }

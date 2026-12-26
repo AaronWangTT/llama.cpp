@@ -606,6 +606,9 @@ static void ggml_cuda_mul_mat_q_impl(
                     GGML_LOG_INFO("QWEN35_UPQ8_HIT rows=%lld k=%lld cols=%lld J=%d d4=%d\n", (long long) ne01, (long long) ne00,
                         (long long) ne11, t.J, int(upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4));
                 }
+                if (ne11 % 64 != 0 && ggml_kperf_trace(GGML_KPERF_QWEN35_UPQ8_TAIL)) {
+                    GGML_LOG_INFO("QWEN35_UPQ8_TAIL_HIT tokens=%lld\n", (long long) ne11);
+                }
             } else {
                 ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, dst_d, ne01, s01, ne11, s1, ne00 / QK_K, t, stream, nullptr, false, xs_pack);
                 if (private_ds4) {
@@ -932,10 +935,9 @@ static bool qwen35_upq8_site(const ggml_cgraph * graph, const int i, const int i
     const ggml_tensor * up   = graph->nodes[i];
     const ggml_tensor * glu  = graph->nodes[i + 1];
     const ggml_tensor * down = graph->nodes[i + 2];
-    // The two tilings cover exactly the same complete widths: full J128 tiles and optionally a full J64.
     if (gate->op != GGML_OP_MUL_MAT || !(gate->flags & GGML_TENSOR_FLAG_COMPUTE) || gate->view_src ||
             glu->src[0] != gate || glu->src[1] != up || gate->src[1] != up->src[1] || up->src[0]->type != GGML_TYPE_Q4_K ||
-            gate->src[0]->type != GGML_TYPE_Q4_K || up->ne[0] % MATRIX_ROW_PADDING != 0 || up->ne[1] % 64 != 0) {
+            gate->src[0]->type != GGML_TYPE_Q4_K || up->ne[0] % MATRIX_ROW_PADDING != 0 || !ggml_cuda_mmq_xs_upq8_width(up->ne[1])) {
         return false;
     }
     const auto buft = ggml_backend_cuda_buffer_type(id);

@@ -379,7 +379,7 @@ static __device__ __forceinline__ void mmq_kquant_xs_compute(const int * __restr
 // reads one column as 16 groups of four contiguous rows, as in the dense q35moe_gluq8 kernel.
 static constexpr int mmq_kquant_xs_up_stride = 66;
 
-template <int nct>
+template <int nct, bool check_cols = false>
 static __device__ __forceinline__ void mmq_kquant_xs_write_up(const float * __restrict__ sum, float * __restrict__ tile,
         const float * __restrict__ gate, block_q8_1_mmq * __restrict__ yq, const int row0, const int colw, const int rows,
         const int ncols, const bool d4) {
@@ -406,10 +406,13 @@ static __device__ __forceinline__ void mmq_kquant_xs_write_up(const float * __re
         // Two consecutive 64-row tiles own disjoint halves of the same 128-row block.
         const int row = row0 + 4*jl;
         const int iqs = row % QK8_1_MMQ;
+        // Stop on a wave boundary. For an odd last pair both halves must still shuffle.
+        const int cols = check_cols ? min(16, ncols - colw - ct*16) : 16;
 #pragma unroll 1
-        for (int j = 0; j < 16; j += 2) {
+        for (int j = 0; j < cols; j += 2) {
             const int col = colw + ct*16 + j + h;
-            const float4 g = *(const float4 *) (gate + (size_t) col*rows + row);
+            const int gcol = check_cols ? min(col, ncols - 1) : col;
+            const float4 g = *(const float4 *) (gate + (size_t) gcol*rows + row);
             const float * u = xs + (j + h)*S + 4*jl;
             const float4 v = make_float4(ggml_cuda_op_silu_single(g.x)*u[0], ggml_cuda_op_silu_single(g.y)*u[1],
                                          ggml_cuda_op_silu_single(g.z)*u[2], ggml_cuda_op_silu_single(g.w)*u[3]);
@@ -433,13 +436,15 @@ static __device__ __forceinline__ void mmq_kquant_xs_write_up(const float * __re
                     total += __shfl_xor(total, offset, WARP_SIZE);
                 }
             }
-            block_q8_1_mmq & b = yq[(size_t) (row/QK8_1_MMQ)*ncols + col];
-            memcpy(b.qs + iqs, &q, sizeof(q));
-            if (iqs % 32 == 0) {
-                if (d4) {
-                    b.d4[iqs/32] = scale;
-                } else {
-                    b.ds4[iqs/32] = make_half2(scale, scale*float(total));
+            if (!check_cols || col < ncols) {
+                block_q8_1_mmq & b = yq[(size_t) (row/QK8_1_MMQ)*ncols + col];
+                memcpy(b.qs + iqs, &q, sizeof(q));
+                if (iqs % 32 == 0) {
+                    if (d4) {
+                        b.d4[iqs/32] = scale;
+                    } else {
+                        b.ds4[iqs/32] = make_half2(scale, scale*float(total));
+                    }
                 }
             }
         }
@@ -467,7 +472,7 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
     const int row0 = blockIdx.y*mmq_kquant_xs_I;
     // Use absolute columns for gate, packed outputs and F32 stores. Q8_1 stages keep the full pitch.
     static_assert(!prefetch_dm || (J == 128 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)), "scale prefetch tile");
-    static_assert(!tail || (type == GGML_TYPE_Q4_K && J == 64 && (sk || upq8)), "short Q4_K tail");
+    static_assert(!tail || ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) && J == 64 && (sk || upq8)), "short K-quant tail");
     const int col0 = tail ? ncols_y/128*128 : 0;
     const int colw = col0 + jt*J + threadIdx.y*jw;
     const int jl   = threadIdx.x % 16;
@@ -509,9 +514,9 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
     }
 
     if constexpr (upq8) {
-        static_assert(type == GGML_TYPE_Q4_K && !sk && nw == 4 && tile_C::ne == 8, "full Q4_K tiles");
+        static_assert(type == GGML_TYPE_Q4_K && nw == 4 && tile_C::ne == 8, "Q4_K up tiles");
         static_assert(nw*16*mmq_kquant_xs_up_stride <= 2*si, "reuse X buffers");
-        mmq_kquant_xs_write_up<nct>(sum, (float *) mmq_kquant_xs_smem, gate, (block_q8_1_mmq *) out, row0, colw,
+        mmq_kquant_xs_write_up<nct, sk>(sum, (float *) mmq_kquant_xs_smem, gate, (block_q8_1_mmq *) out, row0, colw,
                                    stride_col_dst, ncols_y, d4);
         return;
     }

@@ -2,7 +2,8 @@
 //   qwen35.normq_ffn and normq_attn write DS4 in the residual norm for the following projections (--normq)
 //   qwen35.agate_ds4  attention gate from the Q/gate view directly to a DS4 projection input (--agate)
 //   qwen35.gnorm_ds4  the gated delta net norm writes DS4 activations for a Q5_K output product (--gnorm)
-//   qwen35.upq8       a dense Q4_K up product writes the quantized SwiGLU values on full XS tiles
+//   qwen35.xs_body    full J128 tiles before a short Q4_K / Q5_K tail (--body)
+//   qwen35.upq8       a dense Q4_K up product writes the quantized SwiGLU values, also on partial XS tiles with qwen35.upq8_tail (--body)
 //   qwen35.gluq8      the SwiGLU of the feed-forward writes the Q8_1 copy that the down product on MMQ reads (q35moe-exptail.cuh, mmq.cu)
 //   qwen35.qshare     the Q4_K / Q5_K products of one block input share one Q8_1 copy (q35moe-qshare.cuh)
 //   qwen35.pfaddnorm  the residual add and the block norm after it in one kernel (q35moe-pfq8.cuh)
@@ -101,8 +102,43 @@ static int agate_hits = 0;
 static int gnorm_hits = 0;
 static char gnorm_line[96];
 
+struct body_counts {
+    int cols = 0;
+    int q4 = 0, q5 = 0, tail = 0;
+    int split = 0, d4 = 0, xs5 = 0;
+};
+static body_counts g_body;
+
 static void log_callback(ggml_log_level level, const char * text, void *) {
     int nodes = 0, a = 0, b = 0;
+    if (std::strstr(text, "QWEN35_XS_BODY_HIT")) {
+        char type[8];
+        int rows, k, cols, body, tail;
+        check(std::sscanf(text, "QWEN35_XS_BODY_HIT type=%7s rows=%d k=%d cols=%d body=%d tail=%d", type, &rows, &k, &cols, &body, &tail) == 6 &&
+              cols == g_body.cols && body == cols/128*128 && tail == cols%128, "XS body trace shape");
+        if (!std::strcmp(type, "q4_K")) {
+            check((k == N && (rows == N_FF || rows == defs[W_Z].ne[1])) || (k == N_FF && rows == N), "Q4_K body shape");
+            ++g_body.q4;
+        } else {
+            check(!std::strcmp(type, "q5_K") && k == N && rows == defs[W_QKV].ne[1], "Q5_K body shape");
+            ++g_body.q5;
+        }
+        return;
+    }
+    if (std::strstr(text, "QWEN35_UPQ8_TAIL_HIT")) {
+        int n;
+        check(std::sscanf(text, "QWEN35_UPQ8_TAIL_HIT tokens=%d", &n) == 1 && n == g_body.cols, "UPQ8 tail trace shape");
+        ++g_body.tail;
+        return;
+    }
+    if (std::strstr(text, "HIP_MMQ_KQUANT_XS_HIT")) {
+        if (std::strstr(text, " type=q5_K ")) {
+            const int rem = g_body.cols%128;
+            check(std::strstr(text, rem > 0 && rem <= 64 ? " J=64 " : " J=128 "), "Q5_K original XS width");
+            ++g_body.xs5;
+        }
+        return;
+    }
     if (std::strstr(text, "QWEN35_NORMQ_FFN_HIT")) {
         ++normq_ffn;
         return;
@@ -142,11 +178,13 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
         dm5++;
         return;
     }
-    if (std::strstr(text, "QWEN35_XS_SPLIT_HIT") && std::strstr(text, "upq8=1")) {
-        g_got.split++;
+    if (std::strstr(text, "QWEN35_XS_SPLIT_HIT")) {
+        ++g_body.split;
+        g_got.split += std::strstr(text, "upq8=1") != nullptr;
         return;
     }
     if (std::strstr(text, "QWEN35_UPQ8_HIT")) {
+        g_body.d4 += std::strstr(text, "d4=1") != nullptr;
         g_got.upq8++;
         return;
     }
@@ -842,8 +880,12 @@ static void test_gnorm(const model & m, std::mt19937_64 & rng) {
     std::printf("PASS gnorm cases=%d hits=%d hash=%016llx\n", n_cases, gnorm_hits, (unsigned long long) hash);
 }
 
+static bool up_width(int64_t n) {
+    return (n == 64 || n >= 100) && (n%64 == 0 || ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8_TAIL));
+}
+
 // Exercise both layouts of FFN down and the F32 consumers of the attention input.
-static void test_normq(const model & m, std::mt19937_64 & rng) {
+static void test_normq(const model & m, std::mt19937_64 & rng, bool body) {
     enum class mode { normal, second_reader, expose_norm, unmarked_glu, bare_add };
     const bool on_ffn  = ggml_kperf_on(GGML_KPERF_QWEN35_NORMQ_FFN);
     const bool on_attn = ggml_kperf_on(GGML_KPERF_QWEN35_NORMQ_ATTN);
@@ -854,6 +896,7 @@ static void test_normq(const model & m, std::mt19937_64 & rng) {
     auto test = [&](int w, int n, mode how = mode::normal) {
         const bool ff = w == W_DOWN4 || w == W_DOWN6;
         const bool eligible = how == mode::normal && (n == 64 || n >= 100);
+        g_body.cols = n;
         const uint64_t seed = rng();
         ++calls;
         std::vector<float> ref[2];
@@ -894,8 +937,21 @@ static void test_normq(const model & m, std::mt19937_64 & rng) {
                     ggml_backend_tensor_memset(t, mark != bool(pass) ? 0xff : 0, 0, ggml_nbytes(t));
                 }
                 const int before_ffn = normq_ffn, before_attn = normq_attn, before_up = g_got.upq8;
+                const body_counts before = g_body;
                 const auto got = compute(sched, g);
-                const bool use_up = ff && n%64 == 0 && how != mode::unmarked_glu;
+                const bool use_up = ff && up_width(n) && how != mode::unmarked_glu;
+                if (body) {
+                    const bool short_tail = n >= 385 && n%128 > 0 && n%128 <= 64;
+                    const bool split = short_tail && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT);
+                    const bool full = ggml_kperf_on(GGML_KPERF_QWEN35_XS_BODY);
+                    const int q4 = ff ? 2 + int(w == W_DOWN4) : 1;
+                    check(g_body.xs5 - before.xs5 == int(!ff && eligible), "Q5_K dispatch");
+                    check(g_body.split - before.split == (split ? q4 : 0), "split Q4_K products");
+                    check(g_body.q4 - before.q4 == (full && split && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4) ? q4 : 0), "Q4_K body dispatch");
+                    check(g_body.q5 - before.q5 == int(full && short_tail && !ff && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5)), "Q5_K body dispatch");
+                    check(g_body.tail - before.tail == int(use_up && n%64 != 0), "partial up dispatch");
+                    check(g_body.d4 - before.d4 == int(use_up && w == W_DOWN6), "down layout");
+                }
                 check(normq_ffn - before_ffn == int(mark && eligible && use_up && on_ffn), "normq FFN dispatch");
                 check(normq_attn - before_attn == int(mark && eligible && !ff && on_attn), "normq attention dispatch");
                 check(g_got.upq8 - before_up == int(use_up), "normq lost UPQ8");
@@ -912,6 +968,17 @@ static void test_normq(const model & m, std::mt19937_64 & rng) {
             ggml_backend_sched_free(sched);
         }
     };
+    if (body) {
+        // Compare the same output hash across all four body/tail combinations.
+        for (int n : { 64, 65, 96, 99, 100, 127, 128, 129, 191, 192, 255, 256, 257, 320, 384, 385, 400, 447, 448, 449,
+                       511, 512, 513, 575, 576, 577, 820, 900, 960, 1023, 1024 }) {
+            for (int w : { W_DOWN4, W_DOWN6, W_QKV }) { test(w, n); }
+        }
+        test(W_DOWN4, 513, mode::unmarked_glu);
+        test(W_DOWN6, 385, mode::expose_norm);
+        std::printf("PASS body cases=%d body4=%d body5=%d tail=%d hash=%016llx\n", calls, g_body.q4, g_body.q5, g_body.tail, (unsigned long long) hash);
+        return;
+    }
     for (int n : { 8, 63, 64, 65, 96, 99, 100, 128, 256, 448, 512, 513, 1024 }) {
         for (int w : { W_DOWN4, W_DOWN6, W_Q, W_QKV }) { test(w, n); }
     }
@@ -1012,8 +1079,10 @@ int main(int argc, char ** argv) {
     const bool gnorm = argc == 3 && !std::strcmp(argv[2], "--gnorm");
     const bool normq = argc == 3 && !std::strcmp(argv[2], "--normq");
     const bool agate = argc == 3 && !std::strcmp(argv[2], "--agate");
-    check(argc == 2 || scales || xs || gnorm || agate || normq, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales|--xs|--gnorm|--agate|--normq]");
-    setenv("GGML_KPERF_TRACE", normq ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8" :
+    const bool body = argc == 3 && !std::strcmp(argv[2], "--body");
+    check(argc == 2 || scales || xs || gnorm || agate || normq || body, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales|--xs|--gnorm|--agate|--normq|--body]");
+    setenv("GGML_KPERF_TRACE", body ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8,qwen35.upq8_tail,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
+            normq ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8" :
             agate ? "qwen35.agate_ds4,qwen35.xs_pack" :
             gnorm ? "qwen35.gnorm_ds4,qwen35.xs_roll5,qwen35.xs_pack" : xs ? "qwen35.xs_pack,qwen35.xs_roll5,qwen35.xs_vec6" :
             scales ? "qwen35.xs_dm4,qwen35.xs_dm5" : "qwen35.xs_split,qwen35.upq8,qwen35.gluq8,qwen35.qshare,qwen35.pfaddnorm,qwen35moe.pfres", 1);
@@ -1045,9 +1114,9 @@ int main(int argc, char ** argv) {
         ggml_backend_tensor_set(m.w[j], bytes.data(), 0, bytes.size());
     }
 
-    if (scales || xs || gnorm || agate || normq) {
-        if (normq) {
-            test_normq(m, rng);
+    if (scales || xs || gnorm || agate || normq || body) {
+        if (normq || body) {
+            test_normq(m, rng, body);
         } else if (agate) {
             test_agate(m, rng);
         } else if (gnorm) {
@@ -1087,7 +1156,7 @@ int main(int argc, char ** argv) {
         e.on_mmq    = n > 8;
         e.q6_mmq    = q6kmmq || n <= 128;
         e.gluq8     = gluq8;
-        e.up4       = gluq8 && ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8) && ggml_kperf_on(GGML_KPERF_HIP_MMQ_KQUANT_XS) && n % 64 == 0;
+        e.up4       = gluq8 && ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8) && ggml_kperf_on(GGML_KPERF_HIP_MMQ_KQUANT_XS) && up_width(n);
         e.up6       = e.up4 && q6kmmq;
         e.qshare    = qshare;
         e.pfaddnorm = addnorm;
@@ -1106,7 +1175,7 @@ int main(int argc, char ** argv) {
             if (!gluq8) {
                 want.gluq8 = 0;
             }
-            if (ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) && (n == 448 || n == 576)) {
+            if (ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) && n >= 385 && n%128 > 0 && n%128 <= 64) {
                 want.split = want.upq8;
             }
             const bool ok = g_got == want;
