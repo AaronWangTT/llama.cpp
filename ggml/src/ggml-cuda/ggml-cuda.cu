@@ -3092,6 +3092,90 @@ static ggml_cuda_mul_mat_kind ggml_cuda_mul_mat_get_kind(const int device, const
 }
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+// qwen35.gnorm_ds4: one private MMQ input for the marked gated norm and its only projection.
+static int qwen35_gnorm_ds4_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, const int i) {
+    const ggml_tensor * norm = graph->nodes[i];
+    const ggml_tensor * x    = norm->src[0];
+    if (!x || x->ne[0] != 128 || x->ne[3] != 1 || x->ne[2] < 64 || x->ne[2] > UINT16_MAX ||
+            x->ne[1] <= 0 || x->ne[1] > 1024 || i + 5 >= graph->n_nodes || !ggml_kperf_on(GGML_KPERF_QWEN35_GNORM_DS4)) {
+        return 0;
+    }
+    const ggml_tensor * mul = graph->nodes[i + 1];
+    int j = i + 2;
+    while (j < graph->n_nodes && (graph->nodes[j]->op == GGML_OP_VIEW || graph->nodes[j]->op == GGML_OP_RESHAPE)) {
+        ++j;
+    }
+    if (j + 3 >= graph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * act   = graph->nodes[j];
+    const ggml_tensor * gated = graph->nodes[j + 1];
+    const ggml_tensor * flat  = graph->nodes[j + 2];
+    ggml_tensor *       prod  = graph->nodes[j + 3];
+    if (mul->op != GGML_OP_MUL || mul->src[0] != norm || act->op != GGML_OP_UNARY || ggml_get_unary_op(act) != GGML_UNARY_OP_SILU ||
+            gated->op != GGML_OP_MUL || gated->src[0] != mul || gated->src[1] != act || ggml_q35moe_fuse_entry(gated) != GGML_KPERF_QWEN35_GNORM_DS4 ||
+            flat->op != GGML_OP_RESHAPE || flat->src[0] != gated || flat->view_src != gated || flat->view_offs || flat->data != gated->data ||
+            prod->op != GGML_OP_MUL_MAT || prod->src[1] != flat || prod->src[2] || prod->view_src || !(prod->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            ggml_qwen4_ordered(prod) || prod->op_params[1] != GGML_HINT_NONE || ggml_prec_get_acc(prod) != GGML_PREC_UNDEFINED ||
+            (ggml_prec_get_src(prod, 1) != GGML_PREC_UNDEFINED && ggml_prec_get_src(prod, 1) != GGML_PREC_Q8)) {
+        return 0;
+    }
+    if (ctx.curr_stream_no != 0 || ctx.qshare.captured || ctx.q35moe_upq8.glu || ctx.q35moe_glu ||
+            !q35moe_pfq8_gfx1103(ctx) || ctx.device != ggml_cuda_get_device()) {
+        return 0;
+    }
+    const int n_heads = x->ne[1];
+    const int64_t n_tokens = x->ne[2];
+    const int k = 128*n_heads;
+    const ggml_tensor * w = mul->src[1];
+    const ggml_tensor * z = act->src[0];
+    const ggml_tensor * proj = prod->src[0];
+    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
+    const auto local = [buft](const ggml_tensor * t) {
+        return t && t->data && t->buffer && ggml_backend_buffer_get_type(t->buffer) == buft && ggml_cuda_is_aligned(t, 16);
+    };
+    if (!local(x) || !local(w) || !local(z) || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(w) || !ggml_is_vector(w) || w->ne[0] != 128 || !ggml_are_same_shape(x, z) ||
+            z->nb[0] != sizeof(float) || z->nb[1] != 128*sizeof(float) || z->nb[2] < k*sizeof(float) || z->nb[2] > INT_MAX ||
+            !ggml_is_matrix(flat) || flat->ne[0] != k || flat->ne[1] != n_tokens || k % MATRIX_ROW_PADDING != 0 ||
+            !local(proj) || proj->type != GGML_TYPE_Q5_K || proj->view_src || !ggml_is_matrix(proj) || !ggml_is_contiguous(proj) ||
+            proj->ne[0] != k || proj->ne[1] <= 0 || proj->ne[1] > INT_MAX || !q35moe_pfmmn_name_ends_with(proj, ".ssm_out.weight") ||
+            ggml_backend_buffer_get_usage(proj->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            !local(prod) || prod->type != GGML_TYPE_F32 || !ggml_is_matrix(prod) || !ggml_is_contiguous(prod) ||
+            prod->ne[0] != proj->ne[1] || prod->ne[1] != n_tokens) {
+        return 0;
+    }
+    // Count views and readers in other backend splits too. Only the reshape can alias a skipped node.
+    for (const ggml_tensor * t : { norm, mul, act, gated, flat }) {
+        if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || (t->flags & GGML_TENSOR_FLAG_OUTPUT) || q35moe_use_count(graph, t) != 1 ||
+                !local(t) || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || (t != flat && (t->view_src || !ggml_are_same_shape(t, x)))) {
+            return 0;
+        }
+    }
+    if (!q35moe_disjoint(prod, proj, false) || !q35moe_disjoint(prod, flat, false) || !q35moe_disjoint(prod, w, false) ||
+            ggml_cuda_mul_mat_get_kind(ctx.device, proj, flat, prod, true) != GGML_CUDA_MUL_MAT_KIND_MMQ) {
+        return 0;
+    }
+    const size_t size = ggml_cuda_mmq_gnorm_ds4_size(prod);
+    if (!size) {
+        return 0;
+    }
+    ggml_cuda_pool_alloc<char> q8(ctx.pool(), size);
+    constexpr int warps = 4;
+    const dim3 grid((n_heads + warps - 1)/warps, n_tokens);
+    q35moe_pfq8_gnorm<false, false, true><<<grid, warps*WARP_SIZE, 0, ctx.stream()>>>(
+        (const float *) x->data, (const float *) z->data, nullptr, 128, n_heads, n_tokens,
+        x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), x->nb[3]/sizeof(float),
+        z->nb[1]/sizeof(float), z->nb[2]/sizeof(float), z->nb[3]/sizeof(float),
+        ggml_get_op_params_f32(norm, 0), (const float *) w->data, (block_q8_1_mmq *) q8.ptr, n_tokens);
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_mmq_gnorm_ds4(ctx, prod, q8);
+    if (ggml_kperf_trace(GGML_KPERF_QWEN35_GNORM_DS4)) {
+        GGML_LOG_INFO("QWEN35_GNORM_DS4_HIT heads=%d tokens=%lld\n", n_heads, (long long) n_tokens);
+    }
+    return j + 3 - i;
+}
+
 // qwen35moe.pfq8: true if the input of the product node is the kept Q8_1 copy of a producer and the graph loop runs the node on plain MMQ,
 // where it takes that copy: ggml_cuda_try_fuse() starts no fusion at such a node (it asks here), ggml_cuda_mul_mat() sends it to
 // ggml_cuda_mul_mat_q() (the same kind), which takes the copy (the same test).
@@ -6490,6 +6574,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if (node->op == GGML_OP_RMS_NORM) {
+        if (const int skip = qwen35_gnorm_ds4_try(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
     // qwen35moe.decq8: a block norm of a decode batch also writes the Q8_1 copy that the next vector product reads
     if (node->op == GGML_OP_RMS_NORM && q35moe_lf_norm_try(*cuda_ctx, cgraph, i)) {
         return 1;

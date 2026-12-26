@@ -1808,6 +1808,10 @@ bool ggml_cuda_q35moe_gluq8(ggml_backend_cuda_context & ctx, const ggml_cgraph *
 bool ggml_cuda_q35moe_upq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 
 #if defined(GGML_HIP_GFX1103_FAST)
+// Zero if the ordinary projection would not take XS with a DS4 input.
+size_t ggml_cuda_mmq_gnorm_ds4_size(const ggml_tensor * dst);
+void ggml_cuda_mmq_gnorm_ds4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_pool_alloc<char> & q8);
+
 bool ggml_cuda_qwen4_down_q6_reference(bool reference);
 void ggml_cuda_xs_pack_weight(const ggml_tensor * w, void * dst, cudaStream_t stream);
 #endif

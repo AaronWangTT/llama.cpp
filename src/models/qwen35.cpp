@@ -443,6 +443,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // a layer that is not on that device keeps the stock ops
     const auto dev = dev_one && model.dev_layer(il) == dev_one ? dev_one : nullptr;
     const size_t fs = sizeof(float);
+    const auto & layer_pf = model.layers[il];
+    const bool gnorm_ds4 = n_seqs == 1 && (n_seq_tokens == 64 || n_seq_tokens >= 100) && head_v_dim == ggml_qwen35_head_dim &&
+        layer_pf.ssm_out->type == GGML_TYPE_Q5_K && !layer_pf.ssm_out_s && (!hdmd || !hdmd->rot.count(layer_pf.ssm_out)) &&
+        qwen35_pf_mark(GGML_KPERF_QWEN35_GNORM_DS4, cparams, model, loras, il, n_seq_tokens);
 
     // the zero state of build_rs(); the fused ops read the state row of the sequence from the cache
     auto clear_zero_state = [&](ggml_tensor * states) {
@@ -484,6 +488,13 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         auto qkvz = build_qkvz(cur, il);
         qkv_mixed = qkvz.first;
         z         = qkvz.second;
+#ifdef GGML_HIP_GFX1103_FAST
+        if (gnorm_ds4) {
+            // Keep the gate projection outside the gated norm chain.
+            ggml_build_forward_expand(gf, qkv_mixed);
+            ggml_build_forward_expand(gf, z);
+        }
+#endif
 
         if (model.layers[il].ssm_beta_alpha_cat) {
             ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
@@ -740,6 +751,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     // Output projection
     cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
+#ifdef GGML_HIP_GFX1103_FAST
+    if (gnorm_ds4 && attn_out_norm->op == GGML_OP_MUL && cur->op == GGML_OP_MUL_MAT && cur->src[0] == layer_pf.ssm_out && cur->src[1] == final_output) {
+        ggml_q35moe_fuse_mark_entry(attn_out_norm, GGML_KPERF_QWEN35_GNORM_DS4);
+    }
+#endif
     cb(cur, "linear_attn_out", il);
 
     return cur;

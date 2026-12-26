@@ -230,7 +230,7 @@ static __global__ void q35moe_actq8_norm(const float * x, const float * b, float
 // gated norm of the delta net blocks: the do_vec path of rms_norm_f32<32, 1, true, true> for one head of 128 values per warp, then
 // unary_gated_op_kernel<op_silu / op_sigmoid>: gate(z)*norm. x, z: [128, n_heads, n_seq_tokens, n_seqs] with row strides, dst contiguous.
 // f32: the F32 output is written (not with qwen35moe.pfq8_nof32).
-template <bool f32, bool use_sigmoid>
+template <bool f32, bool use_sigmoid, bool ds4 = false>
 static __global__ void q35moe_pfq8_gnorm(const float * x, const float * z, float * dst, const int ncols, const int n_heads, const int n_seq_tokens,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
         const int64_t z_stride_row, const int64_t z_stride_channel, const int64_t z_stride_sample,
@@ -289,8 +289,12 @@ static __global__ void q35moe_pfq8_gnorm(const float * x, const float * z, float
         ((float4 *) (dst + i_row))[lane] = o;
     }
 
-    // a head is one block of 128 values of the product input
-    q35moe_pfq8_store(o, y, (int64_t) head*n_tokens + token, 4*lane);
+    // A head is one block of 128 values. Both dense layouts store tokens next to each other.
+    if constexpr (ds4) {
+        q35moe_actq8_store(o, nullptr, 0, y, (int64_t) head*n_tokens + token, 4*lane);
+    } else {
+        q35moe_pfq8_store(o, y, (int64_t) head*n_tokens + token, 4*lane);
+    }
 }
 
 // attention gate: unary_gated_op_kernel<op_sigmoid>, sigmoid(gate)*attn, rows of ncols values, 4 values per thread

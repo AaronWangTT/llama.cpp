@@ -391,9 +391,10 @@ static int mmq_dense_col_group(const ggml_tensor * src0, const ggml_tensor * src
 }
 #endif // defined(GGML_USE_HIP)
 
-void ggml_cuda_mul_mat_q(
+static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_cuda_pool_alloc<char> ** gnorm_ds4) {
+    GGML_UNUSED(gnorm_ds4);
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -520,6 +521,12 @@ void ggml_cuda_mul_mat_q(
         char * src1_q8_1_d   = nullptr;
         bool   quantize_src1 = true;
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        if (gnorm_ds4) {
+            GGML_ASSERT(*gnorm_ds4 && (*gnorm_ds4)->ptr && (*gnorm_ds4)->actual_size >= nbytes_src1_q8_1 &&
+                src0->type == GGML_TYPE_Q5_K && prec_src1 == GGML_PREC_Q8 && ne10 == ne10_padded && !fusion && !ctx.q35moe_upq8.glu);
+            src1_q8_1_d = (*gnorm_ds4)->ptr;
+            quantize_src1 = false;
+        } else
         // qwen35.upq8: consume the private SwiGLU copy, never the qshare input of gate and up.
         if (ctx.q35moe_upq8.made && ctx.q35moe_upq8.glu == src1) {
             GGML_ASSERT(ctx.q35moe_glu == src1 && ctx.q35moe_upq8.size >= nbytes_src1_q8_1 &&
@@ -601,6 +608,10 @@ void ggml_cuda_mul_mat_q(
                 }
             } else {
                 ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, dst_d, ne01, s01, ne11, s1, ne00 / QK_K, t, stream, nullptr, false, xs_pack);
+                if (gnorm_ds4) {
+                    GGML_ASSERT(src1_q8_1_d == (*gnorm_ds4)->ptr);
+                    *gnorm_ds4 = nullptr;
+                }
             }
             CUDA_CHECK(cudaGetLastError());
             return;
@@ -845,6 +856,32 @@ void ggml_cuda_mul_mat_q(
 #endif
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
+
+void ggml_cuda_mul_mat_q(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion) {
+    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, nullptr);
+}
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+size_t ggml_cuda_mmq_gnorm_ds4_size(const ggml_tensor * dst) {
+    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    const auto plan = ggml_cuda_mmq_get_plan(w, x, nullptr, ggml_prec_get_src(dst, 1), dev.cc, dev.smpbo);
+    if (!plan.J || !mmq_kquant_xs_wanted(w, x, dst, dev.cc, plan.J, plan.fallback, plan.prec_src1, false) ||
+            mmq_get_q8_1_ds_layout(w->type) != MMQ_Q8_1_DS_LAYOUT_DS4 || x->ne[0] % MATRIX_ROW_PADDING != 0) {
+        return 0;
+    }
+    return ggml_cuda_mmq_get_nbytes_src1_dense(plan, x, ggml_cuda_mmq_get_src1_padding(plan.J, plan.nthreads));
+}
+
+void ggml_cuda_mmq_gnorm_ds4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_pool_alloc<char> & q8) {
+    const auto * pending = &q8;
+    ggml_cuda_mul_mat_q_impl(ctx, dst->src[0], dst->src[1], nullptr, dst, nullptr, &pending);
+    GGML_ASSERT(!pending && "the XS projection did not take the gated norm copy");
+}
+#endif
 
 #if defined(GGML_USE_HIP)
 // qwen35moe.gluq8: node i is the SwiGLU of the routed experts and node i + 1 the down product that reads it (q35moe_gluq8_site).
