@@ -2,6 +2,7 @@
 //   qwen35.normq_ffn and normq_attn write DS4 in the residual norm for the following projections (--normq)
 //   qwen35.agate_ds4  attention gate from the Q/gate view directly to a DS4 projection input (--agate)
 //   qwen35.gnorm_ds4  the gated delta net norm writes DS4 activations for a Q5_K output product (--gnorm)
+//   qwen35.xs_narrow, qwen35.xs_edge6   two-wave tails after full tiles (--edge)
 //   qwen35.xs_body    full J128 tiles before a short Q4_K / Q5_K tail (--body)
 //   qwen35.upq8       a dense Q4_K up product writes the quantized SwiGLU values, also on partial XS tiles with qwen35.upq8_tail (--body)
 //   qwen35.gluq8      the SwiGLU of the feed-forward writes the Q8_1 copy that the down product on MMQ reads (q35moe-exptail.cuh, mmq.cu)
@@ -106,11 +107,32 @@ struct body_counts {
     int cols = 0;
     int q4 = 0, q5 = 0, tail = 0;
     int split = 0, d4 = 0, xs5 = 0;
+    int narrow4 = 0, narrow5 = 0, edge6 = 0, split32 = 0;
 };
 static body_counts g_body;
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
     int nodes = 0, a = 0, b = 0;
+    if (std::strstr(text, "QWEN35_XS_NARROW_HIT")) {
+        int n, rows, k;
+        char type[8];
+        check(std::sscanf(text, "QWEN35_XS_NARROW_HIT type=%7s rows=%d k=%d cols=%d", type, &rows, &k, &n) == 4 &&
+              n == g_body.cols && n >= 385 && n%128 >= 1 && n%128 <= 32, "narrow columns");
+        if (!std::strcmp(type, "q4_K")) {
+            ++g_body.narrow4;
+        } else {
+            check(!std::strcmp(type, "q5_K"), "narrow type");
+            ++g_body.narrow5;
+        }
+        return;
+    }
+    if (std::strstr(text, "QWEN35_XS_EDGE6_HIT")) {
+        int n, rows, k;
+        check(std::sscanf(text, "QWEN35_XS_EDGE6_HIT rows=%d k=%d cols=%d", &rows, &k, &n) == 3 && n == g_body.cols &&
+              n >= 385 && n%128 >= 1 && n%128 <= 32 && ((k == N && rows == 1024) || (k == N_FF && rows == N)), "Q6 edge shape");
+        ++g_body.edge6;
+        return;
+    }
     if (std::strstr(text, "QWEN35_XS_BODY_HIT")) {
         char type[8];
         int rows, k, cols, body, tail;
@@ -180,6 +202,7 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
     }
     if (std::strstr(text, "QWEN35_XS_SPLIT_HIT")) {
         ++g_body.split;
+        g_body.split32 += std::strstr(text, " J=32 ") != nullptr;
         g_got.split += std::strstr(text, "upq8=1") != nullptr;
         return;
     }
@@ -885,7 +908,7 @@ static bool up_width(int64_t n) {
 }
 
 // Exercise both layouts of FFN down and the F32 consumers of the attention input.
-static void test_normq(const model & m, std::mt19937_64 & rng, bool body) {
+static void test_normq(const model & m, std::mt19937_64 & rng, bool body, bool edge) {
     enum class mode { normal, second_reader, expose_norm, unmarked_glu, bare_add };
     const bool on_ffn  = ggml_kperf_on(GGML_KPERF_QWEN35_NORMQ_FFN);
     const bool on_attn = ggml_kperf_on(GGML_KPERF_QWEN35_NORMQ_ATTN);
@@ -951,6 +974,14 @@ static void test_normq(const model & m, std::mt19937_64 & rng, bool body) {
                     check(g_body.q5 - before.q5 == int(full && short_tail && !ff && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5)), "Q5_K body dispatch");
                     check(g_body.tail - before.tail == int(use_up && n%64 != 0), "partial up dispatch");
                     check(g_body.d4 - before.d4 == int(use_up && w == W_DOWN6), "down layout");
+                    if (edge) {
+                        const bool eligible_tail = short_tail && n%128 <= 32;
+                        const bool narrow = eligible_tail && ggml_kperf_on(GGML_KPERF_QWEN35_XS_NARROW);
+                        const int narrow4 = narrow && split && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4) ? q4 : 0;
+                        check(g_body.narrow4 - before.narrow4 == narrow4 && g_body.split32 - before.split32 == narrow4, "narrow Q4 dispatch");
+                        check(g_body.narrow5 - before.narrow5 == int(narrow && !ff && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5)), "narrow Q5 dispatch");
+                        check(g_body.edge6 - before.edge6 == int(eligible_tail && w == W_DOWN6 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6)), "narrow down Q6 dispatch");
+                    }
                 }
                 check(normq_ffn - before_ffn == int(mark && eligible && use_up && on_ffn), "normq FFN dispatch");
                 check(normq_attn - before_attn == int(mark && eligible && !ff && on_attn), "normq attention dispatch");
@@ -968,6 +999,47 @@ static void test_normq(const model & m, std::mt19937_64 & rng, bool body) {
             ggml_backend_sched_free(sched);
         }
     };
+    if (edge) {
+        // Adjacent sides of each decision, including an odd pair, a short body and two Q6 shapes.
+        for (int n : { 257, 383, 384, 385, 386, 399, 400, 401, 415, 416, 417, 447, 448, 449, 509, 510, 511, 512, 513,
+                       514, 516, 520, 528, 529, 544, 545, 575, 576, 577, 897, 900, 912, 1023, 1024 }) {
+            for (int w : { W_DOWN4, W_DOWN6, W_QKV }) { test(w, n); }
+            std::vector<float> input(N*n);
+            for (float & v : input) { v = float(int(rng()%2049)-1024)/1024.0f; }
+            graph g;
+            g.out(mm(g, m, W_V6, var(g, input, N, n)));
+            const int before = g_body.edge6;
+            const auto got = run(m, g);
+            check(got.size() == size_t(1024)*n, "Q6 attention result size");
+            check(g_body.edge6 - before == int(n >= 385 && n%128 > 0 && n%128 <= 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6)), "narrow attention Q6 dispatch");
+            for (float v : got) { check(std::isfinite(v), "nonfinite Q6 attention result"); }
+            const auto * bytes = (const unsigned char *) got.data();
+            for (size_t i = 0; i < got.size()*sizeof(float); ++i) { hash = (hash ^ bytes[i])*0x100000001b3ull; }
+            ++calls;
+        }
+        test(W_DOWN4, 513, mode::unmarked_glu);
+        test(W_DOWN6, 385, mode::expose_norm);
+        // A shortened K dimension retains the parent row pitch. It cannot use the dense narrow path.
+        g_body.cols = 513;
+        for (int w : { W_QKV, W_V6 }) {
+            graph g;
+            const int k = N - 256;
+            auto * sub = ggml_view_2d(g.c, m.w[w], k, 128, m.w[w]->nb[1], 0);
+            std::vector<float> input(k*g_body.cols);
+            for (float & v : input) { v = float(int(rng()%2049)-1024)/1024.0f; }
+            auto * x = var(g, input, k, g_body.cols);
+            g.out(ggml_mul_mat(g.c, sub, x));
+            const body_counts before = g_body;
+            const auto got = run(m, g);
+            check(!got.empty() && g_body.narrow5 == before.narrow5 && g_body.edge6 == before.edge6, "narrow row pitch fallback");
+            for (float v : got) { check(std::isfinite(v), "nonfinite strided result"); }
+            const auto * bytes = (const unsigned char *) got.data();
+            for (size_t i = 0; i < got.size()*sizeof(float); ++i) { hash = (hash ^ bytes[i])*0x100000001b3ull; }
+            ++calls;
+        }
+        std::printf("PASS edge cases=%d narrow4=%d narrow5=%d edge6=%d hash=%016llx\n", calls, g_body.narrow4, g_body.narrow5, g_body.edge6, (unsigned long long) hash);
+        return;
+    }
     if (body) {
         // Compare the same output hash across all four body/tail combinations.
         for (int n : { 64, 65, 96, 99, 100, 127, 128, 129, 191, 192, 255, 256, 257, 320, 384, 385, 400, 447, 448, 449,
@@ -1079,9 +1151,11 @@ int main(int argc, char ** argv) {
     const bool gnorm = argc == 3 && !std::strcmp(argv[2], "--gnorm");
     const bool normq = argc == 3 && !std::strcmp(argv[2], "--normq");
     const bool agate = argc == 3 && !std::strcmp(argv[2], "--agate");
-    const bool body = argc == 3 && !std::strcmp(argv[2], "--body");
-    check(argc == 2 || scales || xs || gnorm || agate || normq || body, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales|--xs|--gnorm|--agate|--normq|--body]");
-    setenv("GGML_KPERF_TRACE", body ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8,qwen35.upq8_tail,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
+    const bool edge = argc == 3 && !std::strcmp(argv[2], "--edge");
+    const bool body = edge || (argc == 3 && !std::strcmp(argv[2], "--body"));
+    check(argc == 2 || scales || xs || gnorm || agate || normq || body, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales|--xs|--gnorm|--agate|--normq|--body|--edge]");
+    setenv("GGML_KPERF_TRACE", edge ? "qwen35.xs_narrow,qwen35.xs_edge6,qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8,qwen35.upq8_tail,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
+            body ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8,qwen35.upq8_tail,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
             normq ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8" :
             agate ? "qwen35.agate_ds4,qwen35.xs_pack" :
             gnorm ? "qwen35.gnorm_ds4,qwen35.xs_roll5,qwen35.xs_pack" : xs ? "qwen35.xs_pack,qwen35.xs_roll5,qwen35.xs_vec6" :
@@ -1103,7 +1177,7 @@ int main(int argc, char ** argv) {
     const int end = agate ? N_W : gnorm ? W_AGATE : W_SSM_NORM;
     ggml_context * wctx = ggml_init({(N_W + 1)*ggml_tensor_overhead(), nullptr, true});
     for (int j = first; j < end; ++j) {
-        m.w[j] = ggml_new_tensor_2d(wctx, defs[j].type, defs[j].ne[0], xs && j == W_QKV ? 8192 : defs[j].ne[1]);
+        m.w[j] = ggml_new_tensor_2d(wctx, defs[j].type, defs[j].ne[0], xs && j == W_QKV ? 8192 : edge && j == W_V6 ? 1024 : defs[j].ne[1]);
         ggml_set_name(m.w[j], defs[j].name);
     }
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, m.be);
@@ -1116,7 +1190,7 @@ int main(int argc, char ** argv) {
 
     if (scales || xs || gnorm || agate || normq || body) {
         if (normq || body) {
-            test_normq(m, rng, body);
+            test_normq(m, rng, body, edge);
         } else if (agate) {
             test_agate(m, rng);
         } else if (gnorm) {

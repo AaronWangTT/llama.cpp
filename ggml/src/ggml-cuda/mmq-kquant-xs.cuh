@@ -472,7 +472,7 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
     const int row0 = blockIdx.y*mmq_kquant_xs_I;
     // Use absolute columns for gate, packed outputs and F32 stores. Q8_1 stages keep the full pitch.
     static_assert(!prefetch_dm || (J == 128 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)), "scale prefetch tile");
-    static_assert(!tail || ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) && J == 64 && (sk || upq8)), "short K-quant tail");
+    static_assert(!tail || ((J == 32 && sk) || (J == 64 && type != GGML_TYPE_Q6_K && (sk || upq8))), "short K-quant tail");
     const int col0 = tail ? ncols_y/128*128 : 0;
     const int colw = col0 + jt*J + threadIdx.y*jw;
     const int jl   = threadIdx.x % 16;
@@ -514,7 +514,7 @@ static __global__ void mmq_kquant_xs(const char * __restrict__ x, const int * __
     }
 
     if constexpr (upq8) {
-        static_assert(type == GGML_TYPE_Q4_K && nw == 4 && tile_C::ne == 8, "Q4_K up tiles");
+        static_assert(type == GGML_TYPE_Q4_K && (nw == 4 || (nw == 2 && tail)) && tile_C::ne == 8, "Q4_K up tiles");
         static_assert(nw*16*mmq_kquant_xs_up_stride <= 2*si, "reuse X buffers");
         mmq_kquant_xs_write_up<nct, sk>(sum, (float *) mmq_kquant_xs_smem, gate, (block_q8_1_mmq *) out, row0, colw,
                                    stride_col_dst, ncols_y, d4);

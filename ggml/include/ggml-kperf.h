@@ -239,7 +239,9 @@ extern "C" {
     X(QWEN35_AGATE_DS4,      "qwen35.agate_ds4",      true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: read the strided attention gate and quantize the gated input for the dense Q4_K output projection") \
     X(QWEN35_GDNPF_SMALL,    "qwen35.gdnpf_small",    true,  "qwen35.gdnpf_conv",   "",                         "qwen35",              "gfx1103: also use the fused convolution and LDS4 GDN kernel for 256 to 511 tokens of one sequence") \
     X(QWEN35_XS_BODY,        "qwen35.xs_body",        true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: use full Q4_K and Q5_K prefill kernels before a short tail") \
-    X(QWEN35_UPQ8_TAIL,      "qwen35.upq8_tail",      true,  "qwen35.upq8",         "",                         "qwen35",              "gfx1103: write the quantized SwiGLU result for partial dense Q4_K up tiles")
+    X(QWEN35_UPQ8_TAIL,      "qwen35.upq8_tail",      true,  "qwen35.upq8",         "",                         "qwen35",              "gfx1103: write the quantized SwiGLU result for partial dense Q4_K up tiles") \
+    X(QWEN35_XS_NARROW,      "qwen35.xs_narrow",      true,  "qwen35.xs_body",      "",                         "qwen35",              "gfx1103: finish dense Q4_K and Q5_K prefill bodies with two waves for tails of 1 to 32 columns") \
+    X(QWEN35_XS_EDGE6,       "qwen35.xs_edge6",       true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: use J128 and J32 tiles for Q6_K tails of 1 to 32 columns with J64 arithmetic")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,

@@ -30,7 +30,15 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
         const char * packed) {
     const bool full_rows = nrows % 128 == 0 && stride_col_dst == nrows && stride_row_x == nkb;
     const bool full = t.J == 128 && !t.tail && ncols % 128 == 0 && full_rows;
-    const auto trace_body = [&](int tail) {
+    const int tail = ncols%128;
+    const bool short_edge = full_rows && ncols/128 >= 3 && tail > 0 && tail <= 64;
+    const auto trace_narrow = [&]() {
+        if (ggml_kperf_trace(GGML_KPERF_QWEN35_XS_NARROW)) {
+            GGML_LOG_INFO("QWEN35_XS_NARROW_HIT type=%s rows=%lld k=%lld cols=%lld\n", ggml_type_name(type),
+                    (long long) nrows, (long long) (nkb*QK_K), (long long) ncols);
+        }
+    };
+    const auto trace_body = [&]() {
         if (ggml_kperf_trace(GGML_KPERF_QWEN35_XS_BODY)) {
             GGML_LOG_INFO("QWEN35_XS_BODY_HIT type=%s rows=%lld k=%lld cols=%lld body=%d tail=%d\n", ggml_type_name(type),
                 (long long) nrows, (long long) (nkb*QK_K), (long long) ncols, int(ncols - tail), tail);
@@ -63,17 +71,24 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
                 }
                 if (t.tail) {
                     const int body = ncols - t.tail;
-                    if (ggml_kperf_on(GGML_KPERF_QWEN35_XS_BODY) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4)) {
+                    const bool fast = ggml_kperf_on(GGML_KPERF_QWEN35_XS_BODY) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4);
+                    const bool narrow = fast && short_edge && tail <= 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_NARROW);
+                    if (fast) {
                         mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 4, 32, false, false, upq8, false, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream, gate, d4, body/128);
-                        trace_body(t.tail);
+                        trace_body();
                     } else {
                         mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 4, 32, false, false, upq8>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream, gate, d4, body/128);
                     }
                     CUDA_CHECK(cudaGetLastError());
-                    mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 4, 16, false, !upq8 || check_cols, upq8, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, 0, stream, gate, d4, 1);
+                    if (narrow) {
+                        mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 2, 16, false, true, upq8, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, 0, stream, gate, d4, 1);
+                        trace_narrow();
+                    } else {
+                        mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 4, 16, false, !upq8 || check_cols, upq8, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, 0, stream, gate, d4, 1);
+                    }
                     if (ggml_kperf_trace(GGML_KPERF_QWEN35_XS_SPLIT)) {
-                        GGML_LOG_INFO("QWEN35_XS_SPLIT_HIT rows=%lld cols=%lld body=%d J=128 group=%d tail=%d J=64 group=0 upq8=%d\n",
-                            (long long) nrows, (long long) ncols, body, t.G, t.tail, int(upq8));
+                        GGML_LOG_INFO("QWEN35_XS_SPLIT_HIT rows=%lld cols=%lld body=%d J=128 group=%d tail=%d J=%d group=0 upq8=%d\n",
+                            (long long) nrows, (long long) ncols, body, t.G, t.tail, narrow ? 32 : 64, int(upq8));
                     }
                 } else if (t.J == 64) {
                     mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 4, 16, false, !upq8 || check_cols, upq8>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream, gate, d4);
@@ -98,13 +113,18 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
         } break;
         case GGML_TYPE_Q5_K:
             // as Q4_K, but 128 columns with 8 warps of 16 (4 warps of 32 spill)
-            if (t.J == 64 && full_rows && ncols/128 >= 3 && ncols%128 > 0 && ncols%128 <= 64 &&
+            if (t.J == 64 && short_edge &&
                     ggml_kperf_on(GGML_KPERF_QWEN35_XS_BODY) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5)) {
                 // launch() rounds down to full tiles. Keep the input pitch and use absolute columns for the tail.
                 qwen35_xs::launch<GGML_TYPE_Q5_K>(x, y, dst, nrows, ncols, nkb, 2, stream);
                 CUDA_CHECK(cudaGetLastError());
-                mmq_kquant_xs_launch<GGML_TYPE_Q5_K, 4, 16, false, true, false, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, 0, stream, nullptr, false, 1);
-                trace_body(ncols%128);
+                if (tail <= 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_NARROW)) {
+                    mmq_kquant_xs_launch<GGML_TYPE_Q5_K, 2, 16, false, true, false, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, 0, stream, nullptr, false, 1);
+                    trace_narrow();
+                } else {
+                    mmq_kquant_xs_launch<GGML_TYPE_Q5_K, 4, 16, false, true, false, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, 0, stream, nullptr, false, 1);
+                }
+                trace_body();
             } else if (t.J == 64) {
                 mmq_kquant_xs_launch<GGML_TYPE_Q5_K, 4, 16, false, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream);
             } else if (prefetch_dm(GGML_KPERF_QWEN35_XS_DM5)) {
@@ -120,7 +140,15 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
             break;
         case GGML_TYPE_Q6_K:
             // 128 columns: 4 warps of 32 with the biased accumulator; 64 columns: 4 warps of 16 with float(C)*s
-            if (t.J == 64) {
+            if (t.J == 64 && short_edge && tail <= 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6)) {
+                // Retain the J64 arithmetic on both launches, including the complete 128-column tiles.
+                mmq_kquant_xs_launch<GGML_TYPE_Q6_K, 4, 32, false, false>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, 2, stream, nullptr, false, ncols/128);
+                CUDA_CHECK(cudaGetLastError());
+                mmq_kquant_xs_launch<GGML_TYPE_Q6_K, 2, 16, false, true, false, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, 0, stream, nullptr, false, 1);
+                if (ggml_kperf_trace(GGML_KPERF_QWEN35_XS_EDGE6)) {
+                    GGML_LOG_INFO("QWEN35_XS_EDGE6_HIT rows=%lld k=%lld cols=%lld\n", (long long) nrows, (long long) (nkb*QK_K), (long long) ncols);
+                }
+            } else if (t.J == 64) {
                 mmq_kquant_xs_launch<GGML_TYPE_Q6_K, 4, 16, false, false>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream);
             } else if (full && ggml_kperf_on(GGML_KPERF_QWEN35_XS_VEC6)) {
                 qwen35_xs::launch<GGML_TYPE_Q6_K>(x, y, dst, nrows, ncols, nkb, t.G, stream);
