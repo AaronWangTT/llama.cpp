@@ -50,7 +50,10 @@ static inline mmq_kquant_xs_tiling mmq_kquant_xs_get_tiling(const int64_t ncols,
 
 // mmq-kquant-xs.cu: nrows % 64 == 0, ncols >= 64, y is the Q8_1 copy of mul_mat_q for the type
 void ggml_cuda_mmq_kquant_xs(ggml_type type, const char * x, const int * y, void * dst, int64_t nrows, int64_t stride_row_x,
-        int64_t ncols, int64_t stride_col_dst, int64_t nkb, mmq_kquant_xs_tiling t, cudaStream_t stream, const float * gate = nullptr, bool d4 = false);
+        int64_t ncols, int64_t stride_col_dst, int64_t nkb, mmq_kquant_xs_tiling t, cudaStream_t stream, const float * gate = nullptr, bool d4 = false,
+        const char * packed = nullptr);
+
+const char * ggml_cuda_xs_packed_find(int device, const ggml_tensor * w);
 
 template <ggml_type type> struct mmq_kquant_xs_traits;
 template <> struct mmq_kquant_xs_traits<GGML_TYPE_Q4_K> {

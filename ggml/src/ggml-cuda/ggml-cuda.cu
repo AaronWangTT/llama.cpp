@@ -41,6 +41,9 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+#include "ggml-q35moe-ffn.h"
+#endif
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
@@ -1113,6 +1116,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 static ggml_cuda_layout_epoch layout_epochs[GGML_CUDA_MAX_DEVICES];
+static std::atomic<unsigned> xs_packed_buffers[GGML_CUDA_MAX_DEVICES] = {};
 
 static inline void ggml_cuda_layout_changed(int device) {
     layout_epochs[device].changed();
@@ -1135,6 +1139,22 @@ struct ggml_backend_cuda_buffer_context {
     };
     std::unordered_map<const ggml_tensor *, router_copy> routers;
     void * router_storage = nullptr;
+    struct xs_copy {
+        const void * original;
+        const char * packed;
+        int64_t k, m;
+    };
+    std::unordered_map<const ggml_tensor *, xs_copy> xs_weights;
+    void * xs_storage = nullptr;
+    std::atomic<bool> xs_live { false };
+
+    // After publication the map and slab are immutable. A write retires the whole buffer, including aliases.
+    void retire_xs() {
+        if (xs_live.load(std::memory_order_acquire) && xs_live.exchange(false, std::memory_order_acq_rel)) {
+            xs_packed_buffers[device].fetch_sub(1, std::memory_order_relaxed);
+            ggml_cuda_layout_changed(device);
+        }
+    }
 #endif
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
@@ -1144,6 +1164,10 @@ struct ggml_backend_cuda_buffer_context {
 
     ~ggml_backend_cuda_buffer_context() {
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+        if (xs_storage) {
+            retire_xs();
+            CUDA_CHECK(cudaFree(xs_storage));
+        }
         if (router_storage) {
             ggml_cuda_layout_changed(device);
             CUDA_CHECK(cudaFree(router_storage));
@@ -1233,8 +1257,97 @@ static size_t ggml_cuda_router16_prepare_group(const ggml_tensor * const * weigh
     return ctx->routers.size();
 }
 
-// A write to the master invalidates its compact copy, including a write through a view.
-static bool ggml_cuda_has_router_copy(const ggml_tensor * tensor) {
+static ggml_backend_cuda_buffer_context * ggml_cuda_xs_owner(const ggml_tensor * tensor) {
+    const auto * root = tensor && tensor->view_src ? tensor->view_src : tensor;
+    if (!root || !root->buffer || !ggml_backend_buffer_is_cuda(root->buffer)) {
+        return nullptr;
+    }
+    return static_cast<ggml_backend_cuda_buffer_context *>(root->buffer->context);
+}
+
+// Loader only: after upload and transforms, before exposing the model to any context. Never prepare on a graph path.
+static size_t ggml_cuda_xs_prepare_group(const ggml_tensor * const * weights, size_t count, size_t budget) {
+    if (!weights || !count || !budget || budget > ggml_qwen35_xs_pack_limit || count > budget/10240 ||
+            !ggml_kperf_on_for(GGML_KPERF_QWEN35_XS_PACK, "qwen35") || ggml_cuda_fusion_disabled()) {
+        return 0;
+    }
+    auto * ctx = ggml_cuda_xs_owner(weights[0]);
+    if (!ctx || ctx->xs_storage || !ctx->dev_ptr) {
+        return 0;
+    }
+    const auto & dev = ggml_cuda_info().devices[ctx->device];
+    if (dev.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1103 || dev.warp_size != 32) {
+        return 0;
+    }
+    size_t total = 0;
+    const uintptr_t base = (uintptr_t) ctx->dev_ptr;
+    decltype(ctx->xs_weights) copies;
+    try {
+        copies.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto * w = weights[i];
+            const size_t bytes = ggml_qwen35_xs_pack_bytes(w);
+            if (!bytes || bytes > budget - total || !w->data || (uintptr_t) w->data % 16 || ggml_cuda_xs_owner(w) != ctx ||
+                    ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                return 0;
+            }
+            const size_t size = ggml_backend_buffer_get_size(w->buffer);
+            const uintptr_t addr = (uintptr_t) w->data;
+            if (addr < base || addr - base > size || ggml_nbytes(w) > size - (addr - base) ||
+                    !copies.emplace(w, ggml_backend_cuda_buffer_context::xs_copy{w->data, nullptr, w->ne[0], w->ne[1]}).second) {
+                return 0;
+            }
+            total += bytes;
+        }
+    } catch (const std::bad_alloc &) {
+        return 0;
+    }
+    const int previous = ggml_cuda_get_device();
+    void * slab = nullptr;
+    const cudaError_t err = ggml_cuda_device_malloc(&slab, total, ctx->device);
+    if (err == cudaErrorMemoryAllocation) {
+        (void) cudaGetLastError();
+        CUDA_CHECK(cudaSetDevice(previous));
+        return 0;
+    }
+    CUDA_CHECK(err);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto * next = (char *) slab;
+    for (size_t i = 0; i < count; ++i) {
+        const auto * w = weights[i];
+        copies.at(w).packed = next;
+        ggml_cuda_xs_pack_weight(w, next, cudaStreamPerThread);
+        next += ggml_qwen35_xs_pack_bytes(w);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    CUDA_CHECK(cudaSetDevice(previous));
+    ctx->xs_storage = slab;
+    ctx->xs_weights.swap(copies);
+    xs_packed_buffers[ctx->device].fetch_add(1, std::memory_order_relaxed);
+    ctx->xs_live.store(true, std::memory_order_release);
+    ggml_cuda_layout_changed(ctx->device);
+    return total;
+}
+
+const char * ggml_cuda_xs_packed_find(int device, const ggml_tensor * w) {
+    const auto * ctx = ggml_cuda_xs_owner(w);
+    if (!ctx || ctx->device != device || !ctx->xs_live.load(std::memory_order_acquire) || !ggml_qwen35_xs_pack_bytes(w) ||
+            ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return nullptr;
+    }
+    const auto it = ctx->xs_weights.find(w);
+    if (it == ctx->xs_weights.end()) {
+        return nullptr;
+    }
+    const auto & c = it->second;
+    return c.original == w->data && c.k == w->ne[0] && c.m == w->ne[1] ? c.packed : nullptr;
+}
+
+static bool ggml_cuda_has_private_copy(const ggml_tensor * tensor) {
+    const auto * xs = ggml_cuda_xs_owner(tensor);
+    if (xs && xs->xs_live.load(std::memory_order_acquire)) {
+        return true;
+    }
     const auto * w = tensor && tensor->view_src ? tensor->view_src : tensor;
     const auto * ctx = ggml_cuda_router16_owner(w);
     return ctx && ctx->routers.count(w);
@@ -1242,6 +1355,9 @@ static bool ggml_cuda_has_router_copy(const ggml_tensor * tensor) {
 
 static void ggml_cuda_layout_before_write(ggml_tensor * tensor, cudaStream_t stream) {
     qwen4_q8::before_write(tensor, stream);
+    if (auto * xs = ggml_cuda_xs_owner(tensor)) {
+        xs->retire_xs();
+    }
     const auto * w = tensor->view_src ? tensor->view_src : tensor;
     auto * ctx = ggml_cuda_router16_owner(w);
     if (ctx && ctx->routers.erase(w)) {
@@ -1271,6 +1387,7 @@ const qwen4_qsa_ws_record * ggml_cuda_qsa_ws_record(const ggml_tensor * tensor) 
 // allocated before may be placed elsewhere now
 static void ggml_backend_cuda_buffer_reset(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ctx->retire_xs();
     ctx->qsa_ws.reset();
 }
 #endif
@@ -1284,6 +1401,9 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if (!tensor->view_src) {
+        ctx->retire_xs();
+    }
     if (tensor->extra == &qwen4_q8::requested) {
         const size_t required = qwen4_q8::allocation(tensor);
         if (!required || required != ggml_backend_buft_get_alloc_size(buffer->buft, tensor)) {
@@ -1400,7 +1520,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
     for (size_t i = 0; i < n_tensors; ++i) {
-        if (qwen4_q8::owner(tensors[i]) || ggml_cuda_has_router_copy(tensors[i])) {
+        if (qwen4_q8::owner(tensors[i]) || ggml_cuda_has_private_copy(tensors[i])) {
             for (size_t j = 0; j < n_tensors; ++j) {
                 if (sizes[j]) {
                     ggml_backend_cuda_buffer_set_tensor(buffer, tensors[j], data[j], offsets[j], sizes[j]);
@@ -1473,7 +1593,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
-    if (qwen4_q8::owner(src) || qwen4_q8::owner(dst) || ggml_cuda_has_router_copy(dst)) {
+    if (qwen4_q8::owner(src) || qwen4_q8::owner(dst) || ggml_cuda_has_private_copy(dst)) {
         return false;
     }
 #endif
@@ -1504,7 +1624,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
     for (size_t i = 0; i < n_tensors; ++i) {
-        if (qwen4_q8::owner(srcs[i]) || qwen4_q8::owner(dsts[i]) || ggml_cuda_has_router_copy(dsts[i])) {
+        if (qwen4_q8::owner(srcs[i]) || qwen4_q8::owner(dsts[i]) || ggml_cuda_has_private_copy(dsts[i])) {
             return false;
         }
     }
@@ -1561,6 +1681,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
 
     ggml_cuda_set_device(ctx->device);
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    ctx->retire_xs();
     if (!ctx->routers.empty()) {
         ctx->routers.clear();
         ggml_cuda_layout_changed(ctx->device);
@@ -3878,7 +3999,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 static bool ggml_backend_cuda_set_inputs_n_async(ggml_backend_t backend, const ggml_tensor * const * src, ggml_tensor * const * dst, int n) {
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
     for (int i = 0; i < n; ++i) {
-        if (qwen4_q8::owner(dst[i]) || ggml_cuda_has_router_copy(dst[i])) {
+        if (qwen4_q8::owner(dst[i]) || ggml_cuda_has_private_copy(dst[i])) {
             return false;
         }
     }
@@ -3943,7 +4064,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
-    if (qwen4_q8::owner(src) || qwen4_q8::owner(dst) || ggml_cuda_has_router_copy(dst)) {
+    if (qwen4_q8::owner(src) || qwen4_q8::owner(dst) || ggml_cuda_has_private_copy(dst)) {
         return false;
     }
 #endif
@@ -6942,6 +7063,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    // In-place ops and CPY can write views of a weight without going through set_tensor.
+    if (xs_packed_buffers[cuda_ctx->device].load(std::memory_order_acquire)) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (!ggml_cuda_is_view_or_noop(node)) {
+                if (auto * xs = ggml_cuda_xs_owner(node)) {
+                    xs->retire_xs();
+                }
+            }
+        }
+    }
 #ifdef USE_CUDA_GRAPH
     // Before graph lookup and either UID shortcut. Recycled addresses can match all node properties.
     layout_epochs[cuda_ctx->device].refresh(cuda_ctx->layout_epoch_seen, cuda_ctx->cuda_graphs);
@@ -9150,6 +9282,9 @@ static int ggml_backend_cuda_get_qsa_tok_info(ggml_backend_t backend, const char
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if (strcmp(name, "ggml_cuda_xs_prepare_group") == 0) {
+        return (void *) ggml_cuda_xs_prepare_group;
+    }
     if (strcmp(name, "ggml_cuda_router16_prepare_group") == 0) {
         return (void *) ggml_cuda_router16_prepare_group;
     }

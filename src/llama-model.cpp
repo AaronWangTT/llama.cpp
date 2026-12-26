@@ -1449,7 +1449,7 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 #ifdef GGML_HIP_GFX1103_FAST
-    std::map<ggml_backend_buffer_type_t, size_t> router16_bytes;
+    std::map<ggml_backend_buffer_type_t, size_t> private_weight_bytes;
 #endif
 
     // the locks of the buffers (load mode mlock) and, with qwen4.ple_mlock, of the PLE table and the token embedding table. Declared after
@@ -2360,6 +2360,88 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
 #ifdef GGML_HIP_GFX1103_FAST
+    // Private prefill copies are opt-in. Budget all eligible weights or skip the model, even in the memory-fit pass.
+    auto prepare_xs = [&]() {
+        if (arch != LLM_ARCH_QWEN35 || devices.size() != 1 || ml.use_direct_io || ml.files.empty() || params.no_tok_embd_output ||
+                (params.split_mode != LLAMA_SPLIT_MODE_NONE && params.split_mode != LLAMA_SPLIT_MODE_LAYER) ||
+                hparams.n_layer() > layers.size() || !ggml_kperf_on_for(GGML_KPERF_QWEN35_XS_PACK, llm_arch_name(arch))) {
+            return;
+        }
+        const char * env = std::getenv("GGML_QWEN35_XS_PACK_MIB");
+        size_t budget = 0;
+        for (const char * c = env; c && *c; ++c) {
+            if (*c < '0' || *c > '9') {
+                return;
+            }
+            budget = budget*10 + size_t(*c - '0');
+            if (budget > ggml_qwen35_xs_pack_limit/(1024*1024)) {
+                return;
+            }
+        }
+        if (!budget) {
+            return;
+        }
+        budget *= 1024*1024;
+        const auto dev = devices.front().dev;
+        const auto reg = ggml_backend_dev_backend_reg(dev);
+        const auto buft = ggml_backend_dev_buffer_type(dev);
+        auto * supported = (int (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_gfx1103");
+        auto * prepare = (ggml_qwen35_xs_prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_xs_prepare_group");
+        if (!prepare || !supported || supported(dev) != 1) {
+            return;
+        }
+        std::map<ggml_backend_buffer_t, std::vector<const ggml_tensor *>> groups;
+        std::unordered_set<const ggml_tensor *> seen;
+        size_t required = 0;
+        auto add = [&](ggml_tensor * w) {
+            const size_t bytes = ggml_qwen35_xs_pack_bytes(w);
+            if (!bytes || !w->buffer || ggml_backend_buffer_get_type(w->buffer) != buft || ml.lazy.has(w) || get_w_scale(w) ||
+                    prec_policy.prec_src1.count(w) || prec_policy.prec_acc.count(w) || hdmd.weight_blocks.count(w->name) ||
+                    hdmd.inverse_blocks.count(w->name) || !seen.insert(w).second) {
+                return;
+            }
+            if (required > budget || bytes > budget - required) {
+                required = budget + 1;
+                return;
+            }
+            required += bytes;
+            groups[w->buffer].push_back(w);
+        };
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            const auto & layer = layers[il];
+            // The final FFN usually sees only the selected output rows.
+            if (il + 1 < hparams.n_layer()) {
+                add(layer.ffn_gate);
+                add(layer.ffn_up);
+                add(layer.ffn_down);
+            }
+            for (auto * w : { layer.wq, layer.wk, layer.wv, layer.wo, layer.wqkv, layer.wqkv_z, layer.wqkv_gate, layer.ssm_out }) {
+                add(w);
+            }
+            if (required > budget) {
+                LLAMA_LOG_INFO("%s: Q4_K prefill copies exceed %zu byte budget, keeping original weights only\n", __func__, budget);
+                return;
+            }
+        }
+        const int64_t start = ggml_time_us();
+        size_t bytes = 0, count = 0;
+        if (ml.no_alloc) {
+            bytes = required;
+        } else {
+            for (const auto & item : groups) {
+                const auto & weights = item.second;
+                const size_t used = prepare(weights.data(), weights.size(), budget - bytes);
+                if (used) {
+                    bytes += used;
+                    count += weights.size();
+                }
+            }
+            LLAMA_LOG_INFO("QWEN35_XS_PACK_READY matrices=%zu bytes=%zu candidates=%zu budget=%zu us=%lld\n",
+                    count, bytes, seen.size(), budget, (long long) (ggml_time_us() - start));
+        }
+        pimpl->private_weight_bytes[buft] += bytes;
+    };
+
     // The optional HIP hook only reads immutable trunk routers. All ordinary products still see the F32 weights.
     auto prepare_routers = [&]() {
         if (arch != LLM_ARCH_QWEN4EXP || ml.use_direct_io || ml.files.empty() || hparams.n_layer() > layers.size() ||
@@ -2397,7 +2479,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const size_t used = ml.no_alloc ? weights.size() : prepare(weights.data(), weights.size(), false);
             if (used) {
                 const size_t bytes = weights.size()*ggml_q35moe_router16_bytes;
-                pimpl->router16_bytes[buft] += bytes;
+                pimpl->private_weight_bytes[buft] += bytes;
                 reserved += bytes;
                 count += used;
             }
@@ -2412,6 +2494,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (ml.no_alloc) {
 #ifdef GGML_HIP_GFX1103_FAST
         prepare_routers();
+        prepare_xs();
 #endif
         return true;
     }
@@ -2508,6 +2591,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     load_tensors_hadamard();
 #ifdef GGML_HIP_GFX1103_FAST
     prepare_routers();
+    prepare_xs();
 #endif
 
 #if defined(GGML_HIP_GFX1103_FAST)
@@ -2952,7 +3036,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
         }
     }
 #ifdef GGML_HIP_GFX1103_FAST
-    for (const auto & [buft, bytes] : pimpl->router16_bytes) {
+    for (const auto & [buft, bytes] : pimpl->private_weight_bytes) {
         ret[buft] += bytes;
     }
 #endif

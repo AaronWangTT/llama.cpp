@@ -1809,6 +1809,7 @@ bool ggml_cuda_q35moe_upq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
 
 #if defined(GGML_HIP_GFX1103_FAST)
 bool ggml_cuda_qwen4_down_q6_reference(bool reference);
+void ggml_cuda_xs_pack_weight(const ggml_tensor * w, void * dst, cudaStream_t stream);
 #endif
 
 // qwen35moe.pfq8: true if ggml_cuda_mul_mat_q() takes the Q8_1 copy that a producer node wrote for the dense product dst, a node that the graph loop computes

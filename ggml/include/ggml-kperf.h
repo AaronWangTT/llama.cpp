@@ -229,7 +229,10 @@ extern "C" {
     X(QWEN35_GDNPF_LDS4,     "qwen35.gdnpf_lds4",     true,  "qwen35.gdnpf_sync",   "",                         "qwen35",              "gfx1103: share dense prompt GDN inputs across four state columns per lane") \
     X(QWEN35_GDNPF_CONV,     "qwen35.gdnpf_conv",     true,  "qwen35.gdnpf_lds4",   "",                         "qwen35",              "gfx1103: stage convolution, SiLU and Q/K normalization in the single-sequence GDN kernel") \
     X(QWEN35_XS_DM4,         "qwen35.xs_dm4",         true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: prefetch Q4_K rows and scale pairs from LDS in full 128-column tiles") \
-    X(QWEN35_XS_DM5,         "qwen35.xs_dm5",         true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: prefetch Q5_K rows and scale pairs from LDS in full 128-column tiles")
+    X(QWEN35_XS_DM5,         "qwen35.xs_dm5",         true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: prefetch Q5_K rows and scale pairs from LDS in full 128-column tiles") \
+    X(QWEN35_XS_PACK,        "qwen35.xs_pack",        true,  "qwen35.xs_dm4",       "",                         "qwen35",              "gfx1103: use private Q4_K prefill weights within GGML_QWEN35_XS_PACK_MIB, default 0") \
+    X(QWEN35_XS_ROLL5,       "qwen35.xs_roll5",       true,  "qwen35.xs_dm5",       "",                         "qwen35",              "gfx1103: use four waves and two rolling activation slots in full Q5_K prefill tiles") \
+    X(QWEN35_XS_VEC6,        "qwen35.xs_vec6",        true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: vector loads in full Q6_K prefill tiles already on MMQ")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,

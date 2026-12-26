@@ -587,18 +587,20 @@ void ggml_cuda_mul_mat_q(
                 GGML_LOG_INFO("HIP_MMQ_KQUANT_XS_HIT %s type=%s rows=%lld k=%lld cols=%lld J=%d group=%d\n", dst->name, ggml_type_name(src0->type),
                     (long long) ne01, (long long) ne00, (long long) ne11, t.J, t.G);
             }
+            const char * xs_pack = src0->type == GGML_TYPE_Q4_K && ne11 % 128 == 0 && src0_d == src0->data &&
+                    ggml_kperf_on(GGML_KPERF_QWEN35_XS_PACK) ? ggml_cuda_xs_packed_find(id, src0) : nullptr;
             ggml_cuda_upq8 & upq8 = ctx.q35moe_upq8;
             if (upq8.glu && !upq8.made && upq8.glu->src[1] == dst) {
                 GGML_ASSERT(upq8.size >= (size_t) ne11*(ne01/QK8_1_MMQ)*sizeof(block_q8_1_mmq));
                 ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, upq8.q8, ne01, s01, ne11, s1, ne00 / QK_K, t, stream,
-                    (const float *) upq8.glu->src[0]->data, upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4);
+                    (const float *) upq8.glu->src[0]->data, upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4, xs_pack);
                 upq8.made = true;
                 if (ggml_kperf_trace(GGML_KPERF_QWEN35_UPQ8)) {
                     GGML_LOG_INFO("QWEN35_UPQ8_HIT rows=%lld k=%lld cols=%lld J=%d d4=%d\n", (long long) ne01, (long long) ne00,
                         (long long) ne11, t.J, int(upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4));
                 }
             } else {
-                ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, dst_d, ne01, s01, ne11, s1, ne00 / QK_K, t, stream);
+                ggml_cuda_mmq_kquant_xs(src0->type, src0_d, (const int *) src1_q8_1_d, dst_d, ne01, s01, ne11, s1, ne00 / QK_K, t, stream, nullptr, false, xs_pack);
             }
             CUDA_CHECK(cudaGetLastError());
             return;

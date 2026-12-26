@@ -75,9 +75,23 @@ struct counts {
 };
 static counts g_got;
 static int dm4 = 0, dm5 = 0, dm_up = 0;
+static int packed = 0, packed_up = 0, roll5 = 0, vec6 = 0;
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
     int nodes = 0, a = 0, b = 0;
+    if (std::strstr(text, "QWEN35_XS_PACK_HIT")) {
+        packed++;
+        packed_up += std::strstr(text, "upq8=1") != nullptr;
+        return;
+    }
+    if (std::strstr(text, "QWEN35_XS_ROLL5_HIT")) {
+        roll5++;
+        return;
+    }
+    if (std::strstr(text, "QWEN35_XS_VEC6_HIT")) {
+        vec6++;
+        return;
+    }
     if (std::strstr(text, "QWEN35_XS_DM4_HIT")) {
         dm4++;
         dm_up += std::strstr(text, "upq8=1") != nullptr;
@@ -498,10 +512,162 @@ static void test_scales(const model & m, std::mt19937_64 & rng) {
     std::printf("PASS scales calls=%d dm4=%d dm5=%d fused=%d hash=%016llx\n", calls, dm4, dm5, dm_up, (unsigned long long) hash);
 }
 
+// Keep one graph alive across each write. Compare with a separate, never packed copy of the same matrix.
+static void check_xs_writes(ggml_backend_t be, ggml_qwen35_xs_prepare_fn prepare, bool on, std::mt19937_64 & rng) {
+    enum class method { view, async, rows, set_n, fill, clear, copy_n, copy_async, graph_copy, reset };
+    for (auto how : { method::view, method::async, method::rows, method::set_n, method::fill, method::clear,
+                      method::copy_n, method::copy_async, method::graph_copy, method::reset }) {
+        constexpr int rows = 512, n = 128;
+        ggml_context * ctx = ggml_init({ 4*ggml_tensor_overhead(), nullptr, true });
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, N, rows);
+        const size_t stride = w->nb[1];
+        auto * view = ggml_view_2d(ctx, w, N, rows - 1, stride, stride);
+        auto * buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        check(buf != nullptr, "packed buffer");
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        auto raw = random_weight(w->type, ggml_nbytes(w), rng);
+        ggml_backend_tensor_set(w, raw.data(), 0, raw.size());
+        graph g;
+        auto * ref = ggml_dup_tensor(g.c, w);
+        auto * x = ggml_new_tensor_2d(g.c, GGML_TYPE_F32, N, n);
+        auto * t = ggml_mul_mat(g.c, w, x);
+        auto * u = ggml_mul_mat(g.c, ref, x);
+        g.out(t);
+        g.out(u);
+        auto * other = ggml_backend_alloc_ctx_tensors(g.c, be);
+        check(other != nullptr, "reference buffer");
+        ggml_backend_tensor_set(ref, raw.data(), 0, raw.size());
+        std::vector<float> input(N*n), first(rows*n), got(rows*n), want(rows*n);
+        for (auto & v : input) { v = float(int(rng()%257)-128)/256.0f; }
+        ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+        const ggml_tensor * list[] = { w };
+        const size_t bytes = ggml_qwen35_xs_pack_bytes(w);
+        check(bytes && prepare(list, 1, bytes - 1) == 0, "short budget");
+        const ggml_tensor * invalid[] = { view, ref };
+        check(!prepare(invalid, 1, bytes) && !prepare(invalid + 1, 1, bytes), "reject view and ordinary buffer");
+        check(prepare(list, 1, bytes) == (on ? bytes : 0) && !prepare(list, 1, bytes), "single publication");
+        auto compute = [&]() {
+            check(ggml_backend_graph_compute(be, g.gf) == GGML_STATUS_SUCCESS, "compute same graph");
+            ggml_backend_tensor_get(t, got.data(), 0, ggml_nbytes(t));
+            ggml_backend_tensor_get(u, want.data(), 0, ggml_nbytes(u));
+            check(!std::memcmp(got.data(), want.data(), ggml_nbytes(t)), "packed replay mismatch");
+        };
+        int before = packed;
+        compute();
+        check(packed - before == int(on), "pre-write hit");
+        first = got;
+        compute();
+        compute();
+        const size_t off = 9*stride;
+        const uint16_t scales[] = { 0x3000, 0x3200 };
+        if (how == method::clear) {
+            std::memset(raw.data(), 0x11, raw.size());
+        } else if (how == method::fill) {
+            std::memset(raw.data() + off, 0x30, 2);
+        } else if (how != method::reset) {
+            std::memcpy(raw.data() + off, scales, 2);
+            if (how == method::rows) { std::memcpy(raw.data() + off + stride, scales + 1, 2); }
+        }
+        ggml_backend_tensor_set(ref, raw.data(), 0, raw.size());
+        switch (how) {
+            case method::view:       ggml_backend_tensor_set(view, scales, off - stride, 2); break;
+            case method::async:      ggml_backend_tensor_set_async(be, w, scales, off, 2); break;
+            case method::rows:       ggml_backend_tensor_set_2d_async(be, view, scales, off - stride, 2, 2, stride, 2); break;
+            case method::set_n: {
+                const size_t size = 2, start = 0;
+                ggml_backend_tensor_set_n(&w, scales, &off, &size, &start, 1);
+            } break;
+            case method::fill:       ggml_backend_tensor_memset(w, 0x30, off, 2); break;
+            case method::clear:      ggml_backend_buffer_clear(buf, 0x11); break;
+            case method::copy_n: {
+                const ggml_tensor * src = ref;
+                ggml_backend_tensor_copy_n(&src, &w, 1);
+            } break;
+            case method::copy_async: ggml_backend_tensor_copy_async(be, be, ref, w); break;
+            case method::graph_copy: {
+                graph copy;
+                auto * dst = ggml_cpy(copy.c, ref, w);
+                check(ggml_backend_view_init(dst) == GGML_STATUS_SUCCESS, "copy view");
+                copy.out(dst);
+                check(ggml_backend_graph_compute(be, copy.gf) == GGML_STATUS_SUCCESS, "graph copy");
+                ggml_backend_synchronize(be);
+            } break;
+            case method::reset:      ggml_backend_buffer_reset(buf); break;
+        }
+        ggml_backend_synchronize(be);
+        std::vector<char> copy(raw.size());
+        ggml_backend_tensor_get(w, copy.data(), 0, copy.size());
+        check(raw == copy, "canonical weight readback");
+        before = packed;
+        compute();
+        compute();
+        compute();
+        check(before == packed && (how == method::reset || got != first), "stale copy or ineffective write");
+        ggml_backend_buffer_free(other);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+}
+
+// Compare digests across the original XS loop, no-copy winners, and no-copy plus packed Q4_K.
+static void test_xs(const model & m, std::mt19937_64 & rng) {
+    const bool on = ggml_kperf_on(GGML_KPERF_QWEN35_XS_PACK);
+    const bool roll = ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5);
+    const bool vec = ggml_kperf_on(GGML_KPERF_QWEN35_XS_VEC6);
+    check(ggml_kperf_on(GGML_KPERF_QWEN35_Q6K_MMQ) && ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8), "need both layouts");
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(m.be));
+    auto prepare = (ggml_qwen35_xs_prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_xs_prepare_group");
+    check(prepare != nullptr, "missing pack hook");
+    const ggml_tensor * weights[] = { m.w[W_GATE], m.w[W_UP], m.w[W_DOWN4] };
+    size_t total = 0;
+    std::vector<std::vector<char>> master;
+    for (auto * w : weights) {
+        total += ggml_qwen35_xs_pack_bytes(w);
+        master.emplace_back(ggml_nbytes(w));
+        ggml_backend_tensor_get(w, master.back().data(), 0, master.back().size());
+    }
+    check(total && !prepare(weights, 3, total - 1), "no partial group");
+    check(prepare(weights, 3, total) == (on ? total : 0), "group budget");
+    for (int i = 0; i < 3; ++i) {
+        std::vector<char> copy(master[i].size());
+        ggml_backend_tensor_get(weights[i], copy.data(), 0, copy.size());
+        check(master[i] == copy, "prepack changed original");
+    }
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+    uint64_t hash = 0xcbf29ce484222325ull;
+    int calls = 0;
+    for (int n : { 8, 127, 128, 256, 448, 512, 513, 1024 }) {
+        std::vector<float> input(N*n);
+        for (int i = 0; i < N*n; ++i) { input[i] = (i/32)%97 ? dist(rng) : 0.0f; }
+        for (int w : { W_QKV, W_DOWN4, W_DOWN6 }) {
+            graph g;
+            auto * x = var(g, input, N, n);
+            g.out(w == W_QKV ? mm(g, m, w, x) : ffn(g, m, x, w, true));
+            const int a = packed, b = packed_up, c = roll5, d = vec6;
+            const auto got = run(m, g);
+            const bool full = n%128 == 0;
+            check(packed-a == (on && full && w != W_QKV ? 2 + int(w == W_DOWN4) : 0) &&
+                  packed_up-b == int(on && full && w != W_QKV) && roll5-c == int(roll && full && w == W_QKV) &&
+                  vec6-d == int(vec && full && w == W_DOWN6), "winner dispatch");
+            check(got.size() == size_t(n)*(w == W_QKV ? m.w[w]->ne[1] : N), "winner length");
+            for (float v : got) { check(std::isfinite(v), "nonfinite product"); }
+            const auto * bytes = (const unsigned char *) got.data();
+            for (size_t i = 0; i < got.size()*sizeof(float); ++i) { hash = (hash ^ bytes[i])*0x100000001b3ull; }
+            ++calls;
+        }
+    }
+    const int hits = packed;
+    check_xs_writes(m.be, prepare, on, rng);
+    std::printf("PASS xs calls=%d packed=%d fused=%d roll5=%d vec6=%d writes=10 hash=%016llx\n", calls, hits, packed_up, roll5, vec6,
+                (unsigned long long) hash);
+}
+
 int main(int argc, char ** argv) {
     const bool scales = argc == 3 && !std::strcmp(argv[2], "--scales");
-    check(argc == 2 || scales, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales]");
-    setenv("GGML_KPERF_TRACE", scales ? "qwen35.xs_dm4,qwen35.xs_dm5" : "qwen35.xs_split,qwen35.upq8,qwen35.gluq8,qwen35.qshare,qwen35.pfaddnorm,qwen35moe.pfres", 1);
+    const bool xs = argc == 3 && !std::strcmp(argv[2], "--xs");
+    check(argc == 2 || scales || xs, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales|--xs]");
+    setenv("GGML_KPERF_TRACE", xs ? "qwen35.xs_pack,qwen35.xs_roll5,qwen35.xs_vec6" :
+            scales ? "qwen35.xs_dm4,qwen35.xs_dm5" : "qwen35.xs_split,qwen35.upq8,qwen35.gluq8,qwen35.qshare,qwen35.pfaddnorm,qwen35moe.pfres", 1);
     const bool gluq8   = ggml_kperf_on(GGML_KPERF_QWEN35_GLUQ8);
     const bool qshare  = ggml_kperf_on(GGML_KPERF_QWEN35_QSHARE);
     const bool addnorm = ggml_kperf_on(GGML_KPERF_QWEN35_PFADDNORM);
@@ -517,7 +683,7 @@ int main(int argc, char ** argv) {
     std::mt19937_64 rng(2560);
     ggml_context * wctx = ggml_init({(N_W + 1)*ggml_tensor_overhead(), nullptr, true});
     for (int j = 0; j < N_W; ++j) {
-        m.w[j] = ggml_new_tensor_2d(wctx, defs[j].type, defs[j].ne[0], defs[j].ne[1]);
+        m.w[j] = ggml_new_tensor_2d(wctx, defs[j].type, defs[j].ne[0], xs && j == W_QKV ? 8192 : defs[j].ne[1]);
         ggml_set_name(m.w[j], defs[j].name);
     }
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, m.be);
@@ -528,8 +694,8 @@ int main(int argc, char ** argv) {
         ggml_backend_tensor_set(m.w[j], bytes.data(), 0, bytes.size());
     }
 
-    if (scales) {
-        test_scales(m, rng);
+    if (scales || xs) {
+        if (xs) { test_xs(m, rng); } else { test_scales(m, rng); }
         ggml_backend_buffer_free(wbuf);
         ggml_free(wctx);
         ggml_backend_free(m.be);

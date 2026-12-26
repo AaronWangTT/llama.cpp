@@ -53,6 +53,20 @@ constexpr size_t ggml_q35moe_router16_bytes = size_t(ggml_q35moe_n_embd)*ggml_q3
 constexpr size_t ggml_q35moe_router16_max   = 64*1024*1024/ggml_q35moe_router16_bytes;
 using ggml_q35moe_router16_prepare_fn = size_t (*)(const ggml_tensor * const * weights, size_t count, bool test_logits);
 
+// One optional packed Q4_K slab per weight buffer. Budget includes the copy, not the unchanged original.
+constexpr size_t ggml_qwen35_xs_pack_limit = size_t(1536)*1024*1024;
+using ggml_qwen35_xs_prepare_fn = size_t (*)(const ggml_tensor * const * weights, size_t count, size_t budget);
+
+static inline size_t ggml_qwen35_xs_pack_bytes(const ggml_tensor * w) {
+    if (!w || w->type != GGML_TYPE_Q4_K || w->op != GGML_OP_NONE || w->view_src || w->ne[0] <= 0 || w->ne[0] > INT32_MAX ||
+            w->ne[1] <= 0 || w->ne[1]/64 > 65535 || w->ne[0]%256 || w->ne[1]%128 || !ggml_is_matrix(w)) {
+        return 0;
+    }
+    // A stage holds 64 rows of 128 quants and their rounded scale pairs.
+    const uint64_t stages = uint64_t(w->ne[1]/64)*uint64_t(w->ne[0]/128);
+    return stages <= ggml_qwen35_xs_pack_limit/5120 && ggml_is_contiguous(w) ? size_t(stages)*5120 : 0;
+}
+
 // most tokens of the many-token op: up to here the stock routed products of Q4_K, Q5_K and Q6_K weights are vector kernels on gfx1103
 constexpr int ggml_q35moe_ffnm_max  = 4;
 
