@@ -243,7 +243,9 @@ extern "C" {
     X(QWEN35_XS_NARROW,      "qwen35.xs_narrow",      true,  "qwen35.xs_body",      "",                         "qwen35",              "gfx1103: finish dense Q4_K and Q5_K prefill bodies with two waves for tails of 1 to 32 columns") \
     X(QWEN35_XS_EDGE6,       "qwen35.xs_edge6",       true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: use J128 and J32 tiles for Q6_K tails of 1 to 32 columns with J64 arithmetic") \
     X(QWEN35_XS_WIDE,        "qwen35.xs_wide",        true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: use split or guarded tiles for dense K-quant prefill with 33 to 127 columns left") \
-    X(QWEN35_XS_SHARE,       "qwen35.xs_share",       true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: share the last dense WMMA weight tile with 1 to 4 extra dot-product columns")
+    X(QWEN35_XS_SHARE,       "qwen35.xs_share",       true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: share the last dense WMMA weight tile with 1 to 4 extra dot-product columns") \
+    X(QWEN35_XS_BAL144,      "qwen35.xs_bal144",      true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: distribute an extra 16-column WMMA tile across the last four-wave prefill group") \
+    X(QWEN35_XS_BAL160,      "qwen35.xs_bal160",      true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: distribute two extra WMMA tiles across large dense prefill groups")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,

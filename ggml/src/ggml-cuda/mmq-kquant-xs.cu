@@ -35,11 +35,25 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
     const int tail = ncols%128;
     const bool short_edge = full_rows && ncols/128 >= 3 && tail > 0 && tail <= 64;
     const bool wide = full_rows && ncols/128 >= 3 && tail > 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_WIDE);
-    // With only three full columns of tiles, the two-tile prefix needs enough row blocks.
-    const bool share = short_edge && tail <= (type == GGML_TYPE_Q6_K ? 4 : 2) &&
-            (ncols/128 >= 4 || nrows/mmq_kquant_xs_I >= 32) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SHARE);
+    // With three full tiles, absorbing one leaves a two-tile prefix that needs enough row blocks.
+    const int dot_limit = type == GGML_TYPE_Q6_K ? 4 : 2;
+    const bool enough_rows = nrows/mmq_kquant_xs_I >= 32;
+    const bool enough_tiles = ncols/128 >= 4;
+    const bool bal144 = short_edge && tail > dot_limit && tail <= 16 && (enough_tiles || enough_rows) &&
+            ggml_kperf_on(GGML_KPERF_QWEN35_XS_BAL144);
+    // J160 needs both kinds of parallelism. Keep fused UPQ8 and mid-width Q4/Q6 tails on J32.
+    const bool bal160 = short_edge && tail >= (type == GGML_TYPE_Q5_K ? 17 : 25) && tail <= 32 &&
+            enough_tiles && enough_rows && !gate && ggml_kperf_on(GGML_KPERF_QWEN35_XS_BAL160);
+    const bool share = bal144 || bal160 || (short_edge && tail <= dot_limit && (enough_tiles || enough_rows) &&
+            ggml_kperf_on(GGML_KPERF_QWEN35_XS_SHARE));
     const auto trace_share = [&]() {
-        if (ggml_kperf_trace(GGML_KPERF_QWEN35_XS_SHARE)) {
+        if (bal144 || bal160) {
+            if (ggml_kperf_trace(bal144 ? GGML_KPERF_QWEN35_XS_BAL144 : GGML_KPERF_QWEN35_XS_BAL160)) {
+                GGML_LOG_INFO("QWEN35_XS_BAL%d_HIT type=%s rows=%lld k=%lld cols=%lld prefix=%lld upq8=%d d4=%d\n",
+                        bal144 ? 144 : 160, ggml_type_name(type), (long long) nrows, (long long) (nkb*QK_K), (long long) ncols,
+                        (long long) (ncols - tail - 128), int(gate != nullptr), int(d4));
+            }
+        } else if (ggml_kperf_trace(GGML_KPERF_QWEN35_XS_SHARE)) {
             GGML_LOG_INFO("QWEN35_XS_SHARE_HIT type=%s rows=%lld k=%lld cols=%lld prefix=%lld dot=%d upq8=%d d4=%d\n",
                     ggml_type_name(type), (long long) nrows, (long long) (nkb*QK_K), (long long) ncols,
                     (long long) (ncols - tail - 128), tail, int(gate != nullptr), int(d4));
@@ -116,7 +130,7 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
                     if (ggml_kperf_trace(GGML_KPERF_QWEN35_XS_SPLIT)) {
                         GGML_LOG_INFO("QWEN35_XS_SPLIT_HIT rows=%lld cols=%lld body=%d J=128 group=%d tail=%d J=%d group=0 upq8=%d\n",
                             (long long) nrows, (long long) ncols, body, t.G, int(ncols - body),
-                            shared ? 128 + tail : narrow ? 32 : tail48 ? 48 : 64, int(upq8));
+                            shared ? (bal144 ? 144 : bal160 ? 160 : 128 + tail) : narrow ? 32 : tail48 ? 48 : 64, int(upq8));
                     }
                 } else if (t.J == 64) {
                     mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 4, 16, false, !upq8 || check_cols, upq8>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream, gate, d4);
