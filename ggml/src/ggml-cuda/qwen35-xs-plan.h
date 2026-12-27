@@ -44,7 +44,7 @@ struct plan {
 
 // Keep one decision for plain products and fused outputs. The physical pitches never change.
 template<class Enabled>
-static inline plan select(ggml_type type, int64_t m, int64_t n, bool dense, bool up, mmq_kquant_xs_tiling t, Enabled on) {
+static inline plan candidate(ggml_type type, int64_t m, int64_t n, bool dense, bool up, mmq_kquant_xs_tiling t, Enabled on) {
     const int r = n%128;
     const int q = n/128;
     if (q == 0 || r == 0) {
@@ -120,6 +120,16 @@ static inline plan select(ggml_type type, int64_t m, int64_t n, bool dense, bool
         return {};
     } else {
         p.route = r <= 48 ? edge::j48 : r <= 64 ? edge::j64 : edge::j96;
+    }
+    return p;
+}
+
+template<class Enabled>
+static inline plan select(ggml_type type, int64_t m, int64_t n, bool dense, bool up, mmq_kquant_xs_tiling t, Enabled on) {
+    const plan p = candidate(type, m, n, dense, up, t, on);
+    // One full tile cannot amortize a second grid of 48 or 64 columns. Keep the J32+dot route.
+    if (p.compact && p.prefix == 1 && (p.route == edge::j48 || p.route == edge::j64)) {
+        return {};
     }
     return p;
 }

@@ -34,7 +34,7 @@ int main() {
                     }
                     const auto old = route(type, m, n, up, true, GGML_KPERF_QWEN35_XS_SHORT);
                     const auto p = route(type, m, n, up);
-                    const bool compact = m >= 1024 && ((129 <= n && n <= 224) || (257 <= n && n <= 352)) && (type != q6 || r <= 32);
+                    const bool compact = m >= 1024 && ((129 <= n && n <= 162) || (193 <= n && n <= 224) || (257 <= n && n <= 352)) && (type != q6 || r <= 32);
                     check(!old.compact && p.compact == compact, n);
                     if (!compact) {
                         check(p.route == old.route && p.prefix == old.prefix && p.group == old.group && p.fast == old.fast, n);
@@ -72,6 +72,19 @@ int main() {
     check(route(q4, 2048, 257, false, true, GGML_KPERF_QWEN35_XS_DM4).route == edge::regular, 257);
     check(route(q5, 2048, 257, false, true, GGML_KPERF_QWEN35_XS_ROLL5).route == edge::regular, 257);
     check(route(q6, 2048, 257, false, true, GGML_KPERF_QWEN35_XS_EDGE6).route == edge::regular, 257);
+    for (auto type : { q4, q5 }) {
+        check(route(type, 2048, 162).route == edge::dots, 162);
+        check(route(type, 2048, 162, false, true, GGML_KPERF_QWEN35_XS_DOTS).route == edge::regular, 162);
+        check(route(type, 2048, 145, false, true, GGML_KPERF_QWEN35_XS_NARROW).route == edge::regular, 145);
+        check(route(type, 2048, 161, type == q4, true, GGML_KPERF_QWEN35_XS_WIDE).route == edge::regular, 161);
+        check(route(type, 2048, 257, type == q4, true, GGML_KPERF_QWEN35_XS_NARROW).route == edge::j64, 257);
+        check(route(type, 2048, 289, type == q4, true, GGML_KPERF_QWEN35_XS_WIDE).route == edge::j64, 289);
+        check(route(type, 2048, 163).route == edge::regular, 163);
+        check(route(type, 2048, 192).route == edge::regular, 192);
+        check(route(type, 2048, 193).route == edge::dots, 193);
+        check(route(type, 2048, 304).route == edge::j48, 304);
+        check(route(type, 2048, 320).route == edge::j64, 320);
+    }
     check(route(q4, 1024, 321, false, true, GGML_KPERF_QWEN35_XS_DOTS).route == edge::regular, 321);
     check(route(q5, 2048, 321, false, true, GGML_KPERF_QWEN35_XS_DOTS).route == edge::j96, 321);
     check(route(q4, 2048, 385, false, false).route == edge::j64, 385);

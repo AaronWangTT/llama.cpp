@@ -121,12 +121,23 @@ static body_counts g_body;
 static std::vector<std::string> short_lines;
 
 static bool xs_short(int n) {
-    return ((n >= 129 && n <= 224) || (n >= 257 && n <= 352)) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SHORT);
+    return ((n >= 129 && n <= 162) || (n >= 193 && n <= 224) || (n >= 257 && n <= 352)) &&
+           ggml_kperf_on(GGML_KPERF_QWEN35_XS_SHORT);
+}
+
+static bool short_q45(int n) {
+    if (n >= 129 && n <= 160 && !ggml_kperf_on(GGML_KPERF_QWEN35_XS_NARROW)) {
+        return false;
+    }
+    if ((n == 161 || n == 162) && (!ggml_kperf_on(GGML_KPERF_QWEN35_XS_WIDE) || !ggml_kperf_on(GGML_KPERF_QWEN35_XS_DOTS))) {
+        return false;
+    }
+    return xs_short(n);
 }
 
 static bool split_q4(int n) {
     return n%128 > 0 && n%128 <= 64 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) &&
-           (n >= 385 || (xs_short(n) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_BODY) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4)));
+           (n >= 385 || (short_q45(n) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_BODY) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4)));
 }
 
 static bool absorb_q45(int n, int rows) {
@@ -1098,11 +1109,11 @@ static void test_short(const model & m, std::mt19937_64 & rng) {
         ++calls;
     };
     for (int base : { 128, 256 }) {
-        for (int r : { 0, 1, 2, 3, 4, 5, 16, 17, 32, 33, 34, 35, 48, 49, 64, 65, 66, 67, 80, 81, 96, 97, 127 }) {
+        for (int r : { 0, 1, 2, 3, 4, 5, 16, 17, 32, 33, 34, 35, 42, 48, 49, 57, 64, 65, 66, 67, 80, 81, 96, 97, 127 }) {
             test(base + r, 2048);
         }
-        for (int r : { 1, 5, 16, 32, 65 }) { test(base + r, 1024); }
-        for (int r : { 1, 5, 17, 33, 48, 64, 65, 81 }) { test(base + r, 0); }
+        for (int r : { 1, 5, 16, 32, 34, 35, 48, 64, 65 }) { test(base + r, 1024); }
+        for (int r : { 1, 5, 17, 33, 34, 35, 48, 49, 57, 64, 65, 81 }) { test(base + r, 0); }
     }
     for (int rows : { 896, 1920, 1984 }) { test(129, rows); }
     test(129, 2048, 256); // Keep the parent row pitch.
@@ -1178,7 +1189,8 @@ static void test_normq(const model & m, std::mt19937_64 & rng, bool body, bool e
                     check(g_body.xs5 - before.xs5 == int(!ff && eligible), "Q5_K dispatch");
                     check(g_body.split - before.split == (split ? q4 : 0), "split Q4_K products");
                     check(g_body.q4 - before.q4 == (prefix && full && split && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4) ? q4 : 0), "Q4_K body dispatch");
-                    check(g_body.q5 - before.q5 == int(prefix && full && short_tail && !ff && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5)), "Q5_K body dispatch");
+                    const bool split5 = short_tail && (!small || short_q45(n)) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5);
+                    check(g_body.q5 - before.q5 == int(prefix && full && split5 && !ff), "Q5_K body dispatch");
                     check(g_body.tail - before.tail == int(use_up && n%64 != 0), "partial up dispatch");
                     check(g_body.d4 - before.d4 == int(use_up && w == W_DOWN6), "down layout");
                     if (edge) {
