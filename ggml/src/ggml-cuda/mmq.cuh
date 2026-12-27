@@ -1808,14 +1808,7 @@ bool ggml_cuda_q35moe_gluq8(ggml_backend_cuda_context & ctx, const ggml_cgraph *
 bool ggml_cuda_q35moe_upq8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 
 #if defined(GGML_HIP_GFX1103_FAST)
-// Short Q4_K/Q5_K products either use MMVQ or keep the narrower generic MMQ tiles.
-static inline bool ggml_cuda_mmq_xs_q45_width(int64_t n) {
-    return n == 64 || n >= 100;
-}
-
-static inline bool ggml_cuda_mmq_xs_upq8_width(int64_t n) {
-    return ggml_cuda_mmq_xs_q45_width(n) && (n % 64 == 0 || ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8_TAIL));
-}
+#include "qwen35-xs-plan.h"
 
 // Zero if the ordinary projection would not take XS with a DS4 input.
 size_t ggml_cuda_mmq_private_ds4_size(const ggml_tensor * dst);

@@ -142,7 +142,7 @@ template<ggml_type type, bool up = false>
 static void launch(const char * x, const int * y, void * out, int m, int n, int nkb, cudaStream_t stream,
         const float * gate = nullptr, bool d4 = false) {
     const int rem = n%128;
-    GGML_ASSERT(n/128 >= 3 && m%128 == 0 && up == bool(gate) && ((rem >= 33 && rem <= 34) || (rem >= 65 && rem <= 96)));
+    GGML_ASSERT(n/128 >= 1 && m%128 == 0 && up == bool(gate) && ((rem >= 33 && rem <= 34) || (rem >= 65 && rem <= 96)));
     const int stride = nkb*sizeof(typename mmq_kquant_xs_traits<type>::block);
     constexpr int bytes = 2*mmq_kquant_xs_stage_ints<type, false>()*sizeof(int);
     const auto run = [&](auto tile) {

@@ -248,7 +248,8 @@ extern "C" {
     X(QWEN35_XS_BAL160,      "qwen35.xs_bal160",      true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: distribute two extra WMMA tiles across large dense prefill groups") \
     X(QWEN35_XS_DOTS,        "qwen35.xs_dots",        true,  "qwen35.xs_wide",      "",                         "qwen35",              "gfx1103: extend dense J32 and J64 prefill tails with one or two dot-product columns") \
     X(QWEN35_XS_STRIPE,      "qwen35.xs_stripe",      true,  "qwen35.xs_wide",      "",                         "qwen35",              "gfx1103: distribute 16 or 32 extra columns across dense J64 prefill tails") \
-    X(QWEN35_PFPLAN,         "qwen35.pfplan",         true,  "qwen35.pfslice",      "",                         "qwen35",              "gfx1103: schedule GQA4 F16 prefill tiles in whole rounds of paired or single blocks")
+    X(QWEN35_PFPLAN,         "qwen35.pfplan",         true,  "qwen35.pfslice",      "",                         "qwen35",              "gfx1103: schedule GQA4 F16 prefill tiles in whole rounds of paired or single blocks") \
+    X(QWEN35_XS_SHORT,       "qwen35.xs_short",       true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: extend dense XS body and tail kernels to one or two full 128-column tiles plus 1 to 96 columns for Q4_K/Q5_K or 1 to 32 for Q6_K")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,

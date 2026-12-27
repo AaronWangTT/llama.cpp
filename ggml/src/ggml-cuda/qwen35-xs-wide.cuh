@@ -107,7 +107,7 @@ static void launch(const char * x, const int * y, void * out, int m, int n, int 
     const int base = one ? 0 : n/128*128;
     const int tiles = one ? n/128 + 1 : 1, g = one ? 2 : 1;
     const int stride = nkb*sizeof(typename mmq_kquant_xs_traits<type>::block);
-    GGML_ASSERT(m%128 == 0 && n/128 >= 3 && n%128 > 32 && (one ? n%128 > 64 : n%128 <= 16*waves) && up == bool(gate));
+    GGML_ASSERT(m%128 == 0 && n/128 >= 1 && n%128 > 32 && (one ? n%128 > 64 : n%128 <= 16*waves) && up == bool(gate));
     // Preserve the J64 (ordinary) vs J128 (biased) Q6_K arithmetic of the reference.
     wide_edge<type, waves, one ? 2 : 1, up, one && type == GGML_TYPE_Q6_K, ahead>
         <<<dim3(g, m/64, (tiles + g - 1)/g), dim3(32, waves), bytes, stream>>>(

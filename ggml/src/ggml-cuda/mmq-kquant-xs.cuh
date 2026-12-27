@@ -27,26 +27,7 @@ static constexpr int   mmq_kquant_xs_qs      = 36;          // LDS row stride (i
 static constexpr int   mmq_kquant_xs_magic_i = 0x4B400000;  // bits of 1.5*2^23
 static constexpr float mmq_kquant_xs_magic_f = 12582912.0f;
 
-// Columns per tile and column tiles per group (0: no groups). 64 columns up to 64 columns and where 128-column tiles leave more
-// columns empty (n % 128 in 1..64), else 128; the row tiles run for pairs of column tiles from 3 tiles of 128.
-// Warps per tile: 4. Q5_K at 128 columns: 8 warps of 16 columns (4 warps of 32 spill).
-struct mmq_kquant_xs_tiling {
-    int J;
-    int G;
-    int tail; // columns served by a separate 64-column tile, or zero
-};
-
-static inline mmq_kquant_xs_tiling mmq_kquant_xs_get_tiling(const int64_t ncols, const bool split) {
-    const int rem = ncols % 128;
-    if (ncols <= 64 || (rem != 0 && rem <= 64)) {
-        // Only split if the full tiles can use the paired column order.
-        if (split && ncols / 128 >= 3) {
-            return { 128, 2, rem };
-        }
-        return { 64, 0, 0 };
-    }
-    return { 128, (ncols + 127)/128 >= 3 ? 2 : 0, 0 };
-}
+#include "qwen35-xs-plan.h"
 
 // mmq-kquant-xs.cu: nrows % 64 == 0, ncols >= 64, y is the Q8_1 copy of mul_mat_q for the type
 void ggml_cuda_mmq_kquant_xs(ggml_type type, const char * x, const int * y, void * dst, int64_t nrows, int64_t stride_row_x,

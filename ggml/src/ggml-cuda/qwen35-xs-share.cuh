@@ -260,7 +260,7 @@ static void launch(const char * x, const int * y, void * out, int m, int n, int 
     static_assert(!up || (4*16*mmq_kquant_xs_up_stride <= lds && 2*64 <= lds));
     const int stride = nkb*sizeof(typename mmq_kquant_xs_traits<type>::block);
     const int rem = n%128;
-    GGML_ASSERT(n/128 >= 3 && rem >= 1 && rem <= (up ? 16 : 32) && m%128 == 0 && up == bool(gate));
+    GGML_ASSERT(n/128 >= 1 && rem >= 1 && rem <= (up ? 16 : 32) && m%128 == 0 && up == bool(gate));
     const auto run = [&](auto width) {
         absorb<type, up, decltype(width)::value><<<m/64, dim3(32, 4), lds*sizeof(int), stream>>>(
                 x, y, gate, out, m, n, stride, 2*nkb, d4);

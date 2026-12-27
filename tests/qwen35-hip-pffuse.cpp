@@ -6,6 +6,7 @@
 //   qwen35.xs_bal144, qwen35.xs_bal160   balanced WMMA extensions (--edge)
 //   qwen35.xs_share, qwen35.xs_wide     shared weights and wide remainders (--edge)
 //   qwen35.xs_narrow, qwen35.xs_edge6   two-wave tails after full tiles (--edge)
+//   qwen35.xs_short   one or two full tiles before a dense K-quant tail (--short)
 //   qwen35.xs_body    full J128 tiles before a short Q4_K / Q5_K tail (--body)
 //   qwen35.upq8       a dense Q4_K up product writes the quantized SwiGLU values, also on partial XS tiles with qwen35.upq8_tail (--body)
 //   qwen35.gluq8      the SwiGLU of the feed-forward writes the Q8_1 copy that the down product on MMQ reads (q35moe-exptail.cuh, mmq.cu)
@@ -109,7 +110,7 @@ static char gnorm_line[96];
 struct body_counts {
     int cols = 0;
     int q4 = 0, q5 = 0, tail = 0;
-    int split = 0, d4 = 0, xs5 = 0;
+    int split = 0, d4 = 0, xs4 = 0, xs5 = 0;
     int narrow4 = 0, narrow5 = 0, edge6 = 0, split32 = 0;
     int share4 = 0, share5 = 0, share6 = 0, share_up = 0, share_d4 = 0;
     int wide4 = 0, wide5 = 0, wide6 = 0, wide_up = 0;
@@ -117,14 +118,34 @@ struct body_counts {
     int bal4 = 0, bal5 = 0, bal6 = 0, bal_up = 0, bal_d4 = 0, split_bal = 0;
 };
 static body_counts g_body;
+static std::vector<std::string> short_lines;
+
+static bool xs_short(int n) {
+    return ((n >= 129 && n <= 224) || (n >= 257 && n <= 352)) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SHORT);
+}
+
+static bool split_q4(int n) {
+    return n%128 > 0 && n%128 <= 64 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) &&
+           (n >= 385 || (xs_short(n) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_BODY) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4)));
+}
+
+static bool absorb_q45(int n, int rows) {
+    const int r = n%128;
+    return rows >= 2048 && r > 0 && r <= 16 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_NARROW) &&
+           ggml_kperf_on(r <= 2 ? GGML_KPERF_QWEN35_XS_SHARE : GGML_KPERF_QWEN35_XS_BAL144);
+}
 
 static void log_callback(ggml_log_level level, const char * text, void *) {
     int nodes = 0, a = 0, b = 0;
+    if (std::strstr(text, "QWEN35_XS_SHORT_HIT")) {
+        short_lines.emplace_back(text);
+        return;
+    }
     if (std::strstr(text, "QWEN35_XS_DOTS_HIT") || std::strstr(text, "QWEN35_XS_STRIPE_HIT")) {
         int rows, k, n, core, extra, up, d4;
         char mode[8], type[8];
         check(std::sscanf(text, "QWEN35_XS_%7[A-Z]_HIT type=%7s rows=%d k=%d cols=%d core=%d extra=%d upq8=%d d4=%d",
-                          mode, type, &rows, &k, &n, &core, &extra, &up, &d4) == 9 && n == g_body.cols && n >= 417 &&
+                          mode, type, &rows, &k, &n, &core, &extra, &up, &d4) == 9 && n == g_body.cols && (n >= 417 || xs_short(n)) &&
               rows >= 1024 && rows%128 == 0 && (!d4 || up), "tail extension trace");
         const int r = n%128;
         if (!std::strcmp(mode, "DOTS")) {
@@ -145,7 +166,7 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
         char type[8];
         check(std::sscanf(text, "QWEN35_XS_BAL%d_HIT type=%7s rows=%d k=%d cols=%d prefix=%d upq8=%d d4=%d",
                           &width, type, &rows, &k, &n, &prefix, &up, &d4) == 8 && n == g_body.cols && rows%128 == 0 &&
-              prefix >= 256 && prefix == n/128*128 - 128 && (!d4 || up), "balanced extent");
+              (prefix >= 256 || xs_short(n)) && prefix == n/128*128 - 128 && (!d4 || up), "balanced extent");
         const int r = n%128;
         const bool q6 = !std::strcmp(type, "q6_K"), q5 = !std::strcmp(type, "q5_K");
         if (width == 144) {
@@ -166,7 +187,7 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
         char type[8];
         check(std::sscanf(text, "QWEN35_XS_SHARE_HIT type=%7s rows=%d k=%d cols=%d prefix=%d dot=%d upq8=%d d4=%d",
                           type, &rows, &k, &n, &prefix, &dot, &up, &d4) == 8 && n == g_body.cols && rows%128 == 0 &&
-              prefix >= 256 && prefix%128 == 0 && prefix + 128 + dot == n && dot >= 1 && dot <= 4, "shared tile extent");
+              (prefix >= 256 || xs_short(n)) && prefix%128 == 0 && prefix + 128 + dot == n && dot >= 1 && dot <= 4, "shared tile extent");
         check((!up || !std::strcmp(type, "q4_K")) && (!d4 || up) && (n >= 512 || rows >= 2048), "shared tile layout");
         if (!std::strcmp(type, "q6_K")) {
             ++g_body.share6;
@@ -184,7 +205,7 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
         char type[8];
         check(std::sscanf(text, "QWEN35_XS_WIDE_HIT type=%7s rows=%d k=%d cols=%d J=%d upq8=%d",
                           type, &rows, &k, &n, &width, &up) == 6 && n == g_body.cols && rows%128 == 0 &&
-              n >= 417 && n%128 > 32 && width >= n%128, "wide tile extent");
+              (n >= 417 || (xs_short(n) && rows >= 1024 && std::strcmp(type, "q6_K"))) && n%128 > 32 && width >= n%128, "wide tile extent");
         const int r = n%128;
         if (!std::strcmp(type, "q4_K")) {
             check(width == (r <= 48 ? 48 : 96), "wide Q4 width");
@@ -203,7 +224,7 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
         int n, rows, k;
         char type[8];
         check(std::sscanf(text, "QWEN35_XS_NARROW_HIT type=%7s rows=%d k=%d cols=%d", type, &rows, &k, &n) == 4 &&
-              n == g_body.cols && n >= 385 && n%128 >= 1 && n%128 <= 32, "narrow columns");
+              n == g_body.cols && (n >= 385 || (xs_short(n) && rows >= 1024)) && n%128 >= 1 && n%128 <= 32, "narrow columns");
         if (!std::strcmp(type, "q4_K")) {
             ++g_body.narrow4;
         } else {
@@ -215,7 +236,8 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
     if (std::strstr(text, "QWEN35_XS_EDGE6_HIT")) {
         int n, rows, k;
         check(std::sscanf(text, "QWEN35_XS_EDGE6_HIT rows=%d k=%d cols=%d", &rows, &k, &n) == 3 && n == g_body.cols &&
-              n >= 385 && n%128 >= 1 && n%128 <= 32 && ((k == N && rows == 1024) || (k == N_FF && (rows == N || rows == 1920 || rows == 2048))), "Q6 edge shape");
+              (n >= 385 || xs_short(n)) && n%128 >= 1 && n%128 <= 32 && ((k == N && rows == 1024) ||
+              (k == N_FF && (rows == N || rows == 1024 || rows == 1920 || rows == 2048))), "Q6 edge shape");
         ++g_body.edge6;
         return;
     }
@@ -225,7 +247,8 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
         check(std::sscanf(text, "QWEN35_XS_BODY_HIT type=%7s rows=%d k=%d cols=%d body=%d tail=%d", type, &rows, &k, &cols, &body, &tail) == 6 &&
               cols == g_body.cols && body == cols/128*128 && tail == cols%128, "XS body trace shape");
         if (!std::strcmp(type, "q4_K")) {
-            check((k == N && (rows == N_FF || rows == defs[W_Z].ne[1])) || (k == N_FF && rows == N), "Q4_K body shape");
+            check((k == N && (rows == N_FF || rows == defs[W_Z].ne[1] || rows == 1024 || rows == 1920 || rows == 2048)) ||
+                  (k == N_FF && rows == N), "Q4_K body shape");
             ++g_body.q4;
         } else {
             check(!std::strcmp(type, "q5_K") && k == N && (rows == defs[W_QKV].ne[1] || rows == 8192 || rows == 1920 || rows == 2048), "Q5_K body shape");
@@ -240,8 +263,13 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
         return;
     }
     if (std::strstr(text, "HIP_MMQ_KQUANT_XS_HIT")) {
-        if (std::strstr(text, " type=q5_K ")) {
-            const int rem = g_body.cols%128;
+        const int rem = g_body.cols%128;
+        if (std::strstr(text, " type=q4_K ")) {
+            if (g_body.cols > 128 && g_body.cols < 384 && rem > 0 && rem <= 64) {
+                check(std::strstr(text, " J=64 group=0\n"), "Q4_K original XS tiling");
+            }
+            ++g_body.xs4;
+        } else if (std::strstr(text, " type=q5_K ")) {
             check(std::strstr(text, rem > 0 && rem <= 64 ? " J=64 " : " J=128 "), "Q5_K original XS width");
             ++g_body.xs5;
         }
@@ -287,6 +315,13 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
         return;
     }
     if (std::strstr(text, "QWEN35_XS_SPLIT_HIT")) {
+        if (g_body.cols > 0 && g_body.cols < 384) {
+            int rows, n, body, group, tail, width, up;
+            check(std::sscanf(text, "QWEN35_XS_SPLIT_HIT rows=%d cols=%d body=%d J=128 group=%d tail=%d J=%d group=0 upq8=%d",
+                              &rows, &n, &body, &group, &tail, &width, &up) == 7 && n == g_body.cols && split_q4(n) && rows >= 1024 &&
+                  (group == 0 || group == 2) && body == (n/128 - int(absorb_q45(n, rows)))*128 && tail == n - body &&
+                  width >= tail && width <= 144, "short Q4_K split trace");
+        }
         ++g_body.split;
         g_body.split_dot += std::strstr(text, " J=33 ") || std::strstr(text, " J=34 ");
         g_body.split_bal += std::strstr(text, " J=144 ") || std::strstr(text, " J=160 ");
@@ -995,6 +1030,87 @@ static bool up_width(int64_t n) {
     return (n == 64 || n >= 100) && (n%64 == 0 || ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8_TAIL));
 }
 
+// Compare all output bytes across processes with only qwen35.xs_short toggled.
+static void test_short(const model & m, std::mt19937_64 & rng) {
+    check(ggml_kperf_on(GGML_KPERF_QWEN35_Q6K_MMQ) && ggml_kperf_on(GGML_KPERF_QWEN35_UPQ8_TAIL), "short fixture needs both UPQ8 layouts");
+    std::vector<float> input(N_FF*385);
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = (i/32)%97 ? float(int(rng()%2049) - 1024)/1024.0f : 0.0f;
+    }
+    uint64_t hash = 0xcbf29ce484222325ull;
+    int calls = 0, hits = 0, empty = 0, fused = 0;
+    auto test = [&](int n, int rows, int trim = 0) {
+        const bool ff = rows == 0;
+        const int r = n%128;
+        const bool active = xs_short(n) && (ff || (rows >= 1024 && rows%128 == 0 && !trim));
+        const bool absorb = active && r <= 16 && (ff || rows >= 2048);
+        const int prefix = (n/128 - int(absorb))*128;
+        std::vector<std::string> want;
+        auto product = [&](const ggml_tensor * w, bool up = false, bool d4 = false) {
+            if (!active || (w->type == GGML_TYPE_Q6_K && r > 32)) { return; }
+            char line[160];
+            std::snprintf(line, sizeof(line), "QWEN35_XS_SHORT_HIT type=%s rows=%d k=%d cols=%d prefix=%d tail=%d upq8=%d d4=%d\n",
+                    ggml_type_name(w->type), int(w->ne[1]), int(w->ne[0]), n, prefix, n - prefix, int(up), int(d4));
+            want.emplace_back(line);
+        };
+        graph g;
+        if (ff) {
+            for (int down : { W_DOWN4, W_DOWN6 }) {
+                g.out(ffn(g, m, var(g, input, N, n), down, true));
+                product(m.w[W_GATE]);
+                product(m.w[W_UP], true, down == W_DOWN6);
+                product(m.w[down]);
+            }
+        } else {
+            for (int w : { W_GATE, W_QKV, W_DOWN6 }) {
+                const int k = int(m.w[w]->ne[0]) - trim;
+                auto * sub = ggml_view_2d(g.c, m.w[w], k, rows, m.w[w]->nb[1], 0);
+                g.out(ggml_mul_mat(g.c, sub, var(g, input, k, n)));
+                product(sub);
+            }
+        }
+        g_body = {};
+        g_body.cols = n;
+        g_got = {};
+        const auto got = run(m, g);
+        check(std::is_permutation(want.begin(), want.end(), short_lines.begin(), short_lines.end()), "short product traces");
+        hits += int(short_lines.size());
+        if (!prefix) { empty += int(short_lines.size()); }
+        short_lines.clear();
+        const int q4 = ff ? 5 : 1, q5 = int(!ff);
+        check(g_got.upq8 == (ff ? 2 : 0) && g_body.d4 == int(ff), "short UPQ8 layouts");
+        fused += g_got.upq8;
+        if (!trim && rows%128 == 0) {
+            check(g_body.xs4 == q4 && g_body.xs5 == q5, "short nominal XS dispatch");
+        }
+        if (n < 384) {
+            const bool split = active && r <= 64;
+            const bool narrow = active && !absorb && r <= 32;
+            check(g_body.split == (split ? q4 : 0) && g_body.q4 == (split && prefix ? q4 : 0) &&
+                  g_body.q5 == (split && prefix ? q5 : 0), "short prefix dispatch");
+            check(g_body.narrow4 == (narrow ? q4 : 0) && g_body.narrow5 == (narrow ? q5 : 0) &&
+                  g_body.edge6 == int(narrow), "short narrow dispatch");
+        }
+        check(got.size() == size_t(n)*(ff ? 2*N : 3*rows), "short output length");
+        for (float v : got) { check(std::isfinite(v), "nonfinite short result"); }
+        const auto * bytes = (const unsigned char *) got.data();
+        for (size_t i = 0; i < got.size()*sizeof(float); ++i) { hash = (hash ^ bytes[i])*0x100000001b3ull; }
+        ++calls;
+    };
+    for (int base : { 128, 256 }) {
+        for (int r : { 0, 1, 2, 3, 4, 5, 16, 17, 32, 33, 34, 35, 48, 49, 64, 65, 66, 67, 80, 81, 96, 97, 127 }) {
+            test(base + r, 2048);
+        }
+        for (int r : { 1, 5, 16, 32, 65 }) { test(base + r, 1024); }
+        for (int r : { 1, 5, 17, 33, 48, 64, 65, 81 }) { test(base + r, 0); }
+    }
+    for (int rows : { 896, 1920, 1984 }) { test(129, rows); }
+    test(129, 2048, 256); // Keep the parent row pitch.
+    test(384, 2048);
+    test(385, 2048);
+    std::printf("PASS short cases=%d hits=%d empty=%d upq8=%d hash=%016llx\n", calls, hits, empty, fused, (unsigned long long) hash);
+}
+
 // Exercise both layouts of FFN down and the F32 consumers of the attention input.
 static void test_normq(const model & m, std::mt19937_64 & rng, bool body, bool edge) {
     enum class mode { normal, second_reader, expose_norm, unmarked_glu, bare_add };
@@ -1052,21 +1168,24 @@ static void test_normq(const model & m, std::mt19937_64 & rng, bool body, bool e
                 const auto got = compute(sched, g);
                 const bool use_up = ff && up_width(n) && how != mode::unmarked_glu;
                 if (body) {
-                    const bool short_tail = n >= 385 && n%128 > 0 && n%128 <= 64;
-                    const bool split = short_tail && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT);
+                    const bool small = xs_short(n);
+                    const bool short_tail = (n >= 385 || small) && n%128 > 0 && n%128 <= 64;
+                    // The Z projection has only 512 rows. The FFN products all have at least 2048.
+                    const bool split = split_q4(n) && (!small || ff);
+                    const bool prefix = n >= 256 || !absorb_q45(n, ff ? N : int(m.w[w]->ne[1]));
                     const bool full = ggml_kperf_on(GGML_KPERF_QWEN35_XS_BODY);
                     const int q4 = ff ? 2 + int(w == W_DOWN4) : 1;
                     check(g_body.xs5 - before.xs5 == int(!ff && eligible), "Q5_K dispatch");
                     check(g_body.split - before.split == (split ? q4 : 0), "split Q4_K products");
-                    check(g_body.q4 - before.q4 == (full && split && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4) ? q4 : 0), "Q4_K body dispatch");
-                    check(g_body.q5 - before.q5 == int(full && short_tail && !ff && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5)), "Q5_K body dispatch");
+                    check(g_body.q4 - before.q4 == (prefix && full && split && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4) ? q4 : 0), "Q4_K body dispatch");
+                    check(g_body.q5 - before.q5 == int(prefix && full && short_tail && !ff && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5)), "Q5_K body dispatch");
                     check(g_body.tail - before.tail == int(use_up && n%64 != 0), "partial up dispatch");
                     check(g_body.d4 - before.d4 == int(use_up && w == W_DOWN6), "down layout");
                     if (edge) {
                         const int r = n%128;
                         const bool narrow = short_tail && r <= 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_NARROW);
                         const bool edge6 = short_tail && r <= 32 && w == W_DOWN6 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6);
-                        const bool body4 = full && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4);
+                        const bool body4 = full && (!small || ff) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4);
                         const bool body5 = full && !ff && ggml_kperf_on(GGML_KPERF_QWEN35_XS_ROLL5);
                         const bool share = ggml_kperf_on(GGML_KPERF_QWEN35_XS_SHARE) && (ff || n >= 512);
                         const int shared4 = narrow && body4 && share && r <= 2 ? q4 : 0;
@@ -1091,10 +1210,10 @@ static void test_normq(const model & m, std::mt19937_64 & rng, bool body, bool e
                         check(g_body.narrow4 - before.narrow4 == narrow4 && g_body.split32 - before.split32 == narrow4, "narrow Q4 dispatch");
                         check(g_body.narrow5 - before.narrow5 == int(narrow && body5) - shared5 - bal5, "narrow Q5 dispatch");
                         check(g_body.edge6 - before.edge6 == int(edge6) - shared6 - bal6, "narrow down Q6 dispatch");
-                        const bool wide = n >= 417 && r > 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_WIDE);
+                        const bool wide = (n >= 417 || small) && r > 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_WIDE);
                         const bool wide4 = wide && body4 && (r <= 48 || (ff && r >= 65 && r <= 96));
                         const bool wide5 = wide && body5 && (r <= 48 || r >= 65);
-                        const bool wide6 = wide && w == W_DOWN6 && (r <= 64 || ggml_kperf_on(GGML_KPERF_QWEN35_XS_VEC6));
+                        const bool wide6 = wide && !small && w == W_DOWN6 && (r <= 64 || ggml_kperf_on(GGML_KPERF_QWEN35_XS_VEC6));
                         const bool dot = (r == 33 || r == 34 || r == 65 || r == 66) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DOTS);
                         const bool stripe = r >= 67 && r <= 96 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_STRIPE);
                         const int ext4 = wide4 && ff && (dot || stripe) ? q4 : 0;
@@ -1140,7 +1259,7 @@ static void test_normq(const model & m, std::mt19937_64 & rng, bool body, bool e
             const auto got = run(m, g);
             check(got.size() == size_t(1024)*n, "Q6 attention result size");
             const int r = n%128;
-            const bool small6 = n >= 385 && r > 0 && r <= 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6);
+            const bool small6 = (n >= 385 || xs_short(n)) && r > 0 && r <= 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_EDGE6);
             const bool share6 = small6 && n >= 513 && r <= 4 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_SHARE);
             const bool wide6 = n >= 417 && r > 32 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_WIDE) &&
                     (r <= 64 ? n >= 768 : ggml_kperf_on(GGML_KPERF_QWEN35_XS_VEC6));
@@ -1339,9 +1458,11 @@ int main(int argc, char ** argv) {
     const bool normq = argc == 3 && !std::strcmp(argv[2], "--normq");
     const bool agate = argc == 3 && !std::strcmp(argv[2], "--agate");
     const bool edge = argc == 3 && !std::strcmp(argv[2], "--edge");
+    const bool short_test = argc == 3 && !std::strcmp(argv[2], "--short");
     const bool body = edge || (argc == 3 && !std::strcmp(argv[2], "--body"));
-    check(argc == 2 || scales || xs || gnorm || agate || normq || body, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales|--xs|--gnorm|--agate|--normq|--body|--edge]");
-    setenv("GGML_KPERF_TRACE", edge ? "qwen35.xs_dots,qwen35.xs_stripe,qwen35.xs_bal144,qwen35.xs_bal160,qwen35.xs_share,qwen35.xs_wide,qwen35.xs_narrow,qwen35.xs_edge6,qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8,qwen35.upq8_tail,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
+    check(argc == 2 || scales || xs || gnorm || agate || normq || body || short_test, "usage: qwen35-hip-pffuse ABS_LIBDIR [--scales|--xs|--gnorm|--agate|--normq|--body|--edge|--short]");
+    setenv("GGML_KPERF_TRACE", short_test ? "qwen35.xs_short,qwen35.xs_narrow,qwen35.xs_edge6,qwen35.upq8,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
+            edge ? "qwen35.xs_dots,qwen35.xs_stripe,qwen35.xs_bal144,qwen35.xs_bal160,qwen35.xs_share,qwen35.xs_wide,qwen35.xs_narrow,qwen35.xs_edge6,qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8,qwen35.upq8_tail,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
             body ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8,qwen35.upq8_tail,qwen35.xs_body,qwen35.xs_split,hip.mmq_kquant_xs" :
             normq ? "qwen35.normq_ffn,qwen35.normq_attn,qwen35.upq8" :
             agate ? "qwen35.agate_ds4,qwen35.xs_pack" :
@@ -1364,7 +1485,8 @@ int main(int argc, char ** argv) {
     const int end = agate ? N_W : gnorm ? W_AGATE : W_SSM_NORM;
     ggml_context * wctx = ggml_init({(N_W + 1)*ggml_tensor_overhead(), nullptr, true});
     for (int j = first; j < end; ++j) {
-        m.w[j] = ggml_new_tensor_2d(wctx, defs[j].type, defs[j].ne[0], (xs || edge) && j == W_QKV ? 8192 : edge && j == W_V6 ? 1024 : defs[j].ne[1]);
+        const int64_t rows = short_test && j == W_QKV ? 2048 : (xs || edge) && j == W_QKV ? 8192 : edge && j == W_V6 ? 1024 : defs[j].ne[1];
+        m.w[j] = ggml_new_tensor_2d(wctx, defs[j].type, defs[j].ne[0], rows);
         ggml_set_name(m.w[j], defs[j].name);
     }
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, m.be);
@@ -1375,8 +1497,10 @@ int main(int argc, char ** argv) {
         ggml_backend_tensor_set(m.w[j], bytes.data(), 0, bytes.size());
     }
 
-    if (scales || xs || gnorm || agate || normq || body) {
-        if (normq || body) {
+    if (scales || xs || gnorm || agate || normq || body || short_test) {
+        if (short_test) {
+            test_short(m, rng);
+        } else if (normq || body) {
             test_normq(m, rng, body, edge);
         } else if (agate) {
             test_agate(m, rng);
@@ -1436,7 +1560,7 @@ int main(int argc, char ** argv) {
             if (!gluq8) {
                 want.gluq8 = 0;
             }
-            if (ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) && n >= 385 && n%128 > 0 && n%128 <= 64) {
+            if (split_q4(int(n))) {
                 want.split = want.upq8;
             }
             const bool ok = g_got == want;
