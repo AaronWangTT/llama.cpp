@@ -5,6 +5,7 @@
 #include "qwen35-xs.cuh"
 #include "qwen35-xs-wide.cuh"
 #include "qwen35-xs-share.cuh"
+#include "qwen35-xs-fringe.cuh"
 
 void ggml_cuda_xs_pack_weight(const ggml_tensor * w, void * dst, cudaStream_t stream) {
     const int ns = w->ne[0]/128;
@@ -57,6 +58,17 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
             GGML_LOG_INFO("QWEN35_XS_SHARE_HIT type=%s rows=%lld k=%lld cols=%lld prefix=%lld dot=%d upq8=%d d4=%d\n",
                     ggml_type_name(type), (long long) nrows, (long long) (nkb*QK_K), (long long) ncols,
                     (long long) (ncols - tail - 128), tail, int(gate != nullptr), int(d4));
+        }
+    };
+    // Keep very short row grids on their old paths. The extended four-wave tail needs fewer rows than six waves.
+    const bool extend = wide && type != GGML_TYPE_Q6_K && nrows/mmq_kquant_xs_I >= 16;
+    const bool dots = extend && (tail <= 34 || tail == 65 || tail == 66) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DOTS);
+    const bool stripe = extend && tail >= 67 && tail <= 96 && ggml_kperf_on(GGML_KPERF_QWEN35_XS_STRIPE);
+    const auto trace_extension = [&]() {
+        if (ggml_kperf_trace(dots ? GGML_KPERF_QWEN35_XS_DOTS : GGML_KPERF_QWEN35_XS_STRIPE)) {
+            GGML_LOG_INFO("QWEN35_XS_%s_HIT type=%s rows=%lld k=%lld cols=%lld core=%d extra=%d upq8=%d d4=%d\n",
+                    dots ? "DOTS" : "STRIPE", ggml_type_name(type), (long long) nrows, (long long) (nkb*QK_K),
+                    (long long) ncols, tail <= 34 ? 32 : 64, dots ? tail%32 : tail <= 80 ? 16 : 32, int(gate != nullptr), int(d4));
         }
     };
     const auto trace_wide = [&](int width) {
@@ -121,6 +133,9 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
                     } else if (narrow) {
                         mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 2, 16, false, true, upq8, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, 0, stream, gate, d4, 1);
                         trace_narrow();
+                    } else if (tail48 && dots) {
+                        xs_fringe::launch<GGML_TYPE_Q4_K, upq8>(x, y, dst, nrows, ncols, nkb, stream, gate, d4);
+                        trace_extension();
                     } else if (tail48) {
                         xs_wide::launch<GGML_TYPE_Q4_K, 3, upq8, true>(x, y, dst, nrows, ncols, nkb, stream, gate, d4);
                         trace_wide(48);
@@ -130,21 +145,26 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
                     if (ggml_kperf_trace(GGML_KPERF_QWEN35_XS_SPLIT)) {
                         GGML_LOG_INFO("QWEN35_XS_SPLIT_HIT rows=%lld cols=%lld body=%d J=128 group=%d tail=%d J=%d group=0 upq8=%d\n",
                             (long long) nrows, (long long) ncols, body, t.G, int(ncols - body),
-                            shared ? (bal144 ? 144 : bal160 ? 160 : 128 + tail) : narrow ? 32 : tail48 ? 48 : 64, int(upq8));
+                            shared ? (bal144 ? 144 : bal160 ? 160 : 128 + tail) : narrow ? 32 : tail48 ? (dots ? tail : 48) : 64, int(upq8));
                     }
                 } else if (t.J == 64) {
                     mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 4, 16, false, !upq8 || check_cols, upq8>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream, gate, d4);
-                } else if (wide && tail > 64 && tail <= 96 && nrows/mmq_kquant_xs_I >= 32 &&
+                } else if (wide && tail > 64 && tail <= 96 && (enough_rows || dots || stripe) &&
                            ggml_kperf_on(GGML_KPERF_QWEN35_XS_SPLIT) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_BODY) && ggml_kperf_on(GGML_KPERF_QWEN35_XS_DM4)) {
-                    // At fewer than 32 row tiles the separate six-wave grid can cost more than padding.
+                    // Below 32 row tiles allow only the extended four-wave path, not the wider six-wave grid.
                     mmq_kquant_xs_launch<GGML_TYPE_Q4_K, 4, 32, false, false, upq8, false, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, t.G, stream, gate, d4, ncols/128);
                     CUDA_CHECK(cudaGetLastError());
-                    if (tail <= 80) {
-                        xs_wide::launch<GGML_TYPE_Q4_K, 6, upq8>(x, y, dst, nrows, ncols, nkb, stream, gate, d4);
+                    if (dots || stripe) {
+                        xs_fringe::launch<GGML_TYPE_Q4_K, upq8>(x, y, dst, nrows, ncols, nkb, stream, gate, d4);
+                        trace_extension();
                     } else {
-                        xs_wide::launch<GGML_TYPE_Q4_K, 6, upq8, true>(x, y, dst, nrows, ncols, nkb, stream, gate, d4);
+                        if (tail <= 80) {
+                            xs_wide::launch<GGML_TYPE_Q4_K, 6, upq8>(x, y, dst, nrows, ncols, nkb, stream, gate, d4);
+                        } else {
+                            xs_wide::launch<GGML_TYPE_Q4_K, 6, upq8, true>(x, y, dst, nrows, ncols, nkb, stream, gate, d4);
+                        }
+                        trace_wide(96);
                     }
-                    trace_wide(96);
                 } else if (prefetch_dm(GGML_KPERF_QWEN35_XS_DM4)) {
                     if (full && packed) {
                         qwen35_xs::launch<GGML_TYPE_Q4_K, upq8>(packed, y, dst, nrows, ncols, nkb, t.G, stream, gate, d4);
@@ -179,6 +199,9 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
                 } else if (narrow) {
                     mmq_kquant_xs_launch<GGML_TYPE_Q5_K, 2, 16, false, true, false, true>(x, y, dst, nrows, stride_row_x, ncols, stride_col_dst, nkb, 0, stream, nullptr, false, 1);
                     trace_narrow();
+                } else if (dots) {
+                    xs_fringe::launch<GGML_TYPE_Q5_K>(x, y, dst, nrows, ncols, nkb, stream);
+                    trace_extension();
                 } else if (wide && tail <= 48) {
                     xs_wide::launch<GGML_TYPE_Q5_K, 3, false, true>(x, y, dst, nrows, ncols, nkb, stream);
                     trace_wide(48);
@@ -192,8 +215,13 @@ void ggml_cuda_mmq_kquant_xs(const ggml_type type, const char * x, const int * y
                 if (tail <= 96) {
                     qwen35_xs::launch<GGML_TYPE_Q5_K>(x, y, dst, nrows, ncols, nkb, t.G, stream);
                     CUDA_CHECK(cudaGetLastError());
-                    xs_wide::launch<GGML_TYPE_Q5_K, 6, false, true>(x, y, dst, nrows, ncols, nkb, stream);
-                    trace_wide(96);
+                    if (dots || stripe) {
+                        xs_fringe::launch<GGML_TYPE_Q5_K>(x, y, dst, nrows, ncols, nkb, stream);
+                        trace_extension();
+                    } else {
+                        xs_wide::launch<GGML_TYPE_Q5_K, 6, false, true>(x, y, dst, nrows, ncols, nkb, stream);
+                        trace_wide(96);
+                    }
                 } else {
                     xs_wide::launch<GGML_TYPE_Q5_K, 4, false, false, true>(x, y, dst, nrows, ncols, nkb, stream);
                     trace_wide(128);

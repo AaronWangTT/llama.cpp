@@ -52,14 +52,20 @@ static __device__ __forceinline__ void write(float sum, const float * gate, void
     }
 }
 
+template<ggml_type type>
+static __device__ __forceinline__ void add_scaled(float & sum, const int * buf, int i, int ds, int dot) {
+    const int * scales = buf + 64*mmq_kquant_xs_qs;
+    add<type>(sum, scales[i], ds, dot);
+}
+
 // The four waves cover disjoint stripes of the same extra columns. A stripe has 16 rows.
-template<ggml_type type, int cols>
+template<ggml_type type, int cols, bool short_core = false>
 static __device__ __forceinline__ void stripe(const int * buf, const int * y, int n, int start, float * sum) {
     constexpr int words = type == GGML_TYPE_Q6_K ? 4 : 8;
     using tile_a = tile<16, words, int, DATA_LAYOUT_I_MAJOR_MIRRORED>;
     using tile_c = tile<16, 16, int, DATA_LAYOUT_J_MAJOR>;
     const int lane = threadIdx.x%16, h = threadIdx.x/16, rt = threadIdx.y;
-    constexpr int units = type == GGML_TYPE_Q6_K ? 1 : (type == GGML_TYPE_Q5_K && cols == 2 ? 2 : 4);
+    constexpr int units = type == GGML_TYPE_Q6_K ? 1 : (short_core || (type == GGML_TYPE_Q5_K && cols == 2) ? 2 : 4);
 #pragma unroll units
     for (int u = 0; u < 32/words; ++u) {
         tile_a b[cols];
@@ -73,13 +79,20 @@ static __device__ __forceinline__ void stripe(const int * buf, const int * y, in
         tile_a a;
         load_ldmatrix(a, buf + rt*16*mmq_kquant_xs_qs + words*u, mmq_kquant_xs_qs);
         alignas(16) int sc[8];
-        __builtin_memcpy(sc, buf + 64*mmq_kquant_xs_qs + ((u*4+rt)*2+h)*8, sizeof(sc));
+        const int * scale = buf + 64*mmq_kquant_xs_qs + ((u*4+rt)*2+h)*8;
+        if constexpr (!short_core) { __builtin_memcpy(sc, scale, sizeof(sc)); }
 #pragma unroll
         for (int c = 0; c < cols; ++c) {
             tile_c dot;
             mma(dot, a, b[c]);
 #pragma unroll
-            for (int l = 0; l < 8; ++l) { add<type>(sum[c*8+l], sc[l], ds[c], dot.x[l]); }
+            for (int l = 0; l < 8; ++l) {
+                if constexpr (short_core) {
+                    add_scaled<type>(sum[c*8+l], buf, ((u*4+rt)*2+h)*8+l, ds[c], dot.x[l]);
+                } else {
+                    add<type>(sum[c*8+l], sc[l], ds[c], dot.x[l]);
+                }
+            }
         }
         __builtin_amdgcn_sched_barrier(0);
     }
