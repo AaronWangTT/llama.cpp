@@ -3599,15 +3599,10 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            // --checkpoint-keep-system: the oldest one that is not kept, other prompts can start at the kept ones
             const auto kept = ckpt_kept(slot, heads);
-
-            auto it = slot.prompt.checkpoints.begin();
-            for (size_t i = 0; i < kept.size() && kept[i]; ++i) {
-                ++it;
-            }
-
+            const int32_t tail = params_base.checkpoint_keep_coarse ? params_base.checkpoint_tail_stride : 0;
+            const auto it = slot.prompt.checkpoint_to_evict(kept, slot.task->n_tokens(), checkpoint_stride(slot), tail);
+            GGML_ASSERT(it != slot.prompt.checkpoints.end());
             const auto & cur = **it;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",

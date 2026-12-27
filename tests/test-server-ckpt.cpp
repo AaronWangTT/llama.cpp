@@ -387,6 +387,40 @@ static void run_stride(common_params params, bool tiered) {
     request(39, 16); // old states beyond the common prefix cannot be reused
 }
 
+// Same cuts in both runs. Capacity is reached at 112, then the saves at 120 and 128 force two evictions.
+static void run_retention(common_params params, bool keep_coarse) {
+    params.n_parallel             = 1;
+    params.n_ctx                  = 256;
+    params.n_batch                = 64;
+    params.n_ubatch               = 16;
+    params.n_ctx_checkpoints      = 7;
+    params.checkpoint_stride      = 32;
+    params.checkpoint_tail_stride = 8;
+    params.checkpoint_keep_system = true;
+    params.checkpoint_keep_coarse = keep_coarse;
+    params.cache_ram_mib          = 0;
+    params.speculative.types      = {};
+
+    test_server srv;
+    if (!srv.start(params)) {
+        check(false, "retention: load recurrent model");
+        return;
+    }
+    auto prompt = make_tokens(128, 41, llama_vocab_n_tokens(srv.vocab));
+    const json data = { { "n_predict", 1 }, { "temperature", 0.0 }, { "cache_prompt", true }, { "ignore_eos", true } };
+    auto request = [&](int n, int expected) {
+        const auto r = srv.complete(llama_tokens(prompt.begin(), prompt.begin() + n), {}, data);
+        check(r.ok && r.n_cache == expected, string_format("retention: coarse %d, prompt %d reuses %d (got %d)",
+                (int) keep_coarse, n, expected, r.n_cache).c_str());
+    };
+    request(96, 0);
+    request(112, 96);
+    request(128, 112);
+    request(92, keep_coarse ? 64 : 88); // The second eviction trades a recent fine point for a coarse one.
+    prompt[68] = prompt[69];
+    request(75, keep_coarse ? 64 : 32); // FIFO dropped 64 and 80; keep-coarse dropped 80 and 88
+}
+
 int main(int argc, char ** argv) {
     common_params params;
 
@@ -414,6 +448,8 @@ int main(int argc, char ** argv) {
     run_system_end(params, false);
     run_stride(params, false);
     run_stride(params, true);
+    run_retention(params, false);
+    run_retention(params, true);
 
     if (!mtp_model.empty()) {
         run_stop(params, mtp_model);

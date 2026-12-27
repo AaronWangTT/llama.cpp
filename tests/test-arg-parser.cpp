@@ -312,10 +312,16 @@ static void test(void) {
             assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
         }
         common_params p;
-        assert(p.checkpoint_stride == 0 && p.checkpoint_tail_stride == 0);
+        assert(p.checkpoint_stride == 0 && p.checkpoint_tail_stride == 0 && !p.checkpoint_keep_coarse);
         argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-stride", "1024,256"};
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
-        assert(p.checkpoint_stride == 1024 && p.checkpoint_tail_stride == 256);
+        assert(p.checkpoint_stride == 1024 && p.checkpoint_tail_stride == 256 && !p.checkpoint_keep_coarse);
+        argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-stride", "1024,256", "--checkpoint-keep-coarse"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        assert(p.checkpoint_stride == 1024 && p.checkpoint_tail_stride == 256 && p.checkpoint_keep_coarse);
+        argv = {"binary_name", "-m", "model_file.gguf", "--no-checkpoint-keep-coarse"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        assert(!p.checkpoint_keep_coarse && p.checkpoint_stride == 1024 && p.checkpoint_tail_stride == 256);
         argv = {"binary_name", "-m", "model_file.gguf", "--checkpoint-stride", "512"};
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
         assert(p.checkpoint_stride == 512 && p.checkpoint_tail_stride == 0 && p.checkpoint_offsets.empty());

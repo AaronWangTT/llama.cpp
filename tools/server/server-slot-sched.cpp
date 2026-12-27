@@ -60,6 +60,30 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+auto server_prompt::checkpoint_to_evict(const std::vector<bool> & kept, int64_t total, int32_t stride, int32_t tail) const
+        -> decltype(checkpoints)::const_iterator {
+    GGML_ASSERT(kept.size() == checkpoints.size());
+    auto oldest = checkpoints.end();
+    size_t i = 0;
+    for (auto it = checkpoints.begin(); it != checkpoints.end(); ++it, ++i) {
+        if (kept[i]) {
+            continue;
+        }
+        if (stride <= 0 || tail <= 0) {
+            return it;
+        }
+        if (oldest == checkpoints.end()) {
+            oldest = it;
+        }
+        // The fine region moves. Prefer a former fine point over an older coarse point.
+        const int64_t pos = (*it)->n_tokens;
+        if (pos % tail == 0 && !server_checkpoint_on_grid(pos, total, stride, tail)) {
+            return it;
+        }
+    }
+    return oldest;
+}
+
 bool server_user_cut(const common_chat_msg_spans & spans, int32_t pos, int32_t min_step) {
     const int32_t pos_last = spans.last_user_message_pos();
 

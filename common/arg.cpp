@@ -1754,6 +1754,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MID_PROMPT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-keep-coarse"},
+        {"--no-checkpoint-keep-coarse"},
+        "with --checkpoint-stride N,T, evict old fine checkpoints first when the slot is full (default: disabled)",
+        [](common_params & params, bool value) {
+            params.checkpoint_keep_coarse = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_KEEP_COARSE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--checkpoint-keep-system"},
         {"--no-checkpoint-keep-system"},
         "make a context checkpoint 64 tokens before the end of the prefix that a prompt shares with the state of a slot or of the prompt cache (the system prompt and the tools of an agent) when it is at least --checkpoint-min-step tokens past the restored part, and keep the first context checkpoint of a state when --ctx-checkpoints is reached, so that later prompts with that prefix start from it; it counts toward --ctx-checkpoints (default: disabled)",

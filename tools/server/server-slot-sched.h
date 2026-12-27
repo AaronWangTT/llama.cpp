@@ -62,6 +62,9 @@ struct server_prompt {
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+
+    // Select one existing, unprotected state. Retention never inserts prompt cuts.
+    decltype(checkpoints)::const_iterator checkpoint_to_evict(const std::vector<bool> & kept, int64_t total, int32_t stride, int32_t tail) const;
 };
 
 // --checkpoint-keep-system: the context checkpoints (n_tokens, in list order) that stay when the list is full: the first one and the ones

@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <random>
@@ -567,15 +568,34 @@ static void test_server_ckpt_kept(testing & t) {
         }
         return res;
     };
-    // the index that create_checkpoint() erases: the oldest one that is not kept
-    auto evict = [](std::vector<int64_t> n_tokens, std::vector<int64_t> heads, int32_t n_max) {
-        const auto mask = server_ckpt_kept(n_tokens, heads, n_max);
-        size_t i = 0;
-        while (i < mask.size() && mask[i]) {
-            i++;
+    auto evict = [](const std::vector<int64_t> & n_tokens, const std::vector<int64_t> & heads, int32_t n_max,
+                    int32_t tail = 0, bool protect = true, int32_t stride = 1024) {
+        const auto mask = protect ? server_ckpt_kept(n_tokens, heads, n_max) : std::vector<bool>(n_tokens.size(), false);
+        server_prompt prompt;
+        for (int64_t pos : n_tokens) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->n_tokens = pos;
+            prompt.checkpoints.push_back(std::move(ckpt));
         }
-        return (int) i;
+        const auto it = prompt.checkpoint_to_evict(mask, 9216, stride, tail);
+        return (int) std::distance(prompt.checkpoints.cbegin(), it);
     };
+
+    t.test("coarse retention without protected heads", [&](testing & t) {
+        const std::vector<int64_t> points = {1001, 1024, 1100, 7680, 8704};
+        t.assert_equal("skip off-grid heads and live positions", 3, evict(points, {}, 5, 256, false));
+        t.assert_equal("single stride stays FIFO", 0, evict(points, {}, 5, 0, false));
+        t.assert_equal("no stride stays FIFO", 0, evict(points, {}, 5, 256, false, 0));
+    });
+
+    t.test("prefer old fine checkpoints at capacity", [&](testing & t) {
+        const std::vector<int64_t> full = {1024, 2048, 3072, 4096, 5120, 6144, 7168, 7680, 7936, 8192, 8448, 8704};
+        t.assert_equal("default eviction stays FIFO", 1, evict(full, {}, 12));
+        t.assert_equal("oldest obsolete fine point goes first", 7, evict(full, {}, 12, 256));
+        t.assert_equal("protected old fine point stays", 8, evict(full, {7680}, 12, 256));
+        t.assert_equal("current fine points are not obsolete", 1, evict({1024, 2048, 8704, 8960}, {}, 4, 256));
+        t.assert_equal("only checkpoint is replaceable", 0, evict({7680}, {}, 1, 256));
+    });
 
     t.test("no heads", [&](testing & t) {
         // as before --checkpoint-system-end: the first one stays unless it is the only one
