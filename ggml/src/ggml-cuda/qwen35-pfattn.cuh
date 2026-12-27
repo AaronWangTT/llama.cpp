@@ -134,7 +134,7 @@ static __device__ __forceinline__ void qwen35_pf_sync() {
 #define QWEN35_PFX_VALU (QWEN35_PFX_EXP | QWEN35_PFX_MASK | QWEN35_PFX_CVT | QWEN35_PFX_ADDR)
 #define QWEN35_PFX_Q8   16 // qwen35moe.fa8q8, with ADDR: K/V are Q8_0 rows, each lane makes in registers the halves of the F16 copy that it would load
 #define QWEN35_PFX_QPRE 32 // qwen35.pfqpre, qwen35moe.pfqpre: the Q fragment of the first k step of a K stage is read before the barrier of the stage
-#define QWEN35_PFX_KEEP 64 // qwen35moe.pfkeep, with QPRE: the Q fragments of the first QWEN35_PF_NKEEP k steps of each K stage stay in registers for all K/V tiles
+#define QWEN35_PFX_KEEP 64 // qwen35moe.pfkeep and qwen35.pfplan, with QPRE: the Q fragments of the first QWEN35_PF_NKEEP k steps of each K stage stay in registers for all K/V tiles
 
 // pfx KEEP: k steps of a K stage whose Q fragment stays in registers, 8 registers each for both stages. With 2 the K/V loop has 216 of 256 registers live at its peak (4: 248).
 #define QWEN35_PF_NKEEP 2
@@ -375,7 +375,7 @@ static __device__ __forceinline__ void qwen35_pf_store_rows_ks(half2 * const __r
 // pfx Q8 (qwen35moe.fa8q8): K_h2 and V_h2 point to Q8_0 rows, stride_K and stride_V are still in units of 4 bytes. Each lane loads the int8 and the scales
 // of the elements that it would load from the F16 copy and makes the same halves before the stores to shared memory, the rest is the same.
 // pfx QPRE (qwen35.pfqpre, qwen35moe.pfqpre): one shared memory read of Q is issued earlier, the same operations in the same order.
-// pfx KEEP (qwen35moe.pfkeep): a block that runs a whole output tile reads the Q fragments of the first QWEN35_PF_NKEEP k steps of each K stage once, after the barrier that follows the Q stores.
+// pfx KEEP (qwen35moe.pfkeep, qwen35.pfplan): a block that runs a whole output tile reads the Q fragments of the first QWEN35_PF_NKEEP k steps of each K stage once, after the barrier that follows the Q stores.
 // The pre-read fragment of QPRE is then the one of the next k step; tile_Q is not written again before the K/V loop ends, so each product gets the bits that its own read would return.
 // The lane numbers of the Q stores and of the combine are the same numbers, made from thread ids that the compiler does not follow.
 // none: the list has no first entry (indices[0] < 0), its padding entries load nothing (ggml_cuda_fa_row) or, in the pfvalu kernels, the zero row

@@ -1,5 +1,5 @@
 // Fixture for qwen35moe.pfkeep (ggml/src/ggml-cuda/qwen35-pfattn.cuh, pfx QWEN35_PFX_KEEP).
-// FLASH_ATTN_EXT with K/V row lists in the shapes of the prompt attention of qwen35moe (head size 256, GQA 8) and of qwen35 (GQA 4, which has no pfkeep kernel), F16 and Q8_0 K/V.
+// FLASH_ATTN_EXT with K/V row lists in the shapes of the prompt attention of qwen35moe (head size 256, GQA 8) and of qwen35 (GQA 4 with qwen35.pfslice off), F16 and Q8_0 K/V.
 // The fixture runs every case on ROCm0 with the entries on and counts the Q35MOE_PFKEEP_HIT lines: one per op with GQA 8, none with GQA 4.
 // It also counts none where qwen35moe.fa8q8 takes the op (Q8_0 K/V with 5 to 8 tokens).
 // Before its own cases it runs itself with GGML_KPERF_OFF=qwen35moe.pfkeep (the pfqpre kernel) and with every entry of the FLASH_ATTN_EXT code off by name (FA_REF_OFF of hip-fa-ref.h,

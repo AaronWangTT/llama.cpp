@@ -4,6 +4,7 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
+#include "qwen35-pf-plan.h"
 #include "vecdotq.cuh"
 
 #include <cstdint>
@@ -1553,15 +1554,25 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = VKQ_numerator / VKQ_denominator;
 }
 
+// The fallback is the original two-tile kernel, or null on small grids. All options must have the occupancy of the base kernel.
+struct fattn_pairs {
+    fattn_kernel_t fallback = nullptr;
+    size_t nbytes_shared = 0;
+    size_t pool_f2 = 0; // float2 per paired block
+
+    // Optional GQA4 kernels for whole-tile grids, selected after the Stream-K decision.
+    fattn_kernel_t keep = nullptr;
+    fattn_kernel_t pair = nullptr;
+    fattn_kernel_t fill = nullptr;
+};
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool planar_f16 = false,
-    // qwen35moe.pfslice: a kernel with two output tiles per block, the shared memory of a block and the float2 of pool memory that a block needs.
-    // It runs instead of fattn_kernel when each block of fattn_kernel is one whole output tile.
-    const fattn_kernel_t pair_kernel = nullptr, const size_t pair_nbytes_shared = 0, const size_t pair_pool_f2 = 0,
+    const fattn_pairs & pairs = {},
     // AMD WMMA: an op without a row list reads K/V through a list with -1 for the mask columns that no query sees, see flash_attn_masked_rows
     const bool zero_masked_V = false
 ) {
@@ -1830,6 +1841,8 @@ void launch_fattn(
     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
     dim3 blocks_num;
+    fattn_kernel_t pair_kernel = pairs.fallback;
+    int prefix = 0; // nonzero only for a paired prefix followed by one round of single tiles
     bool pair = false; // pair_kernel runs
     if (stream_k) {
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
@@ -1853,6 +1866,23 @@ void launch_fattn(
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
         const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+
+        if constexpr (DV == 256 && ncols1 == 16 && ncols2 == 4) {
+            if (pairs.pair && scan_mask && rows_data && !sinks) {
+                const auto plan = qwen35_plan_prefill(Q->ne[1], K->ne[2], max_blocks, use_stream_k);
+                switch (plan.path) {
+                    case qwen35_pf_plan::stock: break;
+                    case qwen35_pf_plan::keep:  fattn_kernel = pairs.keep; pair_kernel = nullptr; break;
+                    case qwen35_pf_plan::pair:  pair_kernel = pairs.pair; break;
+                    case qwen35_pf_plan::fill:  pair_kernel = pairs.fill; break;
+                    case qwen35_pf_plan::mixed: pair_kernel = pairs.pair; prefix = plan.prefix; break;
+                }
+                if (plan.path != qwen35_pf_plan::stock && ggml_kperf_trace(GGML_KPERF_QWEN35_PFPLAN)) {
+                    GGML_LOG_INFO("QWEN35_PFPLAN_HIT %s kv=%lld q=%lld s=%lld path=%d prefix=%d capacity=%d\n", KQV->name,
+                        (long long) n_kv, (long long) Q->ne[1], (long long) Q->ne[3], int(plan.path), prefix, max_blocks);
+                }
+            }
+        }
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
@@ -1883,8 +1913,9 @@ void launch_fattn(
         // It writes whole tiles to dst, so there is no fixup; the registers of the first pass of its blocks wait in dst_tmp_meta.
         if (pair_kernel != nullptr && !use_stream_k) {
             pair = true;
-            blocks_num.x = ((ntiles_x + 1) / 2) * ntiles_z_gqa * K->ne[2] * Q->ne[3];
-            dst_tmp_meta.alloc(size_t(blocks_num.x) * pair_pool_f2);
+            const int pair_tiles = prefix ? prefix/ncols1 : ntiles_x;
+            blocks_num.x = ((pair_tiles + 1) / 2) * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+            dst_tmp_meta.alloc(size_t(blocks_num.x) * pairs.pool_f2);
             if (ggml_kperf_trace(ncols2 == 4 ? GGML_KPERF_QWEN35_PFSLICE : GGML_KPERF_QWEN35MOE_PFSLICE)) {
                 GGML_LOG_INFO("%s_PFSLICE_HIT %s kv=%lld q=%lld s=%lld\n", ncols2 == 4 ? "QWEN35" : "Q35MOE", KQV->name,
                     (long long) n_kv, (long long) Q->ne[1], (long long) Q->ne[3]);
@@ -1944,33 +1975,45 @@ void launch_fattn(
     const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
     const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
-    // TODO other tensor dimensions after removal of WMMA kernel:
-    const uint3 ne01 = init_fastdiv_values(Q->ne[1]);
-
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
-    ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, pair ? pair_nbytes_shared : nbytes_shared, main_stream);
-    ggml_cuda_kernel_launch(pair ? pair_kernel : fattn_kernel, launch_params,
-        (const float2 *) Q->data,
-        (const char *) K_data,
-        (const char *) V_data,
-        mask ? ((const half *) mask->data) : nullptr,
-        sinks ? ((const float *) sinks->data) : nullptr,
-        KV_max.ptr,
-        rows_data,
-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
-        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
-        Q->ne[0], ne01, Q->ne[2], Q->ne[3],
-        int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
-        K->ne[0], n_kv, K->ne[2], K->ne[3],
-        int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
-        int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0
-    );
-    CUDA_CHECK(cudaGetLastError());
+    // A split shares K/V and the mask scan. Only the query, mask, scan result and output start at a different tile.
+    const auto issue = [&](dim3 grid, bool paired, int q0, int64_t count) {
+        const uint3 ne01 = init_fastdiv_values(count);
+        const ggml_cuda_kernel_launch_params params(grid, block_dim, paired ? pairs.nbytes_shared : nbytes_shared, main_stream);
+        ggml_cuda_kernel_launch(paired ? pair_kernel : fattn_kernel, params,
+            (const float2 *) ((const char *) Q->data + size_t(q0)*Q->nb[1]),
+            (const char *) K_data,
+            (const char *) V_data,
+            mask ? (const half *) ((const char *) mask->data + size_t(q0)*mask->nb[1]) : nullptr,
+            sinks ? (const float *) sinks->data : nullptr,
+            q0 ? KV_max.ptr + q0/ncols1 : KV_max.ptr,
+            rows_data,
+            !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data + size_t(q0)*Q->ne[2]*DV,
+            q0 ? nullptr : dst_tmp_meta.ptr,
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            Q->ne[0], ne01, Q->ne[2], Q->ne[3],
+            int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+            K->ne[0], n_kv, K->ne[2], K->ne[3],
+            int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
+            int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
+            prefix ? count : (mask ? mask->ne[1] : 0), mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+            mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+            mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+            mask ? int64_t(mask->nb[3] / sizeof(half)) : 0
+        );
+        CUDA_CHECK(cudaGetLastError());
+    };
+
+    if (prefix) {
+        GGML_ASSERT(pair && stream_k && scan_mask && KV_max.ptr && rows_data && !sinks && Q->ne[3] == 1 && ntiles_z_gqa == 1);
+        GGML_ASSERT(prefix > 0 && prefix < Q->ne[1] && prefix % (2*ncols1) == 0);
+        const int single_blocks = (ntiles_x - prefix/ncols1)*K->ne[2];
+        issue(blocks_num, true, 0, prefix);
+        issue(dim3(single_blocks, 1, 1), false, prefix, Q->ne[1] - prefix);
+    } else {
+        issue(blocks_num, pair, 0, Q->ne[1]);
+    }
 
     if (pair) {
         // qwen35moe.pfslice: dst is complete

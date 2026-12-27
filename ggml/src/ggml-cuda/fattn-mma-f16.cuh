@@ -2199,15 +2199,15 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             if constexpr (ncols2 == 8) {
                 q8_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_Q8>;
             }
-            fattn_kernel_t keep_kernel = nullptr; // no instance for 4 query heads: the kernels of qwen35 stay as they are
-            if constexpr (ncols2 == 8) {
-                keep_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE | QWEN35_PFX_KEEP>;
-            }
+            const fattn_kernel_t keep_kernel = qwen35_pfattn_f16<DKQ, DV, ncols1, ncols2, QWEN35_PFX_VALU | QWEN35_PFX_QPRE | QWEN35_PFX_KEEP>;
             // Pair only full output tiles in launch_fattn, never change the Stream-K split.
             const ggml_tensor * Q = KQV->src[0];
             const int64_t slice_blocks = (((Q->ne[1] + ncols1 - 1) / ncols1 + 1) / 2) * K->ne[2];
-            const bool slice_ok = Q->ne[2] == ncols2*K->ne[2] && Q->ne[3] == 1 && n_kv_rows >= QWEN35_PS_MIN_ROWS &&
-                slice_blocks >= QWEN35_PS_MIN_BLOCKS && (!q35 || (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && n_kv_rows % 256 == 0));
+            const bool slice_layout = Q->ne[2] == ncols2*K->ne[2] && Q->ne[3] == 1 && n_kv_rows >= QWEN35_PS_MIN_ROWS &&
+                (!q35 || (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && n_kv_rows % 256 == 0));
+            const bool original_grid = slice_blocks >= QWEN35_PS_MIN_BLOCKS;
+            const bool plan_grid = q35 && K->ne[2] == 4 && kv_rows && Q->ne[1] > 64 && ggml_kperf_on(GGML_KPERF_QWEN35_PFPLAN);
+            const bool slice_ok = slice_layout && (original_grid || plan_grid);
             constexpr size_t slice_bytes = q35 ? QWEN35_PS4_NBYTES_SHARED : QWEN35_PS_NBYTES_SHARED;
             fattn_kernel_t slice_kernel = qwen35_pfslice_f16<DKQ, DV, ncols1, ncols2>;
             constexpr int n_cand = 6;
@@ -2248,9 +2248,23 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             if (run >= 0) {
                 const qwen35_pf_candidate & c = cand[run];
                 const bool f16_KV = !c.q8; // launch_fattn makes F16 copies of quantized K/V
+                fattn_pairs pairs = { original_grid && pair >= 0 ? cand[pair].kernel : nullptr, slice_bytes, QWEN35_PS_POOL_F2_PER_BLOCK };
+                if constexpr (q35) {
+                    // The pair row has already checked the base, layout, switches and occupancy of the ordinary pair.
+                    if (pair >= 0 && plan_grid) {
+                        static int plan_split[GGML_CUDA_MAX_DEVICES][2] = {};
+                        const fattn_kernel_t fill_kernel = qwen35_pfslice_f16<DKQ, DV, ncols1, ncols2, true>;
+                        if (qwen35_pf_same_split(plan_split[id][0], fattn_kernel, nthreads, nbytes_shared_total, keep_kernel, QWEN35_PF_NBYTES_SHARED, GGML_KPERF_QWEN35_PFPLAN, __func__) &&
+                            qwen35_pf_same_split(plan_split[id][1], fattn_kernel, nthreads, nbytes_shared_total, fill_kernel, slice_bytes, GGML_KPERF_QWEN35_PFPLAN, __func__)) {
+                            pairs.keep = keep_kernel;
+                            pairs.pair = slice_kernel;
+                            pairs.fill = fill_kernel;
+                        }
+                    }
+                }
                 launch_fattn<DV, ncols1, ncols2, T_K, T_V>
                     (ctx, dst, c.kernel, nwarps, QWEN35_PF_NBYTES_SHARED, nbatch_fa, f16_KV, f16_KV, true, false, warp_size_host, false, c.planar,
-                     pair >= 0 ? cand[pair].kernel : nullptr, slice_bytes, QWEN35_PS_POOL_F2_PER_BLOCK, /*zero_masked_V =*/ true);
+                     pairs, /*zero_masked_V =*/ true);
                 return;
             }
         }
@@ -2262,7 +2276,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     const bool zero_masked_V = amd_wmma_available(cc);
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload,
-         false, nullptr, 0, 0, zero_masked_V);
+         false, {}, zero_masked_V);
 }
 
 

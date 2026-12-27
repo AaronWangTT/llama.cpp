@@ -15,7 +15,7 @@
 #define QWEN35_PS4_NBYTES_SHARED (QWEN35_PS_QKV_BYTES + 32*(32 + 8)*sizeof(half))
 static_assert(QWEN35_PS4_NBYTES_SHARED <= 64*1024, "GQA4 shared memory");
 
-// The kernel runs for this many blocks or more (497 tokens and more with 2 KV heads: 63 output tiles are 32 blocks per head) on a row list of this many rows or more, otherwise the pfkeep kernel runs.
+// The original dispatcher requires both limits. qwen35.pfplan replaces the block limit for eligible GQA4 grids.
 // Measured on gfx1103 with 2 KV heads: 32 blocks are 1 to 2 ms per ubatch slower than pfkeep at 4k to 102k rows, and a list of up to 2048 rows 0.3 to 2 ms.
 #define QWEN35_PS_MIN_BLOCKS 64
 #define QWEN35_PS_MIN_ROWS   4096
@@ -78,7 +78,7 @@ static __device__ __forceinline__ void qwen35_ps4_store_mask(half * tile, const 
 // Launch with (iter_j + 1)/2 blocks per KV head and sequence; the last block of an odd number of output tiles has one.
 // The caller makes sure of what the pfvalu kernel needs (qwen35_pfattn_f16 with pfx).
 // none: the list has no first entry (indices[0] < 0), its padding entries load nothing (ggml_cuda_fa_row); qwen35_pfslice_f16 below takes the copy.
-template<int DKQ, int DV, int ncols1, int ncols2, bool none>
+template<int DKQ, int DV, int ncols1, int ncols2, bool none, bool fill_missing>
 static __device__ __forceinline__ void qwen35_pfslice_tile(
         const float2 * Q_in,
         const char   * K_ptr,
@@ -165,6 +165,9 @@ static __device__ __forceinline__ void qwen35_pfslice_tile(
     }
     if (2*J + 1 < iter_j) {
         stop1 = KV_max_ptr ? min(iter_k, KV_max_ptr[sequence*iter_j + 2*J + 1] / nbatch_fa) : iter_k;
+    } else if (fill_missing) {
+        // Missing partner only, never a real masked tile. Q is zero-filled and the stores check the query bound.
+        stop1 = stop0;
     }
     const int stop_blk = max(max(stop0, stop1), 1);
 
@@ -538,7 +541,7 @@ static __device__ __forceinline__ void qwen35_pfslice_tile(
 
 // qwen35_pfslice_tile for the row list of the slice of the block (Q->ne[3]): a list without a first entry (ggml_cuda_fa_row) takes the copy whose loads check
 // the entries. A branch in the K/V loop instead changes the basic blocks of the copy of a list with a first entry, and with them the bits of its result.
-template<int DKQ, int DV, int ncols1, int ncols2>
+template<int DKQ, int DV, int ncols1, int ncols2, bool fill_missing = false>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void qwen35_pfslice_f16(
         const float2 * Q_in,
@@ -569,7 +572,7 @@ static __global__ void qwen35_pfslice_f16(
     const int iter_z_gqa = (ne02/ne12 + ncols2 - 1) / ncols2;
     const int sequence   = blockIdx.x / (iter_j2*iter_z_gqa*ne12);
     const auto run = [&](auto none) {
-        qwen35_pfslice_tile<DKQ, DV, ncols1, ncols2, decltype(none)::value>(Q_in, K_ptr, V_ptr, mask_in, sinks_in, KV_max_ptr, KV_rows_ptr, dst_ptr, pool_ptr,
+        qwen35_pfslice_tile<DKQ, DV, ncols1, ncols2, decltype(none)::value, fill_missing>(Q_in, K_ptr, V_ptr, mask_in, sinks_in, KV_max_ptr, KV_rows_ptr, dst_ptr, pool_ptr,
             scale, max_bias, m0_, m1_, n_head_log2, logit_softcap, ne00, ne01, ne02, ne03, s01, s02, s03, ne10, ne11, ne12, ne13, s11, s12, s13,
             s21, s22, s23, ne31, ne32, ne33, s31, s32, s33);
     };

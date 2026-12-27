@@ -1,6 +1,6 @@
 // Fixture for qwen35.pfslice and qwen35moe.pfslice (ggml/src/ggml-cuda/qwen35-pfslice.cuh).
 // FLASH_ATTN_EXT with K/V row lists in the shapes of the prompt attention of qwen35moe (head size 256, GQA 8) and of qwen35 (GQA 4 with F16 KV), F16 and Q8_0 K/V.
-// The fixture runs every case on ROCm0 with the entries on and counts the *_PFSLICE_HIT lines: one per op that passes the guards of the candidate row, none for the others.
+// The fixture counts one *_PFSLICE_HIT per dispatch that runs a pair, including a paired prefix with a single-tile suffix.
 // Before its own cases it runs itself with GGML_KPERF_OFF=qwen35.pfslice,qwen35moe.pfslice (the pfkeep kernel) and with every entry of the FLASH_ATTN_EXT code off by name (FA_REF_OFF of hip-fa-ref.h,
 // not GGML_KPERF_OFF=all: the stock kernels), and compares the results bit for bit with both. That reference run checks before it loads a backend that each FA entry is off:
 // if one is on, the setup is invalid (exit 2) before any check of the fixture. Exit: 0 all checks passed, 1 a check failed, 2 the setup is invalid.
@@ -12,7 +12,8 @@
 // Replay: two shapes are computed 4 times in a row. The backend runs the first compute directly, captures the launches of the second and replays them for the third and
 // the fourth without the dispatch code (no trace line); all four results must be the same.
 // A row list that is not a multiple of 256 rows never reaches the kernel: the device does not take such an op, so launch_fattn always scans the mask for it.
-//   q35moe-hip-pfslice ABS_LIBDIR [--preflight]
+// --plan checks GQA4 dispatch and replay without reference files. Compare the digest across runs with pfplan, pfslice or pfqpre off.
+//   q35moe-hip-pfslice ABS_LIBDIR [--preflight|--plan]
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -47,7 +48,21 @@ static int g_keep   = 0; // Q35MOE_PFKEEP_HIT lines
 static int g_unused = 0; // "is not used" lines (occupancy of a kernel not the one of the stock kernel)
 static int g_rerun  = 0; // values of a later compute of a case that differ from its first compute
 
+static int g_pre, g_one, g_few, g_plan;
+static int g_expected_path, g_expected_prefix;
+
 static void log_callback(ggml_log_level level, const char * text, void *) {
+    g_pre += std::strstr(text, "_PFQPRE_HIT") != nullptr;
+    g_one += std::strstr(text, "QWEN35_FAGQA_HIT") != nullptr;
+    g_few += std::strstr(text, "QWEN35_FAGQA4_HIT") != nullptr;
+    if (std::strstr(text, "QWEN35_PFPLAN_HIT")) {
+        const char * fields = std::strstr(text, " path=");
+        int path, prefix, capacity;
+        check(fields && std::sscanf(fields, " path=%d prefix=%d capacity=%d", &path, &prefix, &capacity) == 3, "plan trace");
+        check(capacity == 12 && path == g_expected_path && prefix == g_expected_prefix, "plan selection");
+        ++g_plan;
+        return;
+    }
     if (std::strstr(text, "_PFSLICE_HIT")) {
         g_slice++;
         return;
@@ -73,6 +88,9 @@ struct fa_case {
     bool      shuffle; // the cells of a sequence in a shuffled order, otherwise in position order
     bool      special; // infinite and NaN values in K, V and the mask
     int       n_run = 1; // computes of the graph in a row; from the third on the backend replays the captured launches
+    bool      dense = false; // no row list
+    bool      pad_first = false;
+    int       gap = 0; // physical cells skipped halfway through a list
 };
 
 // qwen35moe.fa8q8 takes Q8_0 K/V with up to 8 tokens
@@ -98,9 +116,29 @@ static bool is_cpu_case(const fa_case & fc) {
     return fc.n_kv <= 1024 || (fc.gqa == 8 && fc.nh == 2 && fc.n_seq == 1 && fc.n_kv == MIN_ROWS && !fc.shuffle && (fc.n_tok == MIN_TOKENS || fc.n_tok == MIN_TOKENS - 15));
 }
 
+// Independent expectations for 12 resident blocks on the reference device.
+static int want_plan(const fa_case & fc) {
+    if (fc.gqa != 4 || fc.nh != 4 || fc.n_tok <= 64 || fc.n_seq != 1 || fc.type != GGML_TYPE_F16 ||
+            fc.dense || fc.n_kv < MIN_ROWS || fc.n_kv % 256 || !ggml_kperf_on(GGML_KPERF_QWEN35_PFPLAN)) {
+        return 0;
+    }
+    const int tiles = int((fc.n_tok + 15)/16);
+    if ((tiles >= 7 && tiles <= 10) || tiles == 13) {
+        return 1; // keep
+    }
+    if (tiles >= 15 && tiles % 6 == 3) {
+        return 4; // mixed
+    }
+    return tiles % 2 ? 3 : 2; // fill or pair
+}
+
 // A pair covers 32 queries with GQA4, 16 with GQA8.
 static int want_slice(const fa_case & fc) {
     if (fc.gqa == 4) {
+        const int plan = want_plan(fc);
+        if (plan) {
+            return plan != 1;
+        }
         return fc.type == GGML_TYPE_F16 && fc.n_seq == 1 && fc.n_kv >= MIN_ROWS && fc.n_kv % 256 == 0 &&
             ((fc.n_tok + 31)/32)*fc.nh >= MIN_BLOCKS;
     }
@@ -155,7 +193,7 @@ struct fa_op {
 };
 
 static fa_op make_op(ggml_context * ctx, const fa_case & fc) {
-    const int64_t n_cells = fc.n_kv*fc.n_seq;
+    const int64_t n_cells = (fc.n_kv + fc.gap)*fc.n_seq;
     fa_op op;
     op.k0 = ggml_new_tensor_3d(ctx, fc.type, HS, fc.nh, n_cells);
     op.v0 = ggml_new_tensor_3d(ctx, fc.type, HS, fc.nh, n_cells);
@@ -165,7 +203,9 @@ static fa_op make_op(ggml_context * ctx, const fa_case & fc) {
     ggml_tensor * k = ggml_permute(ctx, op.k0, 0, 2, 1, 3);
     ggml_tensor * v = ggml_permute(ctx, op.v0, 0, 2, 1, 3);
     ggml_tensor * q = ggml_permute(ctx, op.q0, 0, 2, 1, 3);
-    op.o = ggml_flash_attn_ext_rows(ctx, q, k, v, op.m, op.r, 1.0f/sqrtf(float(HS)), 0.0f, 0.0f);
+    const float scale = 1.0f/sqrtf(float(HS));
+    op.o = fc.dense ? ggml_flash_attn_ext(ctx, q, k, v, op.m, scale, 0.0f, 0.0f) :
+                      ggml_flash_attn_ext_rows(ctx, q, k, v, op.m, op.r, scale, 0.0f, 0.0f);
     ggml_prec_set_acc(op.o, GGML_PREC_F32);
     return op;
 }
@@ -179,7 +219,7 @@ static bool takes_op(ggml_backend_t be, const fa_case & fc) {
 }
 
 // the result of one case on a backend: of the last compute, the earlier ones must give the same values
-static std::vector<float> run_case(ggml_backend_t be, const fa_case & fc, const uint32_t seed) {
+static std::vector<float> run_case(ggml_backend_t be, const fa_case & fc, const uint32_t seed, uint64_t * digest = nullptr) {
     ggml_context * ctx = ggml_init({ ggml_tensor_overhead()*16 + ggml_graph_overhead(), nullptr, true });
     const fa_op op = make_op(ctx, fc);
     ggml_tensor * k0 = op.k0;
@@ -220,7 +260,7 @@ static std::vector<float> run_case(ggml_backend_t be, const fa_case & fc, const 
         std::vector<int32_t> rows(fc.n_kv*fc.n_seq, -1);
         std::vector<ggml_fp16_t> mask(fc.n_kv*fc.n_tok*fc.n_seq, ggml_fp32_to_fp16(-INFINITY));
         for (int64_t s = 0; s < fc.n_seq; ++s) {
-            // list entry i of the sequence is cell s*n_kv + perm[i]: the cells of the batch are the last n_tok cells in position order
+            // The last n_tok cells in logical order are the batch. A gap skips physical cells only.
             std::vector<int32_t> perm(fc.n_used);
             for (int64_t i = 0; i < fc.n_used; ++i) {
                 perm[i] = int32_t(i);
@@ -229,7 +269,8 @@ static std::vector<float> run_case(ggml_backend_t be, const fa_case & fc, const 
                 std::shuffle(perm.begin(), perm.end(), gen);
             }
             for (int64_t i = 0; i < fc.n_used; ++i) {
-                rows[s*fc.n_kv + i] = int32_t(s*fc.n_kv + perm[i]);
+                const int offset = perm[i] >= fc.n_used/2 ? fc.gap : 0;
+                rows[s*fc.n_kv + i] = int32_t(s*(fc.n_kv + fc.gap) + perm[i] + offset);
             }
             // token t sees the cells up to its own one
             for (int64_t t = 0; t < fc.n_tok; ++t) {
@@ -252,12 +293,24 @@ static std::vector<float> run_case(ggml_backend_t be, const fa_case & fc, const 
                 }
             }
         }
-        ggml_backend_tensor_set(r, rows.data(), 0, ggml_nbytes(r));
+        if (fc.pad_first) {
+            check(!fc.dense && fc.n_seq == 1 && fc.n_used < fc.n_kv, "padding case");
+            std::swap(rows[0], rows[fc.n_used]);
+            for (int64_t t = 0; t < fc.n_tok; ++t) {
+                std::swap(mask[t*fc.n_kv], mask[t*fc.n_kv + fc.n_used]);
+            }
+        }
+        if (!fc.dense) {
+            ggml_backend_tensor_set(r, rows.data(), 0, ggml_nbytes(r));
+        }
         ggml_backend_tensor_set(m, mask.data(), 0, ggml_nbytes(m));
     }
     std::vector<float> res(ggml_nelements(o));
     std::vector<float> first;
     for (int i = 0; i < fc.n_run; ++i) {
+        if (digest) {
+            ggml_backend_tensor_memset(o, i % 2 ? 0x55 : 0xff, 0, ggml_nbytes(o));
+        }
         check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
         ggml_backend_tensor_get(o, res.data(), 0, ggml_nbytes(o));
         if (i == 0) {
@@ -267,6 +320,27 @@ static std::vector<float> run_case(ggml_backend_t be, const fa_case & fc, const 
         for (size_t j = 0; j < res.size(); ++j) {
             g_rerun += std::memcmp(&first[j], &res[j], sizeof(float)) != 0;
         }
+    }
+    if (digest) {
+        const size_t size = ggml_nbytes(o);
+        const auto record = [&]() {
+            check(fc.special || std::all_of(res.begin(), res.end(), [](float x) { return std::isfinite(x); }), "nonfinite result");
+            const auto * bytes = reinterpret_cast<const unsigned char *>(res.data());
+            for (size_t j = 0; j < size; ++j) {
+                *digest = (*digest ^ bytes[j])*0x100000001b3ull;
+            }
+        };
+        record();
+        if (fc.special) {
+            check(std::any_of(res.begin(), res.end(), [](float x) { return !std::isfinite(x); }), "missing special values");
+        }
+        // A captured graph must observe the changed input without a new dispatch.
+        ggml_backend_tensor_memset(q0, 0, 0, ggml_nbytes(q0));
+        ggml_backend_tensor_memset(o, 0xff, 0, ggml_nbytes(o));
+        check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "changed query");
+        ggml_backend_tensor_get(o, res.data(), 0, ggml_nbytes(o));
+        check(fc.special || std::memcmp(res.data(), first.data(), ggml_nbytes(o)) != 0, "stale replay");
+        record();
     }
     ggml_gallocr_free(ga);
     ggml_free(ctx);
@@ -317,7 +391,7 @@ static std::vector<fa_case> make_cases() {
         cases.push_back({ 4, 4096, 4000, 1024, 4, 1, type, true, false });
         cases.push_back({ 4, 4096, 4000,  512, 4, 1, type, false, false });
     }
-    for (int64_t q : {480, 481, 513, 1001}) {
+    for (int64_t q : {65, 96, 97, 209, 225, 417, 449, 480, 481, 513, 1001}) {
         cases.push_back({ 4, 4096, 3900, q, 4, 1, GGML_TYPE_F16, true, false });
     }
     cases.push_back({ 4, 3840, 3800, 512, 4, 1, GGML_TYPE_F16, false, false });
@@ -333,13 +407,64 @@ static std::vector<fa_case> make_cases() {
     return cases;
 }
 
+static int test_plan(const char * dir) {
+    check(fa_ref_dir_ok(dir), "absolute library directory");
+    check(setenv("GGML_KPERF_TRACE", "qwen35.fagqa,qwen35.fagqa4,qwen35.pfqpre,qwen35.pfslice,qwen35.pfplan,qwen35moe.pfqpre,qwen35moe.pfkeep,qwen35moe.pfslice", 1) == 0, "trace");
+    check(ggml_kperf_on(GGML_KPERF_QWEN35_PFVALU) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFSLICE), "base entries off");
+    ggml_log_set(log_callback, nullptr);
+    ggml_backend_load_all_from_path(dir);
+
+    std::vector<fa_case> cases;
+    // Preserve the small grids. Above 64 check both ends of every 16-query band.
+    for (int q = 1; q <= 1024; ++q) {
+        if (q <= 64 || q % 16 <= 1 || q == 663) {
+            const int used = 8192 + q;
+            cases.push_back({ 4, (used+255)/256*256, used, q, 4, 1, GGML_TYPE_F16, false, false, 3 });
+        }
+    }
+    for (int q : {97, 209, 225, 417, 449, 481, 513, 1025, 2048}) {
+        cases.push_back({ 4, 3840, 3800, q, 4, 1, GGML_TYPE_F16, false, false, 3, false, false, 512 });
+        cases.push_back({ 4, 4096, 3901, q, 4, 1, GGML_TYPE_F16, false, false, 3, false, false, 512 });
+        cases.push_back({ 4, 4096, 3901, q, 4, 1, GGML_TYPE_F16, false, false, 3, true });
+        cases.push_back({ 4, 4096, 3901, q, 4, 1, GGML_TYPE_F16, false, false, 3, false, true });
+        cases.push_back({ 4, 4096, 3901, q, 4, 1, GGML_TYPE_F16, true, q >= 225, 3 });
+        cases.push_back({ 4, 4096, 3901, q, 4, 1, GGML_TYPE_Q8_0, true, false, 3 });
+        cases.push_back({ 4, 4096, 3901, q, 4, 2, GGML_TYPE_F16, false, false, 3 });
+        cases.push_back({ 4, 4096, 3901, q, 3, 1, GGML_TYPE_F16, false, false, 3 });
+        cases.push_back({ 8, 4096, 3901, q, 2, 1, GGML_TYPE_F16, false, false, 3 });
+    }
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const fa_case & fc = cases[i];
+        ggml_backend_t hip = ggml_backend_init_by_name("ROCm0", nullptr);
+        check(hip && takes_op(hip, fc), "plan case support");
+        const int p0 = g_pre, k0 = g_keep, s0 = g_slice, a0 = g_plan, o0 = g_one, f0 = g_few;
+        g_expected_path = want_plan(fc);
+        g_expected_prefix = g_expected_path == 4 ? int((fc.n_tok-1)/16 - 2)*16 : 0;
+        run_case(hip, fc, uint32_t(8000 + i), &hash);
+        const bool pre = fc.n_tok > 8 && (fc.gqa == 8 || ggml_kperf_on(GGML_KPERF_QWEN35_PFQPRE));
+        const bool slice = (fc.gqa == 8 || ggml_kperf_on(GGML_KPERF_QWEN35_PFSLICE)) && want_slice(fc);
+        check(g_one - o0 == 2*(fc.n_tok == 1) && g_few - f0 == 2*(fc.n_tok >= 2 && fc.n_tok <= 8), "small grid dispatch");
+        check(g_pre - p0 == 2*pre && g_keep - k0 == 2*want_keep(fc), "base dispatch");
+        check(g_plan - a0 == 2*(g_expected_path != 0) && g_slice - s0 == 2*slice, "plan dispatch");
+        check(g_unused == 0 && g_rerun == 0, "occupancy or replay mismatch");
+        ggml_backend_free(hip);
+    }
+    std::printf("PASS plan cases=%zu one=%d few=%d pre=%d keep=%d pair=%d plan=%d hash=%016llx\n",
+        cases.size(), g_one, g_few, g_pre, g_keep, g_slice, g_plan, (unsigned long long) hash);
+    return 0;
+}
+
 int main(int argc, char ** argv) {
+    if (argc == 3 && std::strcmp(argv[2], "--plan") == 0) {
+        return test_plan(argv[1]);
+    }
     // ABS_LIBDIR [--preflight]; "ABS_LIBDIR --ref entry|fa-ref FILE" is a reference run that the fixture starts
     const bool preflight = argc == 3 && std::strcmp(argv[2], "--preflight") == 0;
     const bool ref       = argc == 5 && std::strcmp(argv[2], "--ref") == 0;
     const bool ref_fa    = ref && std::strcmp(argv[3], "fa-ref") == 0;
     if ((argc != 2 && !preflight && !(ref && (ref_fa || std::strcmp(argv[3], "entry") == 0))) || !fa_ref_dir_ok(argv[1])) {
-        return fa_ref_usage("q35moe-hip-pfslice ABS_LIBDIR [--preflight]");
+        return fa_ref_usage("q35moe-hip-pfslice ABS_LIBDIR [--preflight|--plan]");
     }
     if (preflight) {
         return fa_ref_setup({}) ? 0 : 2;

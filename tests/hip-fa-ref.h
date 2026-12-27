@@ -27,7 +27,7 @@ extern char ** environ;
 // the entries that the FLASH_ATTN_EXT code reads (fattn.cu, fattn-common.cuh, fattn-mma-f16.cuh, the q35moe / qwen35 FA kernels)
 #define FA_REF_OFF "hip.fa_rows_f16,hip.sparse_wmma,hip.fasparse_dec,qwen35moe.pfattn,qwen35moe.pfvalu,qwen35moe.fa8q8,qwen35moe.pfqpre," \
     "qwen35moe.pfkeep,qwen35moe.pfslice,qwen35moe.pfplanar,qwen35moe.pfoffset,qwen35moe.fagqa,qwen35moe.fagqa4,qwen35moe.fagqa4_burst," \
-    "qwen35moe.fa4valu,qwen35moe.fa4pipe,qwen35.pfattn,qwen35.pfvalu,qwen35.pfqpre,qwen35.pfslice,qwen35.fagqa,qwen35.fagqa4"
+    "qwen35moe.fa4valu,qwen35moe.fa4pipe,qwen35.pfattn,qwen35.pfvalu,qwen35.pfqpre,qwen35.pfslice,qwen35.pfplan,qwen35.fagqa,qwen35.fagqa4"
 
 // the FA entries by id (an inventory of its own, not parsed from FA_REF_OFF): the reference process checks that each one is off
 static const ggml_kperf FA_ENTRIES[] = {
@@ -35,7 +35,7 @@ static const ggml_kperf FA_ENTRIES[] = {
     GGML_KPERF_QWEN35MOE_PFATTN, GGML_KPERF_QWEN35MOE_PFVALU, GGML_KPERF_QWEN35MOE_FA8Q8, GGML_KPERF_QWEN35MOE_PFQPRE, GGML_KPERF_QWEN35MOE_PFKEEP,
     GGML_KPERF_QWEN35MOE_PFSLICE, GGML_KPERF_QWEN35MOE_PFPLANAR, GGML_KPERF_QWEN35MOE_PFOFFSET, GGML_KPERF_QWEN35MOE_FAGQA,
     GGML_KPERF_QWEN35MOE_FAGQA4, GGML_KPERF_QWEN35MOE_FAGQA4_BURST, GGML_KPERF_QWEN35MOE_FA4VALU, GGML_KPERF_QWEN35MOE_FA4PIPE,
-    GGML_KPERF_QWEN35_PFATTN, GGML_KPERF_QWEN35_PFVALU, GGML_KPERF_QWEN35_PFQPRE, GGML_KPERF_QWEN35_PFSLICE, GGML_KPERF_QWEN35_FAGQA, GGML_KPERF_QWEN35_FAGQA4,
+    GGML_KPERF_QWEN35_PFATTN, GGML_KPERF_QWEN35_PFVALU, GGML_KPERF_QWEN35_PFQPRE, GGML_KPERF_QWEN35_PFSLICE, GGML_KPERF_QWEN35_PFPLAN, GGML_KPERF_QWEN35_FAGQA, GGML_KPERF_QWEN35_FAGQA4,
 };
 
 // true if each FA entry is off for each model scope of scopes (ggml_kperf_on_for), or, with no scopes, in this process that sets no model

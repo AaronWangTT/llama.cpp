@@ -10,7 +10,7 @@
 // WGP_MODE bit (bit 29 of COMPUTE_PGM_RSRC1) clear. The mode does not change the results, only the speed, so no other test sees a lost attribute.
 // Only the device code is read. Of the file around it one thing is checked: the section headers of an ELF file (a shared library, an object file) are inside the file, they are at its end. A static archive that is cut behind its last bundle passes.
 // The library must have gfx1103 among its device targets and the flash attention kernels (GGML_CUDA_FA): the test is registered for such builds only.
-// Without patterns it checks the kernels of the 8 x 8 instance for head size 256: qwen35_pfattn_f16<256, 256, 8, 8, pfx> for every pfx and qwen35_pfslice_f16<256, 256, 8, 8>,
+// Without patterns it checks qwen35_pfattn_f16 (all pfx) and qwen35_pfslice_f16 for the 8 x 8 and 16 x 4 instances with head size 256,
 // and the 4 instances of mmq_dense_pipe for hip.mmq_dense_valu (mmq_dense_pipe<4, 2, dbuf, min_waves, check_rows, true, true>).
 // Compiled with GGML_HIP_GFX1103_FAST (the library has the kperf paths: gfx1103 is its only device target) it also checks the kernels of qwen35moe.upq8 and qwen35moe.actq8 (q35moe-exptail.cuh), which only such a library has: q35moe_exptail_upq8<GGML_TYPE_Q4_K> and <GGML_TYPE_Q5_K>, 232 and 251 vector registers with ROCm 10.1.0, and q35moe_exptail_act<GGML_TYPE_Q4_K or GGML_TYPE_Q5_K, false or true>, 191 to 255.
 //   test-hip-kernel-scratch LIBGGML_HIP [[cu:]PATTERN...]
@@ -32,6 +32,7 @@
 // the template arguments are part of the mangled name: I, then L i <value> E per int argument. The attention patterns stop in front of pfx.
 static const char * const DEFAULT_PATTERNS[] = {
     "qwen35_pfattn_f16ILi256ELi256ELi8ELi8E",
+    "qwen35_pfattn_f16ILi256ELi256ELi16ELi4E",
     "qwen35_pfslice_f16ILi256ELi256ELi8ELi8E",
     "qwen35_pfslice_f16ILi256ELi256ELi16ELi4E",
     // hip.mmq_dense_valu: mmq_dense_pipe<4, 2, dbuf, min_waves, check_rows, fma_c = true, lean = true> (mmq-dense-pipe.cuh), the dense Q8_0
