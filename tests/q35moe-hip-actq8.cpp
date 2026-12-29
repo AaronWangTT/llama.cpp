@@ -283,8 +283,12 @@ int main(int argc, char ** argv) {
     const bool qwen4 = argc > 2 && !std::strcmp(argv[2], "--qwen4");
     const int first_size = qwen4 ? 3 : 2;
     setenv("GGML_KPERF_TRACE", "qwen35moe.actq8,qwen35moe.qshare,qwen35moe.mmids,qwen4.moe_rows,qwen4.down_q6", 1);
-    ggml_kperf_set_model(qwen4 ? "qwen4exp" : "qwen35moe");
-    // the entry needs qwen35moe.pfres (the table turns it off with pfres) and acts only on the kernels of qwen35moe.exptail
+    // The synthetic graph feeds Qwen4 experts from Qwen3.5 PFRES, not from HC. The reference still runs as qwen35moe.
+    ggml_kperf_set_model(qwen4 ? nullptr : "qwen35moe");
+    if (qwen4) {
+        check(ggml_kperf_on(GGML_KPERF_QWEN35MOE_PFRES), "the mixed fixture requires the PFRES producer");
+        check(ggml_kperf_on(GGML_KPERF_QWEN4_MOE_ROWS) == ggml_kperf_on_for(GGML_KPERF_QWEN4_MOE_ROWS, "qwen4exp"), "Qwen4 panel scope");
+    }
     const bool on     = ggml_kperf_on(GGML_KPERF_QWEN35MOE_ACTQ8) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL);
     const bool qshare = ggml_kperf_on(GGML_KPERF_QWEN35MOE_QSHARE) && ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL);
 
