@@ -1,4 +1,5 @@
 #include "ggml-cuda/qwen4-q8-layout.h"
+#include "ggml-cuda/qwen4-moe-grid.h"
 
 #include <cstdio>
 #include <vector>
@@ -42,7 +43,75 @@ static bool check(int k, int n, size_t extra) {
     return cursor == bytes(k, n);
 }
 
+struct descriptor {
+    int expert, col_low, col_high, padding;
+};
+
+static bool check_q45(const std::vector<descriptor> & src, int expected) {
+    const int n = (int) src.size();
+    int pairs = 0;
+    for (int i = n - 1; i >= 0; --i) {
+        const descriptor s = qwen4_moe::q45_tile(src.data(), n, i);
+        const descriptor & a = src[i];
+        if (s.col_high - s.col_low > 64) {
+            if (i + 1 >= n || s.expert != a.expert || s.col_low != a.col_low || a.col_high - a.col_low != 64 ||
+                    src[i + 1].expert != s.expert || src[i + 1].col_low != a.col_high || src[i + 1].col_high != s.col_high ||
+                    s.col_high - s.col_low > 80) {
+                return false;
+            }
+            const descriptor next = qwen4_moe::q45_tile(src.data(), n, i + 1);
+            if (next.col_low != next.col_high) {
+                return false;
+            }
+            ++pairs;
+        } else if (s.col_low == s.col_high && a.col_low != a.col_high) {
+            if (i == 0) {
+                return false;
+            }
+            const descriptor prev = qwen4_moe::q45_tile(src.data(), n, i - 1);
+            if (prev.col_high != a.col_high || prev.col_high - prev.col_low <= 64) {
+                return false;
+            }
+        } else if (s.expert != a.expert || s.col_low != a.col_low || s.col_high != a.col_high) {
+            return false;
+        }
+    }
+    return pairs == expected;
+}
+
+static bool check_tails() {
+    for (int w = 0; w <= 64; ++w) {
+        for (int full = 1; full <= 4; ++full) {
+            for (int pad = 0; pad <= 1; ++pad) {
+                std::vector<descriptor> tiles(pad);
+                int col = 13;
+                for (int i = 0; i < full; ++i, col += 64) {
+                    tiles.push_back({ 1, col, col + 64, 0 });
+                }
+                tiles.push_back({ 1, col, col + w, 0 });
+                if (!check_q45(tiles, w > 0 && w <= 16)) {
+                    return false;
+                }
+                tiles.back().expert = 2;
+                if (!check_q45(tiles, 0)) {
+                    return false;
+                }
+                tiles.back() = { 1, col + 1, col + 1 + w, 0 };
+                if (!check_q45(tiles, 0)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return check_q45({ { 1, 0, 64, 0 }, {}, { 1, 64, 72, 0 } }, 0) &&
+           check_q45({ { 1, 0, 64, 0 }, { 1, 64, 80, 0 }, { 2, 80, 144, 0 }, { 2, 144, 145, 0 } }, 2);
+}
+
 int main() {
+    if (!check_tails()) {
+        std::fprintf(stderr, "FAIL: Q4/Q5 full tile and short tail ownership\n");
+        return 1;
+    }
     const bool ok = check(2048, 12288, 985088) && !qwen4_q8::bytes(4096, 2048) && !qwen4_q8::bytes(8192, 260) &&
         !qwen4_q8::bytes(INT64_MAX, 12288) && !qwen4_q8::bytes(2048, -1);
     printf("%s: shared Q8 row, scale and allocation offsets\n", ok ? "PASS" : "FAIL");

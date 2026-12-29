@@ -256,6 +256,47 @@ static void launch_tiles(const mmq_args & a, cudaStream_t stream) {
 }
 } // namespace qwen4_q8
 
+// Gate and Up use token-major Q8 blocks. Down can only take the compact DS4 output of Up.
+static bool qwen4_try_q45(const ggml_backend_cuda_context & ctx, const mmq_args & a, cudaStream_t stream,
+        const int * ya, bool compact, const float * gate, void * vy, bool d4) {
+    const bool q4 = a.type_x == GGML_TYPE_Q4_K;
+    if ((!q4 && a.type_x != GGML_TYPE_Q5_K) || a.J_best != 64 || a.nchannels_x != 256 || a.nchannels_y != 1 ||
+            a.nsamples_y != 1 || a.stride_channel_x != 4096 || !a.x || (uintptr_t) a.x % 16 || !a.tile_spec || !a.ids_dst) {
+        return false;
+    }
+    const size_t limit = ggml_cuda_info().devices[ctx.device].smpbo;
+    if (limit < qwen4_q45_rows_shared) {
+        return false;
+    }
+    constexpr size_t shared = qwen4_q45_rows_shared;
+    const dim3 grid(a.nrows_x/128, a.ntj), block(32, 4, 2);
+    if (compact) {
+        if (ya || vy || gate || q4 || a.ncols_x != 512 || a.nrows_x != 2048 || a.nrows_dst != 2048 ||
+                a.stride_row_x != 2 || !a.y || (uintptr_t) a.y % 16 || ctx.q35moe_upq8.ds_layout != MMQ_Q8_1_DS_LAYOUT_DS4 ||
+                (const void *) a.y != ctx.q35moe_upq8.q8) {
+            return false;
+        }
+        const auto kernel = qwen4_q45_rows<GGML_TYPE_Q5_K, false, true>;
+        kernel<<<grid, block, shared, stream>>>(a.x, a.y, a.ids_dst, a.tile_spec, a.dst, nullptr, nullptr,
+                a.stride_row_x, a.stride_channel_x, 4, a.nrows_dst, a.ncols_y, false);
+    } else {
+        if (!ya || (uintptr_t) ya % 16 || a.ncols_x != 2048 || a.nrows_x != 512 || a.nrows_dst != 512 ||
+                a.stride_row_x != 8 || (vy && (!gate || (uintptr_t) vy % 16))) {
+            return false;
+        }
+        const auto kernel = vy ? (q4 ? qwen4_q45_rows<GGML_TYPE_Q4_K, true>  : qwen4_q45_rows<GGML_TYPE_Q5_K, true>) :
+                                 (q4 ? qwen4_q45_rows<GGML_TYPE_Q4_K, false> : qwen4_q45_rows<GGML_TYPE_Q5_K, false>);
+        kernel<<<grid, block, shared, stream>>>(a.x, ya, a.ids_dst, a.tile_spec, a.dst, gate, vy,
+                a.stride_row_x, a.stride_channel_x, 16, a.nrows_dst, a.ncols_y, d4);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_MOE_ROWS)) {
+        GGML_LOG_INFO("QWEN4_MOE_ROWS_HIT role=%d bits=%d cols=%lld\n", compact ? 2 : int(vy != nullptr),
+                q4 ? 4 : 5, (long long) a.ncols_y);
+    }
+    return true;
+}
+
 static thread_local bool qwen4_down_q6_reference = false;
 
 bool ggml_cuda_qwen4_down_q6_reference(bool reference) {
@@ -284,7 +325,7 @@ static bool mmq_dense_pipe_wanted(const ggml_tensor * src0, const ggml_tensor * 
         src0->ne[0] % ggml_cuda_mmq_get_K_vram(src0->type, J, fallback, cc, prec_src1) == 0;
 }
 
-template <bool packed = false>
+template <bool packed = false, int share_cols = 0>
 static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cudaStream_t stream) {
     constexpr int nwr = 4;
     constexpr int nwc = 2;
@@ -295,6 +336,15 @@ static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cu
     const dim3 block_dims(32, nwr*nwc, 1);
     const size_t nbytes_stage = (I*mmq_dense_pipe_xs + mmq_dense_pipe_J*mmq_dense_pipe_ys) * sizeof(int);
     const bool check_rows = args.nrows_x % I != 0;
+    if constexpr (share_cols > 0) {
+        static_assert(packed, "shared tail needs resident weights");
+        const int extra = args.ncols_dst - mmq_dense_pipe_J;
+        GGML_ASSERT(!check_rows && (extra == share_cols || (share_cols == 4 && extra == 3)) && args.ntj == 1 && G == 1);
+        mmq_dense_pipe<nwr, nwc, false, 6, false, true, true, true, share_cols><<<block_nums, block_dims,
+                nbytes_stage + I*4*sizeof(float2), stream>>>(args.x, args.y, args.dst, args.nrows_x, args.ncols_dst,
+                args.stride_row_x, args.ncols_y, args.nrows_dst, args.ncols_x / QK8_0, args.ntj);
+        return;
+    }
     // Up to 24 tiles (one round of 4 tiles per WGP) the latency of a stage is not hidden by other tiles: two buffers.
     const bool dbuf = nti*args.ntj <= 24;
     const bool fma_c = ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_FMA);
@@ -328,6 +378,39 @@ static void mmq_dense_pipe_launch(const mmq_args & args, const int col_group, cu
 #endif // defined(GGML_USE_HIP)
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+// Only the direct resident GDN product can share its last full weight tile.
+static bool qwen4_gdn_share(const mmq_args & args, int col_group, cudaStream_t stream) {
+    const int tail = args.ncols_dst % mmq_dense_pipe_J;
+    if (tail < 1 || tail > 4 || args.ntj < 4 || args.ncols_dst > 2048 || args.ncols_dst != args.ncols_y ||
+            args.nrows_dst != args.nrows_x || !ggml_kperf_on(GGML_KPERF_QWEN4_GDN_Q8)) {
+        return false;
+    }
+    // Keep the full activation pitch in both launches.
+    mmq_args body = args;
+    body.ncols_dst -= mmq_dense_pipe_J + tail;
+    body.ntj = body.ncols_dst / mmq_dense_pipe_J;
+    mmq_dense_pipe_launch<true>(body, col_group, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    mmq_args edge = args;
+    edge.y += body.ncols_dst * (sizeof(block_q8_1_mmq)/sizeof(int));
+    edge.dst += body.ncols_dst * args.nrows_dst;
+    edge.ncols_dst -= body.ncols_dst;
+    edge.ntj = 1;
+    if (tail == 1) {
+        mmq_dense_pipe_launch<true, 1>(edge, 1, stream);
+    } else if (tail == 2) {
+        mmq_dense_pipe_launch<true, 2>(edge, 1, stream);
+    } else {
+        mmq_dense_pipe_launch<true, 4>(edge, 1, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_GDN_Q8)) {
+        GGML_LOG_INFO("QWEN4_GDN_SHARE_HIT cols=%lld tail=%d\n", (long long) args.ncols_dst, tail);
+    }
+    return true;
+}
+
 // hip.mmq_kquant_xs: the kernels of mmq-kquant-xs.cuh take a dense Q4_K, Q5_K or Q6_K product of 64 or more columns on gfx1103 (they do
 // not use J, col_group or the column order of hip.mmq_kquant_order). Not fallback: rows % 128 == 0. Q4_K/Q5_K not for 65 to 99 columns.
 // Q6_K only when qwen35.q6k_mmq sends it to MMQ. x: 16-byte aligned base (Q4_K/Q5_K rows are read in 16-byte units, Q6_K rows in 2-byte units).
@@ -657,6 +740,11 @@ static void ggml_cuda_mul_mat_q_impl(
 #endif
 #if defined(GGML_USE_HIP)
         if (dense_pipe) {
+#if defined(GGML_HIP_GFX1103_FAST)
+            if (direct && !fallback && nb1 == ne01*sizeof(float) && qwen4_gdn_share(args, col_group, stream)) {
+                return;
+            }
+#endif
             if (ggml_kperf_trace(GGML_KPERF_HIP_MMQ_DENSE_PIPE)) {
                 GGML_LOG_INFO("HIP_MMQ_DENSE_PIPE_HIT %s rows=%lld k=%lld cols=%lld group=%d tiles=%lld fma=%d valu=%d\n", dst->name,
                     (long long) ne01, (long long) ne00, (long long) ne11, col_group, (long long) ((ne01 + 63)/64*ntj),
@@ -710,6 +798,9 @@ static void ggml_cuda_mul_mat_q_impl(
     bool                        make_src1   = true; // column lists and Q8_1 copy of src1
     bool                        make_lists  = true; // column lists only
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    const bool rows = q35moe_exptail && ne12 >= 256 && ne12 <= 2048 && !ctx.qshare.captured && ctx.curr_stream_no == 0 &&
+            ctx.qshare.node == dst && ggml_kperf_on(GGML_KPERF_QWEN4_MOE_ROWS) && q35moe_mmids_enabled() &&
+            n_expert_used == q35moe_exptail_n_used && ne_get_rows == 8*ne12 && ntj == 256 + (ne_get_rows + 63)/64 && q35moe_mmids_fits(ne12);
     // qwen35moe.qshare: the column lists and the Q8_1 copy of src1 stay in the context, gate takes the ones of up
     if (q35moe_qshare_experts_wanted(ctx, src1, ids, dst, cc, q35moe_exptail, dedup_bcast)) {
         make_src1 = !q35moe_qshare_take(ctx, src1, ids, mmq_get_q8_1_ds_layout(src0->type), ne10_padded, ne02, J_best,
@@ -771,7 +862,7 @@ static void ggml_cuda_mul_mat_q_impl(
         // qwen35moe.mmids: the same lists from a kernel with 256 threads per expert, for prompt ubatches
         if (q35moe_exptail && q35moe_mmids_enabled() && n_expert_used == q35moe_exptail_n_used && ne12 >= q35moe_mmids_min_tokens && q35moe_mmids_fits(ne12)) {
             q35moe_mm_ids_launch((const int32_t *) ids->data, ids_src1_d, ids_dst_d, tile_spec_d,
-                ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+                ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream, rows);
         } else
 #endif
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1_d, ids_dst_d, tile_spec_d,
@@ -841,16 +932,26 @@ static void ggml_cuda_mul_mat_q_impl(
         // qwen35moe.upq8 (ggml_cuda_q35moe_upq8): the up product writes the Q8_1 copy of SwiGLU(gate, up), not dst
         if (ctx.q35moe_upq8.glu != nullptr && !ctx.q35moe_upq8.made && ctx.q35moe_upq8.glu->src[1] == dst) {
             GGML_ASSERT(dedup_bcast && ctx.q35moe_upq8.size >= ne_get_rows*(ne01/QK8_1_MMQ)*sizeof(block_q8_1_mmq));
-            q35moe_exptail_launch(args, cc, prec_src1, stream, (const float *) ctx.q35moe_upq8.glu->src[0]->data, ctx.q35moe_upq8.q8,
-                ctx.q35moe_upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4, actq8 ? (const int *) ctx.q35moe_actq8.ptr : nullptr);
+            const float * gate = (const float *) ctx.q35moe_upq8.glu->src[0]->data;
+            const bool d4 = ctx.q35moe_upq8.ds_layout == MMQ_Q8_1_DS_LAYOUT_D4;
+            const int * ya = actq8 ? (const int *) ctx.q35moe_actq8.ptr : nullptr;
+            if (!rows || !actq8 || !qwen4_try_q45(ctx, args, stream, ya, false, gate, ctx.q35moe_upq8.q8, d4)) {
+                q35moe_exptail_launch(args, cc, prec_src1, stream, gate, ctx.q35moe_upq8.q8, d4, ya);
+            }
             ctx.q35moe_upq8.made = true;
             return;
         }
         // Only IDSHARE can supply the lists for a non-broadcast activation.
-        const bool down_q6 = ggml_qwen4_down_q6_site(dst, upq8_made, !dedup_bcast && !make_lists) &&
+        const bool shared_lists = !dedup_bcast && !make_lists;
+        const bool compact = upq8_made && shared_lists && args.type_x == GGML_TYPE_Q5_K;
+        const int * ya = actq8 ? (const int *) ctx.q35moe_actq8.ptr : nullptr;
+        if (rows && (actq8 || compact) && qwen4_try_q45(ctx, args, stream, ya, compact, nullptr, nullptr, false)) {
+            return;
+        }
+        const bool down_q6 = ggml_qwen4_down_q6_site(dst, upq8_made, shared_lists) &&
+            ggml_cuda_info().devices[ctx.device].smpbo >= qwen4_down_q6_panel::shared &&
             !ctx.qshare.captured && ctx.curr_stream_no == 0 && ggml_kperf_on(GGML_KPERF_QWEN4_DOWN_Q6) && !qwen4_down_q6_reference;
-        q35moe_exptail_launch(args, cc, prec_src1, stream, nullptr, nullptr, false,
-                actq8 ? (const int *) ctx.q35moe_actq8.ptr : nullptr, down_q6);
+        q35moe_exptail_launch(args, cc, prec_src1, stream, nullptr, nullptr, false, ya, down_q6);
         if (down_q6 && ggml_kperf_trace(GGML_KPERF_QWEN4_DOWN_Q6)) {
             GGML_LOG_INFO("QWEN4_DOWN_Q6_HIT tokens=%lld\n", (long long) dst->ne[2]);
         }

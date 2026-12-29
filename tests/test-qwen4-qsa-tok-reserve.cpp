@@ -485,11 +485,26 @@ static void check_sched_piece() {
     tokens[p].has_embd = true;
     check(!prompt(), "mixed embedding");
     tokens[p].has_embd = false;
-    for (int n : { 2047, 1025, 1024, 4, 1 }) {
+    for (int n : { 2047, 1793, 1536, 1535, 1281, 1280, 1279, 1025, 1024, 4, 1 }) {
         tokens.resize(n);
         b.n_tokens = n;
         check(!prompt(), "partial call " + std::to_string(n));
+        tokens.back().output = true;
+        outputs[n-1] = 1;
+        check(llama_sched_piece_prompt(tokens, b, p, 1, c.n_seq_max, true) == (n >= 1280), "output at actual end of short pair");
+        tokens.back().output = false;
+        outputs[n-1] = 0;
     }
+    for (uint32_t tail : { 256u, 511u, 512u, 1023u }) {
+        check(llama_sched_short_pair(p, p + tail, tail - 2, 0, 4, 2048, 1024, 2048, 4096), "last safe rollback length");
+        check(!llama_sched_short_pair(p, p + tail, tail - 1, 0, 4, 2048, 1024, 2048, 4096), "tail must use prompt GDN");
+    }
+    check(llama_sched_short_pair(p, 1536, 3, 512, 4, 2048, 1536, 2048, 4096), "aligned prefix at unscored limit");
+    check(!llama_sched_short_pair(p, 1537, 3, 512, 4, 2048, 1536, 2304, 4096), "one token beyond budget");
+    check(!llama_sched_short_pair(p, 1536, 3, 511, 4, 2048, 1536, 2048, 4096), "incomplete prefix pool");
+    check(!llama_sched_short_pair(p, 1280, 3, UINT32_MAX - 3, 4, 2048, 1024, 2048, 4096), "prefix sum cannot wrap");
+    check(!llama_sched_short_pair(p, 2047, 3, 0, 4, 1024, 1024, 2048, 4096), "scored tail");
+    check(!llama_sched_short_pair(p, 2047, 3, 0, 4, 2048, 1024, 4352, 4096), "past GF limit");
 }
 
 int main() {

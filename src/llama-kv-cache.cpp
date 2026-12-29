@@ -960,20 +960,20 @@ static uint32_t kv_search_start(uint32_t head, uint32_t used, uint32_t n_tokens)
     return head > used + 2ull*n_tokens ? 0 : head;
 }
 
-llama_kv_cache::slot_info llama_kv_cache::find_paired_slot(llama_seq_id seq_id, uint32_t piece) const {
-    if (n_stream != 1 || n_swa != 0 || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || !piece) {
+llama_kv_cache::slot_info llama_kv_cache::find_paired_slot(llama_seq_id seq_id, uint32_t piece, uint32_t tail) const {
+    if (n_stream != 1 || n_swa != 0 || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || !tail || tail > piece) {
         return {};
     }
     const auto & cells = get_cells(seq_id);
     const uint32_t used = cells.get_used();
     const uint32_t head = v_heads[0];
-    if (2ull*piece > cells.size() - used || kv_search_start(head, used, piece) != kv_search_start(head, used, 2*piece)) {
+    if ((uint64_t) piece + tail > cells.size() - used || kv_search_start(head, used, piece) != kv_search_start(head, used, piece + tail)) {
         return {};
     }
 
     // Without SWA both searches consume the same free cells in order, unless the second piece restarts at zero.
     llama_ubatch pair = {};
-    pair.n_tokens = pair.n_seq_tokens = 2*piece;
+    pair.n_tokens = pair.n_seq_tokens = piece + tail;
     pair.n_seqs = pair.n_seqs_unq = 1;
     pair.seq_id_unq = &seq_id;
     auto slot = find_slot(pair, false);
@@ -981,7 +981,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_paired_slot(llama_seq_id seq_id, 
         return {};
     }
     const uint32_t next = slot.idxs[0][piece - 1] + 1;
-    if (kv_search_start(next, used + piece, piece) != next) {
+    if (kv_search_start(next, used + piece, tail) != next) {
         return {};
     }
     return slot;

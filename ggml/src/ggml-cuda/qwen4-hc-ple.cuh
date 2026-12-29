@@ -2122,7 +2122,8 @@ static int qwen4_hc_lo_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
 // qwen4.hc_down_fma (fma_c = true): float(C)*dA is fma(as_float(C), dA, -1.5*2^23*dA) as in hip.mmq_dense_fma: one rounding of the same exact
 // value, 2 VALU per value and block of 32 instead of 3 (1.5*2^23*dA is exact in F32 for the half scales of Q8_0). The same bits for finite
 // scales: a zero product can change its sign, which the sums (from +0) do not keep.
-template <bool split = false, bool fma_c = false>
+// Specialize only the four-stream split FMA path. Each step keeps the original K order.
+template <bool split = false, bool fma_c = false, bool lean = false>
 __launch_bounds__(256, split ? 6 : 4)
 static __global__ void qwen4_hc_down_q8_kernel(
         const char * __restrict__ w_di,
@@ -2156,6 +2157,8 @@ static __global__ void qwen4_hc_down_q8_kernel(
     constexpr int   magic_i   = 0x4B400000;
     constexpr float magic_f   = 12582912.0f;
 
+    static_assert(!lean || (split && fma_c));
+    constexpr int inject = lean ? 2 : tile_C::ne; // Rows 2*l + lane/16 below four.
     int  jt, ib;
     bool do_inj, do_lo = true;
     if constexpr (split) {
@@ -2276,13 +2279,21 @@ static __global__ void qwen4_hc_down_q8_kernel(
         }
     };
 
+    // Only a split main block can reuse the idle inject slab for scale pairs.
+    static_assert(2 * I * 4 <= 16 * xs_stride);
+    float2 * das = (float2 *) (xs + I * xs_stride);
     auto store_stage = [&](const stage_regs & r) {
         if (do_lo) {
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
                 xs[(p * 8 + w) * xs_stride + lane] = r.xq[p];
             }
-            ((float *) xs)[(t / 4) * xs_stride + 32 + t % 4] = __half2float(r.xd);
+            if constexpr (lean) {
+                const float d = __half2float(r.xd);
+                das[t] = make_float2(d, -magic_f * d);
+            } else {
+                ((float *) xs)[(t / 4) * xs_stride + 32 + t % 4] = __half2float(r.xd);
+            }
         }
         if (do_inj) {
 #pragma unroll
@@ -2307,8 +2318,16 @@ static __global__ void qwen4_hc_down_q8_kernel(
         }
     };
 
+    int magic[tile_C::ne];
+    if constexpr (lean) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            magic[l] = magic_i;
+            asm volatile("" : "+v"(magic[l]));
+        }
+    }
     float sum[NJ * tile_C::ne]  = { 0.0f };
-    float sum_inj[tile_C::ne]   = { 0.0f }; // 8-warp-parallel inject: warp w computes cols [w*16 .. w*16+15]!
+    float sum_inj[inject]   = { 0.0f }; // 8-warp-parallel inject: warp w computes cols [w*16 .. w*16+15]!
     stage_regs r;
     load_stage(r, 0);
 
@@ -2333,9 +2352,16 @@ static __global__ void qwen4_hc_down_q8_kernel(
             [[maybe_unused]] float mdA[tile_C::ne];
 #pragma unroll
             for (int l = 0; l < tile_C::ne; ++l) {
-                dA[l] = xf[(wr * tile_A::I + tile_C::get_i(l)) * xs_stride + 32 + k01 / QI8_0];
-                if constexpr (fma_c) {
-                    mdA[l] = -magic_f * dA[l];
+                const int row = wr * tile_A::I + tile_C::get_i(l);
+                if constexpr (lean) {
+                    const float2 dm = das[row * 4 + k01 / QI8_0];
+                    dA[l] = dm.x;
+                    mdA[l] = dm.y;
+                } else {
+                    dA[l] = xf[row * xs_stride + 32 + k01 / QI8_0];
+                    if constexpr (fma_c) {
+                        mdA[l] = -magic_f * dA[l];
+                    }
                 }
             }
 #pragma unroll
@@ -2348,7 +2374,7 @@ static __global__ void qwen4_hc_down_q8_kernel(
                 tile_C C;
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    C.x[l] = magic_i;
+                    C.x[l] = lean ? magic[l] : magic_i;
                 }
                 mma(C, A, B);
 #pragma unroll
@@ -2367,9 +2393,9 @@ static __global__ void qwen4_hc_down_q8_kernel(
             if (do_inj) {
                 tile_A Ai;
                 load_ldmatrix(Ai, xs + I * xs_stride + k01, xs_stride);
-                float dAi[tile_C::ne];
+                float dAi[inject];
 #pragma unroll
-                for (int l = 0; l < tile_C::ne; ++l) {
+                for (int l = 0; l < inject; ++l) {
                     dAi[l] = xf[(I + tile_C::get_i(l)) * xs_stride + 32 + k01 / QI8_0];
                 }
                 const int j0_i = w * tile_C::J;
@@ -2384,7 +2410,7 @@ static __global__ void qwen4_hc_down_q8_kernel(
                 }
                 mma(Ci, Ai, Bi);
 #pragma unroll
-                for (int l = 0; l < tile_C::ne; ++l) {
+                for (int l = 0; l < inject; ++l) {
                     if constexpr (fma_c) {
                         const float cA = fmaf(__int_as_float(Ci.x[l]), dAi[l], -magic_f * dAi[l]);
                         sum_inj[l] = fmaf(cA, dBi, sum_inj[l]);
@@ -2401,7 +2427,7 @@ static __global__ void qwen4_hc_down_q8_kernel(
     if (do_inj) {
         const int64_t stride_sc = n_lo + hc;
 #pragma unroll
-        for (int l = 0; l < tile_C::ne; ++l) {
+        for (int l = 0; l < inject; ++l) {
             const int tl = w * tile_C::J + tile_C::get_j(l);
             const int ri = tile_C::get_i(l);
             if (tl < j_sup && ri < (int) hc) {
@@ -2676,7 +2702,12 @@ static int qwen4_hc_down_q8_try(ggml_backend_cuda_context & ctx, const ggml_cgra
         // 1D grid: the G x n_ib x n_jg row-tile blocks in the order of the 3D grid below, then the n_jt inject blocks
         const dim3 grid((unsigned) (G * n_ib * n_jg + n_jt), 1, 1);
         if (fma_c) {
-            qwen4_hc_down_q8_kernel<true, true><<<grid, block, smem, ctx.stream()>>>(
+            const bool lean = K == 8192 && n_lo == 256 && hc == 4 && nt <= 2048;
+            if (lean && ggml_kperf_trace(GGML_KPERF_QWEN4_HC_DOWN_FMA)) {
+                GGML_LOG_INFO("QWEN4_HC_DOWN_LEAN_HIT tokens=%lld\n", (long long) nt);
+            }
+            const auto kernel = lean ? qwen4_hc_down_q8_kernel<true, true, true> : qwen4_hc_down_q8_kernel<true, true>;
+            kernel<<<grid, block, smem, ctx.stream()>>>(
                 (const char *) w_di->data, y_xn_ptr, (float *) sc->data, y_lo_q8,
                 n_lo, hc, nt, stride_row_x, ns, (int) n_jt, scale_hc, (int) G, (int) n_ib);
         } else {

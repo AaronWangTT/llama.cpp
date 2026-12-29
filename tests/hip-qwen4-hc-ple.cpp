@@ -48,6 +48,7 @@ static int g_down_q8_hits      = 0;
 static int g_up_occ_hits       = 0; // qwen4.hc_up_occ kernel launches
 static int g_down_split_hits   = 0; // qwen4.hc_down_split kernel launches
 static int g_up_fma_hits       = 0; // qwen4.hc_up_fma kernel launches
+static int g_down_lean_hits    = 0;
 static int g_down_fma_hits     = 0; // qwen4.hc_down_fma kernel launches
 static int g_ple_tail_hits      = 0; // qwen4.ple_tail kernel launches
 static int g_ple_tail_nof32_hits = 0;
@@ -114,6 +115,9 @@ static void pfq8_log_cb(ggml_log_level level, const char * text, void * user_dat
     }
     if (strstr(text, "QWEN4_HC_UP_FMA_HIT ")) {
         g_up_fma_hits++;
+    }
+    if (strstr(text, "QWEN4_HC_DOWN_LEAN_HIT ")) {
+        g_down_lean_hits++;
     }
     if (strstr(text, "QWEN4_HC_DOWN_FMA_HIT ")) {
         g_down_fma_hits++;
@@ -1047,7 +1051,9 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
     std::vector<float> ri, rm, fi, fm;
     g_lo_hits = g_dec_made = g_dec_taken = 0;
     g_up_one_hits[0] = g_up_one_hits[1] = g_up4_hits[0] = g_up4_hits[1] = g_pre_dec_hits = 0;
+    g_down_lean_hits = 0;
     run_one(false, ri, rm);
+    const bool stock_down = g_down_lean_hits == 0;
     const bool stock = g_lo_hits == 0 && g_dec_made == 0 && g_dec_taken == 0 &&
             g_up_one_hits[0] == 0 && g_up_one_hits[1] == 0 && g_up4_hits[0] == 0 && g_up4_hits[1] == 0 && g_pre_dec_hits == 0;
     g_post_nof32_hits = 0;
@@ -1118,6 +1124,11 @@ static bool test_hc_down_q8(ggml_backend_t rocm, ggml_backend_t cpu, int64_t n_l
     const int want_down  = (!sc_is_output && mark_gate && hc <= 16) ? 1 : 0; // hc_down_q8 takes at most 16 streams
     const int want_nf32  = (with_post_nof32 && mark_gate && (alias == 0 || (alias == 1 && alias_on))) ? 1 : 0;
     const int want_alias = (alias == 1 && want_nf32) ? 1 : 0;
+    const bool lean = want_down && n_lo == 256 && hc == 4 && hc_dim == 8192 && n_tok <= 2048 && ggml_kperf_on(GGML_KPERF_QWEN4_HC_DOWN_FMA);
+    if (!stock_down || g_down_lean_hits != int(lean)) {
+        fprintf(stderr, "FAIL hc_down_lean T=%d launches=%d expected=%d\n", n_tok, g_down_lean_hits, int(lean));
+        ok = false;
+    }
     if (g_down_q8_hits != want_down || g_up_pre_loq8_hits != want_down || g_post_nof32_hits != want_nf32 || g_up_pre_inorm_hits != want_nf32 ||
             g_nof32_alias_hits != want_alias) {
         fprintf(stderr, "FAIL hc_down_q8(nlo=%lld,hc=%lld,T=%d,nf32=%d,out=%d,mg=%d,alias=%d): down=%d loq8=%d nf32=%d inorm=%d alias_hits=%d (want %d,%d,%d,%d,%d)\n",
@@ -2109,6 +2120,11 @@ int main(int argc, char ** argv) {
     ok &= test_hc_down_q8(rocm, cpu, 128, 1, false, false, 4, true, 0, hc_probe::project);
     ok &= test_hc_down_q8(rocm, cpu, 256, 1, false, false, 2, true, 0, hc_probe::project);
     ok &= test_hc_down_q8(rocm, cpu, 256, 2, false, false, 4, true, 0, hc_probe::project);
+    ok &= test_hc_down_q8(rocm, cpu, 256, 257, true);
+    ok &= test_hc_down_q8(rocm, cpu, 256, 2048, true);
+    ok &= test_hc_down_q8(rocm, cpu, 256, 2049, false);
+    ok &= test_hc_down_q8(rocm, cpu, 256, 128, false, false, 4, true, 0, hc_probe::plain, 1536);
+    ok &= test_hc_down_q8(rocm, cpu, 256, 128, false, false, 8, true, 0, hc_probe::plain, 1024);
     for (int t : { 64, 65, 96, 128, 200, 300, 1020, 1024 }) { // T=200 partial jt>0, T=300 odd n_jt=3 (G=2 early return), T=1020 partial last tiles
         ok &= test_hc_down_q8(rocm, cpu, 256, t, true, false);
     }

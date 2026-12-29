@@ -20,7 +20,8 @@ static ggml_backend_dev_t qwen4exp_rocm_dev(
         const int il, const bool rs = false, const char ** why = nullptr);
 
 static bool qwen4exp_paired_prompt(int64_t piece, int64_t n_tokens, int64_t n_outputs) {
-    return piece && n_tokens == 2*piece && n_outputs <= 1;
+    // The scheduler checks the route before it sends more than one piece.
+    return n_outputs <= 1 && ggml_qwen4_pair_width(piece, n_tokens);
 }
 #endif
 
@@ -1800,6 +1801,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_store(
 
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
+#ifdef GGML_HIP_GFX1103_FAST
+    // Even an unscored short pair writes keys that later prompts can score.
+    const int64_t piece = cparams.sched_piece;
+    if (ggml_qwen4_short_pair(piece, n_tokens) && qwen4exp_paired_prompt(piece, n_tokens, n_outputs) &&
+            (!qwen4exp_rocm_dev(cparams, model, loras, il) || k_raw->ne[0] != idx_dim ||
+             !ggml_qwen4_mark_key(k_raw, model.layers[il].index_k_proj, cur, piece, n_tokens))) {
+        throw std::runtime_error("cannot preserve the indexer key order of a paired prompt");
+    }
+#endif
     cb(k_raw, "indexer_k_raw", il);
 
     ggml_tensor * pzero  = build_fill(k_raw, GGML_TYPE_F32, idx_dim, n_tokens, 0.0f);
@@ -3061,7 +3071,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.training || !cparams.embeddings_nextn || cparams.embeddings_nextn_masked ||
                 !cparams.sched_invariant || !cparams.ubatch_one_seq || ubatch.n_seqs != 1 || ubatch.n_seqs_unq != 1 ||
                 !qwen4exp_rocm_dev(cparams, model, loras, il) || key->ne[0] != hc_dim || value->ne[0] != n_embd ||
-                !ggml_qwen4_mark_ple_pair(key, value, model.layers[il].ple_key, model.layers[il].ple_value, emb, piece)) {
+                !ggml_qwen4_mark_ple_pair(key, value, model.layers[il].ple_key, model.layers[il].ple_value, emb, piece, n_tokens)) {
             throw std::runtime_error("cannot preserve the PLE projection order of a paired prompt");
         }
     }

@@ -7,6 +7,9 @@
 #endif
 
 #include "ggml-q35moe-ffn.h"
+#include "qwen4-moe-grid.h"
+
+#include <type_traits>
 
 // qwen35moe.exptail: expert products of qwen35moe (256 experts, 8 used) with K-quant weights.
 // The tile specs are 64 columns wide. A tile takes the narrowest body that holds its valid columns, so the weights of an expert are
@@ -88,7 +91,7 @@ template <> struct q35moe_xraw<GGML_TYPE_Q6_K> {
     }
 };
 
-// Four consecutive weight words per lane, with the same unpacked LDS layout as the scalar path.
+// Each lane loads four consecutive words. Stage one scale per row and group of 16 weights.
 struct qwen4_down_q6_panel {
     static_assert(QI6_K == 32 && QK_K == 256 && sizeof(block_q6_K) == 210, "unexpected Q6_K layout");
     static constexpr int words = 4;
@@ -103,7 +106,7 @@ struct qwen4_down_q6_panel {
     static __device__ __forceinline__ int row_index(int it) {
         return it*16 + threadIdx.y*4 + threadIdx.x/8;
     }
-    __device__ __forceinline__ void fetch(const char * __restrict__ x, const int kbx0, const int stride) {
+    __device__ __forceinline__ void fetch_words(const char * __restrict__ x, const int kbx0, const int stride) {
         const int k = word();
         const int h = (k/16)*8 + k%8;
 #pragma unroll
@@ -114,47 +117,93 @@ struct qwen4_down_q6_panel {
             __builtin_memcpy(&ql[it], bxi->ql + 4*k, sizeof(ql[it]));
             __builtin_memcpy(&qh[it], bxi->qh + 4*h, sizeof(qh[it]));
         }
-        d = ((const block_q6_K *) x + kbx0 + ((threadIdx.y*32 + threadIdx.x) % 64)*stride)->d;
-#pragma unroll
-        for (int i0 = 0; i0 < 64; i0 += 32) {
-            const int i = (i0 + threadIdx.y*8 + threadIdx.x/(MMQ_TILE_NE_K/8)) % 64;
-            const block_q6_K * bxi = (const block_q6_K *) x + kbx0 + i*stride + (threadIdx.x % (MMQ_TILE_NE_K/8)) / 4;
-            sc[i0/32] = get_int_b2(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
-        }
     }
-    static __device__ __forceinline__ void unpack(unsigned int low, unsigned int high, int shift, int & lo, int & hi) {
-        const unsigned int h = high >> shift;
-        lo = __vsub4(((low >> 0) & 0x0f0f0f0f) | ((h << 4) & 0x30303030), 0x20202020);
-        hi = __vsub4(((low >> 4) & 0x0f0f0f0f) | ((h >> 0) & 0x30303030), 0x20202020);
+    static constexpr int qs_stride = 68;
+    static constexpr int scale_offset = 64*qs_stride;
+    static constexpr int x_words = scale_offset + 16*64;
+    static constexpr size_t shared = sizeof(int)*(q35moe_exptail_width + GGML_PAD(q35moe_exptail_width*MMQ_TILE_Y_K, 128) + x_words);
+    static_assert(shared <= 32*1024, "scaled Q6 panel LDS");
+
+    __device__ __forceinline__ void fetch(const char * __restrict__ x, int kbx0, int stride) {
+        fetch_words(x, kbx0, stride);
+        const int lane = threadIdx.x%8;
+        const block_q6_K * b = (const block_q6_K *) x + kbx0 + row_index(lane/2)*stride;
+        sc[0] = get_int_b2(b->scales, 2*(lane%2));
+        sc[1] = get_int_b2(b->scales, 2*(lane%2) + 1);
+        d = b->d;
     }
-    __device__ __forceinline__ void store(int * __restrict__ x_tile) const {
-        constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K);
-        int   * x_qs = (int   *)  x_tile;
-        float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
-        int   * x_sc = (int   *) (x_df + MMQ_TILE_NE_K/QI6_K);
-        const int k = word();
-        const int shift = (k & 8) >> 2;
-        static_assert(sram_stride % words == 0, "Q6_K LDS stride");
-        const int slot = 32*(k/16) + k%16;
+
+    // Fold the sign before WMMA. A negative scale after WMMA changes some signed zeros.
+    static __device__ __forceinline__ int fold(unsigned int v, int scale) {
+        // For a negative scale, 32 - v = (63 - v) - 31 in each byte. Negating -32 fits in int8.
+        const unsigned int flip = scale < 0 ? 0x3f3f3f3fu : 0;
+        return scale == 0 ? 0 : __vsub4(v ^ flip, scale < 0 ? 0x1f1f1f1f : 0x20202020);
+    }
+
+    __device__ __forceinline__ void store(int * __restrict__ tile_x) const {
+        const int lane = threadIdx.x%8;
+        const int slot = 32*(lane/4) + 4*(lane%4);
+        const int shift = (lane & 2);
 #pragma unroll
         for (int it = 0; it < steps; ++it) {
-            const int row = row_index(it);
-            int4 lo, hi;
-            unpack(ql[it].x, qh[it].x, shift, lo.x, hi.x);
-            unpack(ql[it].y, qh[it].y, shift, lo.y, hi.y);
-            unpack(ql[it].z, qh[it].z, shift, lo.z, hi.z);
-            unpack(ql[it].w, qh[it].w, shift, lo.w, hi.w);
-            // Dynamic LDS starts at zero. W, the padded Y tile and slot are multiples of four words.
-            int * out = (int *) __builtin_assume_aligned(x_qs + row*sram_stride + slot, 16);
-            __builtin_memcpy(out, &lo, sizeof(lo));
-            __builtin_memcpy(out + 16, &hi, sizeof(hi));
-        }
-        x_df[((threadIdx.y*32 + threadIdx.x) % 64)*sram_stride] = d;
+            // Each pair of lanes owns the two scale halves of one of the four panel rows.
+            const int owner = 2*it + lane/4;
+            const int sl = (int8_t) ((unsigned) __shfl(sc[0], owner, 8) >> (8*(lane%4)));
+            const int sh = (int8_t) ((unsigned) __shfl(sc[1], owner, 8) >> (8*(lane%4)));
+            unsigned int low[words], high[words];
+            __builtin_memcpy(low, &ql[it], sizeof(low));
+            __builtin_memcpy(high, &qh[it], sizeof(high));
+            int lo[words], hi[words];
 #pragma unroll
-        for (int i0 = 0; i0 < 64; i0 += 32) {
-            const int i = (i0 + threadIdx.y*8 + threadIdx.x/(MMQ_TILE_NE_K/8)) % 64;
-            x_sc[i*sram_stride + threadIdx.x%4] = sc[i0/32];
+            for (int i = 0; i < words; ++i) {
+                const unsigned int h = high[i] >> shift;
+                lo[i] = fold((low[i] & 0x0f0f0f0f) | ((h << 4) & 0x30303030), sl);
+                hi[i] = fold(((low[i] >> 4) & 0x0f0f0f0f) | (h & 0x30303030), sh);
+            }
+            int * out = (int *) __builtin_assume_aligned(tile_x + row_index(it)*qs_stride + slot, 16);
+            __builtin_memcpy(out, lo, sizeof(lo));
+            __builtin_memcpy(out + 16, hi, sizeof(hi));
         }
+        const int row = row_index(lane/2);
+        float * scales = (float *) (tile_x + scale_offset);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int s = (int8_t) ((unsigned) sc[i/4] >> (8*(i%4)));
+            const int u = 8*(lane%2) + i;
+            scales[u*64 + (row/16)*16 + (row%2)*8 + (row%16)/2] = float(s < 0 ? -s : s)*float(d);
+        }
+    }
+
+    template <int W>
+    static __device__ __forceinline__ void dot(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, int k00) {
+#if defined(AMD_WMMA_256B_AVAILABLE)
+        using namespace ggml_cuda_mma;
+        using input = tile<16, 4, int, get_input_data_layout()>;
+        using result = tile<16, 16, int, DATA_LAYOUT_J_MAJOR>;
+        static_assert(result::ne == 8 && MMQ_TILE_NE_K == 32 && QI8_1 == 8, "Q6 WMMA layout");
+        const float * scales = (const float *) (x + scale_offset) + threadIdx.y*16 + (threadIdx.x/16)*8;
+        for (int k = 0; k < MMQ_TILE_NE_K; k += 4) {
+            input a;
+            load_ldmatrix(a, x + threadIdx.y*16*qs_stride + k00 + k, qs_stride);
+            float s[8];
+            __builtin_memcpy(s, __builtin_assume_aligned(scales + (k00 + k)/4*64, 16), sizeof(s));
+#pragma unroll
+            for (int j = 0; j < W; j += 16) {
+                input b;
+                load_ldmatrix(b, y + j*MMQ_TILE_Y_K + 4 + k, MMQ_TILE_Y_K);
+                const float db = ((const float *) y)[(j + result::get_j(0))*MMQ_TILE_Y_K + k/QI8_1];
+                result c;
+                mma(c, a, b);
+                // abs(sc)*d and C*sc are both exact in FP32. Keep the same first rounding, final FMA and K order.
+#pragma unroll
+                for (int l = 0; l < result::ne; ++l) {
+                    sum[j/16*result::ne + l] += (float(c.x[l])*s[l])*db;
+                }
+            }
+        }
+#else
+        NO_DEVICE_CODE;
+#endif
     }
 };
 
@@ -426,7 +475,9 @@ static __device__ __forceinline__ void q35moe_exptail_body(const char * __restri
     constexpr int I        = 64;
     constexpr int sz       = sizeof(block_q8_1_mmq) / sizeof(int);
     constexpr int NY       = GGML_PAD(W*MMQ_TILE_Y_K, nthreads) / nthreads;
-    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, W, false, GGML_PREC_Q8>();
+    constexpr bool scaled = std::is_same_v<Raw, qwen4_down_q6_panel>;
+    static_assert(!scaled || (type == GGML_TYPE_Q6_K && !upq8 && !act), "scaled Q6 down only");
+    constexpr ggml_cuda_mmq_vec_dot_t vec_dot = scaled ? qwen4_down_q6_panel::dot<W> : ggml_cuda_mmq_get_vec_dot<type, W, false, GGML_PREC_Q8>();
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, W, false, GGML_PREC_Q8, false>();
 
     // same shared memory layout as mul_mat_q_process_tile
@@ -671,6 +722,256 @@ static __global__ void q35moe_exptail_act(const char * __restrict__ x, const int
     }
 }
 
+// Stage one K128 half for all 128 rows. Both halves use the same scale header and Q5 high bits.
+constexpr int qwen4_q45_rows_stride = 36;
+constexpr int qwen4_q45_rows_words = 128*(qwen4_q45_rows_stride + 4);
+constexpr size_t qwen4_q45_rows_shared = sizeof(int)*(80*(1 + MMQ_TILE_Y_K) + qwen4_q45_rows_words);
+static_assert(qwen4_q45_rows_shared == 32320 && sizeof(block_q8_1_mmq) == 9*sizeof(int4), "Q4/Q5 pair LDS");
+static_assert(qwen4_q45_rows_words >= 2*32*q35moe_upq8_stride, "Q4/Q5 rows LDS");
+
+template <ggml_type type>
+struct qwen4_q45_rows_panel {
+    static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K, "Q4/Q5 experts only");
+    using block = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
+    int4 ql[2];
+    int4 qh;
+    int4 header;
+
+    __device__ __forceinline__ void fetch(const char * __restrict__ x, int sx, int t, int step) {
+        const block * b = (const block *) x + step/2;
+        const block * row = b + (t/2)*sx;
+        if (step%2 == 0) {
+            if (t < 128) {
+                __builtin_memcpy(&header, b + t*sx, sizeof(header));
+            }
+            if constexpr (type == GGML_TYPE_Q5_K) {
+                qh = ((const int4 *) row->qh)[t%2];
+            }
+        }
+        const int q = 4*(step%2) + t%2;
+        ql[0] = ((const int4 *) row->qs)[q];
+        ql[1] = ((const int4 *) row->qs)[q + 2];
+    }
+
+    __device__ __forceinline__ void store(int * __restrict__ x, int t, int step) const {
+        const int h = step%2;
+        unsigned int high[4];
+        if constexpr (type == GGML_TYPE_Q5_K) {
+            __builtin_memcpy(high, &qh, sizeof(high));
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            unsigned int low[4], lo[4], hi[4];
+            __builtin_memcpy(low, &ql[i], sizeof(low));
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                lo[k] = low[k] & 0x0f0f0f0fu;
+                hi[k] = (low[k] >> 4) & 0x0f0f0f0fu;
+                if constexpr (type == GGML_TYPE_Q5_K) {
+                    const unsigned int bits = high[k] >> (4*h + 2*i);
+                    lo[k] |= (bits << 4) & 0x10101010u;
+                    hi[k] |= (bits << 3) & 0x10101010u;
+                }
+            }
+            int * dst = (int *) __builtin_assume_aligned(x + (t/2)*qwen4_q45_rows_stride + 16*i + 4*(t%2), 16);
+            __builtin_memcpy(dst, lo, sizeof(lo));
+            __builtin_memcpy(dst + 8, hi, sizeof(hi));
+        }
+        if (t < 128) {
+            const int scales[] = { header.y, header.z, header.w };
+            const unsigned int sc = unpack_scales_q45_K(scales, h);
+            const unsigned int mn = unpack_scales_q45_K(scales, h + 2);
+            half2 dm;
+            __builtin_memcpy(&dm, &header.x, sizeof(dm));
+            const half2 dmx = dm * make_half2(1.0f, -1.0f);
+            half2 * out = (half2 *) (x + 128*qwen4_q45_rows_stride);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int index = 128*u + 16*(t/16) + 8*(t%2) + (t%16)/2;
+                out[index] = dmx*make_half2((uint8_t) (sc >> (8*u)), (uint8_t) (mn >> (8*u)));
+            }
+        }
+    }
+};
+
+template <int W>
+static __device__ __forceinline__ void qwen4_q45_rows_dot(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, int wave, const int * seed) {
+#if defined(AMD_WMMA_256B_AVAILABLE)
+    using namespace ggml_cuda_mma;
+    using input = tile<16, 8, int, get_input_data_layout()>;
+    using result = tile<16, 16, int, DATA_LAYOUT_J_MAJOR>;
+    static_assert(result::ne == 8 && QI8_1 == 8 && MMQ_TILE_Y_K == 36, "Q4/Q5 WMMA layout");
+    constexpr int stride = qwen4_q45_rows_stride;
+    const half2 * scales = (const half2 *) (x + 128*stride) + wave*16 + (threadIdx.x/16)*8;
+#pragma unroll 1
+    for (int u = 0; u < 4; ++u) {
+        input a;
+        load_ldmatrix(a, x + wave*16*stride + u*8, stride);
+        half2 dm[8];
+        __builtin_memcpy(dm, __builtin_assume_aligned(scales + 128*u, 16), sizeof(dm));
+#pragma unroll
+        for (int j = 0; j < W; j += 16) {
+            input b;
+            load_ldmatrix(b, y + j*MMQ_TILE_Y_K + 4 + u*8, MMQ_TILE_Y_K);
+            const float2 ds = __half22float2(((const half2 *) y)[(j + result::get_j(0))*MMQ_TILE_Y_K + u]);
+            result c;
+            if (seed) {
+#pragma unroll
+                for (int l = 0; l < result::ne; ++l) {
+                    c.x[l] = seed[l];
+                }
+            }
+            mma(c, a, b);
+#pragma unroll
+            for (int l = 0; l < result::ne; ++l) {
+                const float2 pair = __half22float2(dm[l]);
+                sum[j/16*result::ne + l] += pair.x*ds.x*c.x[l];
+                sum[j/16*result::ne + l] += pair.y*ds.y;
+            }
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <ggml_type type, int W, bool upq8, bool compact>
+static __device__ __forceinline__ void qwen4_q45_rows_body(const char * __restrict__ x, const int * __restrict__ ya,
+        int * __restrict__ ids, float * __restrict__ dst, const float * __restrict__ gate, block_q8_1_mmq * __restrict__ yq,
+        int sx, int st, int sd, int useful, bool d4, int sy) {
+    const int wave = threadIdx.z*4 + threadIdx.y;
+    const int tid = 32*wave + threadIdx.x;
+    // Three lanes copy nine int4 vectors for each column of the 80-column panel.
+    static_assert(W == 16 || W == 32 || W == 48 || W == 64 || W == 80);
+    constexpr int capacity = W == 80 ? 80 : 64;
+    constexpr int lanes = W == 80 ? 3 : 4;
+    const int j = tid/lanes;
+    const int p = tid%lanes;
+    const int col = min(j, useful - 1);
+    const int block = compact ? col : (ids[col] >> q35moe_exptail_n_used_log2)*st;
+    const int * base = ya + block*MMQ_TILE_Y_K;
+    int * tile_y = ids + capacity;
+    int * tile_x = tile_y + capacity*MMQ_TILE_Y_K;
+    int ds;
+    int4 y0, y1, y2;
+    auto fetch_y = [&](int step) {
+        if (j < W) {
+            const int * b = base + step*(compact ? sy : 1)*MMQ_TILE_Y_K;
+            if constexpr (W == 80) {
+                const int4 * v = (const int4 *) b + 3*p;
+                y0 = v[0];
+                y1 = v[1];
+                y2 = v[2];
+            } else {
+                ds = b[p];
+                y0 = ((const int4 *) (b + 4))[2*p];
+                y1 = ((const int4 *) (b + 4))[2*p + 1];
+            }
+        }
+    };
+    qwen4_q45_rows_panel<type> raw;
+    raw.fetch(x, sx, tid, 0);
+    fetch_y(0);
+    int seed[8] = {};
+    if constexpr (!compact) {
+        // Keep one zero accumulator in VGPRs across K steps.
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            asm volatile("" : "+v"(seed[l]));
+        }
+    }
+    float sum[W/2] = {};
+#pragma unroll 1
+    for (int step = 0; step < st; ++step) {
+        raw.store(tile_x, tid, step);
+        if (j < W) {
+            if constexpr (W == 80) {
+                int4 * v = (int4 *) tile_y + 3*tid;
+                v[0] = y0;
+                v[1] = y1;
+                v[2] = y2;
+            } else {
+                int * b = tile_y + j*MMQ_TILE_Y_K;
+                b[p] = ds;
+                ((int4 *) (b + 4))[2*p] = y0;
+                ((int4 *) (b + 4))[2*p + 1] = y1;
+            }
+        }
+        if (step + 1 < st) {
+            raw.fetch(x, sx, tid, step + 1);
+            fetch_y(step + 1);
+        }
+        q35moe_lds_barrier();
+        qwen4_q45_rows_dot<W>(tile_x, tile_y, sum, wave, compact ? nullptr : seed);
+        q35moe_lds_barrier();
+    }
+    const int first = 64*threadIdx.z;
+    if constexpr (upq8) {
+        // The two 64-row writers reuse separate slabs of the retired X panel. Both groups take every barrier.
+        float * xs = (float *) tile_x + threadIdx.z*32*q35moe_upq8_stride;
+        if constexpr (W == 80) {
+            q35moe_upq8_write_back<32>(sum, ids, gate + first, yq, xs, first, sd, 32, d4);
+            q35moe_upq8_write_back<32>(sum + 16, ids + 32, gate + first, yq + 32, xs, first, sd, 32, d4);
+            q35moe_upq8_write_back<16>(sum + 32, ids + 64, gate + first, yq + 64, xs, first, sd, useful - 64, d4);
+        } else {
+            q35moe_upq8_write_back<(W < 32 ? W : 32)>(sum, ids, gate + first, yq, xs, first, sd, min(32, useful), d4);
+            if constexpr (W > 32) {
+                q35moe_upq8_write_back<W - 32>(sum + 16, ids + 32, gate + first, yq + 32, xs, first, sd, useful - 32, d4);
+            }
+        }
+    } else {
+        constexpr auto write_back = ggml_cuda_mmq_get_write_back<type, (W == 80 ? 64 : W), false, GGML_PREC_Q8, false>();
+        write_back(sum, ids, dst + first, nullptr, sd, 63, W == 80 ? 64 : useful, GGML_GLU_OP_SWIGLU, 0.0f, nullptr, nullptr);
+        if constexpr (W == 80) {
+            constexpr auto tail = ggml_cuda_mmq_get_write_back<type, 16, false, GGML_PREC_Q8, false>();
+            tail(sum + 32, ids + 64, dst + first, nullptr, sd, 63, useful - 64, GGML_GLU_OP_SWIGLU, 0.0f, nullptr, nullptr);
+        }
+    }
+}
+
+template <ggml_type type, bool upq8, bool compact = false>
+__launch_bounds__(256, 6)
+static __global__ void qwen4_q45_rows(const char * __restrict__ x, const int * __restrict__ ya,
+        const int * __restrict__ ids, const ggml_cuda_mm_id_tile_spec * __restrict__ specs, float * __restrict__ dst,
+        const float * __restrict__ gate, void * __restrict__ vy, int sx, int sex, int st, int sd, int sq, bool d4) {
+    static_assert(q35moe_exptail_rows == 2 && QK8_1_MMQ == 128 && q35moe_exptail_width == 64, "Q4/Q5 rows shape");
+    static_assert(!compact || (!upq8 && type == GGML_TYPE_Q5_K));
+    const auto spec = qwen4_moe::q45_tile(specs, gridDim.y, blockIdx.y);
+    const int useful = spec.col_high - spec.col_low;
+    if (!useful) {
+        return;
+    }
+    if constexpr (compact) {
+        ya += spec.col_low*MMQ_TILE_Y_K;
+    }
+    const int row = 128*blockIdx.x;
+    x += (spec.expert*sex + row*sx)*sizeof(typename qwen4_q45_rows_panel<type>::block);
+    block_q8_1_mmq * yq = nullptr;
+    if constexpr (upq8) {
+        gate += row;
+        yq = (block_q8_1_mmq *) vy + int64_t(blockIdx.x)*sq + spec.col_low;
+    } else {
+        dst += row;
+    }
+    extern __shared__ int data_mul_mat_q[];
+    const int tid = (threadIdx.z*4 + threadIdx.y)*32 + threadIdx.x;
+    if (tid < useful) {
+        data_mul_mat_q[tid] = ids[spec.col_low + tid];
+    }
+    q35moe_lds_barrier();
+    if (useful <= 16) {
+        qwen4_q45_rows_body<type, 16, upq8, compact>(x, ya, data_mul_mat_q, dst, gate, yq, sx, st, sd, useful, d4, sq);
+    } else if (useful <= 32) {
+        qwen4_q45_rows_body<type, 32, upq8, compact>(x, ya, data_mul_mat_q, dst, gate, yq, sx, st, sd, useful, d4, sq);
+    } else if (useful <= 48) {
+        qwen4_q45_rows_body<type, 48, upq8, compact>(x, ya, data_mul_mat_q, dst, gate, yq, sx, st, sd, useful, d4, sq);
+    } else if (useful <= 64) {
+        qwen4_q45_rows_body<type, 64, upq8, compact>(x, ya, data_mul_mat_q, dst, gate, yq, sx, st, sd, useful, d4, sq);
+    } else {
+        qwen4_q45_rows_body<type, 80, upq8, compact>(x, ya, data_mul_mat_q, dst, gate, yq, sx, st, sd, useful, d4, sq);
+    }
+}
+
 // the expert tensors of the architecture: [n_in, n_out, 256 experts]
 static bool q35moe_exptail_weight(const ggml_tensor * w) {
     const auto ends_with = [w](const char * suffix) {
@@ -744,7 +1045,7 @@ static void q35moe_exptail_launch(const mmq_args & args, const int cc, const ggm
     GGML_ASSERT((args.type_x != GGML_TYPE_Q4_K && args.type_x != GGML_TYPE_Q5_K) || (uintptr_t) args.x % 16 == 0);
     const dim3   grid(args.nrows_x/(64*q35moe_exptail_rows), args.ntj);
     const dim3   block(32, 4);
-    const size_t bytes = mmq_get_nbytes_shared(ggml_cuda_mmq_get_config(args.type_x, args.J_best, false, cc, prec_src1), cc);
+    const size_t bytes = down_q6 ? qwen4_down_q6_panel::shared : mmq_get_nbytes_shared(ggml_cuda_mmq_get_config(args.type_x, args.J_best, false, cc, prec_src1), cc);
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_EXPTAIL)) {
         GGML_LOG_INFO("Q35MOE_EXPTAIL_HIT type=%s rows=%lld k=%lld cols=%lld\n", ggml_type_name(args.type_x),
             (long long) args.nrows_x, (long long) args.ncols_x, (long long) args.ncols_y);
@@ -810,7 +1111,7 @@ static bool q35moe_mmids_fits(const int64_t n_tokens) {
     return q35moe_mmids_shared_size(n_tokens) <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
 }
 
-template <int neu>
+template <int neu, bool adjacent>
 __launch_bounds__(256, 1)
 static __global__ void q35moe_mm_ids(const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int n_tokens, const int nchannels_y, const int tile_width,
@@ -892,29 +1193,35 @@ static __global__ void q35moe_mm_ids(const int32_t * __restrict__ ids, int32_t *
         return;
     }
 
-    // the tile specs of mm_ids_helper
+    // For [L,H), adjacent uses slots expert + ceil(L/J) through expert + ceil(H/J), including the last (possibly empty) tile.
     int col_low  = nex_prev;
     int col_high = nex_prev + min(tile_width, it_compact);
     while (col_high > (col_low + tile_width - 1) / tile_width * tile_width) {
-        tile_spec[(col_low + tile_width - 1) / tile_width] = {expert, col_low, col_high, /*padding =*/ 0};
+        const int slot = (col_low + tile_width - 1) / tile_width + (adjacent ? expert : 0);
+        tile_spec[slot] = {expert, col_low, col_high, /*padding =*/ 0};
         col_low  = col_high;
         col_high = min(col_high + tile_width, nex_prev + it_compact);
     }
-    tile_spec[(n_tokens*neu + tile_width - 1) / tile_width + expert] = {expert, col_low, col_high, /*padding =*/ 0};
+    const int end = adjacent ? col_high : n_tokens*neu;
+    tile_spec[(end + tile_width - 1) / tile_width + expert] = {expert, col_low, col_high, /*padding =*/ 0};
 }
 
 static void q35moe_mm_ids_launch(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, ggml_cuda_mm_id_tile_spec * tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream, bool adjacent) {
     GGML_ASSERT(n_expert_used == q35moe_exptail_n_used && n_tokens < (1 << 22));
     const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
     const size_t nbytes_shared = n_tokens*sizeof(uint32_t);
     GGML_ASSERT(q35moe_mmids_shared_size(n_tokens) <= smpbo);
-    CUDA_SET_SHARED_MEMORY_LIMIT(q35moe_mm_ids<q35moe_exptail_n_used>, smpbo);
+    const auto kernel = adjacent ? q35moe_mm_ids<q35moe_exptail_n_used, true> : q35moe_mm_ids<q35moe_exptail_n_used, false>;
+    CUDA_SET_SHARED_MEMORY_LIMIT(kernel, smpbo);
     if (ggml_kperf_trace(GGML_KPERF_QWEN35MOE_MMIDS)) {
+        if (adjacent) {
+            GGML_LOG_INFO("QWEN4_MOE_ADJACENT_HIT tokens=%d\n", n_tokens);
+        }
         GGML_LOG_INFO("Q35MOE_MMIDS_HIT experts=%d tokens=%d width=%d inverse=%d\n", n_experts, n_tokens, tile_width, int(write_inverse));
     }
-    q35moe_mm_ids<q35moe_exptail_n_used><<<n_experts, 256, nbytes_shared, stream>>>(ids, ids_src1, ids_dst, tile_spec, n_tokens, nchannels_y, tile_width,
+    kernel<<<n_experts, 256, nbytes_shared, stream>>>(ids, ids_src1, ids_dst, tile_spec, n_tokens, nchannels_y, tile_width,
         si1, sis1, write_inverse);
 }
 

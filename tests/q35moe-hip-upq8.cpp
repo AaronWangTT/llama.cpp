@@ -293,11 +293,11 @@ static void check_down_q6() {
     check(!allowed(), "generic GLUQ8");
     ggml_q35moe_fuse_mark_entry(&glu, GGML_KPERF_QWEN4_DOWN_Q6);
     check(allowed(), "Qwen4 Q6 Down");
-    check(!ggml_qwen4_down_q6_site(&down, false, true), "no UPQ8");
-    check(!ggml_qwen4_down_q6_site(&down, true, false), "no shared lists");
-    for (int n : { 1, 8, 512, 1023, 1024, 1025, 2047, 2048, 2049 }) {
+    for (int n : { 1, 8, 9, 63, 64, 65, 128, 255, 256, 257, 512, 1023, 1024, 1025, 2047, 2048, 2049 }) {
         down.ne[2] = n;
-        check(allowed() == (n >= 1024 && n <= 2048), "Down token range");
+        check(allowed() == (n >= 64 && n <= 2048), "Down token range");
+        check(!ggml_qwen4_down_q6_site(&down, false, true), "Down requires UPQ8");
+        check(!ggml_qwen4_down_q6_site(&down, true, false), "Down requires shared lists");
     }
     down.ne[2] = 1024;
     w.type = GGML_TYPE_Q5_K;
@@ -323,6 +323,7 @@ int main(int argc, char ** argv) {
     }
     check(argc >= 2, "usage: q35moe-hip-upq8 ABS_LIBDIR [BACKEND [N_TOKENS...]]");
     setenv("GGML_KPERF_TRACE", "qwen35moe.upq8,qwen35moe.gluq8", 1);
+    ggml_kperf_set_model("qwen35moe");
     const bool on_cpu = argc >= 3 && std::strcmp(argv[2], "CPU") == 0;
     const bool on_up  = ggml_kperf_on(GGML_KPERF_QWEN35MOE_UPQ8) && !on_cpu;
     const bool on_glu = ggml_kperf_on(GGML_KPERF_QWEN35MOE_GLUQ8) && !on_cpu;

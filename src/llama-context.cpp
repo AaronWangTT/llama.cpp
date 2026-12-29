@@ -2125,7 +2125,9 @@ bool llama_context::set_sched_piece(uint32_t piece) {
 bool llama_context::can_pair_prompt(const llama_batch_ext & batch) const {
     const auto & hparams = model.hparams;
     const uint32_t p = cparams.sched_piece;
-    if (batch.tokens.size() != 2ull*p || !llama_sched_piece_supported(cparams, p) || !loras->empty() ||
+    const bool partial = batch.tokens.size() != 2ull*p;
+    if ((partial && (!ggml_qwen4_short_pair(p, batch.tokens.size()) || cparams.rs_replay || !ggml_kperf_on(GGML_KPERF_QWEN35MOE_GDNPF))) ||
+            !llama_sched_piece_supported(cparams, p) || !loras->empty() ||
             std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool v) { return v; })) {
         return false;
     }
@@ -2135,7 +2137,7 @@ bool llama_context::can_pair_prompt(const llama_batch_ext & batch) const {
         }
     }
     const auto & input = balloc->get_batch();
-    if (!llama_sched_piece_prompt(batch.tokens, input, p, balloc->get_n_outputs(), cparams.n_seq_max)) {
+    if (!llama_sched_piece_prompt(batch.tokens, input, p, balloc->get_n_outputs(), cparams.n_seq_max, partial)) {
         return false;
     }
     const auto * mem = static_cast<const llama_memory_hybrid_idx *>(memory.get());
@@ -2148,7 +2150,11 @@ bool llama_context::can_pair_prompt(const llama_batch_ext & batch) const {
         return false;
     }
 
-    const auto slot = kv->find_paired_slot(owner, p);
+    const uint32_t n = input.n_tokens;
+    if (partial && (prefix > hparams.indexer_top_k || !llama_sched_short_prefix(cells, owner, prefix))) {
+        return false;
+    }
+    const auto slot = kv->find_paired_slot(owner, p, n - p);
     if (slot.empty()) {
         return false;
     }
@@ -2157,16 +2163,20 @@ bool llama_context::can_pair_prompt(const llama_batch_ext & batch) const {
     const auto range = cells.seq_cell_range(owner);
     uint32_t lo = prefix ? range.first : UINT32_MAX;
     uint32_t hi = range.second;
-    auto add_piece = [&](uint32_t first) {
-        for (uint32_t i = first; i < first + p; ++i) {
+    auto add_piece = [&](uint32_t first, uint32_t end) {
+        for (uint32_t i = first; i < end; ++i) {
             lo = std::min(lo, slot.idxs[0][i]);
             hi = std::max(hi, slot.idxs[0][i] + 1);
         }
         const uint32_t full = kv->get_n_kv_pad(std::max(cells.used_max_p1(), hi));
         return window ? mem->kv_window(lo, hi, full).second : full;
     };
-    const uint32_t kv_first = add_piece(0);
-    const uint32_t kv_both  = add_piece(p);
+    const uint32_t kv_first = add_piece(0, p);
+    const uint32_t kv_both  = add_piece(p, n);
+    if (partial) {
+        return llama_sched_short_pair(p, n, cparams.n_rs_seq, prefix, hparams.indexer_kpool, hparams.indexer_top_k,
+                kv_first, kv_both, ggml_qwen4_qsa_tok_gf_max_kv());
+    }
     return llama_sched_piece_same_route(p, prefix, hparams.indexer_kpool, hparams.indexer_top_k,
             kv_first, kv_both, ggml_qwen4_qsa_tok_gf_max_kv());
 }
@@ -3666,7 +3676,7 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
-    // Keep the caller's logical split for every partial call and for generation. Never join separate decode calls.
+    // Keep the caller's logical split unless the entire prompt call can be paired.
     uint32_t limit;
     while (true) {
         // A retry after cache optimization can have a different placement.
@@ -3781,8 +3791,9 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp) {
         }
 
         if (cparams.sched_piece && ubatch.n_tokens > cparams.sched_piece) {
-            GGML_ASSERT(ubatch.n_tokens == limit && limit == 2*cparams.sched_piece && ubatch.n_seqs_unq == 1 &&
-                        (n_outputs == 0 || (n_outputs == 1 && ubatch.output[limit - 1])));
+            GGML_ASSERT(ubatch.n_tokens == batch_inp.tokens.size() && limit == 2*cparams.sched_piece &&
+                        ggml_qwen4_pair_width(cparams.sched_piece, ubatch.n_tokens) && ubatch.n_seqs_unq == 1 &&
+                        (n_outputs == 0 || (n_outputs == 1 && ubatch.output[ubatch.n_tokens - 1])));
         }
         ggml_status status;
 

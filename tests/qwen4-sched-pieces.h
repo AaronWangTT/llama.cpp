@@ -24,7 +24,7 @@ struct scenario {
     size_t resume = 0;   // number of calls before the checkpoint to restore, or 0 for no replay
     size_t endpoint = 0; // aligned prompt ends after this call, before any append
     int slots = 1;
-    size_t split = 0;    // 1-based full call expected to fall back in the paired arm
+    size_t split = 0;    // 1-based call expected to fall back in the paired arm
     bool interleave = false;
 };
 
@@ -34,11 +34,22 @@ static std::vector<scenario> cases(const std::string & suite) {
         // At prefix 4 the second piece needs scores. With a neighbor inside the window only the second piece exceeds 4096 cells.
         return {{ "live-neighbor", { capacity, capacity, 4 }, 1, 0, slots },
                 { "route-change", { 4, capacity, 4 }, 0, 0, slots, 2 },
+                { "short-neighbor", { 1536, 4 }, 1, 0, slots, 1 },
                 { "interleaved", { capacity, capacity, capacity, 4 }, 1, 0, slots, 2, true }};
     }
     if (suite == "grid") {
         return {{ "grid", { 2048, 2048 }, 1, 2 }, { "grid-append", { 2048, 2048, 4 }, 2, 2 },
                 { "grid-12k", std::vector<int>(6, capacity), 0, 6, 1, 4 }}; // prefix 6144 crosses the top-k selector boundary
+    }
+    if (suite == "unequal") {
+        return {{ "tail-min", { 1280 } }, { "tail-max", { 2047 } },
+                { "tail-min-append", { 1280, 4 }, 1 }, { "tail-min-odd", { 1281 } },
+                { "tail-511", { 1535 } }, { "tail-511-append", { 1535, 4 }, 1 },
+                { "tail-512", { 1536 } }, { "tail-append", { 2047, 4 }, 1 },
+                { "tail-odd", { 1793, 4 }, 1 }, { "tail-small", { 1279 }, 0, 0, 1, 1 },
+                { "tail-prefix", { 512, 1536, 4 }, 1 }, { "tail-prefix-min", { 768, 1280 } },
+                { "tail-over", { 4, 2047 }, 0, 0, 1, 2 }, { "tail-unaligned", { 511, 1536 }, 0, 0, 1, 2 },
+                { "tail-full", { 2048 } }};
     }
     if (suite == "ring-tail") {
         return {{ "ring-tail", { 511, 512, 513, 519, 520, 521, 4 } }};
@@ -157,9 +168,10 @@ static int eligible_graphs = 0;
 static int wide_ring = 0, wide_down = 0;
 static std::vector<std::pair<int, int>> dispatches; // (sequence, width) in the current call
 
-static bool check_widths(llama_seq_id seq, bool wide) {
-    const bool ok = wide ? dispatches.size() == 1 && dispatches[0] == std::make_pair(int(seq), capacity) :
-                           dispatches.size() == 2 && dispatches[0] == std::make_pair(int(seq), piece) && dispatches[1] == dispatches[0];
+static bool check_widths(llama_seq_id seq, int n, bool wide) {
+    const bool ok = wide ? dispatches.size() == 1 && dispatches[0] == std::make_pair(int(seq), n) :
+                           dispatches.size() == 2 && dispatches[0] == std::make_pair(int(seq), piece) &&
+                           dispatches[1] == std::make_pair(int(seq), n - piece);
     if (!ok) {
         fprintf(stderr, "PIECE expected %s for slot %d, observed %zu dispatches\n", wide ? "one pair" : "two pieces", int(seq), dispatches.size());
     }
@@ -296,7 +308,7 @@ static bool run_case(llama_context * tgt, llama_context * dft, common_speculativ
             }
             fprintf(stderr, "PIECE case=%s paired=%d restore=%d pos=%d n=%d out=%d\n", s.name.c_str(), int(paired), pass, pos, n, int(last));
             const int before = graph_count, eligible = eligible_graphs, hits = fusion_hits;
-            const bool check_pair = check_dispatch && n == capacity;
+            const bool check_pair = check_dispatch && n > piece && n <= capacity;
             const bool wide = paired && i + 1 != s.split;
             wide_ring = wide_down = 0;
             dispatches.clear();
@@ -304,8 +316,13 @@ static bool run_case(llama_context * tgt, llama_context * dft, common_speculativ
                 return false;
             }
             llama_synchronize(tgt);
-            if (check_pair && (!check_widths(seq, wide) || wide_ring != (wide ? 30 : 0) || wide_down != (wide ? 24 : 0))) {
+            if (check_pair && (!check_widths(seq, n, wide) || wide_ring != (wide ? 30 : 0) || wide_down != (wide ? 24 : 0))) {
                 fprintf(stderr, "PIECE target case=%s pos=%d expected_wide=%d wide_ring=%d wide_down=%d\n", s.name.c_str(), pos, int(wide), wide_ring, wide_down);
+                return false;
+            }
+            // The split reference switches away from the ring below 512. Check the narrow call too.
+            if (check_pair && n < capacity && fusion_hits - hits != 30*(1 + int(!wide && n - piece >= 512))) {
+                fprintf(stderr, "PIECE ring count case=%s pos=%d n=%d hits=%d\n", s.name.c_str(), pos, n, fusion_hits - hits);
                 return false;
             }
             if (check_fusion) {
@@ -344,7 +361,7 @@ static bool run_case(llama_context * tgt, llama_context * dft, common_speculativ
             }
             if (check_pair) {
                 llama_synchronize(dft);
-                if (!check_widths(seq, false)) {
+                if (!check_widths(seq, n, false)) {
                     return false;
                 }
             }
@@ -413,12 +430,17 @@ static void log_piece(ggml_log_level level, const char * text, void * data) {
             }
             dispatches.emplace_back(seq, n);
             ++graph_count;
-            eligible_graphs += n >= (test_down_q6 ? 1024 : 512) && n <= 2048;
+            const int minimum = test_down_q6 ? 64 : 512;
+            eligible_graphs += n >= minimum && n <= capacity;
         }
     }
-    if (level == GGML_LOG_LEVEL_INFO && strstr(text, " tokens=2048\n")) {
-        wide_ring += strstr(text, "QWEN4_GDN_RING_HIT ") != nullptr;
-        wide_down += strstr(text, "QWEN4_DOWN_Q6_HIT ") != nullptr;
+    if (level == GGML_LOG_LEVEL_INFO) {
+        const char * tokens = strstr(text, " tokens=");
+        int n = 0;
+        if (tokens && sscanf(tokens, " tokens=%d", &n) == 1 && n > piece && n <= capacity) {
+            wide_ring += strstr(text, "QWEN4_GDN_RING_HIT ") != nullptr;
+            wide_down += strstr(text, "QWEN4_DOWN_Q6_HIT ") != nullptr;
+        }
     }
     if (level == GGML_LOG_LEVEL_INFO && strstr(text, test_down_q6 ? "QWEN4_DOWN_Q6_HIT " : "QWEN4_GDN_RING_HIT ")) {
         ++fusion_hits;
@@ -509,7 +531,7 @@ static bool run_arm(const char * model, const char * shortlist, llama_tokens & t
     fusion_hits = 0;
     bool ok = true;
     for (size_t i = 0; i < group.size(); ++i) {
-        const bool check_dispatch = group[i].slots > 1 || !corpus.empty();
+        const bool check_dispatch = !test_width && (group[i].slots > 1 || !corpus.empty());
         if (!run_case(d.ctx_tgt, d.ctx_dft, spec.get(), group[i], tokens, end, paired, ref[i], test_width != 0, check_dispatch)) {
             fprintf(stderr, "PIECE case failed: %s paired=%d\n", group[i].name.c_str(), int(paired));
             ok = false;
@@ -539,22 +561,29 @@ static bool run_arm(const char * model, const char * shortlist, llama_tokens & t
 
 static int run(int argc, char ** argv) {
     int end = 0;
-    const bool text = argc == 8 && !strcmp(argv[7], "--corpus");
-    test_down_q6 = argc == 8 && (!strcmp(argv[7], "--down-q6-1024") || !strcmp(argv[7], "--down-q6-2048"));
-    const int test_width = argc == 8 && (!strcmp(argv[7], "--ring-2048") || !strcmp(argv[7], "--down-q6-2048")) ? capacity :
-                           argc == 8 && (!strcmp(argv[7], "--ring-1024") || !strcmp(argv[7], "--down-q6-1024")) ? piece : 0;
-    if ((argc != 7 && !test_width && !text) || !parse_num(argv[5], end) || end < 1 || end > 1000000 || getenv("LLAMA_BATCH_DEBUG")) {
-        fprintf(stderr, "usage: --check-pieces MODEL SHORTLIST INPUT END turn|shallow|indexer|depth|append|grid|deep|ring-tail|multi2|multi4 [--corpus|--ring-1024|--ring-2048|--down-q6-1024|--down-q6-2048]\n");
+    const bool text = (argc == 8 || argc == 9) && !strcmp(argv[argc - 1], "--corpus");
+    const int nargs = argc - int(text);
+    test_down_q6 = nargs == 8 && (!strcmp(argv[7], "--down-q6-1024") || !strcmp(argv[7], "--down-q6-2048"));
+    const int test_width = nargs == 8 && (!strcmp(argv[7], "--ring-2048") || !strcmp(argv[7], "--down-q6-2048")) ? capacity :
+                           nargs == 8 && (!strcmp(argv[7], "--ring-1024") || !strcmp(argv[7], "--down-q6-1024")) ? piece : 0;
+    if ((nargs != 7 && !test_width) || !parse_num(argv[5], end) || end < 1 || end > 1000000 || getenv("LLAMA_BATCH_DEBUG")) {
+        fprintf(stderr, "usage: --check-pieces MODEL SHORTLIST INPUT END turn|shallow|indexer|depth|append|grid|unequal|deep|ring-tail|multi2|multi4 [--ring-1024|--ring-2048|--down-q6-1024|--down-q6-2048] [--corpus]\n");
         fprintf(stderr, "INPUT is a token array in JSON, or plain text with --corpus\n");
         return 2;
     }
     const auto group = cases(argv[6]);
     const bool multi = !group.empty() && group.front().slots > 1;
-    if (text && !multi && strcmp(argv[6], "grid")) {
-        fprintf(stderr, "--corpus requires grid, multi2 or multi4\n");
+    const bool unequal = !strcmp(argv[6], "unequal");
+    if (unequal && !text) {
+        fprintf(stderr, "unequal requires --corpus and dispatch checks\n");
         return 2;
     }
-    if ((multi || text) && (test_width || getenv("LLAMA_TEST_FLAG") ||
+    const bool down_turn = text && test_down_q6 && !strcmp(argv[6], "turn");
+    if (text && !multi && !unequal && !down_turn && strcmp(argv[6], "grid")) {
+        fprintf(stderr, "--corpus requires grid, unequal, multi2, multi4 or turn with --down-q6-*\n");
+        return 2;
+    }
+    if ((multi || text) && ((test_width && !down_turn) || getenv("LLAMA_TEST_FLAG") ||
             !getenv("GGML_DISPATCH_WITNESS") || strcmp(getenv("GGML_DISPATCH_WITNESS"), "1") || !getenv("GGML_KPERF_TRACE"))) {
         fprintf(stderr, "dispatch checks require GGML_DISPATCH_WITNESS=1 GGML_KPERF_TRACE=qwen4.gdn_ring,qwen4.down_q6 without test overrides\n");
         return 2;

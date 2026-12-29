@@ -247,8 +247,11 @@ public:
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
-    // Preview two equal pieces without writing cells. Empty if a single call could place them differently.
-    slot_info find_paired_slot(llama_seq_id seq_id, uint32_t piece) const;
+    // Preview two pieces without writing cells. Empty if a single call could place them differently.
+    slot_info find_paired_slot(llama_seq_id seq_id, uint32_t piece, uint32_t tail) const;
+    slot_info find_paired_slot(llama_seq_id seq_id, uint32_t piece) const {
+        return find_paired_slot(seq_id, piece, piece);
+    }
 
     // cells of a sequence that apply_ubatch() takes the sequence out of besides the slot (SWA: the positions below an overwritten one),
     // as they were before

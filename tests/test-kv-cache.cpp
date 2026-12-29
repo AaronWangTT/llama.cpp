@@ -13,6 +13,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "llama-model.h"
+#include "llama-sched-piece.h"
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -923,14 +924,14 @@ static void test_paired_slot() {
     constexpr int slots = 4;
     llama_kv_cache kv(*model, true, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true, 4*piece, slots, 0,
             LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
-    auto compare = [&](llama_seq_id seq, const char * label) {
+    auto compare = [&](llama_seq_id seq, const char * label, uint32_t tail = 1024) {
         const test_kv_view before(kv, slots);
         const llama_pos start = kv.seq_pos_max(seq) + 1;
         test_ubatch first(seq_tokens(seq, start, piece), 1);
-        test_ubatch next(seq_tokens(seq, start + piece, piece), 1);
-        const auto pair = kv.find_paired_slot(seq, piece);
+        test_ubatch next(seq_tokens(seq, start + piece, tail), 1);
+        const auto pair = kv.find_paired_slot(seq, piece, tail);
         const auto ref = kv.prepare({ first.ub, next.ub });
-        test_check("paired-slot", !pair.empty() && pair.size() == 2*piece && ref.size() == 2 &&
+        test_check("paired-slot", !pair.empty() && pair.size() == piece + tail && ref.size() == 2 &&
                 std::equal(ref[0].idxs[0].begin(), ref[0].idxs[0].end(), pair.idxs[0].begin()) &&
                 std::equal(ref[1].idxs[0].begin(), ref[1].idxs[0].end(), pair.idxs[0].begin() + piece) &&
                 before.diff(test_kv_view(kv, slots)) == "same", label);
@@ -951,6 +952,33 @@ static void test_paired_slot() {
     slot.idxs[0][0] = 3*piece;
     kv.apply_ubatch(slot, at_end.ub);
     test_check("paired-slot", kv.find_paired_slot(3, piece).empty(), "keep the original placement when the searches start differently");
+    for (uint32_t tail : { 256u, 511u, 512u, 769u, 1023u }) {
+        kv.clear(false);
+        compare(0, "empty cache, unequal pieces", tail);
+        slot.idxs[0][0] = 2*tail;
+        kv.apply_ubatch(slot, at_end.ub);
+        compare(3, "last head before a short second search restarts", tail);
+        kv.clear(false);
+        slot.idxs[0][0] = 2*tail + 1;
+        kv.apply_ubatch(slot, at_end.ub);
+        test_check("paired-slot", kv.find_paired_slot(3, piece, tail).empty(), "restart only on the short piece");
+    }
+    test_check("paired-slot", kv.find_paired_slot(3, piece, 0).empty() && kv.find_paired_slot(3, piece, piece + 1).empty(), "invalid tail");
+
+    kv.clear(false);
+    const auto & cells = kv.get_cells(3);
+    test_check("paired-slot", llama_sched_short_prefix(cells, 3, 0), "empty prefix");
+    put_tokens(&kv, 3, 0, 512);
+    compare(3, "shallow prefix at the pool budget", 512);
+    test_check("paired-slot", llama_sched_short_prefix(cells, 3, 512), "exclusive prefix");
+    auto hole = cells;
+    hole.pos_add(256, 1);
+    test_check("paired-slot", !llama_sched_short_prefix(hole, 3, 512), "duplicate position hides a gap");
+    kv.seq_cp(3, 1, 256, 257);
+    test_check("paired-slot", cells.get_used() == 512 && cells.seq_count(256) == 2 && !llama_sched_short_prefix(cells, 3, 512), "shared interior cell");
+    GGML_ASSERT(kv.seq_rm(1, 0, -1));
+    put_tokens(&kv, 1, 0, 1);
+    test_check("paired-slot", !llama_sched_short_prefix(cells, 3, 512), "occupied neighbor");
 }
 
 // llama_memory_seq_ends_at() of each memory of more than one cache: true only if each cache that holds positions ends at pos_end

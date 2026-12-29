@@ -214,7 +214,7 @@ extern "C" {
     X(QWEN4_MTP_EH_Q8,       "qwen4.mtp_eh_q8",       true,  "qwen4.mtp_eh_pairs",  "",                         "qwen4exp",            "gfx1103: STORE_ONLY paired Q8_0 eh_proj with four streams per token: share equal packed Q8_1 prefixes, keeping MMVQ lane sums and reduction order") \
     X(QWEN4_PREFILL_EVENT,   "qwen4.prefill_event",   true,  "",                    "",                         "qwen4exp",            "gfx1103: wait on one HIP event after a direct single-stream target prefill graph with unmasked MTP hidden states and at least 256 tokens") \
     X(QWEN4_GDN_RING,        "qwen4.gdn_ring",        true,  "qwen35moe.gdnpf_conv", "",                        "qwen4exp",            "gfx1103: use the GDN prefill ring with the fused convolution and gated norm; dispatch also requires qwen35moe.pfq8_nof32") \
-    X(QWEN4_DOWN_Q6,         "qwen4.down_q6",         true,  "qwen35moe.upq8",       "",                         "qwen4exp",            "gfx1103: vector Q6_K expert down loads for prompt UPQ8 with shared column lists; also requires qwen35moe.idshare") \
+    X(QWEN4_DOWN_Q6,         "qwen4.down_q6",         true,  "qwen35moe.upq8",       "",                         "qwen4exp",            "gfx1103: pre-scale Q6_K expert down weights for 64 to 2048 prompt rows with UPQ8 and shared column lists; also requires qwen35moe.idshare") \
     X(QWEN4_HC_KEEP,         "qwen4.hc_keep",         true,  "qwen4.hc_fuse",       "",                         "qwen4exp",            "gfx1103: keep single-token HC post inputs live through the fused post and optional grouped norm") \
     X(QWEN4_HC_KEEP_FEW,     "qwen4.hc_keep_few",     true,  "qwen4.hc_keep",       "",                         "qwen4exp",            "gfx1103: also keep HC post inputs live for 2-4 tokens") \
     X(QWEN4_HC_COLS,         "qwen4.hc_cols",         true,  "qwen4.hc_fuse",       "",                         "qwen4exp",            "gfx1103: distribute single-token gated HC pre columns across whole waves, with or without a decode Q8_1 copy") \
@@ -249,7 +249,8 @@ extern "C" {
     X(QWEN35_XS_DOTS,        "qwen35.xs_dots",        true,  "qwen35.xs_wide",      "",                         "qwen35",              "gfx1103: extend dense J32 and J64 prefill tails with one or two dot-product columns") \
     X(QWEN35_XS_STRIPE,      "qwen35.xs_stripe",      true,  "qwen35.xs_wide",      "",                         "qwen35",              "gfx1103: distribute 16 or 32 extra columns across dense J64 prefill tails") \
     X(QWEN35_PFPLAN,         "qwen35.pfplan",         true,  "qwen35.pfslice",      "",                         "qwen35",              "gfx1103: schedule GQA4 F16 prefill tiles in whole rounds of paired or single blocks") \
-    X(QWEN35_XS_SHORT,       "qwen35.xs_short",       true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: extend dense XS body and tail kernels to one or two full 128-column tiles plus 1 to 96 columns for Q4_K/Q5_K or 1 to 32 for Q6_K")
+    X(QWEN35_XS_SHORT,       "qwen35.xs_short",       true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: extend dense XS body and tail kernels to one or two full 128-column tiles plus 1 to 96 columns for Q4_K/Q5_K or 1 to 32 for Q6_K") \
+    X(QWEN4_MOE_ROWS,        "qwen4.moe_rows",        true,  "qwen35moe.exptail",    "",                         "qwen4exp",            "gfx1103: use adjacent expert tiles and share Q4_K/Q5_K row panels with short tails for 256 to 2048 prompt rows; requires qwen35moe.mmids")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,

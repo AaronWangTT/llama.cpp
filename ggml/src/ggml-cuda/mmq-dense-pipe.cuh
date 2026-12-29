@@ -343,7 +343,7 @@ static __device__ __forceinline__ void mmq_dense_pipe_compute_lean(const int * _
 
 // grid (G, row tiles, column groups): block (x, y, z) takes column tile z*G + x and row tile y, see mmq_dense_col_group
 // lean (hip.mmq_dense_valu, needs fma_c): (dbuf ? 2 : 1)*I*4 float2 more LDS behind the stage buffers
-template <int nwr, int nwc, bool dbuf, int min_waves, bool check_rows, bool fma_c, bool lean, bool packed = false>
+template <int nwr, int nwc, bool dbuf, int min_waves, bool check_rows, bool fma_c, bool lean, bool packed = false, int share_cols = 0>
 __launch_bounds__(32*nwr*nwc, min_waves)
 static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * __restrict__ y, float * __restrict__ dst,
         const int nrows, const int ncols, const int stride_row_x, const int ncols_y, const int stride_col_dst, const int nkb, const int ntj) {
@@ -353,6 +353,8 @@ static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * _
     constexpr int JW = mmq_dense_pipe_J / nwc;
     constexpr int NJ = JW / tile_C::J;
     static_assert(!lean || fma_c, "hip.mmq_dense_valu needs hip.mmq_dense_fma");
+    static_assert(share_cols == 0 || share_cols == 1 || share_cols == 2 || share_cols == 4, "invalid extra width");
+    static_assert(!share_cols || (packed && lean && !dbuf && !check_rows && nwr == 4 && nwc == 2), "resident dot layout");
 
     const int jt = blockIdx.z*gridDim.x + blockIdx.x;
     const int it = blockIdx.y;
@@ -410,6 +412,12 @@ static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * _
             __syncthreads();
         }
     } else {
+        // Four lanes per row. A group of lanes reduces one extra column before scaling.
+        constexpr int lanes = share_cols ? 4/share_cols : 1;
+        const int tid = threadIdx.y*32 + threadIdx.x;
+        // Keep the constant column and first two dot products explicit for the DOT1 instruction schedule.
+        const int col = share_cols == 1 ? mmq_dense_pipe_J : mmq_dense_pipe_J + (tid%4)/lanes;
+        float extra = 0.0f;
         mmq_dense_pipe_load<nwr, nwc, check_rows, lean>(r, x, yt, o, row0, nrows, stride_row_x, 0, ncols_y);
         for (int s = 0; s < ns; ++s) {
             if (s > 0) {
@@ -421,6 +429,37 @@ static __global__ void mmq_dense_pipe(const char * __restrict__ x, const int * _
                 mmq_dense_pipe_load<nwr, nwc, check_rows, lean>(r, x, yt, o, row0, nrows, stride_row_x, s + 1, ncols_y);
             }
             MMQ_DENSE_PIPE_COMPUTE(xs0, ys0, das0)
+            if constexpr (share_cols > 0) {
+                // Only DOT4 can have an inactive lane. It uses no shuffles.
+                if (share_cols != 4 || col < ncols) {
+                    const int * v = yt + (size_t(s)*ncols_y + col)*mmq_dense_pipe_ys;
+                    const int * q = xs0 + (tid/4)*mmq_dense_pipe_xs;
+#pragma unroll 1
+                    for (int b = 0; b < 4; ++b) {
+                        const int e = 8*b + tid%lanes;
+                        int dot = ggml_cuda_dp4a(q[e],         v[4 + e],         0);
+                        dot     = ggml_cuda_dp4a(q[e + lanes], v[4 + e + lanes], dot);
+#pragma unroll
+                        for (int k = 2*lanes; k < 8; k += lanes) {
+                            dot = ggml_cuda_dp4a(q[e + k], v[4 + e + k], dot);
+                        }
+                        if constexpr (lanes == 4) {
+                            dot += __shfl_xor(dot, 2, WARP_SIZE);
+                        }
+                        if constexpr (lanes >= 2) {
+                            dot += __shfl_xor(dot, 1, WARP_SIZE);
+                        }
+                        const float2 dm = das0[(tid/4)*4 + b];
+                        const float ca = fmaf(__int_as_float(mmq_dense_pipe_magic_i + dot), dm.x, dm.y);
+                        extra = fmaf(ca, __int_as_float(v[b]), extra);
+                    }
+                }
+            }
+        }
+        if constexpr (share_cols > 0) {
+            if (tid%lanes == 0 && (share_cols != 4 || col < ncols)) {
+                dst[col*stride_col_dst + row0 + tid/4] = extra;
+            }
         }
     }
 #undef MMQ_DENSE_PIPE_COMPUTE

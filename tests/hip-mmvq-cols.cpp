@@ -169,8 +169,12 @@ static void run_case(ggml_backend_t backend, const mm_case & c, std::mt19937 & r
 static int resident_mode;
 static int resident_unpacks;
 static int resident_stack4;
+static int resident_share_hits;
 
 static void resident_log(ggml_log_level level, const char * text, void *) {
+    if (std::strstr(text, "QWEN4_GDN_SHARE_HIT ")) {
+        ++resident_share_hits;
+    }
     if (std::strstr(text, "QWEN4_Q8_GDN_STACK4_HIT ")) {
         ++resident_stack4;
     }
@@ -220,7 +224,7 @@ struct resident_pair {
         return buf && ggml_backend_supports_op(backend, y[0]) && ggml_backend_supports_op(backend, y[1]);
     }
 
-    bool compare(ggml_backend_t backend, int mode = 0, bool expect_restore = false) {
+    bool compare(ggml_backend_t backend, int mode = 0, bool expect_restore = false, bool expect_share = false) {
         std::mt19937 rng(20261219 + mode);
         for (float & v : input) {
             v = mode == 2 ? 0.0f : (int32_t) rng()*0x1p-31f;
@@ -235,8 +239,12 @@ struct resident_pair {
         for (int i = 0; i < 2; ++i) {
             ggml_backend_tensor_memset(y[i], 0xff, 0, ggml_nbytes(y[i]));
             resident_mode = 0;
-            resident_unpacks = 0;
+            resident_unpacks = resident_share_hits = 0;
             if (ggml_backend_graph_compute(backend, graph[i]) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            if (resident_share_hits != int(i == 1 && expect_share)) {
+                std::fprintf(stderr, "resident compute: unexpected shared tile count %d at arm %d\n", resident_share_hits, i);
                 return false;
             }
             if (resident_unpacks != int(i == 1 && expect_restore)) {
@@ -514,11 +522,14 @@ static bool resident_case(ggml_backend_t backend, int k, int n, int scales, resi
                 std::fprintf(stderr, "resident cold path\n");
                 return false;
             }
-            // Full tiles, the selected widths for a short final piece and both sides of the row fallback.
-            for (int cols : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 20, 32, 48, 64, 96, 128, 180, 200, 280, 513, 952, 1024 }) {
+            const bool share = ggml_kperf_on(GGML_KPERF_QWEN4_GDN_Q8) && ggml_kperf_on(GGML_KPERF_HIP_MMQ_DENSE_VALU);
+            // 257 selects J96. Check DOT4 with three valid columns and both tail cutoffs.
+            for (int cols : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 20, 32, 48, 64, 96, 128, 180, 200, 257, 280,
+                              385, 386, 387, 388, 389, 512, 513, 514, 515, 516, 517, 769, 952, 1024, 1921, 1922, 1923, 1924, 1925, 2048, 2049 }) {
+                const bool expect_share = share && cols >= 385 && cols <= 2048 && cols % 128 >= 1 && cols % 128 <= 4;
                 resident_pair dense;
                 resident_stack4 = 0;
-                if (!dense.init(backend, w, cols) || !dense.compare(backend) || resident_stack4 != 0) {
+                if (!dense.init(backend, w, cols) || !dense.compare(backend, 0, false, expect_share) || resident_stack4 != 0) {
                     std::fprintf(stderr, "resident dense cols=%d\n", cols);
                     return false;
                 }
@@ -574,7 +585,7 @@ static bool run_resident(ggml_backend_t backend) {
     }
     const bool direct = proof.modes[0] == 4, capture = proof.modes[1] == 4, replay = proof.modes[2] == 4;
     const bool packed = proof.packed == 1, refused = proof.refused == 1;
-    const bool pp = proof.pp == 14, tg = proof.tg == 1, few = proof.few == 7;
+    const bool pp = proof.pp == 33, tg = proof.tg == 1, few = proof.few == 7;
     if (!direct || !capture || !replay || !packed || !refused || !pp || !tg || !few) {
         std::fprintf(stderr, "FAIL RESIDENT gdn coverage\n");
         return false;

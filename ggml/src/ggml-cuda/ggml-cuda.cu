@@ -3355,8 +3355,8 @@ static void ggml_cuda_qwen4_ordered(ggml_backend_cuda_context & ctx, const ggml_
         ggml_tensor out   = *dst;
         out.src[1] = &input;
         for (ggml_tensor * t : { &input, &out }) {
-            t->ne[1] = piece;
-            t->nb[2] = t->nb[3] = t->nb[1]*piece;
+            t->ne[1] = std::min(piece, x->ne[1] - first);
+            t->nb[2] = t->nb[3] = t->nb[1]*t->ne[1];
             t->data = (char *) t->data + t->nb[1]*first;
             if (t->view_src) {
                 t->view_offs += t->nb[1]*first;
@@ -3367,7 +3367,8 @@ static void ggml_cuda_qwen4_ordered(ggml_backend_cuda_context & ctx, const ggml_
         ggml_cuda_mul_mat_cublas(ctx, w, &input, &out);
     }
     if (ggml_kperf_trace(GGML_KPERF_QWEN4_PREFILL_EVENT)) {
-        const char * kind = dst->op_params[ggml_qwen4_order_slot] == ggml_qwen4_query_order_tag ? "QUERY" : "PLE";
+        const int32_t tag = dst->op_params[ggml_qwen4_order_slot];
+        const char * kind = tag == ggml_qwen4_query_order_tag ? "QUERY" : tag == ggml_qwen4_key_order_tag ? "KEY" : "PLE";
         GGML_LOG_INFO("QWEN4_%s_ORDER_HIT rows=%lld piece=%lld\n", kind, (long long) w->ne[1], (long long) piece);
     }
 }

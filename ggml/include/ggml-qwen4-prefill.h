@@ -3,31 +3,43 @@
 #include "ggml-kperf.h"
 #include "ggml-q35moe-ffn.h"
 
-// BLAS may change its reduction order with the number of columns. Keep PLE and indexer queries at the reference width.
+// BLAS may change its reduction order with the number of columns. Keep PLE and indexer projections at the reference widths.
 // This is not a fusion permission. Leave the precision, hint and fusion words alone.
 constexpr int32_t ggml_qwen4_ple_order_tag = 0x5134504c;
 constexpr int32_t ggml_qwen4_query_order_tag = 0x51345152;
+constexpr int32_t ggml_qwen4_key_order_tag = 0x51344b59;
 constexpr int ggml_qwen4_order_slot = ggml_q35moe_fuse_entry_slot - 1;
 constexpr int ggml_qwen4_width_slot = ggml_qwen4_order_slot - 1;
 static_assert(ggml_qwen4_width_slot > 3, "projection order overlaps matrix precision");
 
+static inline bool ggml_qwen4_short_pair(int64_t piece, int64_t n_tokens) {
+    return piece == 1024 && n_tokens >= piece + 256 && n_tokens < 2*piece;
+}
+
+static inline bool ggml_qwen4_pair_width(int64_t piece, int64_t n_tokens) {
+    return piece > 0 && piece <= INT32_MAX/2 && (n_tokens == 2*piece || ggml_qwen4_short_pair(piece, n_tokens));
+}
+
 static inline bool ggml_qwen4_ordered(const ggml_tensor * node) {
     const int32_t tag = node->op_params[ggml_qwen4_order_slot];
-    return node->op == GGML_OP_MUL_MAT && (tag == ggml_qwen4_ple_order_tag || tag == ggml_qwen4_query_order_tag);
+    return node->op == GGML_OP_MUL_MAT && (tag == ggml_qwen4_ple_order_tag || tag == ggml_qwen4_query_order_tag || tag == ggml_qwen4_key_order_tag);
 }
 
 static inline bool ggml_qwen4_order_product(const ggml_tensor * dst, const ggml_tensor * w, const ggml_tensor * x, int64_t piece) {
-    return piece > 0 && piece <= INT32_MAX/2 && dst && w && x && dst->op == GGML_OP_MUL_MAT && dst->src[0] == w && dst->src[1] == x &&
+    return dst && w && x && dst != x && !dst->view_src && dst->op == GGML_OP_MUL_MAT && dst->src[0] == w && dst->src[1] == x && !dst->src[2] &&
         w->type == GGML_TYPE_BF16 && x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         w->ne[0] > 0 && w->ne[0] <= INT32_MAX && w->ne[1] > 0 && w->ne[1] <= INT32_MAX &&
-        w->ne[0] == x->ne[0] && dst->ne[0] == w->ne[1] && x->ne[1] == 2*piece && dst->ne[1] == x->ne[1] &&
+        w->ne[0] == x->ne[0] && dst->ne[0] == w->ne[1] && ggml_qwen4_pair_width(piece, x->ne[1]) && dst->ne[1] == x->ne[1] &&
         ggml_is_matrix(w) && ggml_is_matrix(x) && ggml_is_matrix(dst) &&
         ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(dst) &&
         ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED && ggml_prec_get_src(dst, 1) == GGML_PREC_UNDEFINED && dst->op_params[1] == GGML_HINT_NONE;
 }
 
-static inline bool ggml_qwen4_can_order(const ggml_tensor * dst, const ggml_tensor * w, const ggml_tensor * x, int64_t piece) {
-    return ggml_qwen4_order_product(dst, w, x, piece) && !dst->op_params[ggml_qwen4_order_slot] && !dst->op_params[ggml_qwen4_width_slot];
+// Without an explicit ubatch length only two full pieces may be marked.
+static inline bool ggml_qwen4_can_order(const ggml_tensor * dst, const ggml_tensor * w, const ggml_tensor * x, int64_t piece, int64_t n_tokens = 0) {
+    return ggml_qwen4_order_product(dst, w, x, piece) && x->ne[1] == (n_tokens ? n_tokens : 2*piece) &&
+        !dst->op_params[ggml_qwen4_order_slot] && !dst->op_params[ggml_qwen4_width_slot] &&
+        !dst->op_params[ggml_q35moe_fuse_slot] && !dst->op_params[ggml_q35moe_fuse_entry_slot];
 }
 
 static inline bool ggml_qwen4_mark_query(ggml_tensor * dst, const ggml_tensor * w, const ggml_tensor * x, int64_t piece) {
@@ -39,9 +51,18 @@ static inline bool ggml_qwen4_mark_query(ggml_tensor * dst, const ggml_tensor * 
     return true;
 }
 
+static inline bool ggml_qwen4_mark_key(ggml_tensor * dst, const ggml_tensor * w, const ggml_tensor * x, int64_t piece, int64_t n_tokens) {
+    if (!ggml_qwen4_short_pair(piece, n_tokens) || !ggml_qwen4_can_order(dst, w, x, piece, n_tokens)) {
+        return false;
+    }
+    dst->op_params[ggml_qwen4_order_slot] = ggml_qwen4_key_order_tag;
+    dst->op_params[ggml_qwen4_width_slot] = (int32_t) piece;
+    return true;
+}
+
 static inline bool ggml_qwen4_mark_ple_pair(ggml_tensor * key, ggml_tensor * value, const ggml_tensor * wk,
-        const ggml_tensor * wv, const ggml_tensor * x, int64_t piece) {
-    if (key == value || wk == wv || !ggml_qwen4_can_order(key, wk, x, piece) || !ggml_qwen4_can_order(value, wv, x, piece)) {
+        const ggml_tensor * wv, const ggml_tensor * x, int64_t piece, int64_t n_tokens = 0) {
+    if (key == value || wk == wv || !ggml_qwen4_can_order(key, wk, x, piece, n_tokens) || !ggml_qwen4_can_order(value, wv, x, piece, n_tokens)) {
         return false;
     }
     key->op_params[ggml_qwen4_order_slot] = value->op_params[ggml_qwen4_order_slot] = ggml_qwen4_ple_order_tag;
@@ -56,7 +77,7 @@ static inline bool ggml_qwen4_down_q6_shape(const ggml_tensor * down) {
     }
     const auto * w = down->src[0];
     return w->type == GGML_TYPE_Q6_K && w->ne[0] == 512 && w->ne[1] == 2048 && w->ne[2] == 256 && w->ne[3] == 1 &&
-        down->ne[2] >= 1024 && down->ne[2] <= 2048;
+        down->ne[2] >= 64 && down->ne[2] <= 2048;
 }
 
 static inline bool ggml_qwen4_down_q6_site(const ggml_tensor * down, bool upq8, bool shared_lists) {
