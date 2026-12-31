@@ -31,9 +31,9 @@ static __device__ __forceinline__ void q35moe_pfq8_store(const float4 xi, block_
 }
 
 // q35moe_pfq8_gnorm with one warp per head row in the convolution ring.
-template <bool use_sigmoid>
+template <bool use_sigmoid, bool early = false>
 static __device__ __forceinline__ float4 q35moe_pfq8_gnorm_row(const float * xc, const float * zc, const float * mul,
-        const int ncols, const int lane, const float eps) {
+        const int ncols, const int lane, const float eps, const float4 preloaded = {}) {
     const float4 * x4   = (const float4 *) xc;
     const float4 * mul4 = (const float4 *) mul;
 
@@ -58,7 +58,7 @@ static __device__ __forceinline__ float4 q35moe_pfq8_gnorm_row(const float * xc,
     r.z *= m.z;
     r.w *= m.w;
 
-    const float4 g = ((const float4 *) zc)[lane];
+    const float4 g = early ? preloaded : ((const float4 *) zc)[lane];
     auto gate = [](const float v) {
         if constexpr (use_sigmoid) {
             return 1.0f / (1.0f + expf(-v));

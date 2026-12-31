@@ -1,8 +1,23 @@
 #pragma once
 
-namespace qwen4_q8 {
+namespace qwen4_resident {
 
-// External tensor transfers use logical Q8_0 bytes. Only cold accessors need a temporary.
+static const ggml_tensor * owner(const ggml_tensor * w) {
+    if (const auto * q6 = qwen4_q6::owner(w)) {
+        return q6;
+    }
+    return qwen4_q8::owner(w);
+}
+
+static void unpack(const ggml_tensor * w, void * dst, cudaStream_t stream) {
+    if (qwen4_q6::packed(w)) {
+        qwen4_q6::unpack(w, dst, stream);
+    } else {
+        qwen4_q8::unpack(w, dst, stream);
+    }
+}
+
+// External transfers use the logical GGUF bytes. Only cold accessors need a temporary.
 struct canonical_copy {
     cudaStream_t stream;
     void * data = nullptr;
@@ -29,7 +44,7 @@ static bool read_canonical(const ggml_tensor * tensor, void * output, size_t off
         return false;
     }
     const size_t total = ggml_nbytes(w);
-    const size_t start = tensor->view_src ? tensor->view_offs : 0;
+    const size_t start = (uintptr_t) tensor->data - (uintptr_t) w->data;
     GGML_ASSERT(start <= total && offset <= total - start && size <= total - start - offset);
     GGML_ASSERT(rows < 2 || stride_tensor <= (total - start - offset - size)/(rows - 1));
     canonical_copy copy(w, stream);
@@ -40,26 +55,28 @@ static bool read_canonical(const ggml_tensor * tensor, void * output, size_t off
     return true;
 }
 
-static void retire(ggml_tensor * w) {
-    auto * ctx = (ggml_backend_cuda_buffer_context *) w->buffer->context;
-    ctx->q8_grants.erase(w->data);
-    w->extra = &retired;
-    ggml_cuda_layout_changed(ctx->device);
-    if (ggml_kperf_trace(GGML_KPERF_QWEN4_GDN_Q8)) {
-        GGML_LOG_INFO("QWEN4_Q8_RETIRED k=%lld n=%lld\n", (long long) w->ne[0], (long long) w->ne[1]);
-    }
-}
-
 // As for a standard weight write, no other stream may still be using the tensor.
 static void before_write(ggml_tensor * tensor, cudaStream_t stream) {
-    if (owner(tensor)) {
-        ggml_tensor * w = tensor->view_src ? tensor->view_src : tensor;
-        {
-            canonical_copy copy(w, stream);
-            CUDA_CHECK(cudaMemcpyAsync(w->data, copy.data, ggml_nbytes(w), cudaMemcpyDeviceToDevice, stream));
-        }
-        retire(w);
+    const auto * w = owner(tensor);
+    if (!w) {
+        return;
     }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) w->buffer->context;
+    {
+        canonical_copy copy(w, stream);
+        CUDA_CHECK(cudaMemcpyAsync(w->data, copy.data, ggml_nbytes(w), cudaMemcpyDeviceToDevice, stream));
+    }
+    if (w->type == GGML_TYPE_Q6_K) {
+        ctx->q6_grants.erase((uintptr_t) w->data);
+        q6_packed_weights[ctx->device].fetch_sub(1, std::memory_order_relaxed);
+    } else {
+        ctx->q8_grants.erase(w->data);
+        (tensor->view_src ? tensor->view_src : tensor)->extra = &qwen4_q8::retired;
+        if (ggml_kperf_trace(GGML_KPERF_QWEN4_GDN_Q8)) {
+            GGML_LOG_INFO("QWEN4_Q8_RETIRED k=%lld n=%lld\n", (long long) w->ne[0], (long long) w->ne[1]);
+        }
+    }
+    ggml_cuda_layout_changed(ctx->device);
 }
 
-} // namespace qwen4_q8
+} // namespace qwen4_resident

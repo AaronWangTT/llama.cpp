@@ -40,6 +40,7 @@ static int g_prod = 0;
 static int g_took = 0; // products that took the kept copy or lists of qwen35moe.qshare
 
 static int g_q6 = 0;
+static int g_plane = 0, g_plane_scaled = 0, g_restore = 0;
 static int g_adjacent = 0;
 static int g_rows[3] = {}; // gate, up, compact down
 static int64_t g_cols = 0;
@@ -58,6 +59,15 @@ static void log_callback(ggml_log_level level, const char * text, void *) {
     }
     if (std::strstr(text, "QWEN4_MOE_ADJACENT_HIT ")) {
         ++g_adjacent;
+        return;
+    }
+    if (std::strstr(text, "QWEN4_Q6_RESIDENT_HIT ")) {
+        ++g_plane;
+        g_plane_scaled += std::strstr(text, "path=scaled ") != nullptr;
+        return;
+    }
+    if (std::strstr(text, "QWEN4_Q6_UNPACK ")) {
+        ++g_restore;
         return;
     }
     if (std::strstr(text, "QWEN4_DOWN_Q6_HIT ")) {
@@ -278,9 +288,130 @@ static const test_case cases[] = {
     { "another add and norm between gate and up",     2, 1, { true, false, false, false, true } },
 };
 
+using prepare_fn = size_t (*)(ggml_tensor * const *, size_t, size_t *);
+
+static void check_planes(ggml_backend_t be, const weights & w, ggml_tensor * ref, ggml_tensor * view) {
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(be));
+    const auto prepare = (prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_q6_prepare_many");
+    const size_t bytes = ggml_nbytes(ref);
+    check(prepare && bytes == 210u*1024*1024, "plane preparation");
+    ggml_tensor * batch[] = { w.down, w.up, view, ref };
+    size_t sizes[4] = {};
+    ggml_tensor before = *w.down, overlap = before;
+    overlap.data = (char *) before.data + 16;
+    ggml_tensor * conflict[] = { w.down, &overlap };
+    check(!prepare(conflict, 2, sizes) && !sizes[0] && !sizes[1], "overlapping Q6 candidates");
+    check(prepare(batch, 4, sizes) == bytes && sizes[0] == bytes && !sizes[1] && !sizes[2] && !sizes[3], "reject wrong type, view and role");
+    check(!prepare(batch, 4, sizes) && !sizes[0], "do not convert twice");
+    check(!prepare(conflict + 1, 1, sizes) && !sizes[0], "overlap with live Q6 grant");
+    ggml_tensor alias = before;
+    alias.data = nullptr;
+    alias.buffer = nullptr;
+    check(ggml_backend_tensor_alloc(before.buffer, &alias, before.data) == GGML_STATUS_FAILED, "Q6 allocation rebind");
+    ggml_set_name(ref, w.down->name);
+    std::vector<char> a(bytes), b(bytes);
+    ggml_backend_tensor_get(ref, a.data(), 0, bytes);
+    ggml_backend_tensor_get(w.down, b.data(), 0, bytes);
+    check(a == b, "Q6 canonical readback");
+    ggml_backend_tensor_get(&before, b.data(), 0, bytes);
+    check(a == b, "Q6 descriptor copied before preparation");
+    ggml_tensor slice = *w.down;
+    slice.ne[2] = 1;
+    slice.data = view->data;
+    ggml_backend_tensor_get(&slice, b.data(), 0, ggml_nbytes(&slice));
+    check(!std::memcmp(b.data(), a.data() + view->view_offs, ggml_nbytes(&slice)), "Q6 partial alias read");
+    const size_t start = 64*view->nb[1] - 5;
+    char part[2][37];
+    ggml_backend_tensor_get_2d_async(be, view, part, start, 37, 2, view->nb[1], 37);
+    ggml_backend_synchronize(be);
+    for (int i = 0; i < 2; ++i) {
+        check(!std::memcmp(part[i], a.data() + view->view_offs + start + i*view->nb[1], 37), "Q6 cross-panel view");
+    }
+}
+
+static void check_retire(ggml_backend_t be, ggml_tensor * w, ggml_tensor * ref, ggml_tensor * view) {
+    const size_t bytes = ggml_nbytes(w);
+    std::vector<char> a(bytes), b(bytes);
+    ggml_backend_tensor_get(ref, a.data(), 0, bytes);
+    ggml_backend_tensor_copy(w, ref);
+    ggml_backend_tensor_get(ref, b.data(), 0, bytes);
+    check(a == b, "Q6 copy to canonical tensor");
+    // Reuse one view graph across retirement. Its weight address is unchanged but the layout is not.
+    ggml_context * ctx = ggml_init({ 8*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true });
+    auto * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N_FF);
+    auto * plain = ggml_view_2d(ctx, ref, N_FF, N, ref->nb[1], view->view_offs);
+    auto * y0 = ggml_mul_mat(ctx, plain, x);
+    auto * y1 = ggml_mul_mat(ctx, view, x);
+    auto * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y0);
+    ggml_build_forward_expand(gf, y1);
+    auto * write = ggml_new_graph(ctx);
+    auto * cpy = ggml_cpy(ctx, plain, view);
+    ggml_build_forward_expand(write, cpy);
+    auto * buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    check(buf != nullptr, "Q6 view graph allocation");
+    check(!ggml_backend_supports_op(be, cpy) && ggml_backend_graph_compute(be, write) == GGML_STATUS_FAILED, "reject direct Q6 graph write");
+    std::vector<float> input(N_FF, 0.125f), want(N), got(N);
+    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+    auto compare = [&]() {
+        check(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "Q6 view graph");
+        ggml_backend_tensor_get(y0, want.data(), 0, ggml_nbytes(y0));
+        ggml_backend_tensor_get(y1, got.data(), 0, ggml_nbytes(y1));
+        check(!std::memcmp(want.data(), got.data(), ggml_nbytes(y0)), "Q6 view output");
+    };
+    g_restore = 0;
+    for (int pass = 0; pass < 3; ++pass) {
+        compare();
+    }
+    check(g_restore > 0, "Q6 view did not use canonical fallback");
+    const size_t start = view->nb[1]*63;
+    const size_t offset = view->view_offs + start;
+    check(want[63] != 0.0f, "Q6 retirement control row");
+    std::memset(a.data() + offset, 0, view->nb[1]);
+    g_restore = 0;
+    ggml_backend_tensor_set_async(be, view, a.data() + offset, start, view->nb[1]);
+    ggml_backend_synchronize(be);
+    check(g_restore == 1, "Q6 restore on first write");
+    ggml_backend_tensor_get(w, b.data(), 0, bytes);
+    check(a == b && g_restore == 1, "Q6 retirement and unchanged bytes");
+    ggml_backend_tensor_set(ref, a.data() + offset, offset, view->nb[1]);
+    compare();
+    check(got[63] == 0.0f && g_restore == 1, "Q6 stale graph after retirement");
+
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(be));
+    const auto prepare = (prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_q6_prepare_many");
+    size_t size = 0;
+    check(prepare && prepare(&w, 1, &size) == bytes, "prepare before Q6 reset");
+    compare();
+    g_restore = 0;
+    ggml_backend_buffer_reset(w->buffer);
+    ggml_backend_tensor_get(w, b.data(), 0, bytes);
+    check(a == b && g_restore == 1, "Q6 reset restores the allocation");
+    compare();
+    check(g_restore == 1, "Q6 graph after buffer reset");
+
+    ggml_tensor rebound = *w;
+    rebound.data = nullptr;
+    rebound.buffer = nullptr;
+    check(ggml_backend_tensor_alloc(w->buffer, &rebound, w->data) == GGML_STATUS_SUCCESS, "Q6 rebind after reset");
+    ggml_tensor * ptr = &rebound;
+    check(prepare(&ptr, 1, &size) == bytes && size == bytes, "prepare rebound Q6");
+    ggml_tensor slice = rebound;
+    slice.ne[2] = 1;
+    slice.data = view->data;
+    std::memset(a.data() + offset, 1, view->nb[1]);
+    g_restore = 0;
+    ggml_backend_tensor_set(&slice, a.data() + offset, start, view->nb[1]);
+    ggml_backend_tensor_get(w, b.data(), 0, bytes);
+    check(a == b && g_restore == 1, "Q6 partial alias write retires the allocation");
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
 int main(int argc, char ** argv) {
-    check(argc >= 2, "usage: q35moe-hip-actq8 ABS_LIBDIR [--qwen4] [N_TOKENS...]");
-    const bool qwen4 = argc > 2 && !std::strcmp(argv[2], "--qwen4");
+    check(argc >= 2, "usage: q35moe-hip-actq8 ABS_LIBDIR [--qwen4|--q6planes] [N_TOKENS...]");
+    const bool planes = argc > 2 && !std::strcmp(argv[2], "--q6planes");
+    const bool qwen4 = planes || (argc > 2 && !std::strcmp(argv[2], "--qwen4"));
     const int first_size = qwen4 ? 3 : 2;
     setenv("GGML_KPERF_TRACE", "qwen35moe.actq8,qwen35moe.qshare,qwen35moe.mmids,qwen4.moe_rows,qwen4.down_q6", 1);
     // The synthetic graph feeds Qwen4 experts from Qwen3.5 PFRES, not from HC. The reference still runs as qwen35moe.
@@ -312,11 +443,14 @@ int main(int argc, char ** argv) {
     if (qwen4) {
         sizes = { 63, 64, 255, 256, 257, 1024, 2048, 2049 };
     }
+    if (planes) {
+        sizes = { 5, 8, 9, 63, 64, 257, 1024, 2048, 2049 };
+    }
     if (argc > first_size) {
         sizes.clear();
         for (int i = first_size; i < argc; ++i) {
             sizes.push_back(std::atoll(argv[i]));
-            check(sizes.back() >= 9, "N_TOKENS must be 9 or more");
+            check(sizes.back() >= (planes ? 5 : 9), "invalid token count");
         }
     }
     uint64_t hash    = 0xcbf29ce484222325ull;
@@ -329,6 +463,9 @@ int main(int argc, char ** argv) {
     const bool upq8 = ggml_kperf_on(GGML_KPERF_QWEN35MOE_UPQ8);
     const bool shared = qshare && ggml_kperf_on(GGML_KPERF_QWEN35MOE_IDSHARE);
     for (const auto & set : sets) {
+        if (planes && &set != &sets[1]) {
+            continue;
+        }
         ggml_context * wctx = ggml_init({9*ggml_tensor_overhead(), nullptr, true});
         weights w;
         w.type_gate  = set[0];
@@ -348,16 +485,29 @@ int main(int argc, char ** argv) {
         ggml_set_name(w.gate,       "blk.0.ffn_gate_exps.weight");
         ggml_set_name(w.down,       "blk.0.ffn_down_exps.weight");
         ggml_set_name(w.other,      "blk.0.other_exps.weight");
+        auto * plain = planes ? ggml_dup_tensor(wctx, w.down) : nullptr;
+        auto * view  = planes ? ggml_view_2d(wctx, w.down, N_FF, N, w.down->nb[1], w.down->nb[2]) : nullptr;
+        if (plain) {
+            ggml_set_name(plain, "blk.0.other_exps.weight");
+        }
         ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, m.be);
         check(wbuf != nullptr, "allocation");
         ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         for (ggml_tensor * t : { w.norm, w.up_shexp, w.gate_shexp, w.up, w.gate, w.down }) {
             const std::vector<char> bytes = random_weight(t->type, ggml_nbytes(t), rng);
             ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+            if (planes && t == w.down) {
+                ggml_backend_tensor_set(plain, bytes.data(), 0, bytes.size());
+            }
         }
         {
             const std::vector<char> bytes = random_weight(w.other->type, ggml_nbytes(w.other), rng_other);
             ggml_backend_tensor_set(w.other, bytes.data(), 0, bytes.size());
+        }
+        weights canonical = w;
+        if (planes) {
+            check_planes(m.be, w, plain, view);
+            canonical.down = plain;
         }
         // blocks with sums: Q4_K and Q5_K
         const bool sums_gate = w.type_gate != GGML_TYPE_Q6_K;
@@ -407,8 +557,12 @@ int main(int argc, char ** argv) {
             }
 
             for (const test_case & tc : cases) {
+                if (planes && &tc != &cases[0]) {
+                    continue;
+                }
                 graph ref;
-                build(ref, w, d, tc.s, false);
+                build(ref, canonical, d, tc.s, false);
+                g_restore = g_plane = g_plane_scaled = 0;
                 g_norm = g_prod = g_took = 0;
                 g_cols = n*N_USED;
                 g_rows[0] = g_rows[1] = g_rows[2] = g_adjacent = g_q6 = 0;
@@ -416,6 +570,7 @@ int main(int argc, char ** argv) {
                 const std::vector<float> want = run(m, ref);
                 ggml_kperf_set_thread_model(prev);
                 check(!g_rows[0] && !g_rows[1] && !g_rows[2] && !g_q6 && !g_adjacent, "Qwen4 dispatch in reference");
+                check(!g_plane && !g_restore, "canonical down reference");
                 const int norm_ref = g_norm, prod_ref = g_prod;
 
                 graph fused;
@@ -449,6 +604,12 @@ int main(int argc, char ** argv) {
                 const bool q6 = mark_q6 && shared && n >= 64 && n <= 2048 && ggml_kperf_on(GGML_KPERF_QWEN4_DOWN_Q6);
                 check((g_adjacent > 0) == panel, "adjacent expert tiles");
                 check(g_q6 == int(q6), "Q6 down panel");
+                if (planes) {
+                    const bool direct = ggml_kperf_on(GGML_KPERF_QWEN35MOE_EXPTAIL);
+                    check(g_plane == int(direct) && g_plane_scaled == int(q6) && g_restore == int(!direct), "Q6 resident down dispatch");
+                    check(!diff, "Q6 resident output");
+                    std::printf("Q6_PLANES tokens=%lld scaled=%d unpack=%d bit-exact\n", (long long) n, g_plane_scaled, g_restore);
+                }
                 check(g_rows[0] == (panel && e_prod ? (w.type_gate == GGML_TYPE_Q4_K ? 4 : 5) : 0), "Q4/Q5 gate panel");
                 check(g_rows[1] == (panel && e_prod > 1 ? (w.type_up == GGML_TYPE_Q4_K ? 4 : 5) : 0), "Q4/Q5 up panel");
                 check(g_rows[2] == (down ? 5 : 0), "compact Q5 down panel");
@@ -475,6 +636,10 @@ int main(int argc, char ** argv) {
                 n_count += !count_ok;
             }
         }
+        if (planes) {
+            check_retire(m.be, w.down, plain, view);
+            std::puts("Q6_PLANES canonical read copy write PASS");
+        }
         ggml_backend_buffer_free(wbuf);
         ggml_free(wctx);
     }
@@ -483,7 +648,7 @@ int main(int argc, char ** argv) {
     std::printf("cases in which up filled the kept copy late: %ld\n", n_late);
     check(n_diff == 0, "a graph differs from its reference");
     check(n_count == 0, "unexpected number of norm kernels that wrote the blocks or of products that took them");
-    check(argc > first_size || !on || !qshare || n_late > 0, "no case reached the late fill of the kept copy");
+    check(planes || argc > first_size || !on || !qshare || n_late > 0, "no case reached the late fill of the kept copy");
     if (qwen4) {
         std::printf("QWEN4_CHECK gate=%ld up=%ld down5=%ld down6=%ld\n", n_rows[0], n_rows[1], n_rows[2], n_q6);
     }

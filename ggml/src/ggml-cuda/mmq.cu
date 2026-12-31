@@ -220,6 +220,7 @@ static size_t ggml_cuda_mmq_get_nbytes_src1_dense(const ggml_cuda_mmq_plan & pla
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 #include "mmvq.cuh"
 #include "unary.cuh"
+#include "qwen4-q6.cuh"
 #include "q35moe-exptail.cuh"
 #include "q35moe-qshare.cuh"
 #include "ggml-qwen4-prefill.h"
@@ -592,6 +593,19 @@ static void ggml_cuda_mul_mat_q_impl(
         J_best        = q35moe_exptail_width;
         nthreads_best = 128;
     }
+
+    // Only the unfused expert kernels can read Q6 planes. All other MMQ paths need canonical blocks.
+    const bool packed_q6 = src0->type == GGML_TYPE_Q6_K && qwen4_q6::packed(src0);
+    const bool resident_q6 = packed_q6 && q35moe_exptail && id == ctx.device && qwen4_q6::supported(ne00, ne01, ne02, ne03) &&
+        s01 == qwen4_q6::blocks && s02 == ne01*s01 && (uintptr_t) src0_d % 16 == 0;
+    if (packed_q6 && !resident_q6) {
+        src0_d = plain_x.alloc(ctx.pool(), ggml_nbytes(src0));
+        qwen4_q6::unpack(src0, plain_x.ptr, stream);
+    }
+    if (gate && gate->type == GGML_TYPE_Q6_K && qwen4_q6::packed(gate)) {
+        fusion_device.gate = plain_gate.alloc(ctx.pool(), ggml_nbytes(gate));
+        qwen4_q6::unpack(gate, plain_gate.ptr, stream);
+    }
 #endif
 
     const size_t src1_q8_1_padding = ggml_cuda_mmq_get_src1_padding(J_best, nthreads_best);
@@ -951,7 +965,10 @@ static void ggml_cuda_mul_mat_q_impl(
         const bool down_q6 = ggml_qwen4_down_q6_site(dst, upq8_made, shared_lists) &&
             ggml_cuda_info().devices[ctx.device].smpbo >= qwen4_down_q6_panel::shared &&
             !ctx.qshare.captured && ctx.curr_stream_no == 0 && ggml_kperf_on(GGML_KPERF_QWEN4_DOWN_Q6) && !qwen4_down_q6_reference;
-        q35moe_exptail_launch(args, cc, prec_src1, stream, nullptr, nullptr, false, ya, down_q6);
+        q35moe_exptail_launch(args, cc, prec_src1, stream, nullptr, nullptr, false, ya, down_q6, resident_q6);
+        if (resident_q6 && ggml_kperf_trace(GGML_KPERF_QWEN4_DOWN_Q6)) {
+            GGML_LOG_INFO("QWEN4_Q6_RESIDENT_HIT path=%s tokens=%lld\n", down_q6 ? "scaled" : "exptail", (long long) dst->ne[2]);
+        }
         if (down_q6 && ggml_kperf_trace(GGML_KPERF_QWEN4_DOWN_Q6)) {
             GGML_LOG_INFO("QWEN4_DOWN_Q6_HIT tokens=%lld\n", (long long) dst->ne[2]);
         }

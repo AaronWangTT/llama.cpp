@@ -330,7 +330,7 @@ struct q35moe_ring_norm {
     float eps;
 };
 
-template <int NC, bool CONV = false, bool RING_NORM = false>
+template <int NC, bool CONV = false, bool RING_NORM = false, bool PREFETCH_Z = false>
 static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
         float4 * smem4,
         const float * q, const float * k, const float * v, const float * g, const float * beta,
@@ -718,9 +718,11 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
             return r;
         };
 
+        static_assert(!PREFETCH_Z || RING_NORM, "Z requires the fused norm");
+        float4 early_z = {};
         const auto finish_row = [&](int t) {
             const float * z = norm.z + t*norm.stride + h_idx*S_v;
-            const float4 o = q35moe_pfq8_gnorm_row<true>(ring_row(t), z, norm.weight, S_v, lane, norm.eps);
+            const float4 o = q35moe_pfq8_gnorm_row<true, PREFETCH_Z>(ring_row(t), z, norm.weight, S_v, lane, norm.eps, early_z);
             q35moe_pfq8_store(o, norm.y, h_idx*n_tokens + t, 4*lane);
         };
         load_raw(0);
@@ -762,6 +764,12 @@ static __device__ __forceinline__ void q35moe_gdnpf_lds_body(
             __syncthreads();
             if (t0 + NT < n_tokens) {
                 load_raw(t0 + NT);
+            }
+            if constexpr (PREFETCH_Z) {
+                // Keep this row until the next stage finishes it, or until the final drain.
+                if (w < nt) {
+                    early_z = ((const float4 *) (norm.z + (t0 + w)*norm.stride + h_idx*S_v))[lane];
+                }
             }
             tokens(t0);
         }

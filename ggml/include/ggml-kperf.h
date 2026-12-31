@@ -250,7 +250,8 @@ extern "C" {
     X(QWEN35_XS_STRIPE,      "qwen35.xs_stripe",      true,  "qwen35.xs_wide",      "",                         "qwen35",              "gfx1103: distribute 16 or 32 extra columns across dense J64 prefill tails") \
     X(QWEN35_PFPLAN,         "qwen35.pfplan",         true,  "qwen35.pfslice",      "",                         "qwen35",              "gfx1103: schedule GQA4 F16 prefill tiles in whole rounds of paired or single blocks") \
     X(QWEN35_XS_SHORT,       "qwen35.xs_short",       true,  "hip.mmq_kquant_xs",   "",                         "qwen35",              "gfx1103: extend dense XS body and tail kernels to one or two full 128-column tiles plus 1 to 96 columns for Q4_K/Q5_K or 1 to 32 for Q6_K") \
-    X(QWEN4_MOE_ROWS,        "qwen4.moe_rows",        true,  "qwen35moe.exptail",    "",                         "qwen4exp",            "gfx1103: use adjacent expert tiles and share Q4_K/Q5_K row panels with short tails for 256 to 2048 prompt rows; requires qwen35moe.mmids")
+    X(QWEN4_MOE_ROWS,        "qwen4.moe_rows",        true,  "qwen35moe.exptail",    "",                         "qwen4exp",            "gfx1103: use adjacent expert tiles and share Q4_K/Q5_K row panels with short tails for 256 to 2048 prompt rows; requires qwen35moe.mmids") \
+    X(QWEN4_PP_LAYOUT,       "qwen4.pp_layout",       true,  "",                      "",                         "qwen4exp",            "gfx1103: group HC inject blocks, prefetch GDN gates, pack MTP E and H separately and store routed Q6_K down weights in planes; each path also requires its base kernel")
 
 enum ggml_kperf {
 #define GGML_KPERF_ENUM(id, name, exact, needs, var, models, desc) GGML_KPERF_##id,

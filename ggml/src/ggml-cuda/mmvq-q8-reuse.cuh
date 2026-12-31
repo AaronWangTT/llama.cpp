@@ -132,6 +132,37 @@ static __global__ void product(const block_q8_0 * __restrict__ w, const block_q8
     }
 }
 
+// Each pair has two E rows and eight H rows. Copy the E accumulators before adding H, not after reduction.
+__launch_bounds__(wave*waves_per_block, 1)
+static __global__ void split_product(const block_q8_0 * __restrict__ w, const block_q8_1 * __restrict__ x,
+                                     float * __restrict__ y, uint32_t kb, uint32_t rows, uint32_t n) {
+    const uint32_t first = (waves_per_block*(blockIdx.z*gridDim.x + blockIdx.x) + threadIdx.y)*rows_per_wave;
+    const uint32_t col = 8*blockIdx.y;
+    const auto * weight = w + size_t(first)*kb;
+    const uint32_t half_k = kb/2;
+    float prefix[rows_per_wave][2] = {};
+    part<2, 1>(weight, x + size_t(col/4)*half_k, prefix, kb, half_k, 0, half_k);
+    float sum[rows_per_wave][8];
+#pragma unroll
+    for (int i = 0; i < rows_per_wave; ++i) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sum[i][j] = prefix[i][j/4];
+        }
+    }
+    part<8, 1>(weight + half_k, x + size_t(n + col)*half_k, sum, kb, half_k, 0, half_k);
+#pragma unroll
+    for (int i = 0; i < rows_per_wave; ++i) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float result = mmvq_dpp_reduce_sum32(sum[i][j]);
+            if (threadIdx.x == 0) {
+                y[size_t(col+j)*rows + first+i] = result;
+            }
+        }
+    }
+}
+
 static void launch(const block_q8_0 * w, const block_q8_1 * x, uint32_t * flags, float * y,
                    uint32_t kb, uint32_t sx, uint32_t rows, uint32_t channels, int l2_bytes, cudaStream_t stream) {
     prefix_equal<<<channels, wave, 0, stream>>>(x, flags, kb, sx);

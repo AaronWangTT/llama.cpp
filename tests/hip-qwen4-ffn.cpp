@@ -5,8 +5,9 @@
 //   2. qwen35moe.ffntail (T=64, 128) without trailing residual ADD (3-node tail: sigmoid, mul, add1):
 //      bit-exact vs GGML_KPERF_OFF=qwen35moe.ffntail and trace hit count verified.
 // Usage:
-//   hip-qwen4-ffn ABS_LIBDIR [router16|routerbad|router16off]
+//   hip-qwen4-ffn ABS_LIBDIR [router16|routerbad|router16off|q6planes]
 //   router16off requires GGML_KPERF_OFF=qwen4.router16.
+//   q6planes compares resident routed Q6_K down against a separate canonical run.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -29,6 +30,11 @@ static bool g_router_test = false;
 static bool g_router_bad = false;
 static bool g_router_off = false;
 
+static struct {
+    int hits, unpacks, tokens;
+    char path[16];
+} g_q6_trace;
+
 static void log_cb(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
     (void) user_data;
@@ -44,6 +50,15 @@ static void log_cb(ggml_log_level level, const char * text, void * user_data) {
     }
     if (text && strstr(text, "ROUTER16_HIT k=2048 n=256 rows=2")) {
         ++g_router_hits;
+    }
+    if (const char * hit = text ? strstr(text, "QWEN4_Q6_RESIDENT_HIT") : nullptr) {
+        ++g_q6_trace.hits;
+        if (sscanf(hit, "QWEN4_Q6_RESIDENT_HIT path=%15s tokens=%d", g_q6_trace.path, &g_q6_trace.tokens) != 2) {
+            g_q6_trace.tokens = -1;
+        }
+    }
+    if (text && strstr(text, "QWEN4_Q6_UNPACK")) {
+        ++g_q6_trace.unpacks;
     }
 }
 
@@ -135,8 +150,14 @@ static void prepare_router(ggml_backend_t rocm, ggml_tensor * router, ggml_tenso
     GGML_ASSERT(original == bits);
 }
 
+struct q6_results {
+    std::vector<float> ffn;
+    std::vector<float> mmvq;
+};
+
 // Test 1: ffn1 (T=1) & ffnm (T=2,3,4) with res == nullptr vs stock graph
-static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_down, ggml_type t_sh_up, ggml_type t_sh_down, const char * label) {
+static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_down, ggml_type t_sh_up, ggml_type t_sh_down,
+        const char * label, q6_results * q6 = nullptr, bool pack_q6 = false) {
     const int64_t n_embd   = ggml_q35moe_n_embd;   // 2048
     const int64_t n_ff     = ggml_q35moe_n_ff;     // 512
     const int64_t n_expert = ggml_q35moe_n_expert; // 256
@@ -153,6 +174,9 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
     ggml_tensor * w_gate_shexp     = ggml_new_tensor_2d(wctx, t_sh_up,       n_embd, n_ff);
     ggml_tensor * w_down_shexp     = ggml_new_tensor_2d(wctx, t_sh_down,     n_ff, n_embd);
 
+    if (q6) {
+        ggml_set_name(w_down_exps, "blk.0.ffn_down_exps.weight");
+    }
     ggml_tensor * lossy = g_router_test ? ggml_dup_tensor(wctx, w_gate_inp) : nullptr;
     ggml_tensor * other = g_router_test ? ggml_dup_tensor(wctx, w_gate_inp) : nullptr;
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, rocm);
@@ -164,7 +188,7 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
         fill_rand(v, seed, sc);
         ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
     };
-    auto init_q_rep = [](ggml_tensor * t, uint32_t seed, float sc) {
+    auto init_q_rep = [q6, w_down_exps](ggml_tensor * t, uint32_t seed, float sc) {
         // Quantize 8 distinct expert slices and tile across 256 experts to keep fixture startup < 0.5s
         const int64_t ne2 = t->ne[2];
         const int64_t slice_el = t->ne[0] * t->ne[1];
@@ -178,7 +202,13 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
             ggml_quantize_chunk(t->type, f.data(), qs[e].data(), 0, t->ne[1], t->ne[0], nullptr);
         }
         for (int64_t e = 0; e < ne2; ++e) {
-            ggml_backend_tensor_set(t, qs[e % uniq].data(), e * slice_nb, slice_nb);
+            // Rotate rows so that losing the high bits of a routed expert ID changes the result.
+            const size_t shift = q6 && t == w_down_exps ? (e / uniq) * t->nb[1] : 0;
+            const auto * data = qs[e % uniq].data();
+            ggml_backend_tensor_set(t, data + shift, e * slice_nb, slice_nb - shift);
+            if (shift) {
+                ggml_backend_tensor_set(t, data, (e + 1) * slice_nb - shift, shift);
+            }
         }
     };
     init_f32(w_gate_inp_shexp, 1002, 0.25f);
@@ -192,6 +222,20 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
         prepare_router(rocm, w_gate_inp, lossy, other, w_gate_inp_shexp);
     } else {
         init_f32(w_gate_inp, 1001, 0.25f);
+    }
+
+    if (pack_q6) {
+        using prepare_fn = size_t (*)(ggml_tensor * const *, size_t, size_t *);
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(rocm));
+        auto prepare = (prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_q6_prepare_many");
+        const size_t bytes = ggml_nbytes(w_down_exps);
+        size_t physical = 0;
+        if (!prepare || prepare(&w_down_exps, 1, &physical) != bytes || physical != bytes) {
+            fprintf(stderr, "FAIL q6planes prepare: physical=%zu expected=%zu\n", physical, bytes);
+            ggml_backend_buffer_free(wbuf);
+            ggml_free(wctx);
+            return false;
+        }
     }
 
     ggml_tensor * ws[8] = {
@@ -212,6 +256,7 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
             ggml_set_input(tx);
             ggml_set_input(tz);
             ggml_tensor * res_t = nullptr;
+            ggml_tensor * routed_down = nullptr;
 
             if (fused) {
                 res_t = (n_tok == 1)
@@ -241,6 +286,11 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
                 ggml_tensor * gate = ggml_mul_mat_id(gctx, w_gate_exps, x3, sel);
                 ggml_tensor * par  = ggml_swiglu_split(gctx, gate, up);
                 ggml_tensor * dn   = ggml_mul_mat_id(gctx, w_down_exps, par, sel);
+                if (q6) {
+                    // Check each MMVQ result before the weighted sum can hide a difference.
+                    routed_down = dn;
+                    ggml_set_output(dn);
+                }
                 ggml_tensor * exps = ggml_mul(gctx, dn, w_sel);
                 ggml_build_forward_expand(gf, exps);
                 ggml_tensor * cur_e[8];
@@ -261,6 +311,11 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
                 ggml_tensor * sh_g    = ggml_sigmoid(gctx, ggml_mul_mat(gctx, w_gate_inp_shexp, tx));
                 ggml_tensor * sh_out  = ggml_mul(gctx, sh_dn, sh_g);
                 res_t = ggml_add(gctx, moe, sh_out);
+            }
+            if (q6) {
+                // Distinguish repeated T=4 graphs: a cached HIP replay has no host dispatch trace.
+                ggml_format_name(res_t, "%s.%zu", label, q6->ffn.size());
+                g_q6_trace = {};
             }
             ggml_set_output(res_t);
             ggml_build_forward_expand(gf, res_t);
@@ -309,10 +364,32 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
 
             out.resize(ggml_nelements(res_t));
             ggml_backend_tensor_get(res_t, out.data(), 0, ggml_nbytes(res_t));
+            if (q6) {
+                q6->ffn.insert(q6->ffn.end(), out.begin(), out.end());
+                if (routed_down) {
+                    const size_t start = q6->mmvq.size();
+                    q6->mmvq.resize(start + ggml_nelements(routed_down));
+                    ggml_backend_tensor_get(routed_down, q6->mmvq.data() + start, 0, ggml_nbytes(routed_down));
+                }
+            }
 
             ggml_backend_sched_free(sched);
             ggml_backend_free(cpu);
             ggml_free(gctx);
+            if (q6) {
+                const char * path = !fused ? "mmvq" : n_tok == 1 ? "ffn1" : "ffnm";
+                const auto & trace = g_q6_trace;
+                if (trace.hits != (int) pack_q6 || trace.unpacks ||
+                        (pack_q6 && (trace.tokens != n_tok || strcmp(trace.path, path) != 0))) {
+                    fprintf(stderr, "FAIL %s %s(T=%d): path=%s tokens=%d hits=%d unpacks=%d\n",
+                            label, path, n_tok, trace.path, trace.tokens, trace.hits, trace.unpacks);
+                    return false;
+                }
+                if (pack_q6) {
+                    printf("q6planes path=%s tokens=%d zero_res=%d hits=%d unpacks=%d\n",
+                            trace.path, trace.tokens, (int) with_zero_res, trace.hits, trace.unpacks);
+                }
+            }
             return true;
         };
 
@@ -352,7 +429,8 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
                     }
                     for (int k = 0; k < n_used; ++k) {
                         const int e = full ? (t + k) % n_used : t + k;
-                        router[e*n_embd + t] = (n_used - k)*0.25f;
+                        const int expert = q6 && full ? n_expert - 1 - e : e;
+                        router[expert*n_embd + t] = (n_used - k)*0.25f;
                     }
                 }
                 ggml_backend_tensor_set(w_gate_inp, router.data(), 0, ggml_nbytes(w_gate_inp));
@@ -377,6 +455,20 @@ static bool test_ffn_no_res(ggml_backend_t rocm, ggml_type t_up, ggml_type t_dow
     ggml_backend_buffer_free(wbuf);
     ggml_free(wctx);
     return ok;
+}
+
+static bool test_q6planes(ggml_backend_t rocm) {
+    // Keep only the outputs across runs, not a second set of expert weights.
+    for (ggml_type shared_down : { GGML_TYPE_Q8_0, GGML_TYPE_Q5_K }) {
+        q6_results canonical, planes;
+        if (!test_ffn_no_res(rocm, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, shared_down, "q6canonical", &canonical) ||
+            !test_ffn_no_res(rocm, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, shared_down, "q6planes", &planes, true) ||
+            !bit_exact("q6planes mmvq", planes.mmvq, canonical.mmvq) || !bit_exact("q6planes ffn", planes.ffn, canonical.ffn)) {
+            return false;
+        }
+        printf("PASS q6planes shared_down=%s ffn=%zu mmvq=%zu bit-exact\n", ggml_type_name(shared_down), planes.ffn.size(), planes.mmvq.size());
+    }
+    return true;
 }
 
 // Test 2: residual-less 3-node ffntail (T=64, 128) bit-exact vs stock
@@ -471,26 +563,32 @@ int main(int argc, char ** argv) {
     g_router_bad = argc == 3 && !std::strcmp(argv[2], "routerbad");
     g_router_off = argc == 3 && !std::strcmp(argv[2], "router16off");
     g_router_test = g_router_bad || g_router_off || (argc == 3 && !std::strcmp(argv[2], "router16"));
-    if (argc != 2 && !g_router_test) {
-        fprintf(stderr, "usage: %s ABS_LIBDIR [router16|routerbad|router16off]\n", argv[0]);
+    const bool q6planes = argc == 3 && !std::strcmp(argv[2], "q6planes");
+    if (argc != 2 && !g_router_test && !q6planes) {
+        fprintf(stderr, "usage: %s ABS_LIBDIR [router16|routerbad|router16off|q6planes]\n", argv[0]);
         return 2;
     }
-    setenv("GGML_KPERF_TRACE", "qwen35moe.ffnm,qwen4.moe_down4,qwen35moe.ffntail,qwen4.router16", 1);
+    setenv("GGML_KPERF_TRACE", q6planes ? "qwen35moe.ffnm,qwen4.moe_down4,qwen4.down_q6" :
+            "qwen35moe.ffnm,qwen4.moe_down4,qwen35moe.ffntail,qwen4.router16", 1);
     ggml_log_set(log_cb, nullptr);
     ggml_kperf_set_model("qwen4exp");
     ggml_backend_t rocm = open_rocm(argv[1]);
     if (!rocm) return 1;
 
     bool ok = true;
-    ok &= test_ffn_no_res(rocm, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "trunk_Q5K_Q6K_Q8_0");
-    if (!g_router_test) {
-        ok &= test_ffn_no_res(rocm, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "trunk_Q4K_Q5K_Q8_0");
-        ok &= test_ffn_no_res(rocm, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "guard_Q6K_Q6K_Q8_0");
-    }
-    ok &= test_ffn_no_res(rocm, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "trunk_Q4K_Q4K_Q8_0");
-    ok &= test_ffn_no_res(rocm, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, "mtp_blk40_Q5K");
-    for (int t : { 64, 128 }) {
-        ok &= test_ffntail_no_res(rocm, t);
+    if (q6planes) {
+        ok = test_q6planes(rocm);
+    } else {
+        ok &= test_ffn_no_res(rocm, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "trunk_Q5K_Q6K_Q8_0");
+        if (!g_router_test) {
+            ok &= test_ffn_no_res(rocm, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "trunk_Q4K_Q5K_Q8_0");
+            ok &= test_ffn_no_res(rocm, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "guard_Q6K_Q6K_Q8_0");
+        }
+        ok &= test_ffn_no_res(rocm, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "trunk_Q4K_Q4K_Q8_0");
+        ok &= test_ffn_no_res(rocm, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, "mtp_blk40_Q5K");
+        for (int t : { 64, 128 }) {
+            ok &= test_ffntail_no_res(rocm, t);
+        }
     }
 
     ggml_backend_free(rocm);

@@ -1682,9 +1682,99 @@ static void mul_mat_vec_q_switch_type(
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
 #include "mmvq-q8-reuse.cuh"
 #include "mmvq-qwen4-q8.cuh"
+#include "qwen4-q6.cuh"
+
+bool ggml_cuda_mmvq_eh_split(ggml_backend_cuda_context & ctx, const ggml_tensor * e, const ggml_tensor * h, ggml_tensor * dst) {
+    using namespace mmvq_q8_reuse;
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    if (!layout(w, x, dst, w->ne[0]) || x->ne[2] > UINT16_MAX/2) {
+        return false;
+    }
+    const int64_t d = w->ne[0]/2;
+    const int64_t n = 2*x->ne[2];
+    if (e->ne[0] != d || e->ne[1] != 1 || e->ne[2] != n || e->ne[3] != 1 ||
+        h->ne[0] != d || h->ne[1] != 4 || h->ne[2] != n || h->ne[3] != 1) {
+        return false;
+    }
+    // The result may reuse E or H. Finish both copies in private storage on this stream before writing it.
+    cudaStream_t stream = ctx.stream();
+    const uint32_t kb = w->ne[0]/QK8_0, rows = w->ne[1];
+    const size_t e_blocks = n*(kb/2);
+    ggml_cuda_pool_alloc<block_q8_1> packed(ctx.pool(), 5*e_blocks);
+    quantize_row_q8_1_cuda((const float *) e->data, packed.get(), d, d, d, n*d, d, 1, n, 1, stream);
+    quantize_row_q8_1_cuda((const float *) h->data, packed.get() + e_blocks, d, d, 4*d, 4*n*d, d, 4, n, 1, stream);
+    const uint32_t stripe = stripe_width(rows, kb, ggml_cuda_info().devices[ctx.device].l2_cache_size);
+    const dim3 grid(stripe, n/2, rows/mmvq_q8_reuse::tile/stripe);
+    split_product<<<grid, dim3(wave, waves_per_block), 0, stream>>>((const block_q8_0 *) w->data, packed.get(),
+            (float *) dst->data, kb, rows, n);
+    CUDA_CHECK(cudaGetLastError());
+    if (ggml_kperf_trace(GGML_KPERF_QWEN4_MTP_EH_Q8)) {
+        GGML_LOG_INFO("QWEN4_MTP_EH_Q8_HIT K=%u rows=%u channels=%u stripe=%u\n", kb*QK8_0, rows, (unsigned) (n/2), stripe);
+        GGML_LOG_INFO("QWEN4_MTP_EH_SPLIT_HIT tokens=%d\n", (int) n);
+    }
+    return true;
+}
+
+static bool mmvq_has_packed_q6(const ggml_tensor * w) {
+    const ggml_tensor * base = w && w->view_src ? w->view_src : w;
+    return base && base->type == GGML_TYPE_Q6_K && qwen4_q6::packed(base);
+}
+
+// One token: independent rows as in mul_mat_vec_q. More tokens: two rows per token wave as in mul_mat_vec_q_moe.
+template <bool single>
+__launch_bounds__(mmvq_gfx1103_indep_warps*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_qwen4_q6(const void * __restrict__ w, const block_q8_1 * __restrict__ y,
+        const int32_t * __restrict__ ids, size_t ids_stride, float * __restrict__ dst) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int vdr = get_vdr_mmvq(GGML_TYPE_Q6_K);
+    constexpr int lanes = QI6_K/vdr;
+    constexpr int blocks = qwen4_q6::blocks;
+    constexpr int stride_y = GGML_PAD(blocks*QK_K, MATRIX_ROW_PADDING)/QK8_1;
+    constexpr int rows = single ? 1 : 2;
+    static_assert(blocks*lanes == warp_size && mmvq_gfx1103_indep_warps == 4, "one Q6 row per wave iteration");
+
+    const int lane = threadIdx.x;
+    const int slot = blockIdx.y + (single ? 0 : threadIdx.y*gridDim.y);
+    const int row0 = single ? blockIdx.x*blockDim.y + threadIdx.y : rows*blockIdx.x;
+    const uint32_t expert = ids[blockIdx.y + (single ? 0 : threadIdx.y*ids_stride)];
+    const int kb = lane/lanes;
+    const int kqs = vdr*(lane%lanes);
+    y += slot*stride_y + kb*(QK_K/QK8_1);
+
+    float sum[rows] = {};
+    if (expert < 256) {
+#pragma unroll
+        for (int i = 0; i < rows; ++i) {
+            const int kbx = (expert*2048 + row0 + i)*blocks + kb;
+            sum[i] += qwen4_q6::dot(w, y, kbx, kqs);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+        sum[i] = single ? mmvq_dpp_reduce_sum32(sum[i]) : warp_reduce_sum<warp_size>(sum[i]);
+    }
+    if (lane < rows) {
+        dst[slot*2048 + row0 + lane] = sum[lane];
+    }
+}
 
 bool ggml_cuda_mmvq_packed_supported(int device, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst,
         const ggml_tensor * ids, const ggml_cuda_mm_fusion_args_host * fusion) {
+    if (w && w->type == GGML_TYPE_Q6_K) {
+        if (!ids || fusion || !x || !dst || w->view_src || !qwen4_q6::packed(w) || !ggml_is_contiguous(w) ||
+                !qwen4_q6::supported(w->ne[0], w->ne[1], w->ne[2], w->ne[3]) || device < 0 || device >= ggml_cuda_info().device_count) {
+            return false;
+        }
+        const auto & dev = ggml_cuda_info().devices[device];
+        const int64_t tokens = x->ne[2];
+        return dev.cc == GGML_CUDA_CC_OFFSET_AMD + 0x1103 && dev.warp_size == 32 && tokens >= 1 && tokens <= 4 &&
+               x->type == GGML_TYPE_F32 && x->ne[0] == 512 && x->ne[1] == 8 && ggml_is_3d(x) &&
+               ids->type == GGML_TYPE_I32 && ids->ne[0] == 8 && ids->ne[1] == tokens && ggml_is_matrix(ids) &&
+               dst->type == GGML_TYPE_F32 && dst->ne[0] == 2048 && dst->ne[1] == 8 && dst->ne[2] == tokens && ggml_is_3d(dst) &&
+               ids->nb[0] == sizeof(int32_t) && ids->nb[1]%sizeof(int32_t) == 0 &&
+               x->data && ids->data && dst->data && ggml_is_contiguous(x) && ggml_is_contiguous(dst);
+    }
     return !ids && !fusion && w && x && dst && qwen4_q8::packed(w) && qwen4_q8::mmvq_weight(device, w) &&
            x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && x->ne[0] == w->ne[0] && dst->ne[0] == w->ne[1] &&
            x->ne[1] >= 1 && x->ne[1] <= MMVQ_MAX_BATCH_SIZE && dst->ne[1] == x->ne[1] &&
@@ -1700,6 +1790,13 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    const bool resident_q6 = mmvq_has_packed_q6(src0);
+    if (resident_q6) {
+        GGML_ASSERT(ggml_cuda_mmvq_packed_supported(ctx.device, src0, src1, dst, ids, fusion));
+    }
+    if (fusion) {
+        GGML_ASSERT(!mmvq_has_packed_q6(fusion->gate) && !mmvq_has_packed_q6(fusion->shared_up) && !mmvq_has_packed_q6(fusion->shared_gate));
+    }
     if (src0->type == GGML_TYPE_Q8_0 && qwen4_q8::packed(src0)) {
         GGML_ASSERT(ggml_cuda_mmvq_packed_supported(ctx.device, src0, src1, dst, ids, fusion));
         ggml_cuda_mul_mat_vec_q_stack(ctx, &src0, 1, src1, static_cast<float *>(dst->data));
@@ -1856,6 +1953,22 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+    if (resident_q6) {
+        const auto * y = (const block_q8_1 *) src1_q8_1_d;
+        if (ncols_dst == 1) {
+            mul_mat_vec_q_qwen4_q6<true><<<dim3(ne01/mmvq_gfx1103_indep_warps, ne1), dim3(32, mmvq_gfx1103_indep_warps), 0, stream>>>(
+                src0->data, y, ids_d, ids_stride, dst_d);
+        } else {
+            mul_mat_vec_q_qwen4_q6<false><<<dim3(ne01/2, ne1), dim3(32, ncols_dst), 0, stream>>>(src0->data, y, ids_d, ids_stride, dst_d);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        if (ggml_kperf_trace(GGML_KPERF_QWEN4_DOWN_Q6)) {
+            GGML_LOG_INFO("QWEN4_Q6_RESIDENT_HIT path=mmvq tokens=%lld\n", (long long) ncols_dst);
+        }
+        return;
+    }
+#endif
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,

@@ -2114,8 +2114,8 @@ static int qwen4_hc_lo_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
 // int32->float magic subtraction), scale.cu (scale * x), unary.cu (ggml_cuda_op_silu_single), and q35moe_pfq8_store.
 //
 
-// qwen4.hc_down_split (split = true): the inject rows get their own blocks, dispatched after all row-tile blocks (1D grid: the
-// G_lin x n_ib_lin x n_jg row-tile blocks in the order of the 3D grid, then one inject block per J-tile). A row-tile block then has
+// qwen4.hc_down_split (split = true): the inject rows get their own blocks after all row tiles or at the end of each J group.
+// The adjacent layout counts inject as the last row tile of each group. A row-tile block then has
 // no inject work (the last row tile was 25% longer than the others) and the kernel fits in 160 VGPRs (211 with the inject MMA in the
 // loop of the row tiles), so __launch_bounds__(256, 6) gives 3 blocks of 8 warps per WGP instead of 2. Each output keeps its accumulator, K order and
 // statements: the same bits. G_lin and n_ib_lin are only read with split.
@@ -2168,6 +2168,9 @@ static __global__ void qwen4_hc_down_q8_kernel(
             const int rem = b % (G_lin * n_ib_lin);
             ib = rem / G_lin;
             jt = (b / (G_lin * n_ib_lin)) * G_lin + rem % G_lin;
+            if constexpr (lean) {
+                do_lo = ib < (int) (n_lo / I);
+            }
         } else {
             ib    = n_ib_lin;
             jt    = b - n_main;
@@ -2699,17 +2702,21 @@ static int qwen4_hc_down_q8_try(ggml_backend_cuda_context & ctx, const ggml_cgra
         GGML_LOG_INFO("QWEN4_HC_DOWN_FMA_HIT %s\n", mm_down->name);
     }
     if (split) {
-        // 1D grid: the G x n_ib x n_jg row-tile blocks in the order of the 3D grid below, then the n_jt inject blocks
+        // The same block count works for both orders. A partial last group has only its valid inject blocks.
         const dim3 grid((unsigned) (G * n_ib * n_jg + n_jt), 1, 1);
         if (fma_c) {
             const bool lean = K == 8192 && n_lo == 256 && hc == 4 && nt <= 2048;
+            const bool adjacent = lean && n_jg > 1 && ggml_kperf_on(GGML_KPERF_QWEN4_PP_LAYOUT);
             if (lean && ggml_kperf_trace(GGML_KPERF_QWEN4_HC_DOWN_FMA)) {
                 GGML_LOG_INFO("QWEN4_HC_DOWN_LEAN_HIT tokens=%lld\n", (long long) nt);
+                if (adjacent) {
+                    GGML_LOG_INFO("QWEN4_HC_DOWN_ADJACENT_HIT tokens=%lld\n", (long long) nt);
+                }
             }
             const auto kernel = lean ? qwen4_hc_down_q8_kernel<true, true, true> : qwen4_hc_down_q8_kernel<true, true>;
             kernel<<<grid, block, smem, ctx.stream()>>>(
                 (const char *) w_di->data, y_xn_ptr, (float *) sc->data, y_lo_q8,
-                n_lo, hc, nt, stride_row_x, ns, (int) n_jt, scale_hc, (int) G, (int) n_ib);
+                n_lo, hc, nt, stride_row_x, ns, (int) n_jt, scale_hc, (int) G, (int) n_ib + int(adjacent));
         } else {
             qwen4_hc_down_q8_kernel<true><<<grid, block, smem, ctx.stream()>>>(
                 (const char *) w_di->data, y_xn_ptr, (float *) sc->data, y_lo_q8,

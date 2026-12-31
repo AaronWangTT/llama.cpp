@@ -1,4 +1,5 @@
 #include "ggml-cuda/qwen4-q8-layout.h"
+#include "ggml-cuda/qwen4-q6-layout.h"
 #include "ggml-cuda/qwen4-moe-grid.h"
 
 #include <cstdio>
@@ -107,7 +108,38 @@ static bool check_tails() {
            check_q45({ { 1, 0, 64, 0 }, { 1, 64, 80, 0 }, { 2, 80, 144, 0 }, { 2, 144, 145, 0 } }, 2);
 }
 
+// Walk the planes in physical order. Check the first and last groups of adjacent experts.
+static bool check_q6() {
+    using namespace qwen4_q6;
+    if (!supported(512, 2048, 256, 1) || supported(256, 2048, 256, 1) || supported(512, 2047, 256, 1) ||
+            supported(512, 2048, 255, 1) || supported(512, 2048, 256, 2) || bytes != 256*2048*2*210) {
+        return false;
+    }
+    for (int group : { 0, 1, 31, 32, 8191 }) {
+        int cursor = group*128*210;
+        for (int k = 0; k < 2; ++k) {
+            int start = 0;
+            for (int size : { 128, 64, 16, 2 }) {
+                for (int r = 0; r < 64; ++r) {
+                    const int block = (group*64 + r)*2 + k;
+                    for (int i = 0; i < size; ++i) {
+                        if (offset(block, start + i) != cursor++ || cursor > bytes) {
+                            return false;
+                        }
+                    }
+                }
+                start += size;
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!check_q6()) {
+        std::fprintf(stderr, "FAIL: Q6 expert plane offsets\n");
+        return 1;
+    }
     if (!check_tails()) {
         std::fprintf(stderr, "FAIL: Q4/Q5 full tile and short tail ownership\n");
         return 1;

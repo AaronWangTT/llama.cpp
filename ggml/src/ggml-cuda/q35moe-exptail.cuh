@@ -8,6 +8,7 @@
 
 #include "ggml-q35moe-ffn.h"
 #include "qwen4-moe-grid.h"
+#include "qwen4-q6-layout.h"
 
 #include <type_traits>
 
@@ -204,6 +205,46 @@ struct qwen4_down_q6_panel {
 #else
         NO_DEVICE_CODE;
 #endif
+    }
+};
+
+// Both readers start on row zero of a panel. Keep the lane ownership of each original LDS store.
+static_assert(qwen4_q6::rows == 64 && qwen4_q6::blocks == 2 && MMQ_TILE_NE_K == 32);
+
+struct qwen4_down_q6_planes : q35moe_xraw<GGML_TYPE_Q6_K> {
+    __device__ __forceinline__ void fetch(const char * __restrict__ x, int kbx0, int /*stride*/) {
+        const char * base = x + qwen4_q6::panel(kbx0);
+        const int txi = threadIdx.x;
+#pragma unroll
+        for (int it = 0; it < 16; ++it) {
+            const int r = it*4 + threadIdx.y;
+            ql[it] = get_int_b4(base + qwen4_q6::ql, 32*r + txi);
+            qh[it] = get_int_b4(base + qwen4_q6::qh, 16*r + 8*(txi/16) + txi%8);
+        }
+        d = ((const half *) (base + qwen4_q6::d))[(threadIdx.y*32 + txi)%64];
+#pragma unroll
+        for (int i0 = 0; i0 < 64; i0 += 32) {
+            const int r = i0 + threadIdx.y*8 + txi/4;
+            sc[i0/32] = get_int_b4(base + qwen4_q6::scales, 4*r + txi%4);
+        }
+    }
+};
+
+struct qwen4_down_q6_scaled_planes : qwen4_down_q6_panel {
+    __device__ __forceinline__ void fetch(const char * __restrict__ x, int kbx0, int /*stride*/) {
+        const char * base = x + qwen4_q6::panel(kbx0);
+        const int lane = threadIdx.x%8;
+#pragma unroll
+        for (int it = 0; it < steps; ++it) {
+            const int r = row_index(it);
+            ql[it] = ((const int4 *) (base + qwen4_q6::ql))[8*r + lane];
+            qh[it] = ((const int4 *) (base + qwen4_q6::qh))[4*r + 2*(lane/4) + lane%2];
+        }
+        const int r = row_index(lane/2);
+        const int2 pair = ((const int2 *) (base + qwen4_q6::scales))[2*r + lane%2];
+        sc[0] = pair.x;
+        sc[1] = pair.y;
+        d = ((const half *) (base + qwen4_q6::d))[r];
     }
 };
 
@@ -475,7 +516,7 @@ static __device__ __forceinline__ void q35moe_exptail_body(const char * __restri
     constexpr int I        = 64;
     constexpr int sz       = sizeof(block_q8_1_mmq) / sizeof(int);
     constexpr int NY       = GGML_PAD(W*MMQ_TILE_Y_K, nthreads) / nthreads;
-    constexpr bool scaled = std::is_same_v<Raw, qwen4_down_q6_panel>;
+    constexpr bool scaled = std::is_base_of_v<qwen4_down_q6_panel, Raw>;
     static_assert(!scaled || (type == GGML_TYPE_Q6_K && !upq8 && !act), "scaled Q6 down only");
     constexpr ggml_cuda_mmq_vec_dot_t vec_dot = scaled ? qwen4_down_q6_panel::dot<W> : ggml_cuda_mmq_get_vec_dot<type, W, false, GGML_PREC_Q8>();
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, W, false, GGML_PREC_Q8, false>();
@@ -629,6 +670,14 @@ static __global__ void qwen4_down_q6(const char * __restrict__ x, const int * __
     q35moe_exptail_product<GGML_TYPE_Q6_K, qwen4_down_q6_panel>(x, y, ids, specs, dst, sx, sex, sy, sd, nrow, nbk);
 }
 
+template <class Raw>
+__launch_bounds__(128, 1)
+static __global__ void qwen4_down_q6_resident(const char * __restrict__ x, const int * __restrict__ y,
+        const int * __restrict__ ids, const ggml_cuda_mm_id_tile_spec * __restrict__ specs, float * __restrict__ dst,
+        int sx, int sex, int sy, int sd, int nrow, int nbk) {
+    q35moe_exptail_product<GGML_TYPE_Q6_K, Raw>(x, y, ids, specs, dst, sx, sex, sy, sd, nrow, nbk);
+}
+
 // qwen35moe.upq8: the weight types of the up product that have a kernel.
 // A Q6_K kernel would take all 256 vector registers of a thread, and its up product would gain nothing.
 static constexpr bool q35moe_upq8_type(const ggml_type type) {
@@ -729,6 +778,16 @@ constexpr size_t qwen4_q45_rows_shared = sizeof(int)*(80*(1 + MMQ_TILE_Y_K) + qw
 static_assert(qwen4_q45_rows_shared == 32320 && sizeof(block_q8_1_mmq) == 9*sizeof(int4), "Q4/Q5 pair LDS");
 static_assert(qwen4_q45_rows_words >= 2*32*q35moe_upq8_stride, "Q4/Q5 rows LDS");
 
+// Let eight lanes write eight rows to separate LDS banks. Keep the row headers in order.
+static __device__ __forceinline__ int qwen4_q45_quant_lane(int t) {
+    return (t & ~15) + 2*(t%8) + (t/8)%2;
+}
+
+// Swap adjacent scale words in alternate groups of eight Gate and Up columns.
+static __device__ __forceinline__ int qwen4_q45_scale_word(int col, int u) {
+    return u ^ ((col/8)%2);
+}
+
 template <ggml_type type>
 struct qwen4_q45_rows_panel {
     static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K, "Q4/Q5 experts only");
@@ -739,16 +798,17 @@ struct qwen4_q45_rows_panel {
 
     __device__ __forceinline__ void fetch(const char * __restrict__ x, int sx, int t, int step) {
         const block * b = (const block *) x + step/2;
-        const block * row = b + (t/2)*sx;
+        const int lane = qwen4_q45_quant_lane(t);
+        const block * row = b + (lane/2)*sx;
         if (step%2 == 0) {
             if (t < 128) {
                 __builtin_memcpy(&header, b + t*sx, sizeof(header));
             }
             if constexpr (type == GGML_TYPE_Q5_K) {
-                qh = ((const int4 *) row->qh)[t%2];
+                qh = ((const int4 *) row->qh)[lane%2];
             }
         }
-        const int q = 4*(step%2) + t%2;
+        const int q = 4*(step%2) + lane%2;
         ql[0] = ((const int4 *) row->qs)[q];
         ql[1] = ((const int4 *) row->qs)[q + 2];
     }
@@ -773,7 +833,8 @@ struct qwen4_q45_rows_panel {
                     hi[k] |= (bits << 3) & 0x10101010u;
                 }
             }
-            int * dst = (int *) __builtin_assume_aligned(x + (t/2)*qwen4_q45_rows_stride + 16*i + 4*(t%2), 16);
+            const int lane = qwen4_q45_quant_lane(t);
+            int * dst = (int *) __builtin_assume_aligned(x + (lane/2)*qwen4_q45_rows_stride + 16*i + 4*(lane%2), 16);
             __builtin_memcpy(dst, lo, sizeof(lo));
             __builtin_memcpy(dst + 8, hi, sizeof(hi));
         }
@@ -794,7 +855,7 @@ struct qwen4_q45_rows_panel {
     }
 };
 
-template <int W>
+template <int W, bool compact>
 static __device__ __forceinline__ void qwen4_q45_rows_dot(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, int wave, const int * seed) {
 #if defined(AMD_WMMA_256B_AVAILABLE)
     using namespace ggml_cuda_mma;
@@ -813,7 +874,8 @@ static __device__ __forceinline__ void qwen4_q45_rows_dot(const int * __restrict
         for (int j = 0; j < W; j += 16) {
             input b;
             load_ldmatrix(b, y + j*MMQ_TILE_Y_K + 4 + u*8, MMQ_TILE_Y_K);
-            const float2 ds = __half22float2(((const half2 *) y)[(j + result::get_j(0))*MMQ_TILE_Y_K + u]);
+            const int word = compact ? u : qwen4_q45_scale_word(result::get_j(0), u);
+            const float2 ds = __half22float2(((const half2 *) y)[(j + result::get_j(0))*MMQ_TILE_Y_K + word]);
             result c;
             if (seed) {
 #pragma unroll
@@ -887,12 +949,17 @@ static __device__ __forceinline__ void qwen4_q45_rows_body(const char * __restri
         if (j < W) {
             if constexpr (W == 80) {
                 int4 * v = (int4 *) tile_y + 3*tid;
-                v[0] = y0;
+                // Only the first lane of each column carries its four scale words.
+                if constexpr (!compact) {
+                    v[0] = p == 0 && (j & 8) ? make_int4(y0.y, y0.x, y0.w, y0.z) : y0;
+                } else {
+                    v[0] = y0;
+                }
                 v[1] = y1;
                 v[2] = y2;
             } else {
                 int * b = tile_y + j*MMQ_TILE_Y_K;
-                b[p] = ds;
+                b[compact ? p : qwen4_q45_scale_word(j, p)] = ds;
                 ((int4 *) (b + 4))[2*p] = y0;
                 ((int4 *) (b + 4))[2*p + 1] = y1;
             }
@@ -902,7 +969,7 @@ static __device__ __forceinline__ void qwen4_q45_rows_body(const char * __restri
             fetch_y(step + 1);
         }
         q35moe_lds_barrier();
-        qwen4_q45_rows_dot<W>(tile_x, tile_y, sum, wave, compact ? nullptr : seed);
+        qwen4_q45_rows_dot<W, compact>(tile_x, tile_y, sum, wave, compact ? nullptr : seed);
         q35moe_lds_barrier();
     }
     const int first = 64*threadIdx.z;
@@ -1039,7 +1106,7 @@ static bool q35moe_actq8_take(ggml_backend_cuda_context & ctx, const ggml_tensor
 // vy (qwen35moe.upq8): the product is the up product and writes the Q8_1 copy vy, not dst; gate, vy and d4 as in q35moe_exptail_upq8
 // ya (qwen35moe.actq8): the activations are the Q8_1 blocks of the tokens, the ncols_x/128 blocks of a token in a row, not the compact rows args.y
 static void q35moe_exptail_launch(const mmq_args & args, const int cc, const ggml_prec prec_src1, cudaStream_t stream,
-        const float * gate = nullptr, void * vy = nullptr, const bool d4 = false, const int * ya = nullptr, bool down_q6 = false) {
+        const float * gate = nullptr, void * vy = nullptr, const bool d4 = false, const int * ya = nullptr, bool down_q6 = false, bool resident_q6 = false) {
     GGML_ASSERT(args.J_best == q35moe_exptail_width && args.nchannels_y == 1 && args.nsamples_y == 1 && args.nrows_x % (64*q35moe_exptail_rows) == 0);
     // q35moe_exptail_wanted checked it: the Q4_K and Q5_K kernels read the weights in 16-byte words
     GGML_ASSERT((args.type_x != GGML_TYPE_Q4_K && args.type_x != GGML_TYPE_Q5_K) || (uintptr_t) args.x % 16 == 0);
@@ -1080,7 +1147,13 @@ static void q35moe_exptail_launch(const mmq_args & args, const int cc, const ggm
         switch (args.type_x) {
             case GGML_TYPE_Q4_K: kernel = q35moe_exptail<GGML_TYPE_Q4_K>; break;
             case GGML_TYPE_Q5_K: kernel = q35moe_exptail<GGML_TYPE_Q5_K>; break;
-            case GGML_TYPE_Q6_K: kernel = down_q6 ? qwen4_down_q6 : q35moe_exptail<GGML_TYPE_Q6_K>; break;
+            case GGML_TYPE_Q6_K:
+                if (resident_q6) {
+                    kernel = down_q6 ? qwen4_down_q6_resident<qwen4_down_q6_scaled_planes> : qwen4_down_q6_resident<qwen4_down_q6_planes>;
+                } else {
+                    kernel = down_q6 ? qwen4_down_q6 : q35moe_exptail<GGML_TYPE_Q6_K>;
+                }
+                break;
             default: GGML_ABORT("fatal error");
         }
         kernel<<<grid, block, bytes, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, args.dst,

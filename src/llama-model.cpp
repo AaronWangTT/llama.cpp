@@ -2622,6 +2622,52 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             LLAMA_LOG_WARN("%s: %zu of %zu shared Q8 weights kept in original format\n", __func__, sizes.size() - ready, sizes.size());
         }
     }
+
+    // The Q6 planes have the original size. Convert only after all weight uploads and transforms.
+    if (arch == LLM_ARCH_QWEN4EXP && devices.size() == 1 && hparams.n_expert_used() == ggml_q35moe_n_used &&
+            ggml_kperf_on_for(GGML_KPERF_QWEN4_PP_LAYOUT, llm_arch_name(arch)) &&
+            !params.no_tok_embd_output && (params.split_mode == LLAMA_SPLIT_MODE_NONE || params.split_mode == LLAMA_SPLIT_MODE_LAYER) &&
+            hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty() && ggml_kperf_on_for(GGML_KPERF_QWEN4_DOWN_Q6, llm_arch_name(arch))) {
+        const auto dev = devices.front().dev;
+        const auto buft = ggml_backend_dev_buffer_type(dev);
+        const auto reg = ggml_backend_dev_backend_reg(dev);
+        const auto prepare = (q8_prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_q6_prepare_many");
+        std::vector<ggml_tensor *> weights;
+        for (uint32_t il = 0; prepare && il < hparams.n_layer(); ++il) {
+            auto * w = layers[il].ffn_down_exps;
+            if (hparams.n_expert_used(il) != ggml_q35moe_n_used || !w || !w->buffer ||
+                    ggml_backend_buffer_get_type(w->buffer) != buft || w->type != GGML_TYPE_Q6_K ||
+                    w->view_src || !ggml_is_contiguous(w) || ml.lazy.has(w) || get_w_scale(w) ||
+                    prec_policy.prec_src1.count(w) || prec_policy.prec_acc.count(w)) {
+                continue;
+            }
+            const uintptr_t address = (uintptr_t) w->data;
+            const bool alias = std::any_of(tensors_by_name.begin(), tensors_by_name.end(), [&](const auto & entry) {
+                const auto * other = entry.second;
+                if (other == w || other->buffer != w->buffer || ggml_is_empty(other)) {
+                    return false;
+                }
+                const uintptr_t start = (uintptr_t) other->data;
+                return start >= address ? start - address < ggml_nbytes(w) : address - start < ggml_nbytes(other);
+            });
+            if (!alias) {
+                weights.push_back(w);
+            }
+        }
+        if (!weights.empty()) {
+            const int64_t begin = ggml_time_us();
+            std::vector<size_t> sizes(weights.size());
+            const size_t used = prepare(weights.data(), weights.size(), sizes.data());
+            const size_t ready = std::count_if(sizes.begin(), sizes.end(), [](size_t n) { return n != 0; });
+            if (ggml_kperf_trace(GGML_KPERF_QWEN4_DOWN_Q6)) {
+                LLAMA_LOG_INFO("QWEN4_Q6_READY down=%zu bytes=%zu eligible=%zu us=%lld\n", ready, used, weights.size(),
+                        (long long) (ggml_time_us() - begin));
+            }
+            if (ready != sizes.size()) {
+                LLAMA_LOG_WARN("%s: %zu of %zu Q6 weights kept in original format\n", __func__, sizes.size() - ready, sizes.size());
+            }
+        }
+    }
 #endif
 
     return true;

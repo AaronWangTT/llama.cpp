@@ -14,10 +14,13 @@
 #include <vector>
 
 static int launches;
+static int split_launches;
 
 static void log_cb(ggml_log_level level, const char * text, void *) {
     if (std::strstr(text, "QWEN4_MTP_EH_Q8_HIT ")) {
         ++launches;
+    } else if (std::strstr(text, "QWEN4_MTP_EH_SPLIT_HIT ")) {
+        ++split_launches;
     } else if (level == GGML_LOG_LEVEL_ERROR) {
         std::fputs(text, stderr);
     }
@@ -116,6 +119,81 @@ static bool run_case(ggml_backend_t backend, int k, int rows, int tokens, bool e
     return ok;
 }
 
+enum class split_case { normal, extra_reader, offset, no_mark, other_type, distinct_e };
+
+// Use a graph allocator so the projection can reuse an input of the skipped repeat or concat.
+static bool run_split(ggml_backend_t backend, int n, split_case mode = split_case::normal) {
+    const int d = n == 1024 ? 2048 : 256;
+    const int k = 2*d, rows = n == 1024 ? 2048 : 64, pairs = n/2;
+    const ggml_type type = mode == split_case::other_type ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+    const int offset = mode == split_case::offset ? 1 : 0;
+    ggml_context * ctx = ggml_init({ 32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
+    auto * w = ggml_new_tensor_2d(ctx, type, k, rows);
+    auto * e = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, mode == split_case::distinct_e ? 4 : 1, n);
+    auto * h = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, 4, n);
+    ggml_set_input(w);
+    ggml_set_input(e);
+    ggml_set_input(h);
+    auto join = [&]() { return ggml_concat(ctx, ggml_repeat_4d(ctx, e, d, 4, n, 1), h, 0); };
+    auto * ref = ggml_mul_mat(ctx, w, join());
+    auto * cat = join();
+    auto * grp = ggml_view_3d(ctx, cat, k, 8, pairs, cat->nb[1], 2*cat->nb[2], offset*cat->nb[2]);
+    auto * out = ggml_mul_mat(ctx, w, grp);
+    if (mode != split_case::no_mark) {
+        ggml_q35moe_fuse_mark_entry(out, GGML_KPERF_QWEN4_MTP_EH_Q8);
+    }
+    ggml_set_output(ref);
+    ggml_set_output(out);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, ref);
+    ggml_build_forward_expand(graph, out);
+    if (mode == split_case::extra_reader) {
+        ggml_build_forward_expand(graph, ggml_sum_rows(ctx, cat));
+    }
+    ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    bool ok = ggml_gallocr_alloc_graph(alloc, graph);
+    std::mt19937 rng(20261230);
+    std::vector<float> weights(k*rows), embedding(ggml_nelements(e)), hidden(ggml_nelements(h));
+    for (auto * v : { &weights, &embedding, &hidden }) {
+        for (float & x : *v) {
+            x = (int(rng()%2047) - 1023)/1024.0f;
+        }
+    }
+    std::fill_n(embedding.data(), 32, 0.0f);
+    std::fill_n(hidden.data() + 32, 32, 0.0f);
+    std::vector<uint8_t> packed(ggml_nbytes(w));
+    ggml_quantize_chunk(type, weights.data(), packed.data(), 0, rows, k, nullptr);
+    const size_t bytes = ggml_nbytes(out);
+    std::vector<float> expected(ggml_nelements(out)), actual(expected.size()), original;
+    split_launches = 0;
+    for (int pass = 0; ok && pass < 4; ++pass) {
+        // Change E and H separately at the same addresses, then restore both inputs.
+        embedding[2*d - 1] = pass == 1 ? 8.0f : 0.0f;
+        hidden[4*d] = pass == 2 ? 8.0f : 0.0f;
+        ggml_backend_tensor_set(w, packed.data(), 0, packed.size());
+        ggml_backend_tensor_set(e, embedding.data(), 0, ggml_nbytes(e));
+        ggml_backend_tensor_set(h, hidden.data(), 0, ggml_nbytes(h));
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            ok = false;
+            break;
+        }
+        ggml_backend_tensor_get(ref, expected.data(), offset*ref->nb[2], bytes);
+        ggml_backend_tensor_get(out, actual.data(), 0, bytes);
+        ok = std::memcmp(expected.data(), actual.data(), bytes) == 0;
+        if (pass == 0) {
+            original = actual;
+        } else {
+            ok = ok && (std::memcmp(original.data(), actual.data(), bytes) == 0) == (pass == 3);
+        }
+    }
+    const bool eligible = mode == split_case::normal && n >= 16 && n%2 == 0 && ggml_kperf_on(GGML_KPERF_QWEN4_PP_LAYOUT);
+    ok = ok && (split_launches > 0) == eligible;
+    std::printf("%s EH split tokens=%d case=%d hit=%d\n", ok ? "PASS" : "FAIL", n, int(mode), int(split_launches > 0));
+    ggml_gallocr_free(alloc);
+    ggml_free(ctx);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: hip-qwen4-mtp-eh ABS_LIBDIR\n");
@@ -138,6 +216,13 @@ int main(int argc, char ** argv) {
     ok &= run_case(backend, 512, 64, 16, false, GGML_TYPE_Q4_0);
     ok &= run_case(backend, 512, 64, 16, false, GGML_TYPE_Q8_0, -1);
     ok &= run_case(backend, 512, 64, 16, false, GGML_TYPE_Q8_0, GGML_KPERF_QWEN4_MTP_EH_PAIRS);
+    for (int n : { 14, 16, 17, 1024 }) {
+        ok &= run_split(backend, n);
+    }
+    ok &= run_split(backend, 17, split_case::offset);
+    for (auto mode : { split_case::extra_reader, split_case::no_mark, split_case::other_type, split_case::distinct_e }) {
+        ok &= run_split(backend, 16, mode);
+    }
     ggml_backend_free(backend);
     return ok ? 0 : 1;
 }

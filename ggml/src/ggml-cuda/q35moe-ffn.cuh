@@ -4,6 +4,7 @@
 #include "qwen35-decode.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "qwen4-q6.cuh"
 
 #include <array>
 #include <cfloat>
@@ -50,13 +51,14 @@ static constexpr __device__ q35moe_vec_dot_t q35moe_vec_dot(ggml_type type) {
 }
 
 // warp sums of n products as mul_mat_vec_q<type, 1> makes them: row i starts at block kbx0[i] of vx[i] and takes the ncols quantized values y[i]
-template <ggml_type type, int ncols, int n, bool dpp = false>
+template <ggml_type type, int ncols, int n, bool dpp = false, bool planar = false>
 static __device__ __forceinline__ void q35moe_dots(const void * const * vx, const block_q8_1 * const * y, const int * kbx0, float * tmp) {
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = q35moe_vdr;
 
-    constexpr q35moe_vec_dot_t vec_dot = q35moe_vec_dot(type);
+    static_assert(!planar || type == GGML_TYPE_Q6_K, "only Q6_K has planar down weights");
+    constexpr q35moe_vec_dot_t vec_dot = planar ? qwen4_q6::dot : q35moe_vec_dot(type);
 
     const     int tid = threadIdx.x;
     constexpr int blocks_per_row_x = ncols / qk;
@@ -460,7 +462,7 @@ static __global__ void q35moe_ffn_shexp_down(
 }
 
 // launch 5, one block per output value: the routed experts down, then the weighted sum, the gated shared expert and the residual
-template <ggml_type type>
+template <ggml_type type, bool planar = false>
 __launch_bounds__(q35moe_warp * q35moe_down_warps, 1)
 static __global__ void q35moe_ffn_exps_down(
         const void * vdown, const block_q8_1 * hq, const int32_t * ids, const float * weights,
@@ -483,7 +485,7 @@ static __global__ void q35moe_ffn_exps_down(
     }
 
     float tmp[n_per_warp];
-    q35moe_dots<type, q35moe_n_ff, n_per_warp>(vx, vy, kbx, tmp);
+    q35moe_dots<type, q35moe_n_ff, n_per_warp, false, planar>(vx, vy, kbx, tmp);
 
     __shared__ float experts[q35moe_n_used];
 
@@ -555,6 +557,17 @@ static void q35moe_ffn_with_type(ggml_type type, F && f) {
     }
 }
 
+// Dispatch routed down by type and layout. Return true for the planar launch.
+template <typename F>
+static bool q35moe_ffn_with_down(const ggml_tensor * down_exps, F && f) {
+    if (qwen4_q6::packed(down_exps)) {
+        f(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}, std::true_type{});
+        return true;
+    }
+    q35moe_ffn_with_type(down_exps->type, [&](auto t) { f(t, std::false_type{}); });
+    return false;
+}
+
 static void q35moe_ffn1_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
     cudaStream_t stream = ctx.stream();
 
@@ -620,9 +633,12 @@ static void q35moe_ffn1_launch(ggml_backend_cuda_context & ctx, ggml_tensor * op
     });
     CUDA_CHECK(cudaGetLastError());
 
-    q35moe_ffn_with_type(down_exps->type, [&](auto t) {
-        q35moe_ffn_exps_down<decltype(t)::value><<<q35moe_n_embd, dim3(q35moe_warp, q35moe_down_warps), 0, stream>>>(
+    const bool resident = q35moe_ffn_with_down(down_exps, [&](auto t, auto p) {
+        q35moe_ffn_exps_down<decltype(t)::value, decltype(p)::value><<<q35moe_n_embd, dim3(q35moe_warp, q35moe_down_warps), 0, stream>>>(
             down_exps->data, hq_exps, ids, weights, d_shexp, gate, res, static_cast<float *>(op->data));
     });
     CUDA_CHECK(cudaGetLastError());
+    if (resident && ggml_kperf_trace(GGML_KPERF_QWEN4_DOWN_Q6)) {
+        GGML_LOG_INFO("QWEN4_Q6_RESIDENT_HIT path=ffn1 tokens=1\n");
+    }
 }

@@ -932,6 +932,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 layer.nextn.eh_proj->type == GGML_TYPE_Q8_0 && proj->op == GGML_OP_MUL_MAT &&
                 ggml_kperf_mtp_eh_q8_on()) {
             ggml_q35moe_fuse_mark_entry(proj, GGML_KPERF_QWEN4_MTP_EH_Q8);
+            if (n_rest == 0 && n_grp >= 8 && n_tokens <= UINT16_MAX && ggml_kperf_on_for(GGML_KPERF_QWEN4_PP_LAYOUT, "qwen4exp")) {
+                // Finish H before the E repeat. Keep REPEAT, CONCAT, VIEW and MUL_MAT together for split packing.
+                ggml_build_forward_expand(gf, h_norm);
+            }
         }
         if (ggml_kperf_trace(GGML_KPERF_QWEN4_MTP_EH_Q8) && ggml_q35moe_fuse_entry(proj) == GGML_KPERF_QWEN4_MTP_EH_Q8) {
             LLAMA_LOG_INFO("QWEN4_MTP_EH_Q8_MARK T=%ld\n", long(n_tokens));

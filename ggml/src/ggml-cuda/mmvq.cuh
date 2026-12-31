@@ -5,6 +5,9 @@
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GFX1103_FAST)
+// The caller verified the single-use REPEAT -> CONCAT -> VIEW chain of the marked EH projection.
+bool ggml_cuda_mmvq_eh_split(ggml_backend_cuda_context & ctx, const ggml_tensor * e, const ggml_tensor * h, ggml_tensor * dst);
+
 // A packed weight must not reach ordinary MMVQ on a refusal. The caller supplies canonical data instead.
 bool ggml_cuda_mmvq_packed_supported(int device, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst,
         const ggml_tensor * ids = nullptr, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);

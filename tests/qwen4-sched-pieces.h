@@ -578,12 +578,12 @@ static int run(int argc, char ** argv) {
         fprintf(stderr, "unequal requires --corpus and dispatch checks\n");
         return 2;
     }
-    const bool down_turn = text && test_down_q6 && !strcmp(argv[6], "turn");
-    if (text && !multi && !unequal && !down_turn && strcmp(argv[6], "grid")) {
-        fprintf(stderr, "--corpus requires grid, unequal, multi2, multi4 or turn with --down-q6-*\n");
+    const bool compare_turn = text && test_width && !strcmp(argv[6], "turn");
+    if (text && !multi && !unequal && !compare_turn && strcmp(argv[6], "grid")) {
+        fprintf(stderr, "--corpus requires grid, unequal, multi2, multi4 or turn with --ring-* or --down-q6-*\n");
         return 2;
     }
-    if ((multi || text) && ((test_width && !down_turn) || getenv("LLAMA_TEST_FLAG") ||
+    if ((multi || text) && ((test_width && !compare_turn) || getenv("LLAMA_TEST_FLAG") ||
             !getenv("GGML_DISPATCH_WITNESS") || strcmp(getenv("GGML_DISPATCH_WITNESS"), "1") || !getenv("GGML_KPERF_TRACE"))) {
         fprintf(stderr, "dispatch checks require GGML_DISPATCH_WITNESS=1 GGML_KPERF_TRACE=qwen4.gdn_ring,qwen4.down_q6 without test overrides\n");
         return 2;
