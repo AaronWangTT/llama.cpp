@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on the Radeon 780M
 
-This fork adds HIP fast paths for Qwen4-35B-A3B (`qwen4exp`) on gfx1103. On real text at depth zero, `llama-server` with the multi-token prediction (MTP) draft loaded reached **938.30 tokens/s at 2048 tokens** and **907.48 tokens/s at 4096 tokens** with checkpoint cuts disabled. The largest gain was at 1280 tokens: **+14.83%**, or 208 ms less prompt time. With default checkpoints, PP4096 went from **860.34 tokens/s** at depth zero to **703.60 tokens/s** after 519168 cached tokens.
+This fork runs Qwen4-35B-A3B (`qwen4exp`) on gfx1103. With the MTP draft loaded and forward checkpoint cuts enabled, `llama-server` processed **944.09 tokens/s at 2048 tokens** and **914.72 tokens/s at 4096 tokens** on real text. The aligned PP4096 depth sweep went from **911.39 tokens/s** with no prefix to **733.45 tokens/s** after 518144 cached tokens, a **19.52%** drop.
 
 ## Build and model
 
@@ -15,111 +15,110 @@ cmake --build build --config Release --target llama-bench llama-server
 
 The tests used the two-shard UD-Q4_K_XL model with the [ChainTuned v5 MTP head](https://huggingface.co/zjj1993/Qwen4-35B-A3B-MTP-ChainTuned) (Apache-2.0). The [graft example](tools/mtp-graft/README.md#example) shows how to keep the base expert weights and set the per-stream normalization required by this head. Set `MODEL` to the first shard of the resulting model. The benchmark does not draft tokens just because the file contains an MTP head.
 
-## Single-model benchmarks
+## Server configuration
 
-### Server prefill at depth zero
-
-The table compares `3af9cd53` (A) with `731f5947` (B) on prefixes of the same text. At 1279 tokens the target still processes 1024 and 255 tokens separately. At 1280 the second piece is large enough to pair with the first. The four tested lengths from 1280 to 2047 gained 10.28% to 14.83%. Both builds could already pair two full pieces at 2048.
-
-| Prompt tokens | A (tokens/s) | B (tokens/s) | Throughput gain | Prompt time saved (ms) |
-|---:|---:|---:|---:|---:|
-| 512 | 776.70 | 802.47 | +3.32% | 21.16 |
-| 513 | 723.99 | 759.41 | +4.89% | 33.04 |
-| 1024 | 871.08 | 898.12 | +3.10% | 35.39 |
-| 1279 | 791.60 | 812.47 | +2.64% | 41.49 |
-| 1280 | 794.30 | 912.09 | +14.83% | 208.10 |
-| 1536 | 821.59 | 923.61 | +12.42% | 206.51 |
-| 1793 | 819.67 | 913.97 | +11.50% | 225.69 |
-| 2047 | 846.87 | 933.94 | +10.28% | 225.34 |
-| 2048 | 908.51 | 938.30 | +3.28% | 71.57 |
-| 4096 | 879.75 | 907.48 | +3.15% | 142.28 |
-
-- **Workload.** One active slot out of four, 524288 shared context cells, Q8_0 K/V, Flash Attention, target batch and ubatch 2048, `--sched-invariant --sched-piece 1024`, MTP draft ubatch 1024 and shortlist budget 32768. For this comparison, change `--ctx-checkpoints 8` in the depth test below to `--ctx-checkpoints 0`. Remove `--checkpoint-keep-system`, `--checkpoint-system-end` and `--checkpoint-pinned-prefill`. Keep `--checkpoint-pinned-mib 1536` and add `-lv 4` to check the server batch sizes. Requests used `cache_prompt=false`, temperature 0.6, a fixed seed and one output token. The first token comes from the prompt logits, so the timed requests did not draft tokens or measure generation speed.
-- **Timing.** After one uncounted server process, eight fresh processes ran in order ABBA then BAAB. Each warmed up with 4096 prompt and 32 output tokens, then ran one untimed and two timed passes over the lengths. Each pair used the same length order, reversed for alternate pairs. The median gap between timed requests was 0.80 ms. No kernel traces were enabled.
-- **Calculation.** Each cell uses `1000 * prompt_n / mean(prompt_ms)` from the server, with eight timed requests per length per build (160 total). Time saved is A's mean minus B's mean. B was faster in all 40 paired comparisons of process means. Each length had matching input and single-token output digests across builds.
-- **Memory.** GTT use peaked at 33.83 GiB, available RAM stayed above 13.79 GiB and there were no KFD evictions. The system swapped in 370290 pages and swapped out 375993 pages (4 KiB each). Five processes had nonzero swap usage, peaking at 152.5 MiB. Omitting the pair with the largest difference in system paging after readiness left gains of 3.05% at 2048 and 3.03% at 4096. These were not paging-free runs.
-
-### Earlier plain generation and prefill (llama-bench)
-
-```sh
-build/bin/llama-bench -m "$MODEL" -ngl 999 -fa 1 -ctk q8_0 -ctv q8_0 \
-    -b 2048 -ub 1024 -p 4096 -n 128 -r 5 -d 0
-```
-
-| Test | Median tokens/s | Range, 5 runs |
-|---|---:|---:|
-| PP4096 | 885.98 | 873.95-888.61 |
-| TG128 | 22.00 | 21.94-22.00 |
-
-Each test starts at depth zero. TG128 does not follow the 4096-token prompt. The locked-memory limit was 8 MiB. Random benchmark inputs can differ between processes and need not exercise the same experts as text prompts.
-
-### Server prefill as the context grows
-
-With default checkpoints, `731f5947` processed 4096 new tokens at **860.34 tokens/s** with an empty prefix and **703.60 tokens/s** after 519168 cached tokens. The drop was below 10% through 131072 cached tokens and reached 18.22% at the deepest point. Each depth has one observation, not an average over prompts.
-
-| Cached tokens | Prompt time (ms) | PP4096 (tokens/s) | Drop vs depth zero | Cumulative prefix fill (tokens/s) |
-|---:|---:|---:|---:|---:|
-| 0 | 4760.88 | 860.34 | - | - |
-| 8192 | 5035.63 | 813.40 | 5.46% | 856.18 |
-| 16384 | 5062.55 | 809.08 | 5.96% | 840.91 |
-| 32768 | 5095.08 | 803.91 | 6.56% | 838.08 |
-| 65536 | 5156.77 | 794.30 | 7.68% | 834.99 |
-| 104960 | 5221.99 | 784.38 | 8.83% | 829.11 |
-| 131072 | 5271.25 | 777.04 | 9.68% | 818.14 |
-| 204800 | 5400.18 | 758.49 | 11.84% | 808.30 |
-| 262144 | 5503.02 | 744.32 | 13.49% | 804.16 |
-| 393216 | 5669.10 | 722.51 | 16.02% | 792.00 |
-| 519168 | 5821.46 | 703.60 | 18.22% | 781.35 |
-
-**PP4096** measures the same text suffix at each depth. After warmup, one server process grew the prefix in steps of at most 65536 new tokens. Each probe generated 256 tokens at temperature 0.6. All 11 probes reported `cache_n` equal to the listed prefix and `prompt_n = 4096`, with no replay. PP is `4096000 / prompt_ms`, including the default checkpoint cuts but excluding generation.
-
-**Why two depth-zero rates?** The same build and text took 4513.59 ms (907.48 tokens/s) without checkpoint cuts and 4760.88 ms (860.34 tokens/s) in the depth test. The first run used two 2048-token server batches. For a plain 4096-token prompt, the [default cuts](tools/server/server-slot-sched.h) at 1028 and 4 remaining tokens give batches of 2048, 1020, 1024 and 4. This changes both batch sizes and checkpoint work. The runs also differed in warmup, pacing and output length, so the 247 ms difference does not isolate the cost of saving checkpoints.
-
-For a comparison with the same checkpoint settings, `3af9cd53` processed the same depth-zero input at 829.29 tokens/s (two requests without an intentional delay, using their mean prompt time, 256 output tokens at temperature 0.6). The 860.34 tokens/s observation is 3.74% higher. These runs were not interleaved, unlike the checkpoint-free comparison.
-
-**Cumulative prefix fill** measures useful prefix tokens divided by the sum of prompt times for fill requests only. It excludes the probes and all generation. The 13 fills took 664.45 seconds of prompt time for 519168 useful tokens. Checkpoint restores added 4132 recomputed tokens (five times 4 and four times 1028), for 523300 processed tokens. This is an incremental fill, not a single cold request.
-
-GTT use peaked at 35.31 GiB and available RAM fell to 10.40 GiB. The server had no swap usage and there were no KFD evictions. The system swapped in 4627 pages and swapped out 3061 pages (4 KiB each).
-
-### Server configuration for depth tests
-
-The test ran one active request in four slots sharing 524288 context cells. It used the default checkpoint offsets and a locked-memory limit of 16 GiB. The [draft shortlist ranking](scripts/shortlists/mtp-shortlist-rank-new.txt) is a separate file, not a model shard. It contains 114,902 token IDs in priority order. The command sets a budget of 32,768 rows. Changing the ranking can affect draft acceptance. See [paired prefill](tools/server/README.md#paired-prompt-prefill) and [draft options](tools/server/README.md) for the configuration constraints.
+Results below use `301070c1`, a 16 GiB locked-memory limit and one active slot out of four sharing 524288 context cells. The [draft shortlist](scripts/shortlists/mtp-shortlist-rank-new.txt) has a budget of 32768 rows. Changing the ranking can affect acceptance. See [paired prefill](tools/server/README.md#paired-prompt-prefill) for the scheduling constraints.
 
 ```sh
 HSA_USERPTR_FOR_PAGED_MEM=0 HSA_USE_SVM=0 GPU_PINNED_MIN_XFER_SIZE=4194304 build/bin/llama-server \
     -m "$MODEL" -ngl 999 --jinja -c 524288 --parallel 4 --kv-unified \
     -ctk q8_0 -ctv q8_0 -fa on --fit off --no-host -b 2048 -ub 2048 \
     --sched-invariant --sched-piece 1024 --ctx-exceed-fail-one --slot-select-reuse \
-    --cache-ram 4096 --ctx-checkpoints 8 --checkpoint-keep-system --checkpoint-system-end \
+    --cache-ram 4096 --ctx-checkpoints 8 --checkpoint-stride 2048:256 --checkpoint-keep-system --checkpoint-system-end \
     --checkpoint-pinned-mib 1536 --checkpoint-pinned-prefill --ready-settle 30 \
     --spec-type draft-mtp --spec-draft-n-ubatch 1024 --spec-draft-n-max 3 \
     --spec-draft-sampling probabilistic --spec-draft-shortlist scripts/shortlists/mtp-shortlist-rank-new.txt \
     --spec-draft-shortlist-n 32768
 ```
 
-### Earlier server depth and generation measurements
+The colon in `2048:256` matters. Complete 2048-token intervals stay intact. The last partial interval takes steps of 1024, 512 and 256 in order when they fit. Smaller remainders run without another save. A 4095-token text input uses 2048 + 1024 + 512 + 256 + 255. The last save is at 3840. A 4096-token input uses two full intervals. The explicit system and first-user boundaries can add cuts to a chat request. An endpoint checkpoint supports appending, but does not contain logits for an exact repeat.
 
-These earlier results include repeated requests and are not a paired comparison with `731f5947`. Each row uses the same 4096-token suffix and generates 256 tokens per request. The prefix column excludes the suffix. At temperature 0.6 the suffix was processed from scratch or appended to a cached prefix. At 1.0 the same prompt was replayed, with only four prompt tokens recomputed. The temperature columns are **not** a controlled comparison of sampling temperatures.
+## Single-model benchmarks
 
-| Prefix tokens | New PP (t/s) | TG at 0.6 (t/s) | Accepted / proposed | Replay TG at 1.0 (t/s) | Accepted / proposed |
-|---:|---:|---:|---:|---:|---:|
-| 0 | 836.42 | 41.91 | 171 / 251 | 32.47 | 146 / 326 |
-| 32768 | 780.42 | 28.64 | 133 / 365 | 37.90 | 163 / 275 |
-| 104960 | 763.53 | 30.30 | 144 / 332 | 38.15 | 168 / 258 |
-| 204800 | 740.19 | 36.55 | 166 / 267 | 26.29 | 129 / 374 |
-| 519168 | 687.05 | 26.63 | 147 / 323 | 29.44 | 160 / 280 |
+### Prefill at depth zero
 
-The table reports 256 output tokens divided by `predicted_ms / 1000`. The server's `predicted_per_second` excludes the first token, which comes from the prompt logits, and any grammar-forced tokens. With no forced tokens, multiply the table's TG by 255/256 to compare with that field.
+A and B use the **same executable**. A sets `GGML_KPERF_OFF=qwen4.pp_layout`; B uses the defaults. The switch controls HC injection, GDN gate prefetch, draft projection input packing and the resident Q6_K expert layout. Both arms use the same checkpoint policy and the same Q4_K/Q5_K row kernels. This is not a comparison with an earlier release.
 
-Prefill throughput fell 17.86% from the first row to the last. Generation speed depends on the draft acceptance rate as well as context depth. These are single observations, not a measure of the depth penalty without MTP. The single-model server run peaked at about 35.2 GiB of GTT use. This is not a memory budget for multiple concurrent models or four independent 512K contexts.
+| Prompt tokens | Server calls (tokens) | A (tokens/s) | B (tokens/s) | B vs A | Time saved (ms) |
+|---:|:---|---:|---:|---:|---:|
+| 512 | 512 | 800.79 | 805.91 | +0.64% | +4.06 |
+| 513 | 512 + 1 | 753.97 | 758.53 | +0.60% | +4.09 |
+| 1024 | 1024 | 900.80 | 908.15 | +0.82% | +9.20 |
+| 1279 | 1024 + 255 | 812.22 | 816.50 | +0.53% | +8.25 |
+| 1280 | 1024 + 256 | 815.84 | 820.99 | +0.63% | +9.85 |
+| 1536 | 1024 + 512 | 845.55 | 851.60 | +0.72% | +12.91 |
+| 1793 | 1024 + 512 + 256 + 1 | 780.31 | 786.11 | +0.74% | +16.96 |
+| 2047 | 1024 + 512 + 256 + 255 | 765.99 | 770.47 | +0.58% | +15.51 |
+| 2048 | 2048 | 935.91 | 944.09 | +0.87% | +18.97 |
+| 4096 | 2048 + 2048 | 908.90 | 914.72 | +0.64% | +28.64 |
+
+Eight fresh server processes ran in order ABBA then BAAB. Each warmed up with 4096 prompt and 32 output tokens, then ran one conditioning pass and two measured passes. Each length uses `1000 * prompt_n / mean(prompt_ms)` over eight requests per arm. The inputs were prefixes of the same text, with `cache_prompt=false`, temperature 0.6, a fixed seed and one output token. The median gap between measured requests was 0.66 ms. The server used `-lv 4`; two separate processes traced dispatch. Input and single-token output digests matched across arms for each length.
+
+The last incomplete interval matters. With B, 2047 tokens took **488 ms more** than 2048 tokens (four calls instead of one). These measurements include both the extra calls and the checkpoint work. They do not isolate the cost of copying a checkpoint.
+
+GTT use peaked at 35.33 GiB. Minimum available RAM was 12.07 GiB. There were no KFD evictions. System swap activity was 537660 pages in and 417394 pages out (4 KiB pages). Peak process swap was 130.80 MiB. Excluding the pair with the largest difference in system paging after readiness, B ran at 944.51 tokens/s at 2048 tokens (+0.78% vs A).
+
+### Generation with MTP
+
+| Temperature | A TG128 (tokens/s) | B TG128 (tokens/s) | B accepted / proposed |
+|---:|---:|---:|---:|
+| 0.6 | 35.73 | 35.81 | 304 / 600 |
+| 1.0 | 31.03 | 31.06 | 272 / 692 |
+
+Each request used 4096 prompt and 128 output tokens. TG excludes the first token from prompt logits. Rates use 127 measured intervals divided by mean generation time over four requests per arm and temperature. Output digests, proposal counts, acceptance counts and verification steps matched in each pair.
+
+### Prefill and generation at aligned depths
+
+Depth counts cached tokens before the new text. At every depth, the same 4096-token suffix spans two complete 2048-token checkpoint intervals. The largest such prefix that fits the suffix, 256 output tokens and 128 reserved positions in 524288 cells is 518144. The grid describes server boundaries, not a trace of the physical GPU kernels.
+
+| Cached tokens | Prompt time (ms) | PP4096 (tokens/s) | Drop vs depth zero | TG256 (tokens/s) | Accepted / proposed | Cumulative fill (tokens/s) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 4494.21 | 911.39 | - | 36.20 | 153 / 302 | - |
+| 8192 | 4789.76 | 855.16 | 6.17% | 43.46 | 171 / 249 | 866.55 |
+| 16384 | 4810.51 | 851.47 | 6.58% | 36.13 | 154 / 300 | 858.32 |
+| 32768 | 4838.07 | 846.62 | 7.11% | 37.46 | 160 / 283 | 853.32 |
+| 65536 | 4920.05 | 832.51 | 8.66% | 33.25 | 147 / 324 | 841.88 |
+| 104448 | 4976.61 | 823.05 | 9.69% | 49.80 | 187 / 204 | 837.19 |
+| 131072 | 5026.37 | 814.90 | 10.59% | 37.01 | 160 / 283 | 833.61 |
+| 204800 | 5151.78 | 795.07 | 12.76% | 35.41 | 157 / 293 | 824.32 |
+| 262144 | 5251.89 | 779.91 | 14.43% | 35.17 | 158 / 287 | 817.69 |
+| 393216 | 5422.51 | 755.37 | 17.12% | 31.91 | 151 / 310 | 804.34 |
+| 518144 | 5584.59 | 733.45 | 19.52% | 34.39 | 162 / 277 | 793.28 |
+
+**Alignment matters.** The 19.52% drop applies to the aligned prefix of 518144 tokens. Unaligned prefixes can require additional prefill calls. In separate tests with unaligned prefixes, the drop exceeded 20% relative to each run's own zero-prefix rate.
+
+All 11 rows come from one server process and one sweep. Each row is one live request after warmup or prefix fill, with `cache_n` equal to the listed depth and `prompt_n = 4096`. The drop column uses **this sweep's** zero-prefix request (4494.21 ms, 911.39 tokens/s), not the eight-request mean in the short benchmark or the PP2048 result.
+
+Each probe generated 256 tokens at temperature 0.6. TG measures 255 intervals after the first token and depends on draft acceptance. Cumulative fill excludes all probes and generation. Thirteen fills took 653.16 seconds of prompt time. All nine restores resumed at the requested boundaries and no fill tokens were recomputed.
+
+Peak GTT use was 35.29 GiB. Minimum available RAM was 9.90 GiB. There were no KFD evictions. System swap activity was 745 pages in and 126 pages out (4 KiB pages). Peak process swap was 0.00 MiB.
+
+## Two models resident
+
+Two independent server processes shared the GPU. Qwen3.5-4B Q4_K_M used F16 K/V, 20480 context cells, two slots, a 1024-token ubatch, 12 checkpoints per slot, a 302 MiB pinned budget and `--checkpoint-stride 1024:256`. The 4B process enabled the opt-in lossy Q6_K MMQ path and used one hardware queue. Both load orders were tested. Requests alternated between models; they did not generate concurrently. The 35B prompts used text. The 4B throughput test used fixed synthetic inputs and greedy decoding without a draft or grammar.
+
+| Model | Cache | Processed | Output | Temperature | PP (tokens/s) | TG (tokens/s) |
+|---|---:|---:|---:|---:|---:|---:|
+| 35B | 0 | 2048 | 1 | 0.6 | 917.16 | - |
+| 35B | 0 | 4096 | 128 | 0.6 | 899.05 | 35.99 |
+| 35B | 0 | 4096 | 128 | 1.0 | 900.33 | 30.99 |
+| 35B | 0 | 4095 | 1 | 0.6 | 801.13 | - |
+| 35B | 3840 | 255 | 1 | 0.6 | 488.69 | - |
+| 4B | 0 | 513 | 1 | 0.0 | 875.43 | - |
+| 4B | 0 | 1024 | 128 | 0.0 | 998.16 | 25.69 |
+| 4B | 8192 | 513 | 128 | 0.0 | 793.56 | 23.86 |
+
+Peak joint GTT use was 39.41 GiB. Minimum available RAM was 6.87 GiB. No KFD evictions were observed. This is a shallow co-residency check, not a full-depth two-model run. The 4095-token repeat reused 3840 tokens, so the repeat rate counts only 255 processed tokens.
+
+The minimum free space under the 40 GiB GTT limit was **604 MiB**. The system swapped in 40565 pages and swapped out 40825 pages. No server process used swap. The 35B generation rates use one request per load order and temperature; the other rows use two requests per load order. PP counts only processed prompt tokens, not cache hits.
 
 ## What changes on gfx1103
 
 - **Sparse attention.** The indexer scores pooled keys and selects attention rows per query. The HIP attention path handles row lists directly. Masked values and padding must not contribute stale values from other cache cells. On RDNA3 even the sign of a zero product can affect a WMMA sum.
 - **Paired prompt processing.** With `--sched-invariant --sched-piece 1024`, the target can pair a full piece with another full piece or a tail of 256 to 1023 tokens. Short pairs require unscored attention, an exclusive aligned prefix and no recurrent replay. The scheduler never joins requests or crosses a checkpoint. Per-layer embeddings and indexer projections keep their logical piece order. Incompatible routes use separate pieces. Multi-slot pairing is experimental.
-- **Gated DeltaNet and hyper-connections.** The convolution ring can normalize heads for 512 to 2048 rows. A resident Q8_0 GDN projection can share its last full tile with 1 to 4 trailing columns. For four HC streams, compatible down projections reuse scale pairs and limit the inject calculation to the four active rows.
-- **Routed experts.** With shared column lists and fused Q8 activations, Q6_K down projections can pre-scale weights for 64 to 2048 rows. For 256 to 2048 rows, Q4_K/Q5_K gate and up projections and Q5_K down projections can share a 64-column panel with 1 to 16 trailing columns of the same expert. `GGML_KPERF_OFF=qwen4.moe_rows` disables the row panels and adjacent expert tiles without disabling Q6_K down.
-- **Draft and restore.** MTP tracks pending rows by sequence. Restore checks the target and draft endpoints before accepting a saved state. Physical cache cell order can change across slots; the relevant comparison is the state at each layer and logical position.
+- **Gated DeltaNet and hyper-connections.** The convolution ring can prefetch Z and normalize heads for 512 to 2048 rows. A resident Q8_0 GDN projection can share its last full tile with 1 to 4 trailing columns. For four HC streams, compatible down projections reuse scale pairs and group adjacent injection blocks.
+- **Routed experts.** With shared column lists and fused Q8 activations, Q6_K down projections can pre-scale weights for 64 to 2048 rows. For 256 to 2048 rows, Q4_K/Q5_K gate and up projections and Q5_K down projections can share a 64-column panel with 1 to 16 trailing columns of the same expert. The row kernels distribute quantized words across LDS banks and permute activation scales for gate and up. Eligible Q6_K down weights use separate planes in the same allocation, without changing the model file. `GGML_KPERF_OFF=qwen4.moe_rows` disables the row panels and adjacent expert tiles without disabling Q6_K down.
+- **Draft and restore.** The draft projection can pack embedding and hidden rows directly without materializing their concatenation. MTP tracks pending rows by sequence. Restore checks the target and draft endpoints before accepting a saved state. Physical cache cell order can change across slots; the relevant comparison is the state at each layer and logical position.
 
 ### Operator paths by workload
 
@@ -134,8 +133,6 @@ The [Qwen4 graph](src/models/qwen4exp.cpp) selects paths by ubatch shape, contex
 
 ## Checks and limits
 
-The `731f5947` GPU tests produced 116 matching real-model state comparisons, including 36 checkpoint replays. They covered short pairs, Q6_K down at both target widths, and prompts with two or four slots. The row-panel on/off comparison used synthetic expert graphs with the Qwen3.5 residual normalization kernel as the activation producer. It did not isolate row panels on real Qwen4 HC activations.
-
-The test suite covers prompt splitting, mixed owners, checkpoint replay, cross-slot restore, drafted continuation and failed restores. The cross-slot GPU test exercised 22 checks, including a 16-token continuation. In a separate comparison across two builds, 27 paired server requests matched in input and output text digests, cache counts and draft counts. This does not imply that speculative verification and one-token decoding have identical logits.
+The GPU checks covered resident Q6_K weights and their fallback, GDN, HC, draft projection packing, and a real-model turn with checkpoint replay. The turn compared target and draft state and endpoint logits with the GDN ring enabled and suppressed. Synthetic CPU scheduler tests checked separate slot boundaries, appending, repeating and editing prompts. These checks do not imply that different checkpoint cuts or speculative and one-token decoding give identical logits.
 
 The optimized paths were tested on gfx1103 only. The [server fast-path guide](tools/server/README.md#fast-paths-of-the-native-gfx1103-hip-build-kperf) describes the fallback conditions, opt-in lossy paths and effects on other builds. To compare a kernel with its reference, disable that entry alone. The native gfx1103 HIP build refuses to disable the entire HIP family because of an unclassified GPU fault.
