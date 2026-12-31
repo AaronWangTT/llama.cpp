@@ -3555,7 +3555,7 @@ private:
     bool checkpoint_at_end(const server_slot & slot) const {
         if (const int32_t stride = checkpoint_stride(slot); stride > 0) {
             const auto n = slot.task->n_tokens();
-            return server_checkpoint_on_grid(n, n, stride, params_base.checkpoint_tail_stride);
+            return server_checkpoint_on_grid(n, n, stride, params_base.checkpoint_tail_stride, params_base.checkpoint_tail_halving);
         }
         const auto & offsets = params_base.checkpoint_offsets;
         return std::find(offsets.begin(), offsets.end(), 0) != offsets.end();
@@ -3601,7 +3601,7 @@ private:
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             const auto kept = ckpt_kept(slot, heads);
             const int32_t tail = params_base.checkpoint_keep_coarse ? params_base.checkpoint_tail_stride : 0;
-            const auto it = slot.prompt.checkpoint_to_evict(kept, slot.task->n_tokens(), checkpoint_stride(slot), tail);
+            const auto it = slot.prompt.checkpoint_to_evict(kept, slot.task->n_tokens(), checkpoint_stride(slot), tail, params_base.checkpoint_tail_halving);
             GGML_ASSERT(it != slot.prompt.checkpoints.end());
             const auto & cur = **it;
 
@@ -5785,7 +5785,7 @@ private:
                     bool do_checkpoint = can_checkpoint(slot);
                     const int32_t stride = checkpoint_stride(slot);
                     const auto on_grid = [&](int64_t pos) {
-                        return server_checkpoint_on_grid(pos, slot.task->n_tokens(), stride, params_base.checkpoint_tail_stride);
+                        return server_checkpoint_on_grid(pos, slot.task->n_tokens(), stride, params_base.checkpoint_tail_stride, params_base.checkpoint_tail_halving);
                     };
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()

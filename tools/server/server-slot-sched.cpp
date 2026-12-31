@@ -60,7 +60,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
-auto server_prompt::checkpoint_to_evict(const std::vector<bool> & kept, int64_t total, int32_t stride, int32_t tail) const
+auto server_prompt::checkpoint_to_evict(const std::vector<bool> & kept, int64_t total, int32_t stride, int32_t tail, bool halving) const
         -> decltype(checkpoints)::const_iterator {
     GGML_ASSERT(kept.size() == checkpoints.size());
     auto oldest = checkpoints.end();
@@ -77,7 +77,7 @@ auto server_prompt::checkpoint_to_evict(const std::vector<bool> & kept, int64_t 
         }
         // The fine region moves. Prefer a former fine point over an older coarse point.
         const int64_t pos = (*it)->n_tokens;
-        if (pos % tail == 0 && !server_checkpoint_on_grid(pos, total, stride, tail)) {
+        if (pos % tail == 0 && !server_checkpoint_on_grid(pos, total, stride, tail, halving)) {
             return it;
         }
     }

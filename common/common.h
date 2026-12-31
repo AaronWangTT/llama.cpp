@@ -686,7 +686,8 @@ struct common_params {
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t checkpoint_stride   = 0;     // absolute text prompt checkpoint interval, 0 = use offsets
-    int32_t checkpoint_tail_stride = 0;  // optional finer interval near the end of a text prompt
+    int32_t checkpoint_tail_stride = 0;  // fine interval for N,T or minimum step for N:T
+    bool    checkpoint_tail_halving = false; // N:T splits only the last incomplete interval
     std::vector<int32_t> checkpoint_offsets;     // context checkpoints that many tokens before the end of the prompt, empty = default
     bool    checkpoint_mid_prompt = false; // context checkpoints between the batches of a prompt, min step apart
     bool    checkpoint_keep_coarse = false; // evict obsolete fine points first on a full tiered grid

@@ -2138,10 +2138,19 @@ static bool seq_numbers_ok(const test_server::stream_result & r) {
 
 static const json data_prompt = { { "n_predict", 2 }, { "temperature", 0.0 }, { "cache_prompt", false } };
 
+// Scale 2048:256 to the 32-token batch of the CPU fixture.
+static common_params ladder_params(const common_params & params_in) {
+    common_params p = base_params(params_in);
+    p.checkpoint_stride       = 32;
+    p.checkpoint_tail_stride  = 4;
+    p.checkpoint_tail_halving = true;
+    return p;
+}
+
 // chunks: B alone, next to a generating A, next to a prompt of A
-static void run_chunks(const common_params & params_in) {
+static void run_chunks(const common_params & params) {
     test_server srv;
-    if (!srv.start(base_params(params_in))) {
+    if (!srv.start(params)) {
         check(false, "chunks: the server context loads the model");
         return;
     }
@@ -2234,6 +2243,15 @@ static void run_chunks(const common_params & params_in) {
         check(va.last > v.first && v.last > va.first, "chunks: the prompts of A and B were processed at the same time");
     }
 
+    if (params.checkpoint_tail_halving) {
+        auto saved = [&](int slot, const std::vector<int64_t> & positions) {
+            const auto path = case_file(string_format("chunks-ladder-%d.slot", slot));
+            const auto sf = srv.save_slot(slot, path) ? read_slot_file(path) : slot_file();
+            return sf.ok && sf.ckpt_n_tokens() == positions;
+        };
+        check(saved(0, { 32, 64, 80, 88 }), "chunks: A saves its own steps");
+        check(saved(1, { 32, 64, 68 }), "chunks: B does not save at a shared batch limit");
+    }
     srv.stop();
 }
 
@@ -4128,6 +4146,36 @@ static void run_o5_endpoint(const common_params & params_in) {
                 !r.tgt.segs.empty() && r.tgt.segs.front().first == expected && !r.dft.segs.empty() && r.dft.segs.front().first == expected,
                 append ? "o5: append resumes at the prompt endpoint" : "o5: repeat replays from the preceding checkpoint");
     }
+}
+
+static void run_o5_ladder(const common_params & params_in) {
+    const auto p = ladder_params(params_in);
+    const auto original = run_o5_b(p, -1, 83, {}, "o5-ladder");
+    const bool saved = original.ok && original.sf.ok && original.sf.tokens.size() > 120 &&
+            original.sf.ckpt_n_tokens() == std::vector<int64_t>({ 32, 64, 96, 112, 120 });
+    check(saved, "o5: save the full blocks and the two tail steps before generation");
+    if (!saved) {
+        return;
+    }
+
+    llama_tokens prompt(original.sf.tokens.begin(), original.sf.tokens.begin() + 120);
+    auto resume = [&](const char * name, int expected) {
+        auto r = run_seq(p, { { 0, prompt, o5_data } }, name, case_file("o5-ladder.slot"), 0, 0);
+        check(r.started && r.n_restored > 120 && r.sf_start.ok && (int) r.sf_start.tokens.size() == expected &&
+                r.res.size() == 1 && r.res[0].ok && r.res[0].n_cache == expected && !r.tgt.segs.empty() && !r.dft.segs.empty() &&
+                r.tgt.segs.front().first == expected && r.dft.segs.front().first == expected, name);
+        return r.sf;
+    };
+    resume("o5-ladder-repeat", 112);
+    prompt.push_back(original.sf.tokens[120] == 4 ? 5 : 4);
+    resume("o5-ladder-append", 120);
+
+    // The new grid includes 104, but the old prompt has no checkpoint there.
+    prompt.resize(110);
+    prompt[104] = prompt[104] == 4 ? 5 : 4;
+    const auto revised = resume("o5-ladder-edit", 96);
+    check(revised.ok && revised.ckpt_n_tokens() == std::vector<int64_t>({ 32, 64, 96, 104, 108 }),
+            "o5: replace stale steps and do not save the final two tokens");
 }
 
 static std::string cands_str(const std::vector<reuse_cand> & cands) {
@@ -10268,7 +10316,7 @@ int main(int argc, char ** argv) {
 
     const std::vector<std::pair<std::string, std::function<void()>>> all_cases = {
         { "units",       [&]() { run_units(); } },
-        { "chunks",      [&]() { run_chunks(params); } },
+        { "chunks",      [&]() { run_chunks(base_params(params)); run_chunks(ladder_params(params)); } },
         { "verify",      [&]() { run_verify(params); } },
         { "kvfull",      [&]() { clog_case c("kvfull"); run_kvfull(params); } },
         { "verify-full", [&]() { { clog_case c("verify-full"); run_verify_full(params); } { clog_case c("verify-full-kept"); run_verify_full_kept(params); } } },
@@ -10278,7 +10326,7 @@ int main(int argc, char ** argv) {
         { "fail-gen",    [&]() { run_fail_gen(params); } },
         { "fail-done",   [&]() { run_fail_done(params); } },
         { "fork",        [&]() { run_fork(params); } },
-        { "o5",          [&]() { run_o5(params); run_o5_endpoint(params); } },
+        { "o5",          [&]() { run_o5(params); run_o5_endpoint(params); run_o5_ladder(params); } },
         { "reuse",       [&]() { run_reuse(params); } },
         { "restore",     [&]() { run_restore(params); } },
         { "restore-xslot", [&]() { run_restore(params, true); } },

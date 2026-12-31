@@ -64,7 +64,7 @@ struct server_prompt {
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
 
     // Select one existing, unprotected state. Retention never inserts prompt cuts.
-    decltype(checkpoints)::const_iterator checkpoint_to_evict(const std::vector<bool> & kept, int64_t total, int32_t stride, int32_t tail) const;
+    decltype(checkpoints)::const_iterator checkpoint_to_evict(const std::vector<bool> & kept, int64_t total, int32_t stride, int32_t tail, bool halving) const;
 };
 
 // --checkpoint-keep-system: the context checkpoints (n_tokens, in list order) that stay when the list is full: the first one and the ones
@@ -76,13 +76,29 @@ std::vector<bool> server_ckpt_kept(const std::vector<int64_t> & n_tokens, const 
 // checkpoints that a slot keeps (another conversation, a restored state) do not move the breaks.
 bool server_user_cut(const common_chat_msg_spans & spans, int32_t pos, int32_t min_step);
 
-// Absolute text positions. Start the finer grid at the last complete pair of tail intervals,
-// including the boundary itself even when it falls between two coarse checkpoints.
-inline bool server_checkpoint_on_grid(int64_t pos, int64_t total, int32_t stride, int32_t tail) {
+// Absolute text positions. A restore or a batch boundary does not move the grid.
+inline bool server_checkpoint_on_grid(int64_t pos, int64_t total, int32_t stride, int32_t tail, bool halving) {
     if (stride <= 0 || pos <= 0 || pos > total) {
         return false;
     }
+    if (halving && tail > 0) {
+        // N:T keeps all complete intervals. Take each smaller step at most once, from left to right.
+        int64_t cut = total - total % stride;
+        if (pos <= cut) {
+            return pos % stride == 0;
+        }
+        for (int32_t step = stride / 2; step >= tail; step /= 2) {
+            if (total - cut >= step) {
+                cut += step;
+                if (pos <= cut) {
+                    return pos == cut;
+                }
+            }
+        }
+        return false;
+    }
     if (tail > 0) {
+        // N,T starts the finer grid at the last complete pair of tail intervals.
         const int64_t pair = 2LL * tail;
         if (pos >= total - total % pair - pair) {
             return pos % tail == 0;

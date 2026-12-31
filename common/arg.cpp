@@ -1703,13 +1703,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--checkpoint-stride"}, "N[,T]",
-        "checkpoint text prompts every N tokens, optionally every T tokens from the last complete 2*T block (0 = disabled)",
+        {"--checkpoint-stride"}, "N[,T] or N:T",
+        "checkpoint text prompts every N tokens (0 = disabled); N,T uses T from the last complete 2*T block; N:T halves the step down to T only in the final partial block",
         [](common_params & params, const std::string & value) {
             size_t end = 0;
             const int stride = std::stoi(value, &end);
-            if (stride < 0 || (end < value.size() && value[end] != ',')) {
-                throw std::invalid_argument("checkpoint-stride expects N or N,T");
+            const bool halving = end < value.size() && value[end] == ':';
+            if (stride < 0 || (end < value.size() && value[end] != ',' && !halving)) {
+                throw std::invalid_argument("checkpoint-stride expects N, N,T or N:T");
             }
             int tail = 0;
             if (end < value.size()) {
@@ -1718,9 +1719,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 if (end != suffix.size() || tail <= 0 || tail >= stride || stride % tail != 0) {
                     throw std::invalid_argument("checkpoint-stride T must be a positive proper divisor of N");
                 }
+                const int ratio = stride / tail;
+                if (halving && (ratio & (ratio - 1)) != 0) {
+                    throw std::invalid_argument("checkpoint-stride N:T requires N/T to be a power of two");
+                }
             }
-            params.checkpoint_stride      = stride;
-            params.checkpoint_tail_stride = tail;
+            params.checkpoint_stride       = stride;
+            params.checkpoint_tail_stride  = tail;
+            params.checkpoint_tail_halving = halving;
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_STRIDE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
@@ -1756,7 +1762,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--checkpoint-keep-coarse"},
         {"--no-checkpoint-keep-coarse"},
-        "with --checkpoint-stride N,T, evict old fine checkpoints first when the slot is full (default: disabled)",
+        "with --checkpoint-stride N,T or N:T, evict old fine checkpoints first when the slot is full (default: disabled)",
         [](common_params & params, bool value) {
             params.checkpoint_keep_coarse = value;
         }

@@ -536,10 +536,10 @@ static void test_server_prompt_reuse(testing & t) {
 }
 
 static void test_server_checkpoint_grid(testing & t) {
-    auto cuts = [](int total, int start, int tail = 256) {
+    auto cuts = [](int total, int start, int tail = 256, int stride = 1024, bool halving = false) {
         std::vector<int> result;
         for (int pos = start + 1; pos <= total; ++pos) {
-            if (server_checkpoint_on_grid(pos, total, 1024, tail)) {
+            if (server_checkpoint_on_grid(pos, total, stride, tail, halving)) {
                 result.push_back(pos);
             }
         }
@@ -552,8 +552,21 @@ static void test_server_checkpoint_grid(testing & t) {
     t.assert_true("next fine block", cuts(8704, 7168) == std::vector<int>({ 8192, 8448, 8704 }));
     t.assert_true("off-grid resume", cuts(8882, 8682) == std::vector<int>({ 8704 }));
     t.assert_true("no fine stride", cuts(8882, 7168, 0) == std::vector<int>({ 8192 }));
-    t.assert_true("no initial save", !server_checkpoint_on_grid(0, 512, 1024, 256));
-    t.assert_true("disabled grid", !server_checkpoint_on_grid(512, 512, 0, 0));
+    t.assert_true("no initial save", !server_checkpoint_on_grid(0, 512, 1024, 256, false));
+    t.assert_true("disabled grid", !server_checkpoint_on_grid(512, 512, 0, 0, false));
+
+    auto ladder = [&](int total, int start = 0) { return cuts(total, start, 256, 2048, true); };
+    t.assert_true("below minimum", ladder(255).empty());
+    t.assert_true("minimum endpoint", ladder(256) == std::vector<int>({ 256 }));
+    t.assert_true("all steps, no partial save", ladder(2047) == std::vector<int>({ 1024, 1536, 1792 }));
+    t.assert_true("one full block", ladder(2048) == std::vector<int>({ 2048 }));
+    t.assert_true("short remainder", ladder(2303) == std::vector<int>({ 2048 }));
+    t.assert_true("skip two steps", ladder(2304) == std::vector<int>({ 2048, 2304 }));
+    t.assert_true("skip first step", ladder(3071) == std::vector<int>({ 2048, 2560, 2816 }));
+    t.assert_true("one half block", ladder(3072) == std::vector<int>({ 2048, 3072 }));
+    t.assert_true("off-grid resume", ladder(4095, 3001) == std::vector<int>({ 3072, 3584, 3840 }));
+    t.assert_true("no cuts inside full blocks", ladder(4096) == std::vector<int>({ 2048, 4096 }));
+    t.assert_true("non-power-of-two stride", cuts(1439, 0, 96, 768, true) == std::vector<int>({ 768, 1152, 1344 }));
 }
 
 // --checkpoint-keep-system and --checkpoint-system-end: the context checkpoints that stay when the list is full
@@ -569,7 +582,7 @@ static void test_server_ckpt_kept(testing & t) {
         return res;
     };
     auto evict = [](const std::vector<int64_t> & n_tokens, const std::vector<int64_t> & heads, int32_t n_max,
-                    int32_t tail = 0, bool protect = true, int32_t stride = 1024) {
+                    int32_t tail = 0, bool protect = true, int32_t stride = 1024, bool halving = false) {
         const auto mask = protect ? server_ckpt_kept(n_tokens, heads, n_max) : std::vector<bool>(n_tokens.size(), false);
         server_prompt prompt;
         for (int64_t pos : n_tokens) {
@@ -577,7 +590,7 @@ static void test_server_ckpt_kept(testing & t) {
             ckpt->n_tokens = pos;
             prompt.checkpoints.push_back(std::move(ckpt));
         }
-        const auto it = prompt.checkpoint_to_evict(mask, 9216, stride, tail);
+        const auto it = prompt.checkpoint_to_evict(mask, 9216, stride, tail, halving);
         return (int) std::distance(prompt.checkpoints.cbegin(), it);
     };
 
@@ -594,6 +607,7 @@ static void test_server_ckpt_kept(testing & t) {
         t.assert_equal("oldest obsolete fine point goes first", 7, evict(full, {}, 12, 256));
         t.assert_equal("protected old fine point stays", 8, evict(full, {7680}, 12, 256));
         t.assert_equal("current fine points are not obsolete", 1, evict({1024, 2048, 8704, 8960}, {}, 4, 256));
+        t.assert_equal("halving retires fine points inside a complete block", 2, evict({1024, 2048, 8704, 8960}, {}, 4, 256, true, 1024, true));
         t.assert_equal("only checkpoint is replaceable", 0, evict({7680}, {}, 1, 256));
     });
 
